@@ -1,0 +1,1028 @@
+//! System WebView2 host. COM objects stay on one STA; the UI exchanges bounded plain state.
+use std::ffi::c_void;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
+    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Environment,
+    ICoreWebView2EnvironmentOptions, ICoreWebView2_15, ICoreWebView2_19,
+};
+use webview2_com::{
+    AcceleratorKeyPressedEventHandler, CoTaskMemPWSTR, CreateCoreWebView2ControllerCompletedHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, DocumentTitleChangedEventHandler, HistoryChangedEventHandler,
+    FaviconChangedEventHandler, GetFaviconCompletedHandler, NavigationCompletedEventHandler,
+    NavigationStartingEventHandler, NewWindowRequestedEventHandler, SourceChangedEventHandler,
+};
+use windows::Win32::Foundation::{E_POINTER, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_MENU, VK_SHIFT};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, TranslateMessage,
+};
+use windows::core::{BOOL, PCWSTR, PWSTR};
+use windows::core::Interface;
+
+const WM_APP: u32 = 0x8000;
+pub const MAX_BROWSER_TABS: usize = 8;
+const MAX_LIVE_VIEWS: usize = 2;
+const MAX_URL_BYTES: usize = 8192;
+/// A child window cannot be larger than this in either direction.
+const MAX_CONTROLLER_PIXELS: i32 = 8192;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PreviewAction {
+    #[default]
+    Navigate,
+    Back,
+    Forward,
+    Reload,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PreviewTabSnapshot {
+    pub id: u64,
+    pub generation: u64,
+    pub url: String,
+    pub title: String,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+    /// A PNG returned by WebView2's own favicon cache, if the site has one.
+    pub favicon: Option<Vec<u8>>,
+}
+
+/// Latest states only, not a navigation log. At most two live views and one pending popup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewShortcut {
+    Address,
+    NewTab,
+    CloseTab,
+    NextTab,
+    PreviousTab,
+    Reload,
+    Back,
+    Forward,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PreviewSnapshot {
+    pub tabs: Vec<PreviewTabSnapshot>,
+    pub popup: Option<(u64, String)>,
+    pub shortcut: Option<(u64, PreviewShortcut)>,
+}
+
+#[derive(Default)]
+struct Updates {
+    state: PreviewSnapshot,
+    dirty: bool,
+}
+
+type SharedUpdates = Arc<Mutex<Updates>>;
+
+#[derive(Clone, PartialEq, Eq)]
+struct Activation {
+    id: u64,
+    url: String,
+    generation: u64,
+    action: PreviewAction,
+    retained: Vec<u64>,
+}
+
+#[derive(Default)]
+struct Pending {
+    bounds: Option<([i32; 2], [i32; 2])>,
+    visible: Option<bool>,
+    activation: Option<Activation>,
+    retained: Option<Vec<u64>>,
+    focus_parent: bool,
+    close: bool,
+    posted: bool,
+}
+
+#[derive(Default)]
+struct Sent {
+    retained: Vec<u64>,
+    bounds: Option<([i32; 2], [i32; 2])>,
+    visible: Option<bool>,
+    activation: Option<Activation>,
+}
+
+/// The host owns at most two lazy controllers, sharing one system runtime/environment/profile.
+/// Least-recently-selected controllers are closed; their UI tabs retain only URL/title strings.
+pub struct PreviewHost {
+    pending: Arc<Mutex<Pending>>,
+    sent: Mutex<Sent>,
+    thread_id: u32,
+    thread: Option<JoinHandle<()>>,
+    error: Arc<Mutex<Option<String>>>,
+    updates: SharedUpdates,
+}
+
+impl PreviewHost {
+    pub fn new(parent: isize, user_data: &Path, wake: Box<dyn Fn() + Send + 'static>) -> Result<Self, String> {
+        std::fs::create_dir_all(user_data)
+            .map_err(|error| format!("Could not create the WebView2 profile: {error}"))?;
+        let pending = Arc::new(Mutex::new(Pending::default()));
+        let updates = Arc::new(Mutex::new(Updates::default()));
+        let error = Arc::new(Mutex::new(None));
+        let thread_pending = Arc::clone(&pending);
+        let thread_updates = Arc::clone(&updates);
+        let thread_error = Arc::clone(&error);
+        let data = user_data.to_path_buf();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("barehand-webview".into())
+            .spawn(move || {
+                let wake: Rc<dyn Fn()> = Rc::from(wake as Box<dyn Fn()>);
+                if let Err(message) =
+                    run_preview(parent, &data, thread_pending, thread_updates, &ready_tx, wake.clone())
+                {
+                    if let Ok(mut slot) = thread_error.lock() {
+                        *slot = Some(message);
+                    }
+                    wake();
+                }
+            })
+            .map_err(|error| format!("Could not start the WebView2 thread: {error}"))?;
+        let thread_id = ready_rx
+            .recv()
+            .map_err(|_| "The WebView2 thread stopped before it was ready.".to_owned())??;
+        Ok(Self {
+            pending,
+            sent: Mutex::new(Sent::default()),
+            thread_id,
+            thread: Some(thread),
+            error,
+            updates,
+        })
+    }
+
+    /// The preview area in physical pixels, as a top-left origin and a size.
+    ///
+    /// A controller is a child window, which Windows cannot make larger than MAX_CONTROLLER_PIXELS
+    /// in either direction; a bigger preview is shown scaled down by the same rule every frame.
+    pub fn set_area(&self, origin: [i32; 2], size: [i32; 2]) {
+        let size = [
+            size[0].clamp(0, MAX_CONTROLLER_PIXELS),
+            size[1].clamp(0, MAX_CONTROLLER_PIXELS),
+        ];
+        if let Ok(mut sent) = self.sent.lock() {
+            if sent.bounds == Some((origin, size)) {
+                return;
+            }
+            sent.bounds = Some((origin, size));
+            self.post(|p| p.bounds = Some((origin, size)));
+        }
+    }
+
+    /// [`Self::set_area`] with edges instead of a size.
+    pub fn set_bounds(&self, left: i32, top: i32, right: i32, bottom: i32) {
+        self.set_area([left, top], [right - left, bottom - top]);
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        if let Ok(mut sent) = self.sent.lock() {
+            if sent.visible == Some(visible) {
+                return;
+            }
+            sent.visible = Some(visible);
+            self.post(|p| p.visible = Some(visible));
+        }
+    }
+
+    /// Select a stable UI tab. Generation changes represent explicit user commands, not frames.
+    pub fn activate(&self, id: u64, url: &str, generation: u64, action: PreviewAction, retained: &[u64]) {
+        if url.len() > MAX_URL_BYTES {
+            return;
+        }
+        if let Ok(mut sent) = self.sent.lock() {
+            // Compare borrowed values before allocating: an idle frame does not rebuild strings.
+            if sent.activation.as_ref().is_some_and(|a| {
+                a.id == id && a.generation == generation && a.action == action && a.url == url && a.retained == retained
+            }) {
+                return;
+            }
+            let activation = Activation {
+                id,
+                url: url.to_owned(),
+                generation,
+                action,
+                retained: retained.iter().copied().take(MAX_BROWSER_TABS).collect(),
+            };
+            sent.activation = Some(activation.clone());
+            self.post(|p| p.activation = Some(activation));
+        }
+    }
+
+    /// Prune closed tabs even if the selected tab is empty or the drawer is hidden.
+    pub fn retain_tabs(&self, retained: &[u64]) {
+        if let Ok(mut sent) = self.sent.lock() {
+            let retained = &retained[..retained.len().min(MAX_BROWSER_TABS)];
+            if sent.retained == retained {
+                return;
+            }
+            sent.retained.clear();
+            sent.retained.extend_from_slice(retained);
+            self.post(|p| p.retained = Some(retained.to_vec()));
+        }
+    }
+
+    /// Never synchronously cross the native child/UI thread boundary from a pointer handler.
+    pub fn focus_parent(&self) {
+        self.post(|p| p.focus_parent = true);
+    }
+
+    pub fn take_snapshot(&self) -> Option<PreviewSnapshot> {
+        let mut updates = self.updates.lock().ok()?;
+        if !updates.dirty {
+            return None;
+        }
+        updates.dirty = false;
+        let mut state = updates.state.clone();
+        state.popup = updates.state.popup.take();
+        state.shortcut = updates.state.shortcut.take();
+        Some(state)
+    }
+
+    pub fn take_error(&self) -> Option<String> {
+        self.error.lock().ok().and_then(|mut slot| slot.take())
+    }
+
+    fn post(&self, change: impl FnOnce(&mut Pending)) {
+        if let Ok(mut pending) = self.pending.lock() {
+            change(&mut pending);
+            if !pending.posted {
+                pending.posted = true;
+                unsafe {
+                    let _ = PostThreadMessageW(self.thread_id, WM_APP, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for PreviewHost {
+    fn drop(&mut self) {
+        self.post(|p| p.close = true);
+        // Close can synchronously message the parent HWND. Joining here on its UI thread would
+        // deadlock; the STA owns all COM state and releases it after this final mailbox command.
+        self.thread.take();
+    }
+}
+
+struct Apartment;
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+}
+
+struct LiveView {
+    id: u64,
+    generation: Rc<std::cell::Cell<u64>>,
+    requested_url: String,
+    visible: bool,
+    memory_low: bool,
+    bounds: Option<([i32; 2], [i32; 2])>,
+    controller: ICoreWebView2Controller,
+    webview: ICoreWebView2,
+}
+impl Drop for LiveView {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.controller.Close();
+        }
+    }
+}
+
+/// A hidden page keeps its state but may let WebView2 trim its renderer's memory; a visible page
+/// keeps the normal target so interaction stays at full priority.
+fn memory_target_level(shown: bool) -> COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL {
+    if shown {
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+    } else {
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+    }
+}
+
+fn run_preview(
+    parent: isize,
+    data: &Path,
+    pending: Arc<Mutex<Pending>>,
+    updates: SharedUpdates,
+    ready: &Sender<Result<u32, String>>,
+    wake: Rc<dyn Fn()>,
+) -> Result<(), String> {
+    if let Err(error) = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok() {
+        let message = format!("WebView2 needs a single-threaded COM apartment: {error}");
+        let _ = ready.send(Err(message.clone()));
+        return Err(message);
+    }
+    let _apartment = Apartment;
+    // PostThreadMessage requires the destination queue to exist, not just a thread ID.
+    let mut message = MSG::default();
+    unsafe {
+        let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
+    }
+    let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
+    // The WebView2 environment owns the browser process. Create it only when a preview view is
+    // actually needed, and drop it again once no tab owns a view, so closing the last preview tab
+    // does not leave a hidden browser process behind for the rest of the app run.
+    let mut environment: Option<ICoreWebView2Environment> = None;
+    let mut views: Vec<LiveView> = Vec::with_capacity(MAX_LIVE_VIEWS);
+    let mut active = None;
+    let mut visible = false;
+    let mut bounds: ([i32; 2], [i32; 2]) = ([0, 0], [0, 0]);
+    loop {
+        let commands = {
+            let mut p = pending.lock().map_err(|_| "WebView2 command mailbox poisoned.")?;
+            std::mem::take(&mut *p)
+        };
+        if commands.close {
+            break;
+        }
+        if let Some(area) = commands.bounds {
+            bounds = area;
+        }
+        if let Some(show) = commands.visible {
+            visible = show;
+        }
+        if let Some(retained) = commands.retained {
+            views.retain(|view| view.id == 0 || retained.contains(&view.id));
+        }
+        if let Some(request) = commands.activation {
+            views.retain(|view| {
+                (view.id == 0 || request.retained.contains(&view.id))
+                // File navigation permission belongs to a document, not a reusable tab ID.
+                && !(request.id == 0 && view.id == 0 && view.requested_url != request.url)
+            });
+            if !views.iter().any(|view| view.id == request.id) {
+                if views.len() == MAX_LIVE_VIEWS {
+                    views.remove(0);
+                }
+                let env = match &environment {
+                    Some(env) => env.clone(),
+                    None => {
+                        let created = create_environment(data)?;
+                        environment = Some(created.clone());
+                        created
+                    }
+                };
+                let (controller, webview) = create_controller(parent, env)?;
+                unsafe {
+                    controller.SetIsVisible(false).map_err(|e| e.to_string())?;
+                }
+                let generation = Rc::new(std::cell::Cell::new(request.generation));
+                install_events(
+                    &webview,
+                    request.id,
+                    generation.clone(),
+                    updates.clone(),
+                    wake.clone(),
+                    &request.url,
+                )?;
+                install_shortcuts(&controller, request.id, updates.clone(), wake.clone())?;
+                views.push(LiveView {
+                    id: request.id,
+                    generation,
+                    requested_url: request.url.clone(),
+                    visible: false,
+                    memory_low: false,
+                    bounds: None,
+                    controller,
+                    webview,
+                });
+                navigate(&views.last().unwrap().webview, &request.url)?;
+            } else {
+                let at = views.iter().position(|view| view.id == request.id).unwrap();
+                let mut view = views.remove(at);
+                if view.generation.get() != request.generation {
+                    view.generation.set(request.generation);
+                    if request.action == PreviewAction::Navigate {
+                        view.requested_url.clone_from(&request.url);
+                    }
+                    unsafe {
+                        match request.action {
+                            PreviewAction::Navigate => navigate(&view.webview, &request.url)?,
+                            PreviewAction::Back => {
+                                let _ = view.webview.GoBack();
+                            }
+                            PreviewAction::Forward => {
+                                let _ = view.webview.GoForward();
+                            }
+                            PreviewAction::Reload => {
+                                let _ = view.webview.Reload();
+                            }
+                        }
+                    }
+                }
+                views.push(view);
+            }
+            active = Some(request.id);
+        }
+        for view in &mut views {
+            let show = visible && Some(view.id) == active;
+            unsafe {
+                if Some(view.id) == active && view.bounds != Some(bounds) {
+                    view.controller
+                        .SetBounds(rect(bounds.0, bounds.1))
+                        .map_err(|e| format!("WebView2 bounds: {e}"))?;
+                    view.bounds = Some(bounds);
+                }
+                if view.visible != show {
+                    view.controller
+                        .SetIsVisible(show)
+                        .map_err(|e| format!("WebView2 visibility: {e}"))?;
+                    view.visible = show;
+                }
+                // A hidden controller keeps its page and state, but asks WebView2 to trim its
+                // renderer's memory. Showing it again restores normal priority. Older runtimes
+                // without ICoreWebView2_19 simply keep the default level.
+                if view.memory_low == show {
+                    if let Ok(modern) = view.webview.cast::<ICoreWebView2_19>() {
+                        let _ = modern.SetMemoryUsageTargetLevel(memory_target_level(show));
+                    }
+                    view.memory_low = !show;
+                }
+            }
+        }
+        if views.is_empty() && environment.is_some() {
+            environment = None;
+        }
+        // Publish eviction as well as navigation, so suspended tabs lose stale history controls.
+        let pruned = if let Ok(mut state) = updates.lock() {
+            let before = state.state.tabs.len();
+            state
+                .state
+                .tabs
+                .retain(|tab| views.iter().any(|view| view.id == tab.id));
+            let changed = state.state.tabs.len() != before;
+            let notify = changed && !state.dirty;
+            state.dirty |= changed;
+            notify
+        } else {
+            false
+        };
+        if pruned {
+            wake();
+        }
+        if commands.focus_parent {
+            unsafe {
+                let _ = SetFocus(Some(HWND(parent as *mut c_void)));
+            }
+        }
+        let received = unsafe { GetMessageW(&mut message, None, 0, 0) };
+        if received.0 == 0 {
+            break;
+        }
+        if received.0 == -1 {
+            return Err("WebView2 message pump failed.".into());
+        }
+        unsafe {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    // Controllers and their callbacks are released before the environment and COM apartment.
+    drop(views);
+    Ok(())
+}
+
+fn navigate(webview: &ICoreWebView2, url: &str) -> Result<(), String> {
+    let url = wide(url);
+    unsafe {
+        webview
+            .Navigate(PCWSTR(url.as_ptr()))
+            .map_err(|e| format!("WebView2 navigation: {e}"))
+    }
+}
+
+fn update(updates: &SharedUpdates, wake: &Rc<dyn Fn()>, change: impl FnOnce(&mut PreviewSnapshot)) {
+    if let Ok(mut updates) = updates.lock() {
+        change(&mut updates.state);
+        let notify = !updates.dirty;
+        updates.dirty = true;
+        drop(updates);
+        if notify {
+            wake();
+        }
+    }
+}
+
+fn read_string(get: impl FnOnce(*mut PWSTR) -> windows::core::Result<()>) -> String {
+    let mut value = PWSTR::null();
+    let result = get(&mut value);
+    let owned = CoTaskMemPWSTR::from(value);
+    if result.is_ok() {
+        owned.to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn read_state(
+    webview: &ICoreWebView2,
+    id: u64,
+    generation: u64,
+    updates: &SharedUpdates,
+    wake: &Rc<dyn Fn()>,
+    loading: Option<bool>,
+    error: Option<Option<String>>,
+) {
+    let url = read_string(|p| unsafe { webview.Source(p) });
+    let mut title = read_string(|p| unsafe { webview.DocumentTitle(p) });
+    title.truncate(title.floor_char_boundary(256));
+    let mut back = BOOL(0);
+    let mut forward = BOOL(0);
+    unsafe {
+        let _ = webview.CanGoBack(&mut back);
+        let _ = webview.CanGoForward(&mut forward);
+    }
+    update(updates, wake, |state| {
+        let at = state.tabs.iter().position(|s| s.id == id).unwrap_or_else(|| {
+            if state.tabs.len() >= MAX_LIVE_VIEWS {
+                state.tabs.remove(0);
+            }
+            state.tabs.push(PreviewTabSnapshot {
+                id,
+                ..Default::default()
+            });
+            state.tabs.len() - 1
+        });
+        let tab = &mut state.tabs[at];
+        tab.generation = generation;
+        if url.len() <= MAX_URL_BYTES {
+            tab.url = url;
+        }
+        tab.title = title;
+        tab.can_go_back = back.as_bool();
+        tab.can_go_forward = forward.as_bool();
+        if let Some(loading) = loading {
+            tab.loading = loading;
+        }
+        if let Some(error) = error {
+            tab.error = error;
+        }
+    });
+}
+
+fn is_web_url(url: &str) -> bool {
+    url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+fn allowed_navigation(url: &str, file: Option<&str>) -> bool {
+    url.len() <= MAX_URL_BYTES
+        && !url.chars().any(char::is_control)
+        && (is_web_url(url) || file.is_some_and(|file| url.split('#').next() == file.split('#').next()))
+}
+
+fn install_events(
+    webview: &ICoreWebView2,
+    id: u64,
+    generation: Rc<std::cell::Cell<u64>>,
+    updates: SharedUpdates,
+    wake: Rc<dyn Fn()>,
+    initial: &str,
+) -> Result<(), String> {
+    let file = (id == 0 && initial.starts_with("file:")).then(|| initial.to_owned());
+    let mut token = 0;
+    unsafe {
+        if let Ok(settings) = webview.Settings() {
+            let _ = settings.SetAreDefaultContextMenusEnabled(false);
+            let _ = settings.SetAreDevToolsEnabled(false);
+        }
+        let (u, w, g) = (updates.clone(), wake.clone(), generation.clone());
+        webview
+            .add_NavigationStarting(
+                &NavigationStartingEventHandler::create(Box::new(move |sender, args| {
+                    if let Some(args) = args {
+                        let url = read_string(|p| args.Uri(p));
+                        if !allowed_navigation(&url, file.as_deref()) {
+                            args.SetCancel(true)?;
+                            update(&u, &w, |state| {
+                                if let Some(tab) = state.tabs.iter_mut().find(|tab| tab.id == id) {
+                                    tab.loading = false;
+                                    tab.error =
+                                        Some("This address is not allowed in Preview. Use HTTP or HTTPS.".into());
+                                }
+                            });
+                            return Ok(());
+                        }
+                    }
+                    let _ = sender;
+                    update(&u, &w, |state| {
+                        let at = state.tabs.iter().position(|s| s.id == id).unwrap_or_else(|| {
+                            if state.tabs.len() >= MAX_LIVE_VIEWS {
+                                state.tabs.remove(0);
+                            }
+                            state.tabs.push(PreviewTabSnapshot {
+                                id,
+                                ..Default::default()
+                            });
+                            state.tabs.len() - 1
+                        });
+                        let tab = &mut state.tabs[at];
+                        if tab.generation != g.get() {
+                            tab.url.clear();
+                        }
+                        tab.generation = g.get();
+                        tab.loading = true;
+                        tab.error = None;
+                    });
+                    Ok(())
+                })),
+                &mut token,
+            )
+            .map_err(|e| e.to_string())?;
+        // WebView2 caches the site's favicon. Reading it through the same engine avoids a second
+        // HTTP client, keeps cookies/proxies consistent, and gives the tab selector real favicons.
+        let (u, w) = (updates.clone(), wake.clone());
+        if let Ok(webview15) = webview.cast::<ICoreWebView2_15>() {
+            webview15
+                .add_FaviconChanged(
+                    &FaviconChangedEventHandler::create(Box::new(move |sender, _| {
+                        if let Some(webview) = sender {
+                            fetch_favicon(&webview, id, &u, &w);
+                        }
+                        Ok(())
+                    })),
+                    &mut token,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        let (u, w, g) = (updates.clone(), wake.clone(), generation.clone());
+        webview
+            .add_SourceChanged(
+                &SourceChangedEventHandler::create(Box::new(move |sender, _| {
+                    if let Some(view) = sender {
+                        read_state(&view, id, g.get(), &u, &w, None, None);
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )
+            .map_err(|e| e.to_string())?;
+        let (u, w, g) = (updates.clone(), wake.clone(), generation.clone());
+        webview
+            .add_HistoryChanged(
+                &HistoryChangedEventHandler::create(Box::new(move |sender, _| {
+                    if let Some(view) = sender {
+                        read_state(&view, id, g.get(), &u, &w, None, None);
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )
+            .map_err(|e| e.to_string())?;
+        let (u, w, g) = (updates.clone(), wake.clone(), generation.clone());
+        webview
+            .add_DocumentTitleChanged(
+                &DocumentTitleChangedEventHandler::create(Box::new(move |sender, _| {
+                    if let Some(view) = sender {
+                        read_state(&view, id, g.get(), &u, &w, None, None);
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )
+            .map_err(|e| e.to_string())?;
+        let (u, w, g) = (updates.clone(), wake.clone(), generation.clone());
+        webview
+            .add_NavigationCompleted(
+                &NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
+                    let mut success = BOOL(1);
+                    if let Some(args) = args {
+                        let _ = args.IsSuccess(&mut success);
+                    }
+                    if let Some(view) = sender {
+                        read_state(
+                            &view,
+                            id,
+                            g.get(),
+                            &u,
+                            &w,
+                            Some(false),
+                            Some((!success.as_bool()).then(|| {
+                                "The page could not be loaded. Check the address or connection and reload.".into()
+                            })),
+                        );
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )
+            .map_err(|e| e.to_string())?;
+        webview
+            .add_NewWindowRequested(
+                &NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
+                    if let Some(args) = args {
+                        args.SetHandled(true)?;
+                        let url = read_string(|p| args.Uri(p));
+                        // Only user-initiated HTTP(S) popups become tabs; never spawn unmanaged windows.
+                        let mut user = BOOL(0);
+                        let _ = args.IsUserInitiated(&mut user);
+                        if user.as_bool() && allowed_navigation(&url, None) {
+                            update(&updates, &wake, |state| {
+                                if state.popup.is_none() {
+                                    state.popup = Some((id, url));
+                                }
+                            });
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Ask WebView2 for the current favicon as a bounded PNG. Event handlers run on the STA and must
+/// not block; the read is a few kilobytes from an in-memory stream.
+fn fetch_favicon(webview: &ICoreWebView2, id: u64, updates: &SharedUpdates, wake: &Rc<dyn Fn()>) {
+    let Ok(webview) = webview.cast::<ICoreWebView2_15>() else {
+        return;
+    };
+    let (updates, wake) = (updates.clone(), wake.clone());
+    let _ = unsafe {
+        webview.GetFavicon(
+            COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
+            &GetFaviconCompletedHandler::create(Box::new(move |result, stream| {
+                if result.is_ok()
+                    && let Some(bytes) = stream.and_then(|stream| read_favicon(&stream))
+                {
+                    update(&updates, &wake, |state| {
+                        if let Some(tab) = state.tabs.iter_mut().find(|tab| tab.id == id) {
+                            tab.favicon = Some(bytes);
+                        }
+                    });
+                }
+                Ok(())
+            })),
+        )
+    };
+}
+
+fn read_favicon(stream: &windows::Win32::System::Com::IStream) -> Option<Vec<u8>> {
+    // Favicons are tiny; a cap keeps a malformed stream from growing the UI snapshot without bound.
+    const MAX_FAVICON_BYTES: usize = 256 * 1024;
+    let mut bytes = Vec::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let mut read = 0u32;
+        let status = unsafe {
+            stream.Read(
+                buffer.as_mut_ptr().cast(),
+                buffer.len() as u32,
+                Some(&mut read),
+            )
+        };
+        if status.is_err() || read == 0 {
+            break;
+        }
+        if bytes.len() + read as usize > MAX_FAVICON_BYTES {
+            return None;
+        }
+        bytes.extend_from_slice(&buffer[..read as usize]);
+    }
+    (!bytes.is_empty()).then_some(bytes)
+}
+
+fn install_shortcuts(
+    controller: &ICoreWebView2Controller,
+    id: u64,
+    updates: SharedUpdates,
+    wake: Rc<dyn Fn()>,
+) -> Result<(), String> {
+    let mut token = 0;
+    unsafe {
+        controller
+            .add_AcceleratorKeyPressed(
+                &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let mut kind = COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN;
+                    args.KeyEventKind(&mut kind)?;
+                    if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                        && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+                    {
+                        return Ok(());
+                    }
+                    let mut key = 0;
+                    args.VirtualKey(&mut key)?;
+                    let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+                    let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                    let alt = GetKeyState(VK_MENU.0 as i32) < 0;
+                    let shortcut = match (key, ctrl, alt) {
+                        (0x4C, true, false) => PreviewShortcut::Address,
+                        (0x54, true, false) => PreviewShortcut::NewTab,
+                        (0x57, true, false) => PreviewShortcut::CloseTab,
+                        (0x09, true, false) => {
+                            if shift {
+                                PreviewShortcut::PreviousTab
+                            } else {
+                                PreviewShortcut::NextTab
+                            }
+                        }
+                        (0x52, true, false) | (0x74, false, false) => PreviewShortcut::Reload,
+                        (0x25, false, true) => PreviewShortcut::Back,
+                        (0x27, false, true) => PreviewShortcut::Forward,
+                        _ => return Ok(()),
+                    };
+                    // Files keep their native document keyboard commands.
+                    if id == 0 {
+                        return Ok(());
+                    }
+                    args.SetHandled(true)?;
+                    update(&updates, &wake, |state| {
+                        if state.shortcut.is_none() {
+                            state.shortcut = Some((id, shortcut));
+                        }
+                    });
+                    Ok(())
+                })),
+                &mut token,
+            )
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// The WebView2 rectangle for an origin and a size, in physical pixels.
+fn rect([left, top]: [i32; 2], [width, height]: [i32; 2]) -> RECT {
+    RECT {
+        left,
+        top,
+        right: left.saturating_add(width),
+        bottom: top.saturating_add(height),
+    }
+}
+
+/// The preview's physical-pixel geometry from the window's own physical rectangle: the
+/// top-left corner of the client area and its size. winit reports both, so no frame arithmetic
+/// (and no scale conversion) is involved.
+pub fn physical_area(outer: (i32, i32), inner: (i32, i32)) -> ([i32; 2], [i32; 2]) {
+    ([outer.0, outer.1], [inner.0, inner.1])
+}
+
+fn create_environment(user_data: &Path) -> Result<ICoreWebView2Environment, String> {
+    let folder = wide(user_data.as_os_str().to_string_lossy().as_ref());
+    let (tx, rx) = mpsc::channel();
+    CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
+        Box::new(move |handler| unsafe {
+            let options: Option<&ICoreWebView2EnvironmentOptions> = None;
+            CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), PCWSTR(folder.as_ptr()), options, &handler)
+                .map_err(webview2_com::Error::WindowsError)
+        }),
+        Box::new(move |error, environment| {
+            error?;
+            let environment = environment.ok_or_else(|| windows::core::Error::from(E_POINTER))?;
+            let _ = tx.send(environment);
+            Ok(())
+        }),
+    )
+    .map_err(|error| format!("WebView2 environment: {error:?}"))?;
+    rx.recv()
+        .map_err(|_| "WebView2 did not create an environment.".to_owned())
+}
+
+fn create_controller(
+    parent: isize,
+    environment: ICoreWebView2Environment,
+) -> Result<(ICoreWebView2Controller, ICoreWebView2), String> {
+    let parent = HWND(parent as *mut c_void);
+    let (tx, rx) = mpsc::channel();
+    CreateCoreWebView2ControllerCompletedHandler::wait_for_async_operation(
+        Box::new(move |handler| unsafe {
+            environment
+                .CreateCoreWebView2Controller(parent, &handler)
+                .map_err(webview2_com::Error::WindowsError)
+        }),
+        Box::new(move |error, controller| {
+            error?;
+            let controller = controller.ok_or_else(|| windows::core::Error::from(E_POINTER))?;
+            let _ = tx.send(controller);
+            Ok(())
+        }),
+    )
+    .map_err(|error| format!("WebView2 controller: {error:?}"))?;
+    let controller = rx
+        .recv()
+        .map_err(|_| "WebView2 did not create a controller.".to_owned())?;
+    let webview = unsafe {
+        controller
+            .CoreWebView2()
+            .map_err(|error| format!("WebView2 web content: {error}"))?
+    };
+    Ok((controller, webview))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn web_navigation_is_not_limited_to_localhost() {
+        for url in [
+            "https://example.org/a",
+            "HTTP://example.com/",
+            "http://192.168.1.4:8080",
+            "http://[::1]:3000",
+        ] {
+            assert!(allowed_navigation(url, None), "{url}");
+        }
+        for url in [
+            "file:///C:/Windows/win.ini",
+            "javascript:alert(1)",
+            "data:text/html,a",
+            "https://a\0b",
+            "ms-settings:",
+        ] {
+            assert!(!allowed_navigation(url, None), "{url}");
+        }
+        assert!(!allowed_navigation(
+            &format!("https://a/{}", "x".repeat(MAX_URL_BYTES)),
+            None
+        ));
+    }
+
+    #[test]
+    fn only_hidden_preview_views_ask_for_low_memory() {
+        assert_eq!(memory_target_level(true), COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
+        assert_eq!(memory_target_level(false), COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+    }
+
+    #[test]
+    fn file_permissions_cover_only_the_requested_document_and_its_fragments() {
+        let file = "file:///C:/workspace/one.html";
+        assert!(allowed_navigation(file, Some(file)));
+        assert!(allowed_navigation(&format!("{file}#section"), Some(file)));
+        assert!(!allowed_navigation("file:///C:/workspace/two.html", Some(file)));
+        assert!(!allowed_navigation("file:///C:/workspace/one.html.bak", Some(file)));
+        assert!(allowed_navigation("https://example.org", Some(file)));
+    }
+
+    #[test]
+    fn commands_coalesce_and_close_is_not_overwritten_by_layout() {
+        let mut pending = Pending {
+            close: true,
+            ..Default::default()
+        };
+        for i in 0..10_000 {
+            let origin = [i, 0];
+            let size = [100, 100];
+            pending.bounds = Some((origin, size));
+            pending.visible = Some(i % 2 == 0);
+            pending.retained = Some(vec![1, 2]);
+        }
+        assert!(pending.close);
+        assert_eq!(pending.bounds.unwrap().0[0], 9999);
+        assert_eq!(pending.retained.unwrap(), [1, 2]);
+    }
+
+    #[test]
+    fn a_preview_larger_than_a_child_window_can_be_is_shrunk_to_the_limit() {
+        let host = PreviewHost {
+            pending: Arc::new(Mutex::new(Pending::default())),
+            sent: Mutex::new(Sent::default()),
+            thread_id: 0,
+            thread: None,
+            error: Arc::new(Mutex::new(None)),
+            updates: Arc::new(Mutex::new(Updates::default())),
+        };
+        host.set_area([0, 0], [9000, 40]);
+        let sent = host.sent.lock().unwrap().bounds.unwrap();
+        assert_eq!(sent, ([0, 0], [MAX_CONTROLLER_PIXELS, 40]));
+        host.set_area([0, 0], [5_000, 20_000]);
+        let sent = host.sent.lock().unwrap().bounds.unwrap();
+        assert_eq!(sent, ([0, 0], [5_000, MAX_CONTROLLER_PIXELS]));
+        // A normal window is passed through untouched, so scrolling does not change its size.
+        host.set_area([10, 20], [800, 600]);
+        assert_eq!(host.sent.lock().unwrap().bounds.unwrap(), ([10, 20], [800, 600]));
+    }
+
+    #[test]
+    fn the_child_area_is_the_window_s_physical_client_rect() {
+        // The window's physical outer corner and the client size it reports, both unchanged.
+        assert_eq!(physical_area((900, 700), (800, 600)), ([900, 700], [800, 600]));
+        // Resizing keeps the origin and takes the new client size.
+        assert_eq!(physical_area((900, 700), (1024, 768)), ([900, 700], [1024, 768]));
+    }
+}

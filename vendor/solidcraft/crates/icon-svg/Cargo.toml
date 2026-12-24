@@ -1,0 +1,9 @@
+[package]
+name = "solidcraft-icon-svg"
+description = "Toolkit-free parsing of palette-role icon SVGs for rendering and plugin validation"
+version = "0.63.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }

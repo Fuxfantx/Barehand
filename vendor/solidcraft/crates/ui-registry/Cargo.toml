@@ -1,0 +1,9 @@
+[package]
+name = "solidcraft-ui-registry"
+description = "Names UI widgets and records where they were drawn this frame (handles, rects, counts) for UI tests, scenarios and the control channel"
+version = "0.63.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+egui = { version = "0.37", features = [] }

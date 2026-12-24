@@ -1,0 +1,132 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/barehand-core",
+    "crates/barehand-http",
+    "crates/barehand-provider",
+    "crates/barehand-shell",
+    "crates/barehand-terminal",
+    "crates/barehand-mcp",
+    "crates/barehand-agent",
+    "crates/barehand-snapshot",
+    "crates/barehand-ui",
+    "crates/barehand-platform",
+    "crates/barehand-app",
+]
+exclude = [
+    "vendor/egui",
+    "vendor/winit",
+    "vendor/solidcraft",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+authors = ["Barehand Contributors"]
+
+[workspace.dependencies]
+barehand-core = { version = "0.1", path = "crates/barehand-core" }
+barehand-http = { version = "0.1", path = "crates/barehand-http" }
+barehand-provider = { version = "0.1", path = "crates/barehand-provider" }
+barehand-shell = { version = "0.1", path = "crates/barehand-shell" }
+barehand-terminal = { version = "0.1", path = "crates/barehand-terminal" }
+barehand-mcp = { version = "0.1", path = "crates/barehand-mcp" }
+barehand-agent = { version = "0.1", path = "crates/barehand-agent" }
+barehand-snapshot = { version = "0.1", path = "crates/barehand-snapshot" }
+barehand-ui = { version = "0.1", path = "crates/barehand-ui" }
+barehand-platform = { version = "0.1", path = "crates/barehand-platform" }
+
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+# The executable has no verbose log subscriber. Retain warnings and errors in release.
+log = { version = "0.4", default-features = false, features = ["release_max_level_warn"] }
+pollster = "0.4"
+raw-window-handle = "0.6"
+latex-rust = { version = "=2.1.1", features = ["png"] }
+
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+wgpu = { version = "30.0", default-features = false, features = ["std", "parking_lot", "dx12", "wgsl"] }
+egui = { version = "0.37.0", default-features = false, features = ["experimental"] }
+egui-winit = { version = "0.37.0", default-features = false }
+egui-wgpu = { version = "0.37.0", default-features = false, features = ["winit"] }
+
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+webview2-com = { version = "0.39" }
+
+windows = { version = "0.62", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
+    "Win32_Security_Credentials",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Pipes",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_UI_Controls",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-core = { version = "0.62", default-features = false }
+
+[patch.crates-io]
+egui = { path = "vendor/egui/crates/egui" }
+epaint = { path = "vendor/egui/crates/epaint" }
+emath = { path = "vendor/egui/crates/emath" }
+ecolor = { path = "vendor/egui/crates/ecolor" }
+egui-winit = { path = "vendor/egui/crates/egui-winit" }
+egui-wgpu = { path = "vendor/egui/crates/egui-wgpu" }
+winit = { path = "vendor/winit" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+
+# Default development profile: no LTO, full debug info.
+[profile.dev]
+opt-level = 0
+debug = true
+incremental = true
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+# Release profile: performance-oriented optimisation, fat LTO, one codegen unit,
+# abort-on-panic and stripped symbols. The static MSVC CRT is set in .cargo/config.toml.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+debug = false
+incremental = false
+overflow-checks = false

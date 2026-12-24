@@ -1,0 +1,16 @@
+[package]
+name = "barehand-snapshot"
+description = "Per-turn file snapshots over the system git: the rewind/restore mechanism"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+log = { workspace = true }
+barehand-platform.workspace = true

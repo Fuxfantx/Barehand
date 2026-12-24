@@ -1,0 +1,1024 @@
+//! Composer attachments and the picture cache used by the conversation log.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::io::{Cursor, Read};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::{Arc, OnceLock};
+
+use egui::{Color32, ColorImage, Context, TextureHandle, TextureId, TextureOptions, Vec2};
+
+pub const MAX_IMAGES: usize = 8;
+pub const MAX_AUDIOS: usize = 8;
+pub const MAX_IMAGE_BYTES: usize = 4_000_000;
+pub const MAX_AUDIO_BYTES: usize = 20_000_000;
+pub const MAX_TEXT_BYTES: usize = 200_000;
+const PREVIEW_PIXELS: u32 = 384;
+
+/// A file chosen from the composer, waiting to be sent.
+pub struct PendingAttachment {
+    pub id: u64,
+    pub kind: PendingKind,
+}
+
+pub enum PendingKind {
+    Image(PendingImage),
+    Audio(PendingAudio),
+    File(PendingFile),
+}
+
+pub struct PendingImage {
+    pub name: String,
+    pub returned_file: Option<String>,
+    pub bytes: Vec<u8>,
+    pub extension: String,
+    pub mime: String,
+    pub texture: TextureHandle,
+}
+
+pub struct PendingFile {
+    pub name: String,
+    pub size: u64,
+    pub content: PendingFileContent,
+}
+
+pub struct PendingAudio {
+    pub name: String,
+    pub size: u64,
+    pub extension: String,
+    pub format: String,
+    pub mime: String,
+    pub path: PathBuf,
+}
+
+pub enum PendingFileContent {
+    Text(String),
+    Path(PathBuf),
+}
+
+impl PendingAttachment {
+    pub fn display_name(&self) -> &str {
+        match &self.kind {
+            PendingKind::Image(image) => &image.name,
+            PendingKind::Audio(audio) => &audio.name,
+            PendingKind::File(file) => &file.name,
+        }
+    }
+}
+
+// Fixed-size caches bound both GPU textures and failed-path bookkeeping. Never evict a
+// texture used in this frame: egui paint commands only retain its ID, not its handle.
+const IMAGE_CACHE_ENTRIES: usize = 32; // <= 18 MiB RGBA previews
+const FILE_CACHE_ENTRIES: usize = 48; // <= 11 MiB RGBA previews
+const WORK_QUEUE: usize = 8;
+pub(super) const MAX_DECODE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_DECODE_EDGE: u32 = 8192;
+const MAX_DECODE_PIXELS: u64 = 16_000_000;
+const MAX_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
+
+type Task = Box<dyn FnOnce() + Send>;
+static IMAGE_WORKER: OnceLock<Option<SyncSender<Task>>> = OnceLock::new();
+static SHELL_WORKER: OnceLock<Option<SyncSender<Task>>> = OnceLock::new();
+
+fn submit(worker: &OnceLock<Option<SyncSender<Task>>>, name: &str, task: Task) -> bool {
+    worker
+        .get_or_init(|| {
+            let (sender, receiver) = mpsc::sync_channel::<Task>(WORK_QUEUE);
+            std::thread::Builder::new()
+                .name(name.into())
+                .spawn(move || {
+                    for task in receiver {
+                        // A bad provider/request must not permanently kill the shared worker.
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+                    }
+                })
+                .ok()
+                .map(|_| sender)
+        })
+        .as_ref()
+        .is_some_and(|sender| sender.try_send(task).is_ok())
+}
+
+/// Dropping a request cancels queued work before it touches disk/decodes. An already
+/// running native provider cannot be interrupted, but only one can run at a time.
+pub(super) struct ImageRequest<T> {
+    receiver: Receiver<Result<T, String>>,
+    _alive: Arc<()>,
+}
+
+fn request<T: Send + 'static>(
+    worker: &OnceLock<Option<SyncSender<Task>>>,
+    name: &str,
+    ctx: &Context,
+    load: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Option<ImageRequest<T>> {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let alive = Arc::new(());
+    let weak = Arc::downgrade(&alive);
+    let repaint = ctx.clone();
+    let submitted = submit(
+        worker,
+        name,
+        Box::new(move || {
+            if weak.upgrade().is_none() {
+                return;
+            }
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(load))
+                .unwrap_or_else(|_| Err("Image worker failed".into()));
+            if weak.upgrade().is_some() {
+                let _ = sender.send(result);
+                repaint.request_repaint();
+            }
+        }),
+    );
+    submitted.then_some(ImageRequest {
+        receiver,
+        _alive: alive,
+    })
+}
+
+impl<T> ImageRequest<T> {
+    pub(super) fn poll(&self) -> Option<Result<T, String>> {
+        match self.receiver.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err("Image worker stopped".into())),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum ImageSource {
+    Path(PathBuf),
+    Bytes(Arc<Vec<u8>>),
+}
+
+pub(super) struct LoadedImage {
+    pub(super) preview: ColorImage,
+    pub(super) bytes: Arc<Vec<u8>>,
+}
+
+/// Open a regular file once and read at most limit+1, even if it grows after metadata.
+pub(super) fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
+    let file = std::fs::File::open(path).map_err(|_| "Could not read this file")?;
+    let metadata = file.metadata().map_err(|_| "Could not read this file")?;
+    if !metadata.is_file() {
+        return Err("That is not a file".into());
+    }
+    if metadata.len() > limit as u64 {
+        return Err("File exceeds the size limit".into());
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "Could not read this file")?;
+    if bytes.len() > limit {
+        return Err("File exceeds the size limit".into());
+    }
+    Ok(bytes)
+}
+
+/// Header/dimension/output checks precede allocating the decoded pixel buffer. Decoder
+/// max_alloc additionally bounds codec scratch memory on a best-effort basis.
+pub(super) fn decode_image(bytes: &[u8]) -> Result<image::DynamicImage, String> {
+    use image::ImageDecoder;
+    if bytes.len() > MAX_DECODE_BYTES {
+        return Err("Image exceeds the size limit".into());
+    }
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| "Could not read this image")?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_EDGE);
+    limits.max_image_height = Some(MAX_DECODE_EDGE);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    reader.limits(limits);
+    let decoder = reader
+        .into_decoder()
+        .map_err(|_| "Could not decode this image within limits")?;
+    let (width, height) = decoder.dimensions();
+    if width == 0
+        || height == 0
+        || u64::from(width) * u64::from(height) > MAX_DECODE_PIXELS
+        || decoder.total_bytes() > MAX_DECODE_ALLOC
+    {
+        return Err("Image dimensions exceed the limit".into());
+    }
+    image::DynamicImage::from_decoder(decoder).map_err(|_| "Could not decode this image".into())
+}
+
+pub(super) fn load_image(ctx: &Context, source: ImageSource, max: u32) -> Option<ImageRequest<LoadedImage>> {
+    request(&IMAGE_WORKER, "barehand-image", ctx, move || {
+        let bytes = match source {
+            ImageSource::Path(path) => Arc::new(read_bounded(&path, MAX_DECODE_BYTES)?),
+            ImageSource::Bytes(bytes) => bytes,
+        };
+        let decoded = decode_image(&bytes)?;
+        Ok(LoadedImage {
+            preview: preview_color_image(&decoded, max),
+            bytes,
+        })
+    })
+}
+
+#[derive(Default)]
+struct PreviewCache {
+    entries: HashMap<PathBuf, PreviewEntry>,
+    blocked_frame: Option<u64>,
+}
+struct PreviewEntry {
+    frame: u64,
+    state: PreviewState,
+}
+enum PreviewState {
+    Loading(ImageRequest<ColorImage>),
+    Ready(TextureHandle, Vec2),
+    Failed,
+}
+
+impl PreviewCache {
+    /// Whether any visible or recently requested preview still needs its worker result. A timeline
+    /// jump stays on its target while this is true, because the arriving image can move the row.
+    fn has_pending(&self) -> bool {
+        self.entries
+            .values()
+            .any(|entry| matches!(entry.state, PreviewState::Loading(_)))
+    }
+
+    fn preview(&mut self, ctx: &Context, path: &Path, shell: bool) -> Option<(TextureId, Vec2)> {
+        let frame = ctx.cumulative_frame_nr();
+        if !self.entries.contains_key(path) {
+            let capacity = if shell { FILE_CACHE_ENTRIES } else { IMAGE_CACHE_ENTRIES };
+            if self.blocked_frame == Some(frame) {
+                return None;
+            }
+            let oldest = if self.entries.len() >= capacity {
+                let oldest = self
+                    .entries
+                    .iter()
+                    .filter(|(_, entry)| entry.frame != frame)
+                    .min_by_key(|(_, entry)| entry.frame)
+                    .map(|(path, _)| path.clone());
+                if oldest.is_none() {
+                    self.blocked_frame = Some(frame);
+                    return None;
+                }
+                oldest
+            } else {
+                None
+            };
+            let worker_path = path.to_path_buf();
+            let max = ctx
+                .input(|input| input.max_texture_side)
+                .clamp(1, PREVIEW_PIXELS as usize) as u32;
+            let pending = if shell {
+                request(&SHELL_WORKER, "barehand-file-thumbnail", ctx, move || {
+                    let thumbnail = barehand_platform::thumbnail::thumbnail(&worker_path, 320.min(max), 180.min(max))?;
+                    // Validate native provider output before passing it to egui.
+                    if thumbnail.width == 0
+                        || thumbnail.height == 0
+                        || thumbnail.width > 320.min(max) as usize
+                        || thumbnail.height > 180.min(max) as usize
+                        || thumbnail
+                            .width
+                            .checked_mul(thumbnail.height)
+                            .and_then(|n| n.checked_mul(4))
+                            != Some(thumbnail.pixels.len())
+                    {
+                        return Err("Invalid Shell thumbnail dimensions".into());
+                    }
+                    Ok(ColorImage::from_rgba_premultiplied(
+                        [thumbnail.width, thumbnail.height],
+                        &thumbnail.pixels,
+                    ))
+                })
+            } else {
+                request(&IMAGE_WORKER, "barehand-image", ctx, move || {
+                    let bytes = read_bounded(&worker_path, MAX_DECODE_BYTES)?;
+                    Ok(preview_color_image(&decode_image(&bytes)?, max))
+                })
+            };
+            let Some(pending) = pending else {
+                self.blocked_frame = Some(frame);
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                return None;
+            };
+            if let Some(oldest) = oldest {
+                self.entries.remove(&oldest);
+            }
+            self.entries.insert(
+                path.to_path_buf(),
+                PreviewEntry {
+                    frame,
+                    state: PreviewState::Loading(pending),
+                },
+            );
+        }
+        let entry = self.entries.get_mut(path)?;
+        entry.frame = frame;
+        if let PreviewState::Loading(request) = &entry.state
+            && let Some(result) = request.poll()
+        {
+            entry.state = match result {
+                Ok(image) => {
+                    let size = Vec2::new(image.size[0] as f32, image.size[1] as f32);
+                    let texture = ctx.load_texture("attachment-preview", image, TextureOptions::LINEAR);
+                    PreviewState::Ready(texture, size)
+                }
+                Err(_) => PreviewState::Failed,
+            };
+        }
+        match &entry.state {
+            PreviewState::Ready(texture, size) => Some((texture.id(), *size)),
+            _ => None,
+        }
+    }
+}
+
+/// Bounded, asynchronous previews of session images. No file IO or decode on the UI thread.
+#[derive(Default)]
+pub struct AttachmentImages {
+    cache: PreviewCache,
+}
+impl AttachmentImages {
+    pub fn texture(&mut self, ctx: &Context, path: &Path) -> Option<(TextureId, Vec2)> {
+        self.cache.preview(ctx, path, false)
+    }
+
+    /// True while an image preview is still being decoded/uploaded.
+    pub fn has_pending(&self) -> bool {
+        self.cache.has_pending()
+    }
+
+    /// Drop previews when the conversation surface changes. Cached textures can be large and are
+    /// only an optimization; returning to a conversation reloads them on its worker.
+    pub(super) fn clear(&mut self) {
+        self.cache.entries.clear();
+        self.cache.blocked_frame = None;
+    }
+}
+
+/// Bounded Windows Shell thumbnails, served by one process-shared worker (not one thread/path).
+#[derive(Default)]
+pub struct FileThumbnails {
+    cache: RefCell<PreviewCache>,
+}
+impl FileThumbnails {
+    pub fn preview(&self, ctx: &Context, path: &Path) -> Option<(TextureId, Vec2)> {
+        self.cache.borrow_mut().preview(ctx, path, true)
+    }
+}
+
+/// Read a local image that gets a preview texture and validation before it is queued.
+pub fn read_image_attachment(ctx: &Context, id: u64, path: &Path) -> Result<PendingAttachment, String> {
+    let metadata = std::fs::metadata(path).map_err(|_| "Could not read this image".to_owned())?;
+    if metadata.len() > MAX_IMAGE_BYTES as u64 {
+        return Err(format!(
+            "Too large \u{b7} limit {}",
+            file_size_text(MAX_IMAGE_BYTES as u64)
+        ));
+    }
+    let bytes = read_bounded(path, MAX_IMAGE_BYTES)?;
+    let decoded = decode_image(&bytes)?;
+    let preview = preview_color_image(&decoded, 256);
+    let texture = ctx.load_texture(format!("attachment-image-{id}"), preview, TextureOptions::LINEAR);
+    let extension = image_extension(path).unwrap_or_else(|| "png".to_owned());
+    Ok(PendingAttachment {
+        id,
+        kind: PendingKind::Image(PendingImage {
+            name: file_name(path),
+            returned_file: None,
+            bytes,
+            mime: image_mime(&extension),
+            extension,
+            texture,
+        }),
+    })
+}
+
+/// Turn an image pasted from the clipboard into a PNG attachment.
+pub fn image_attachment_from_color_image(
+    ctx: &Context,
+    id: u64,
+    image: &ColorImage,
+) -> Result<PendingAttachment, String> {
+    if image.size[0] == 0
+        || image.size[1] == 0
+        || image.size[0] > MAX_DECODE_EDGE as usize
+        || image.size[1] > MAX_DECODE_EDGE as usize
+        || image.size[0].checked_mul(image.size[1]) != Some(image.pixels.len())
+        || image.pixels.len() as u64 > MAX_DECODE_PIXELS
+    {
+        return Err("Image dimensions exceed the limit".into());
+    }
+    let bytes = color_image_to_png(image)?;
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(format!(
+            "Too large \u{b7} limit {}",
+            file_size_text(MAX_IMAGE_BYTES as u64)
+        ));
+    }
+    let preview = preview_color_image_from_color_image(image, 256);
+    let texture = ctx.load_texture(format!("attachment-image-{id}"), preview, TextureOptions::LINEAR);
+    Ok(PendingAttachment {
+        id,
+        kind: PendingKind::Image(PendingImage {
+            name: "Pasted image.png".into(),
+            returned_file: None,
+            bytes,
+            mime: "image/png".into(),
+            extension: "png".into(),
+            texture,
+        }),
+    })
+}
+
+/// Read a non-image file. Text files become fenced contents; other files become local paths.
+pub fn read_file_attachment(path: &Path) -> Result<PendingFile, String> {
+    let metadata = std::fs::metadata(path).map_err(|_| "Could not read this file".to_owned())?;
+    if !metadata.is_file() {
+        return Err("That is not a file".to_owned());
+    }
+    let name = file_name(path);
+    let size = metadata.len();
+    if is_text_path(path) {
+        if size > MAX_TEXT_BYTES as u64 {
+            return Err(format!(
+                "Too large \u{b7} limit {}",
+                file_size_text(MAX_TEXT_BYTES as u64)
+            ));
+        }
+        let bytes = read_bounded(path, MAX_TEXT_BYTES)?;
+        if bytes.contains(&0) {
+            return Err("Not a text file".to_owned());
+        }
+        let text = String::from_utf8(bytes).map_err(|_| "Not a text file".to_owned())?;
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned();
+        return Ok(PendingFile {
+            name,
+            size,
+            content: PendingFileContent::Text(text),
+        });
+    }
+    Ok(PendingFile {
+        name,
+        size,
+        content: PendingFileContent::Path(path.to_path_buf()),
+    })
+}
+
+/// Read an audio file's metadata. Its bytes are read when the message is sent, so switching the
+/// model to a non-full one turns it into an ordinary file without extra work.
+pub fn read_audio_attachment(path: &Path) -> Result<PendingAudio, String> {
+    let metadata = std::fs::metadata(path).map_err(|_| "Could not read this audio file".to_owned())?;
+    if !metadata.is_file() {
+        return Err("That is not a file".to_owned());
+    }
+    let extension = audio_extension(path).ok_or_else(|| "Unsupported audio format".to_owned())?;
+    let size = metadata.len();
+    if size > MAX_AUDIO_BYTES as u64 {
+        return Err(format!(
+            "Too large \u{b7} limit {}",
+            file_size_text(MAX_AUDIO_BYTES as u64)
+        ));
+    }
+    let format = match extension.as_str() {
+        "mp3" => "mp3",
+        "m4a" => "m4a",
+        "webm" => "webm",
+        "ogg" => "ogg",
+        "pcm" => "pcm",
+        _ => "wav",
+    };
+    Ok(PendingAudio {
+        name: file_name(path),
+        size,
+        mime: audio_mime(&extension).to_owned(),
+        extension,
+        format: format.to_owned(),
+        path: path.to_path_buf(),
+    })
+}
+
+pub fn is_audio_path(path: &Path) -> bool {
+    audio_extension(path).is_some()
+}
+
+/// The lower-case extension of an audio format the native path accepts.
+pub fn audio_extension(path: &Path) -> Option<String> {
+    let extension = path.extension()?.to_str()?;
+    ["wav", "mp3", "m4a", "webm", "ogg", "pcm"]
+        .into_iter()
+        .find(|known| extension.eq_ignore_ascii_case(known))
+        .map(str::to_owned)
+}
+
+pub fn audio_mime(extension: &str) -> &'static str {
+    match extension {
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "webm" => "audio/webm",
+        "ogg" => "audio/ogg",
+        "pcm" => "audio/pcm",
+        _ => "audio/wav",
+    }
+}
+
+pub fn is_image_path(path: &Path) -> bool {
+    image_extension(path).is_some()
+}
+
+/// The lower-case extension of an image type the model accepts.
+pub fn image_extension(path: &Path) -> Option<String> {
+    let extension = path.extension()?.to_str()?;
+    ["png", "jpg", "jpeg", "gif", "webp"]
+        .into_iter()
+        .find(|known| extension.eq_ignore_ascii_case(known))
+        .map(str::to_owned)
+}
+
+pub fn image_mime(extension: &str) -> String {
+    match extension {
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        _ => "image/png",
+    }
+    .into()
+}
+
+/// Named text formats FreeHand sends as fenced contents rather than local paths.
+fn is_text_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
+    if ["makefile", "dockerfile", "license", "readme", "gemfile", "procfile"]
+        .iter()
+        .any(|known| name == *known)
+    {
+        return true;
+    }
+    const TEXT_EXTENSIONS: &[&str] = &[
+        "txt",
+        "md",
+        "markdown",
+        "rst",
+        "log",
+        "csv",
+        "tsv",
+        "json",
+        "jsonl",
+        "yaml",
+        "yml",
+        "toml",
+        "ini",
+        "cfg",
+        "conf",
+        "env",
+        "xml",
+        "html",
+        "htm",
+        "css",
+        "scss",
+        "less",
+        "js",
+        "mjs",
+        "cjs",
+        "jsx",
+        "ts",
+        "tsx",
+        "py",
+        "rb",
+        "go",
+        "rs",
+        "java",
+        "kt",
+        "kts",
+        "swift",
+        "c",
+        "h",
+        "cc",
+        "cpp",
+        "hpp",
+        "cs",
+        "m",
+        "mm",
+        "php",
+        "pl",
+        "lua",
+        "r",
+        "sql",
+        "sh",
+        "bash",
+        "zsh",
+        "fish",
+        "ps1",
+        "bat",
+        "vue",
+        "svelte",
+        "tex",
+        "bib",
+        "diff",
+        "patch",
+        "proto",
+        "graphql",
+        "gradle",
+        "make",
+        "mk",
+        "cmake",
+        "dockerfile",
+        "gitignore",
+        "lock",
+    ];
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            TEXT_EXTENSIONS
+                .iter()
+                .any(|known| extension.eq_ignore_ascii_case(known))
+        })
+}
+
+pub fn file_size_text(bytes: u64) -> String {
+    if bytes < 1_000 {
+        format!("{bytes} B")
+    } else if bytes < 1_000_000 {
+        format!("{:.1} KB", bytes as f64 / 1_000.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+/// The model sees local paths separated from prose exactly like FreeHand: quoted only when needed.
+pub fn quote_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if text.chars().any(char::is_whitespace) {
+        serde_json::to_string(text.as_ref()).unwrap_or_else(|_| format!("\"{text}\""))
+    } else {
+        text.into_owned()
+    }
+}
+
+/// A text file as FreeHand sends it to the model: its name, language and fenced contents.
+pub fn file_block(name: &str, text: &str) -> String {
+    let mut longest = 0usize;
+    let mut run = 0usize;
+    for ch in text.chars() {
+        if ch == '`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    let fence = "`".repeat(longest.max(2) + 1);
+    let language = name
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default();
+    let trimmed = text.strip_suffix('\n').unwrap_or(text);
+    format!("{name}:\n{fence}{language}\n{trimmed}\n{fence}")
+}
+
+// ImageEncoder requires Seek; cap writes as well as the final encoded length.
+struct LimitedPng(Cursor<Vec<u8>>);
+impl std::io::Write for LimitedPng {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.0.position().saturating_add(bytes.len() as u64) > MAX_IMAGE_BYTES as u64 {
+            return Err(std::io::Error::other("Encoded image exceeds the size limit"));
+        }
+        std::io::Write::write(&mut self.0, bytes)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+impl std::io::Seek for LimitedPng {
+    fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+        std::io::Seek::seek(&mut self.0, position)
+    }
+}
+
+fn color_image_to_png(image: &ColorImage) -> Result<Vec<u8>, String> {
+    let rgba = rgba_image_from_color_image(image);
+    let mut cursor = LimitedPng(Cursor::new(Vec::new()));
+    image::DynamicImage::ImageRgba8(rgba)
+        .write_to(&mut cursor, image::ImageFormat::Png)
+        .map_err(|_| "Could not read this image".to_owned())?;
+    Ok(cursor.0.into_inner())
+}
+
+fn preview_color_image(image: &image::DynamicImage, max: u32) -> ColorImage {
+    if image.width() > max || image.height() > max {
+        color_image_from_rgba(image.thumbnail(max, max).into_rgba8())
+    } else {
+        color_image_from_rgba(image.to_rgba8())
+    }
+}
+
+fn preview_color_image_from_color_image(image: &ColorImage, max: u32) -> ColorImage {
+    if image.size[0] <= max as usize && image.size[1] <= max as usize {
+        return image.clone();
+    }
+    let rgba = rgba_image_from_color_image(image);
+    preview_color_image(&image::DynamicImage::ImageRgba8(rgba), max)
+}
+
+fn color_image_from_rgba(image: image::RgbaImage) -> ColorImage {
+    let (width, height) = image.dimensions();
+    let mut pixels = Vec::with_capacity((width * height) as usize);
+    for pixel in image.pixels() {
+        pixels.push(Color32::from_rgba_unmultiplied(pixel[0], pixel[1], pixel[2], pixel[3]));
+    }
+    ColorImage::new([width as usize, height as usize], pixels)
+}
+
+fn rgba_image_from_color_image(image: &ColorImage) -> image::RgbaImage {
+    let mut rgba = Vec::with_capacity(image.pixels.len() * 4);
+    for pixel in &image.pixels {
+        let [r, g, b, a] = pixel.to_array();
+        if a == 0 || a == 255 {
+            rgba.extend_from_slice(&[r, g, b, a]);
+        } else {
+            let scale = 255.0 / a as f32;
+            rgba.extend_from_slice(&[
+                (r as f32 * scale).round().min(255.0) as u8,
+                (g as f32 * scale).round().min(255.0) as u8,
+                (b as f32 * scale).round().min(255.0) as u8,
+                a,
+            ]);
+        }
+    }
+    image::RgbaImage::from_raw(image.size[0] as u32, image.size[1] as u32, rgba)
+        .expect("a ColorImage always has one pixel per size entry")
+}
+
+pub fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 3) << 4) | (b1 >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(((b1 & 15) << 2) | (b2 >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(b2 & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn png_bytes(width: u32, height: u32) -> Vec<u8> {
+        let mut cursor = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            width,
+            height,
+            image::Rgba([20, 120, 220, 255]),
+        ))
+        .write_to(&mut cursor, image::ImageFormat::Png)
+        .unwrap();
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn decoding_rejects_large_headers_before_allocating_output() {
+        let mut cursor = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 255])))
+            .write_to(&mut cursor, image::ImageFormat::Gif)
+            .unwrap();
+        let bytes = cursor.into_inner();
+        assert!(decode_image(&bytes).is_ok());
+        for (width, height) in [(8193u16, 1u16), (5000, 5000)] {
+            let mut bomb = bytes.clone();
+            bomb[6..8].copy_from_slice(&width.to_le_bytes());
+            bomb[8..10].copy_from_slice(&height.to_le_bytes());
+            // Verify this really is a readable header, not just a malformed-file test.
+            assert_eq!(
+                image::ImageReader::new(Cursor::new(&bomb))
+                    .with_guessed_format()
+                    .unwrap()
+                    .into_dimensions()
+                    .unwrap(),
+                (u32::from(width), u32::from(height))
+            );
+            assert!(decode_image(&bomb).is_err());
+        }
+        let image = decode_image(&png_bytes(40, 20)).unwrap();
+        assert_eq!(preview_color_image(&image, 10).size, [10, 5]);
+    }
+
+    #[test]
+    fn bounded_reads_and_png_writes_reject_excess_data() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("barehand-bounded-read-{}", std::process::id()));
+        std::fs::write(&path, b"12345").unwrap();
+        assert_eq!(read_bounded(&path, 5).unwrap(), b"12345");
+        assert!(read_bounded(&path, 4).is_err());
+        let _ = std::fs::remove_file(path);
+        let mut output = LimitedPng(Cursor::new(Vec::new()));
+        std::io::Seek::seek(&mut output, std::io::SeekFrom::Start(MAX_IMAGE_BYTES as u64)).unwrap();
+        assert!(output.write_all(b"x").is_err());
+        assert!(output.0.get_ref().is_empty());
+    }
+
+    #[test]
+    fn common_audio_extensions_map_to_their_native_media_types() {
+        for (name, media) in [
+            ("clip.wav", "audio/wav"),
+            ("clip.mp3", "audio/mpeg"),
+            ("clip.m4a", "audio/mp4"),
+            ("clip.webm", "audio/webm"),
+            ("clip.ogg", "audio/ogg"),
+            ("clip.pcm", "audio/pcm"),
+        ] {
+            let path = Path::new(name);
+            let extension = audio_extension(path).unwrap();
+            assert!(is_audio_path(path));
+            assert_eq!(audio_mime(&extension), media);
+        }
+        assert!(!is_audio_path(Path::new("clip.flac")));
+    }
+
+    #[test]
+    fn shared_worker_queue_is_bounded_and_cancelled_jobs_do_not_run() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let worker = OnceLock::new();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (finish_tx, finish_rx) = mpsc::channel();
+        assert!(submit(
+            &worker,
+            "test-image-worker",
+            Box::new(move || {
+                started_tx.send(()).unwrap();
+                let _ = finish_rx.recv();
+            })
+        ));
+        started_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        for _ in 0..WORK_QUEUE {
+            let calls = calls.clone();
+            let pending = request(&worker, "test-image-worker", &Context::default(), move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .unwrap();
+            drop(pending);
+        }
+        assert!(!submit(
+            &worker,
+            "test-image-worker",
+            Box::new(|| panic!("overflow ran"))
+        ));
+        finish_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let (done_tx, done_rx) = mpsc::channel();
+        while !submit(&worker, "test-image-worker", {
+            let done_tx = done_tx.clone();
+            Box::new(move || {
+                let _ = done_tx.send(());
+            })
+        }) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        done_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn preview_caches_bound_twenty_thousand_paths_and_pin_current_frame() {
+        let ctx = Context::default();
+        let mut images = AttachmentImages::default();
+        let files = FileThumbnails::default();
+        // Populate the caps without relying on disk timing or native thumbnail providers.
+        for i in 0..IMAGE_CACHE_ENTRIES {
+            images.cache.entries.insert(
+                PathBuf::from(format!("image-{i}")),
+                PreviewEntry {
+                    frame: 0,
+                    state: PreviewState::Failed,
+                },
+            );
+        }
+        for i in 0..FILE_CACHE_ENTRIES {
+            files.cache.borrow_mut().entries.insert(
+                PathBuf::from(format!("file-{i}")),
+                PreviewEntry {
+                    frame: 0,
+                    state: PreviewState::Failed,
+                },
+            );
+        }
+        for i in 0..20_000 {
+            assert!(images.texture(&ctx, Path::new(&format!("other-image-{i}"))).is_none());
+            assert!(files.preview(&ctx, Path::new(&format!("other-file-{i}"))).is_none());
+        }
+        assert_eq!(images.cache.entries.len(), IMAGE_CACHE_ENTRIES);
+        assert_eq!(files.cache.borrow().entries.len(), FILE_CACHE_ENTRIES);
+        let image = ColorImage::new([1, 1], vec![Color32::WHITE]);
+        let texture = ctx.load_texture("pinned", image, TextureOptions::LINEAR);
+        let id = texture.id();
+        images.cache.entries.get_mut(Path::new("image-0")).unwrap().state =
+            PreviewState::Ready(texture, Vec2::splat(1.0));
+        assert_eq!(images.texture(&ctx, Path::new("image-0")).unwrap().0, id);
+        assert!(images.texture(&ctx, Path::new("overflow")).is_none());
+        assert_eq!(images.texture(&ctx, Path::new("image-0")).unwrap().0, id);
+        // The next frame may evict old entries, instead of growing or clearing the cache.
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+        output.textures_delta.clear();
+        images.texture(&ctx, Path::new("missing-next-frame"));
+        assert!(images.cache.entries.len() <= IMAGE_CACHE_ENTRIES);
+        images.clear();
+        assert!(images.cache.entries.is_empty());
+        assert!(images.cache.blocked_frame.is_none());
+    }
+
+    #[test]
+    fn session_previews_load_asynchronously_and_keep_texture_identity() {
+        let path = std::env::temp_dir().join(format!("barehand-image-preview-{}.png", std::process::id()));
+        std::fs::write(&path, png_bytes(40, 20)).unwrap();
+        let ctx = Context::default();
+        let mut images = AttachmentImages::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let id = loop {
+            if let Some((id, size)) = images.texture(&ctx, &path) {
+                assert_eq!(size, Vec2::new(40.0, 20.0));
+                break id;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!(images.texture(&ctx, &path).unwrap().0, id);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn base64_matches_known_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn file_blocks_keep_the_name_language_and_contents() {
+        let block = file_block("notes.md", "# hello\n");
+        assert_eq!(block, "notes.md:\n```md\n# hello\n```");
+        let block = file_block("tricky.txt", "a ``` b");
+        assert_eq!(block, "tricky.txt:\n````txt\na ``` b\n````");
+    }
+
+    #[test]
+    fn local_paths_are_quoted_only_when_they_have_space() {
+        assert_eq!(quote_path(Path::new(r"C:\work\file.txt")), r"C:\work\file.txt");
+        assert_eq!(
+            quote_path(Path::new(r"C:\work\my file.txt")),
+            "\"C:\\\\work\\\\my file.txt\""
+        );
+    }
+
+    #[test]
+    fn a_local_file_thumbnail_loads_into_a_texture_once() {
+        let root = std::env::temp_dir().join(format!("barehand-file-thumbnail-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("sample.png");
+        image::RgbaImage::from_pixel(48, 48, image::Rgba([20, 120, 220, 255]))
+            .save(&path)
+            .unwrap();
+        let ctx = Context::default();
+        let thumbnails = FileThumbnails::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some((_, size)) = thumbnails.preview(&ctx, &path) {
+                assert!(size.x > 0.0 && size.y > 0.0);
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "the Shell thumbnail did not load");
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

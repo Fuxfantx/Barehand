@@ -1,0 +1,12 @@
+[package]
+name = "solidcraft-ui-intent"
+description = "Toolkit-free descriptions of UI content, host intents and effects"
+version = "0.63.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+schemars = "1.2"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+thiserror = "2"

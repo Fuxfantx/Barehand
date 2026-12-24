@@ -1,0 +1,111 @@
+//! Wall-clock helpers that need no calendar library.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Seconds since the Unix epoch, with sub-second precision.
+pub fn now_unix() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// Seconds since the Unix epoch, truncated to whole seconds.
+pub fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// An RFC 3339 UTC timestamp for `session.json`. Calendar conversion follows Howard Hinnant's
+/// civil-from-days algorithm.
+pub fn rfc3339(epoch_secs: u64) -> String {
+    let days = (epoch_secs / 86_400) as i64;
+    let rem = epoch_secs % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    let (hour, minute, second) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// The current time as an RFC 3339 UTC timestamp.
+pub fn now_rfc3339() -> String {
+    rfc3339(now_secs())
+}
+
+/// Convert days since 1970-01-01 to a proleptic Gregorian year, month and day.
+pub fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
+}
+
+/// Parse the UTC form this module emits. Returns seconds since the Unix epoch.
+pub fn parse_rfc3339(text: &str) -> Option<u64> {
+    let text = text.trim();
+    if text.len() < 20 || !text.ends_with('Z') {
+        return None;
+    }
+    let year: i64 = text.get(0..4)?.parse().ok()?;
+    let month: u32 = text.get(5..7)?.parse().ok()?;
+    let day: u32 = text.get(8..10)?.parse().ok()?;
+    let hour: u64 = text.get(11..13)?.parse().ok()?;
+    let minute: u64 = text.get(14..16)?.parse().ok()?;
+    let second: u64 = text.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    if days < 0 {
+        return None;
+    }
+    Some(days as u64 * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date.
+pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let d = day as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+/// `HH:MM:SS` for elapsed seconds.
+pub fn clock(seconds: u64) -> String {
+    format!("{:02}:{:02}:{:02}", seconds / 3600, (seconds % 3600) / 60, seconds % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates_round_trip() {
+        for stamp in [
+            "1970-01-01T00:00:00Z",
+            "2026-12-15T18:05:09Z",
+            "2000-02-29T23:59:59Z",
+            "2036-12-31T12:00:00Z",
+        ] {
+            let secs = parse_rfc3339(stamp).unwrap();
+            assert_eq!(rfc3339(secs), stamp);
+        }
+    }
+
+    #[test]
+    fn known_epoch_values() {
+        assert_eq!(parse_rfc3339("1970-01-01T00:00:01Z"), Some(1));
+        assert_eq!(parse_rfc3339("2000-01-01T00:00:00Z"), Some(946_684_800));
+    }
+}

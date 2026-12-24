@@ -1,0 +1,7551 @@
+//! The settings sheet: the same rail and pages FreeHand uses, with Barehand's own controls.
+//!
+//! The sheet is drawn as a foreground area over the window. All state that does not live in the
+//! config (a half-typed key, a scrollable page, the MCP form) is in
+//! `SettingsState`, which the app takes out while this page draws.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::mpsc::TryRecvError;
+
+use crate::gui::background::Worker;
+use std::time::Duration;
+
+use barehand_core::config::{Density, FontChoice, Language, McpServerConfig, ThemeMode};
+use barehand_core::models::{
+    ApiStyle, ConnectionConfig, InputType, ModelEntry, SERVICES, ServiceAuth, ServiceDef, format_context_window,
+};
+use barehand_mcp::{format_command_line, format_pairs, is_valid_server_name, parse_command_line, parse_pairs};
+use barehand_ui::fonts;
+use barehand_ui::motion;
+use barehand_ui::theme::Palette;
+use barehand_ui::widgets::{self, layout_text};
+use egui::{
+    Align, Color32, Context, CornerRadius, CursorIcon, FontId, Id, Layout, Order, Pos2, Rect, ScrollArea, Sense,
+    Stroke, StrokeKind, Ui, UiBuilder, Vec2,
+};
+
+use super::shortcuts::{self, KeyBindings, ShortcutAction};
+use super::{App, layout_text_tracking, mix, service_mark};
+use crate::gui::i18n;
+use crate::gui::i18n::t;
+
+use crate::chatgpt;
+use crate::connections::{
+    delete_api_key, first_available_model, invalid_api_key_message, save_api_key, stored_secret, valid_api_key,
+};
+use crate::copilot;
+use crate::model_discovery::{self, DiscoveryTarget};
+use crate::plan_limits::{self, PlanLimit};
+use crate::vertex;
+
+#[path = "settings_pages.rs"]
+mod pages;
+
+const RAIL_WIDTH: f32 = 248.0;
+const NAV_PAD: f32 = 14.0;
+const COLUMN_MAX: f32 = 720.0;
+const PAGE_PAD: f32 = 64.0;
+const TAB_HEIGHT: f32 = 34.89;
+const TAB_LINE: f32 = 18.9;
+const TAB_FONT: f32 = 14.0;
+const ROW_PAD_X: f32 = 20.0;
+const ROW_PAD_Y: f32 = 14.0;
+const ROW_GAP: f32 = 20.0;
+pub(super) const ROW_MIN: f32 = 64.0;
+const CARD_RADIUS: f32 = 16.0;
+const CONTROL_HEIGHT: f32 = barehand_ui::theme::CONTROL_HEIGHT;
+/// Top margin of a non-first section heading in a settings pane, matching FreeHand's
+/// `dialog.settings .pane h3 { margin: 40px 0 14px }` rhythm (`h3:first-child` uses 0).
+pub(super) const SECTION_GAP: f32 = 40.0;
+
+/// Position of a section heading relative to the content immediately above it.
+///
+/// Section rhythm belongs to the heading, never to ad-hoc `ui.add_space` calls sprinkled before
+/// call sites: manual spaces stacked with the heading's own margin inside nested subpage `scope`s
+/// produced double gaps (e.g. hero + 40 + 24 + 40 = 104 px above "Edit Provider"), or vanished in
+/// fresh child `Ui`s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SectionLead {
+    /// The heading is the first item in a column/subpage whose outer container already supplied
+    /// the top gap (for example right below `page_head`, a hero card, or modal chrome).
+    ColumnTop,
+    /// The heading follows an earlier card or section in the same flow: it owns the canonical
+    /// `SECTION_GAP` above it and nothing else.
+    BetweenSections,
+}
+const FOOTER_GAP: f32 = 14.0;
+
+/// The tabs, in the rail's order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum SettingsTab {
+    General,
+    Appearance,
+    Shortcuts,
+    Models,
+    Tools,
+    Usage,
+    Workspaces,
+    Trash,
+    About,
+}
+
+const ALL_TABS: [SettingsTab; 9] = [
+    SettingsTab::General,
+    SettingsTab::Appearance,
+    SettingsTab::Shortcuts,
+    SettingsTab::Models,
+    SettingsTab::Tools,
+    SettingsTab::Usage,
+    SettingsTab::Workspaces,
+    SettingsTab::Trash,
+    SettingsTab::About,
+];
+
+impl SettingsTab {
+    fn title(self, language: Language) -> &'static str {
+        match self {
+            Self::General => t(language, "General", "通用"),
+            Self::Appearance => t(language, "Appearance", "外观"),
+            Self::Shortcuts => t(language, "Shortcuts", "快捷键"),
+            Self::Models => t(language, "Models", "模型"),
+            Self::Tools => t(language, "Tools", "工具"),
+            Self::Usage => t(language, "Usage", "用量"),
+            Self::Workspaces => t(language, "Workspaces", "工作区"),
+            Self::Trash => t(language, "Trash", "回收站"),
+            Self::About => t(language, "About", "关于"),
+        }
+    }
+
+    fn lede(self, language: Language) -> &'static str {
+        match self {
+            Self::General => t(
+                language,
+                "How conversations and delegated tasks run, and when Barehand asks for your attention.",
+                "对话与委派任务如何运行，以及 Barehand 何时提醒你。",
+            ),
+            Self::Appearance => t(
+                language,
+                "Theme, language, type and spacing. The theme follows you to every window.",
+                "主题、语言、字体与间距。主题会跟随到每个窗口。",
+            ),
+            Self::Shortcuts => t(
+                language,
+                "Keys for what you do most. Choose a shortcut and press new keys.",
+                "常用操作的按键。选择一个快捷键，再按下新的按键。",
+            ),
+            Self::Models => t(
+                language,
+                "The model new conversations use, and how Barehand reaches it. Open conversations keep theirs.",
+                "新对话使用的模型，以及 Barehand 如何连接它。已打开的对话保留自己的设置。",
+            ),
+            Self::Tools => t(
+                language,
+                "What Barehand reads as instructions, and the servers that add tools.",
+                "Barehand 读取的项目说明，以及提供额外工具的服务器。",
+            ),
+            Self::Usage => t(
+                language,
+                "Token usage from your conversations, grouped by period and model.",
+                "对话的 Token 用量，按时间和模型分组。",
+            ),
+            Self::Workspaces => t(
+                language,
+                "Folders Barehand made so a conversation could work apart from your checkout.",
+                "Barehand 为对话创建的独立工作分区。",
+            ),
+            Self::Trash => t(
+                language,
+                "Deleted conversations, with their history, until you delete them for good.",
+                "已删除的对话及其历史，直到你彻底删除。",
+            ),
+            Self::About => "",
+        }
+    }
+
+    fn group_before(self, language: Language) -> Option<&'static str> {
+        match self {
+            Self::Usage => Some(t(language, "Data", "数据")),
+            Self::About => Some(t(language, "Barehand", "Barehand")),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum UsagePeriod {
+    Week,
+    Month,
+    Year,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ButtonKind {
+    Normal,
+    Quiet,
+    Primary,
+    Danger,
+}
+
+/// A row of a card run. The control itself is drawn by the page.
+struct RowSpec<'a> {
+    title: &'a str,
+    desc: Option<&'a str>,
+    control_width: f32,
+}
+
+/// The Models page's three subpages. Only the list and the add/edit form swap with a transition.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModelsView {
+    List,
+    PickService,
+    Form,
+}
+
+impl ModelsView {
+    fn of(state: &SettingsState) -> Self {
+        if state.adding.is_some() {
+            Self::Form
+        } else if state.pick_service {
+            Self::PickService
+        } else {
+            Self::List
+        }
+    }
+
+    fn depth(self) -> u8 {
+        match self {
+            Self::List => 0,
+            Self::PickService => 1,
+            Self::Form => 2,
+        }
+    }
+}
+
+/// What the Models page's incoming subpage does: going deeper rises from below, going back settles
+/// from above. The outgoing snapshot takes the opposite direction.
+fn models_enter_sign(previous: Option<ModelsView>, next: ModelsView) -> f32 {
+    match previous {
+        Some(previous) if next.depth() < previous.depth() => -1.0,
+        _ => 1.0,
+    }
+}
+
+/// A form popup that has just closed. `painted_open` marks the frame that painted the form and then
+/// closed it; the exit snapshot starts on the following frame.
+#[derive(Clone, Copy)]
+struct FormClosing {
+    started: f64,
+    painted_open: bool,
+}
+
+/// Advance the input guard that keeps a fading form from passing clicks to the settings page.
+fn advance_form_closing(closing: &mut Option<FormClosing>, was_open: bool, is_open: bool, now: f64, animated: bool) {
+    if !animated {
+        // Reduced motion snaps: there is no ghost to guard against.
+        *closing = None;
+        return;
+    }
+    if is_open {
+        *closing = None;
+        return;
+    }
+    if was_open {
+        *closing = Some(FormClosing {
+            started: now,
+            painted_open: true,
+        });
+        return;
+    }
+    let Some(state) = closing.as_mut() else {
+        return;
+    };
+    if state.painted_open {
+        state.painted_open = false;
+        state.started = now;
+    }
+    if now - state.started >= f64::from(motion::ENTER_SECONDS) {
+        *closing = None;
+    }
+}
+
+struct SegOption<'a> {
+    label: &'a str,
+    glyph: Option<&'a str>,
+}
+
+/// One segmented control: its options, the selected index, its metrics and its id salt.
+struct SegControl<'a> {
+    options: &'a [SegOption<'a>],
+    selected: usize,
+    metrics: SegMetrics,
+    id: &'static str,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SegMetrics {
+    font_size: f32,
+    padding_x: f32,
+    gap: f32,
+    outer_padding: f32,
+    border: f32,
+}
+
+impl SegMetrics {
+    fn settings() -> Self {
+        Self {
+            font_size: 13.5,
+            // Padding is optically balanced against the shared cap-top axis: the pill keeps a
+            // clear edge, while neighbouring labels sit close enough to read as one control
+            // rather than three separate buttons.
+            padding_x: 9.0,
+            gap: 1.0,
+            outer_padding: 3.0,
+            border: 1.0,
+        }
+    }
+
+    fn usage() -> Self {
+        Self {
+            font_size: 12.5,
+            padding_x: 9.0,
+            gap: 1.0,
+            outer_padding: 2.0,
+            border: 1.0,
+        }
+    }
+}
+
+/// A settings page's rectangle and the insets its scrolling content keeps from it.
+#[derive(Clone, Copy)]
+struct PageFrame {
+    rect: Rect,
+    pad_x: f32,
+    pad_top: f32,
+    pad_bottom: f32,
+}
+
+/// Everything about an open sheet that is not persisted.
+pub(super) struct SettingsState {
+    tab: SettingsTab,
+    /// The connection id being edited or created; the key in `config.connections`.
+    adding: Option<String>,
+    /// The service definition backing `adding`, so a new profile can be formed before it is saved.
+    adding_service: Option<String>,
+    /// An unsaved profile whose Auth credential is already in Credential Manager.
+    signed_in_unsaved: Option<String>,
+    editing: bool,
+    pick_service: bool,
+    key_draft: String,
+    base_draft: String,
+    label_draft: String,
+    /// The user-chosen Provider ID for a new Custom API connection. Existing profiles keep their key.
+    provider_id_draft: String,
+    /// Whether the Provider ID field has been edited or submitted, so its inline error can show.
+    provider_id_touched: bool,
+    model_draft: String,
+    style_draft: ApiStyle,
+    cache_keepalive_s_draft: String,
+    cache_keepalive_max_draft: String,
+    effort_draft: String,
+    extra_draft: String,
+    status: Option<String>,
+    headless_draft: String,
+    request_retries_draft: String,
+    stream_retries_draft: String,
+    idle_timeout_draft: String,
+    retry_budget_draft: String,
+    usage_period: UsagePeriod,
+    /// The service the Usage page is showing, or empty for all services.
+    usage_service: String,
+    usage_limits: UsageLimitsUi,
+    model_discovery: ModelDiscoveryUi,
+    saved_models: Vec<ModelEntry>,
+    model_editor: Option<ModelEditor>,
+    confirm_remove: bool,
+    /// Enabling next-question suggestions asks for a second, explicit confirmation.
+    confirm_suggestions_enable: bool,
+    /// Whether the next-question toggle applies to the open conversation and new ones.
+    suggestions_current: bool,
+    /// The scope captured when the enable confirmation opened.
+    confirm_suggestions_current: bool,
+    /// The trashed conversation waiting for a typed-ID deletion confirmation.
+    trash_confirm: Option<String>,
+    /// What the person has typed into that confirmation.
+    trash_id_draft: String,
+    /// Whether a typed ID was submitted and did not match.
+    trash_id_error: bool,
+    /// Focus and scroll to the ID field on the next frame.
+    trash_id_focus: bool,
+    /// An unused workspace waiting for a typed-ID removal confirmation.
+    workspace_cleanup: Option<String>,
+    /// What the person has typed into that confirmation.
+    workspace_id_draft: String,
+    /// Whether a typed workspace ID was submitted and did not match.
+    workspace_id_error: bool,
+    /// Focus and scroll to the workspace ID field on the next frame.
+    workspace_id_focus: bool,
+    /// A workspace waiting for a new project folder to copy or move into.
+    workspace_promote: Option<String>,
+    /// What the person has typed as the new project folder.
+    workspace_destination: String,
+    /// Why the last copy or move was refused.
+    workspace_promote_error: Option<String>,
+    /// Focus and scroll to the destination field on the next frame.
+    workspace_promote_focus: bool,
+    /// A page asked the settings sheet to close (for example Workspaces → Open).
+    close_requested: bool,
+    mcp_form: Option<McpForm>,
+    /// A GitHub Copilot sign-in waiting for the device code or its result.
+    copilot: Option<CopilotFlow>,
+    /// A ChatGPT sign-in waiting for the browser callback or its result.
+    chatgpt: Option<ChatGptFlow>,
+    /// A Google Cloud credential check waiting for its result.
+    vertex: Option<VertexFlow>,
+    /// The service labels the Usage filter lists, and the conversations they were grouped from.
+    usage_sessions: Vec<String>,
+    usage_sessions_key: (usize, Option<String>, bool, u64),
+    /// Per-conversation token totals kept between frames while their metadata is unchanged.
+    usage_reads: pages::UsageReads,
+    /// The Side Chat default prompt's edit overlay, when it is open. It draws over the sheet like
+    /// the model and MCP forms; the sheet underneath stays visible and usable again as soon as the
+    /// overlay closes.
+    side_prompt_editor: Option<SidePromptEditor>,
+    /// The last Models subpage drawn, used to choose the transition direction.
+    models_view_last: Option<ModelsView>,
+    /// Vertical direction of the current Models subpage entrance: +1 from below, -1 from above.
+    models_enter_sign: f32,
+    /// A form popup that is fading out; its full-screen guard blocks the settings page until it ends.
+    form_closing: Option<FormClosing>,
+}
+
+/// The Side Chat default prompt editor's draft and one-shot focus flag.
+struct SidePromptEditor {
+    text: String,
+    focus: bool,
+}
+
+#[derive(Default)]
+struct McpForm {
+    original: Option<String>,
+    name: String,
+    command: String,
+    url: String,
+    env: String,
+    headers: String,
+    error: Option<String>,
+}
+
+/// How often the Usage page may ask the Codex CLI for the plan again after it failed. A
+/// successful answer is reused until "Check again" asks for a fresh one.
+const PLAN_LIMIT_RETRY: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct UsageLimitsUi {
+    worker: Option<Worker<PlanLimit>>,
+    result: Option<PlanLimit>,
+    /// When the last failure was shown; a failed check is not repeated every frame.
+    failed_at: Option<std::time::Instant>,
+}
+
+impl UsageLimitsUi {
+    fn ensure(&mut self, ctx: &Context) {
+        if self.worker.is_some() {
+            return;
+        }
+        if self.result.is_some() {
+            if let Some(at) = self.failed_at {
+                ctx.request_repaint_after(PLAN_LIMIT_RETRY.saturating_sub(at.elapsed()));
+            }
+            return;
+        }
+        self.start(ctx, false);
+    }
+
+    fn refresh(&mut self, ctx: &Context) {
+        if self.worker.is_none() {
+            self.start(ctx, true);
+        }
+    }
+
+    fn start(&mut self, ctx: &Context, fresh: bool) {
+        match Worker::spawn(ctx, "barehand-plan-limits", move |cancel, sender| {
+            let _ = sender.send(plan_limits::chatgpt(fresh, cancel));
+        }) {
+            Ok(worker) => self.worker = Some(worker),
+            Err(error) => {
+                self.result = Some(plan_limits::unavailable(format!(
+                    "The Codex CLI check could not start: {error}"
+                )))
+            }
+        }
+    }
+
+    fn poll(&mut self) {
+        let Some(worker) = &self.worker else {
+            return;
+        };
+        let result = match worker.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                self.failed_at = Some(std::time::Instant::now());
+                plan_limits::unavailable("The Codex CLI check stopped unexpectedly.")
+            }
+        };
+        if result.state == crate::plan_limits::PlanLimitState::Ok {
+            self.failed_at = None;
+        } else {
+            self.failed_at = Some(std::time::Instant::now());
+        }
+        self.result = Some(result);
+        self.worker = None;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiscoveryNoteTone {
+    Info,
+    Ok,
+    Error,
+}
+
+#[derive(Default)]
+struct ModelDiscoveryUi {
+    worker: Option<Worker<Result<Vec<ModelEntry>, String>>>,
+    note: Option<(String, DiscoveryNoteTone)>,
+    base: String,
+    style: ApiStyle,
+}
+
+impl ModelDiscoveryUi {
+    fn reset(&mut self) {
+        self.discard();
+        self.note = None;
+        self.base.clear();
+        self.style = ApiStyle::Chat;
+    }
+
+    fn discard(&mut self) {
+        self.worker = None;
+    }
+
+    fn start(&mut self, ctx: &Context, request: DiscoveryRequest) {
+        self.discard();
+        self.set_note(DiscoveryNoteTone::Info, "Fetching models…");
+        match Worker::spawn(ctx, "barehand-model-discovery", move |cancel, sender| {
+            let result = match request {
+                DiscoveryRequest::Endpoint(target) => model_discovery::fetch_models(&target, cancel),
+                DiscoveryRequest::Copilot {
+                    mut target,
+                    github_token,
+                } => (|| {
+                    let session =
+                        copilot::exchange(&barehand_http::WinHttpTransport::default(), cancel, &github_token)?;
+                    target.api_key = Some(session.token);
+                    target.base_url = session.api;
+                    target.extra_headers = copilot::api_headers();
+                    model_discovery::fetch_models(&target, cancel)
+                })(),
+                DiscoveryRequest::ChatGptPlan { connection_id, stored } => {
+                    model_discovery::fetch_chatgpt_models(&connection_id, Some(&stored), cancel)
+                }
+            };
+            let _ = sender.send(result);
+        }) {
+            Ok(worker) => self.worker = Some(worker),
+            Err(error) => self.set_note(
+                DiscoveryNoteTone::Error,
+                format!("The model fetch could not start: {error}"),
+            ),
+        }
+    }
+
+    fn poll(&mut self) -> Option<Result<Vec<ModelEntry>, String>> {
+        let worker = self.worker.as_ref()?;
+        let result = match worker.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return None,
+            // A worker that panicked disconnects without sending; the fetch did not come back.
+            Err(TryRecvError::Disconnected) => {
+                let message = "The model fetch stopped unexpectedly.".to_owned();
+                self.set_note(DiscoveryNoteTone::Error, message.clone());
+                return Some(Err(message));
+            }
+        };
+        self.worker = None;
+        Some(result)
+    }
+
+    fn sync_target(&mut self, base: &str, style: ApiStyle) {
+        let base = normalized_base(base);
+        if self.base != base || self.style != style {
+            self.reset();
+            self.base = base.to_owned();
+            self.style = style;
+        }
+    }
+
+    fn set_note(&mut self, tone: DiscoveryNoteTone, message: impl Into<String>) {
+        self.note = Some((message.into(), tone));
+    }
+
+    fn note(&self) -> Option<(&str, DiscoveryNoteTone)> {
+        self.note.as_ref().map(|(message, tone)| (message.as_str(), *tone))
+    }
+}
+
+fn normalized_base(base: &str) -> &str {
+    base.trim().trim_end_matches('/')
+}
+
+const REASONING_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+
+struct ModelEditor {
+    index: Option<usize>,
+    original: ModelEntry,
+    id: String,
+    label: String,
+    context_window: String,
+    max_output: String,
+    input_type: InputType,
+    efforts: String,
+    error: Option<String>,
+}
+
+impl ModelEditor {
+    fn new() -> Self {
+        Self {
+            index: None,
+            original: ModelEntry::default(),
+            id: String::new(),
+            label: String::new(),
+            context_window: String::new(),
+            max_output: String::new(),
+            input_type: InputType::Text,
+            efforts: String::new(),
+            error: None,
+        }
+    }
+
+    fn from_entry(index: usize, entry: &ModelEntry) -> Self {
+        Self {
+            index: Some(index),
+            original: entry.clone(),
+            id: entry.id.clone(),
+            label: entry.label.clone(),
+            context_window: entry.context_window.map(|value| value.to_string()).unwrap_or_default(),
+            max_output: entry.max_output.map(|value| value.to_string()).unwrap_or_default(),
+            input_type: entry.input_type(),
+            efforts: entry.efforts.join(", "),
+            error: None,
+        }
+    }
+
+    fn build(&self, existing: &[ModelEntry]) -> Result<ModelEntry, String> {
+        let id = self.id.trim();
+        if id.is_empty() {
+            return Err("Enter a model id.".to_owned());
+        }
+        if !model_discovery::valid_model_id(id) {
+            return Err("A model id must be 1-1000 characters without control characters.".to_owned());
+        }
+        if existing
+            .iter()
+            .enumerate()
+            .any(|(index, model)| Some(index) != self.index && model.id == id)
+        {
+            return Err(format!("A saved model with the id `{id}` already exists."));
+        }
+        let label: String = self
+            .label
+            .trim()
+            .chars()
+            .filter(|character| !character.is_control())
+            .take(200)
+            .collect();
+        let context_window = parse_limit_input(&self.context_window, "Context window")?;
+        let Some(context_window) = context_window else {
+            return Err("Enter the model's context window.".to_owned());
+        };
+        let max_output = parse_limit_input(&self.max_output, "Max output")?;
+        if let Some(output) = max_output
+            && output > context_window
+        {
+            return Err("Max output cannot exceed the context window.".to_owned());
+        }
+        let efforts = parse_effort_input(&self.efforts)?;
+        let mut entry = self.original.clone();
+        entry.id = id.to_owned();
+        entry.label = label;
+        entry.context_window = Some(context_window);
+        entry.max_output = max_output;
+        entry.set_input_type(self.input_type);
+        entry.efforts = efforts;
+        Ok(entry)
+    }
+}
+
+fn parse_limit_input(text: &str, label: &str) -> Result<Option<u32>, String> {
+    let cleaned: String = text
+        .chars()
+        .filter(|character| !matches!(character, ',' | '_' | ' '))
+        .collect();
+    if cleaned.is_empty() {
+        return Ok(None);
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    let (number, multiplier) = if let Some(number) = lower.strip_suffix('k') {
+        (number, 1_000.0)
+    } else if let Some(number) = lower.strip_suffix('m') {
+        (number, 1_000_000.0)
+    } else {
+        (lower.as_str(), 1.0)
+    };
+    let value: f64 = number
+        .parse()
+        .map_err(|_| format!("{label} must be a positive number of tokens."))?;
+    if !value.is_finite() || value <= 0.0 {
+        return Err(format!("{label} must be a positive number of tokens."));
+    }
+    let value = (value * multiplier).round();
+    if value < 1.0 || value > f64::from(u32::MAX) {
+        return Err(format!("{label} must be a positive number of tokens."));
+    }
+    Ok(Some(value as u32))
+}
+
+fn parse_effort_input(text: &str) -> Result<Vec<String>, String> {
+    let mut efforts = Vec::new();
+    for token in text.split(|character: char| character == ',' || character.is_whitespace()) {
+        let token = token.trim().to_ascii_lowercase();
+        if token.is_empty() {
+            continue;
+        }
+        if !REASONING_EFFORTS.contains(&token.as_str()) {
+            return Err(format!(
+                "Unknown reasoning effort `{token}`. Use none, minimal, low, medium, high, xhigh, max or ultra."
+            ));
+        }
+        if !efforts.contains(&token) {
+            efforts.push(token);
+        }
+    }
+    Ok(efforts)
+}
+
+fn shows_cache_keepalive(style: ApiStyle) -> bool {
+    style == ApiStyle::Anthropic
+}
+
+fn parse_cache_interval(text: &str) -> Result<Option<u64>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let seconds = text
+        .parse::<u64>()
+        .map_err(|_| "Cache keep-alive must be whole seconds from 0 to 86400.".to_owned())?;
+    if seconds > 86_400 {
+        return Err("Cache keep-alive must be whole seconds from 0 to 86400.".to_owned());
+    }
+    Ok(Some(seconds))
+}
+
+fn parse_cache_max(text: &str) -> Result<Option<u32>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let count = text
+        .parse::<u32>()
+        .map_err(|_| "Cache refresh cap must be a whole number from 0 to 200.".to_owned())?;
+    if count > 200 {
+        return Err("Cache refresh cap must be a whole number from 0 to 200.".to_owned());
+    }
+    Ok(Some(count))
+}
+
+/// One optional reasoning effort for a connection default. Blank means "no override".
+fn parse_single_effort(text: &str) -> Result<Option<String>, String> {
+    let token = text.trim().to_ascii_lowercase();
+    if token.is_empty() {
+        return Ok(None);
+    }
+    if !REASONING_EFFORTS.contains(&token.as_str()) {
+        return Err(format!(
+            "Unknown reasoning effort `{token}`. Use none, minimal, low, medium, high, xhigh, max or ultra."
+        ));
+    }
+    Ok(Some(token))
+}
+
+/// Keys a connection may not override, because the dialect builds them from the transcript and
+/// the model selection; an override would silently break or redirect the request.
+const RESERVED_REQUEST_FIELDS: &[&str] = &[
+    "model",
+    "messages",
+    "input",
+    "stream",
+    "tools",
+    "tool_choice",
+    "functions",
+    "function_call",
+];
+
+/// The extra request fields as compact, sorted JSON for the form.
+fn extra_request_text(config: &ConnectionConfig) -> String {
+    if config.extra_request.is_empty() {
+        return String::new();
+    }
+    let value = serde_json::Value::Object(config.extra_request.clone().into_iter().collect());
+    serde_json::to_string_pretty(&value).unwrap_or_default()
+}
+
+/// Parse the extra-request form field: one JSON object of top-level fields to merge into every
+/// request body on this connection. Blank means no overrides.
+fn parse_extra_request(text: &str) -> Result<BTreeMap<String, serde_json::Value>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    if text.len() > 8_192 {
+        return Err("Extra request fields are limited to 8192 characters.".to_owned());
+    }
+    let value: serde_json::Value = serde_json::from_str(text)
+        .map_err(|error| format!("Extra request fields must be one JSON object: {error}."))?;
+    let serde_json::Value::Object(object) = value else {
+        return Err("Extra request fields must be one JSON object.".to_owned());
+    };
+    if object.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    if object.len() > 64 {
+        return Err("Extra request fields are limited to 64 keys.".to_owned());
+    }
+    let mut fields = BTreeMap::new();
+    for (name, value) in object {
+        let name = name.trim().to_owned();
+        if name.is_empty() || name.chars().any(char::is_control) {
+            return Err("Extra request field names must be non-empty and printable.".to_owned());
+        }
+        if RESERVED_REQUEST_FIELDS.contains(&name.as_str()) {
+            return Err(format!("`{name}` is set by Barehand itself and cannot be overridden."));
+        }
+        fields.insert(name, value);
+    }
+    Ok(fields)
+}
+
+/// Messages a Copilot sign-in worker sends back.
+enum CopilotMessage {
+    /// The device code the person must type.
+    Code(copilot::DeviceCode),
+    /// The finished sign-in, with the GitHub token saved under `connection`.
+    Done(Result<copilot::CopilotSession, String>),
+}
+
+/// One running GitHub Copilot sign-in.
+struct CopilotFlow {
+    worker: Worker<CopilotMessage>,
+    code: Option<copilot::DeviceCode>,
+    done: Option<Result<copilot::CopilotSession, String>>,
+    announced: bool,
+}
+
+impl CopilotFlow {
+    fn start(ctx: &Context, connection: String) -> Option<Self> {
+        let worker = Worker::spawn(ctx, "barehand-copilot-sign-in", move |worker_cancel, sender| {
+            let transport = barehand_http::WinHttpTransport::default();
+            let result = copilot::request_device_code(&transport, worker_cancel).and_then(|code| {
+                let _ = sender.send(CopilotMessage::Code(code.clone()));
+                let mut wait = code.interval.max(1);
+                let deadline = std::time::Instant::now() + Duration::from_secs(code.expires_in.max(1));
+                loop {
+                    if worker_cancel.is_cancelled() {
+                        return Err("the sign-in was cancelled".to_owned());
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err("the device code expired; start the sign-in again".to_owned());
+                    }
+                    match copilot::poll_access_token(&transport, worker_cancel, &code) {
+                        Ok(copilot::Poll::Pending) => {}
+                        Ok(copilot::Poll::SlowDown) => wait = wait.saturating_add(5),
+                        Ok(copilot::Poll::Expired) => {
+                            return Err("the device code expired; start the sign-in again".to_owned());
+                        }
+                        Ok(copilot::Poll::Denied) => {
+                            return Err("the GitHub authorization was declined".to_owned());
+                        }
+                        Ok(copilot::Poll::Token { token }) => {
+                            if worker_cancel.is_cancelled() {
+                                return Err("the sign-in was cancelled".to_owned());
+                            }
+                            if let Err(error) = save_api_key(&connection, &token) {
+                                return Err(format!("the token could not be saved: {error}"));
+                            }
+                            return copilot::exchange(&transport, worker_cancel, &token);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    if worker_cancel.wait_timeout(
+                        Duration::from_secs(wait).min(deadline.saturating_duration_since(std::time::Instant::now())),
+                    ) {
+                        return Err("the sign-in was cancelled".to_owned());
+                    }
+                }
+            });
+            let _ = sender.send(CopilotMessage::Done(result));
+        })
+        .ok()?;
+        Some(Self {
+            worker,
+            code: None,
+            done: None,
+            announced: false,
+        })
+    }
+
+    /// Read what the worker sent, returning true when the flow is finished.
+    fn poll(&mut self) -> bool {
+        loop {
+            match self.worker.try_recv() {
+                Ok(CopilotMessage::Code(code)) => self.code = Some(code),
+                Ok(CopilotMessage::Done(result)) => {
+                    self.done = Some(result);
+                    return true;
+                }
+                Err(TryRecvError::Empty) => {
+                    return false;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.done = Some(Err("the sign-in stopped unexpectedly.".to_owned()));
+                    return true;
+                }
+            }
+        }
+    }
+}
+
+/// Messages a ChatGPT sign-in worker sends back.
+enum ChatGptMessage {
+    /// The finished sign-in, with tokens saved under `connection`.
+    Done(Result<(), String>),
+}
+
+/// One running ChatGPT sign-in; the worker owns the loopback callback.
+struct ChatGptFlow {
+    worker: Worker<ChatGptMessage>,
+    done: Option<Result<(), String>>,
+}
+
+impl ChatGptFlow {
+    fn start(ctx: &Context, connection: String) -> Option<Self> {
+        let worker = Worker::spawn(ctx, "barehand-chatgpt-sign-in", move |worker_cancel, sender| {
+            let result = (|| -> Result<(), String> {
+                let listener = chatgpt::bind_callback(1455)?;
+                let pkce = chatgpt::Pkce::new();
+                let state = chatgpt::state();
+                barehand_platform::system::open_url(&chatgpt::authorization_url(&pkce, &state))?;
+                let code = chatgpt::callback_code(&listener, worker_cancel, &state)?;
+                let transport = barehand_http::WinHttpTransport::default();
+                let tokens = chatgpt::exchange_code(&transport, worker_cancel, &code, &pkce.verifier)?;
+                if worker_cancel.is_cancelled() {
+                    return Err("the sign-in was cancelled".to_owned());
+                }
+                save_api_key(&connection, &tokens.to_json())
+            })();
+            let _ = sender.send(ChatGptMessage::Done(result));
+        })
+        .ok()?;
+        Some(Self { worker, done: None })
+    }
+
+    /// Read the worker's result, returning true when it finished.
+    fn poll(&mut self) -> bool {
+        match self.worker.try_recv() {
+            Ok(ChatGptMessage::Done(result)) => {
+                self.done = Some(result);
+                true
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                self.done = Some(Err("the sign-in stopped unexpectedly.".to_owned()));
+                true
+            }
+        }
+    }
+}
+
+/// One running Google Cloud credential check.
+struct VertexFlow {
+    worker: Worker<Result<(), String>>,
+    accept: Option<Result<(), String>>,
+}
+
+impl VertexFlow {
+    fn start(ctx: &Context, connection: String) -> Option<Self> {
+        let worker = Worker::spawn(ctx, "barehand-vertex-sign-in", move |cancel, sender| {
+            let result = (|| -> Result<(), String> {
+                let transport = barehand_http::WinHttpTransport::default();
+                let token = vertex::acquire(&transport, cancel)?;
+                if cancel.is_cancelled() {
+                    return Err("the check was cancelled".to_owned());
+                }
+                save_api_key(&connection, &token.to_json())
+            })();
+            let _ = sender.send(result);
+        })
+        .ok()?;
+        Some(Self { worker, accept: None })
+    }
+
+    fn poll(&mut self) -> bool {
+        match self.worker.try_recv() {
+            Ok(result) => {
+                self.accept = Some(result);
+                true
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                self.accept = Some(Err("the Google Cloud check stopped unexpectedly.".to_owned()));
+                true
+            }
+        }
+    }
+}
+
+impl SettingsState {
+    fn new(app: &App, tab: SettingsTab) -> Self {
+        Self {
+            tab,
+            adding: None,
+            adding_service: None,
+            signed_in_unsaved: None,
+            editing: false,
+            pick_service: tab == SettingsTab::Models && !app.has_usable_model(),
+            key_draft: String::new(),
+            base_draft: String::new(),
+            label_draft: String::new(),
+            provider_id_draft: String::new(),
+            provider_id_touched: false,
+            model_draft: String::new(),
+            style_draft: ApiStyle::Chat,
+            cache_keepalive_s_draft: String::new(),
+            cache_keepalive_max_draft: String::new(),
+            effort_draft: String::new(),
+            extra_draft: String::new(),
+            status: None,
+            headless_draft: app.cfg.headless_max_instances.to_string(),
+            request_retries_draft: app.cfg.request_max_retries.to_string(),
+            stream_retries_draft: app.cfg.stream_max_retries.to_string(),
+            idle_timeout_draft: app.cfg.stream_idle_timeout_ms.to_string(),
+            retry_budget_draft: app
+                .cfg
+                .retry_budget_s
+                .map(|seconds| {
+                    if seconds.fract() == 0.0 {
+                        format!("{seconds:.0}")
+                    } else {
+                        format!("{seconds}")
+                    }
+                })
+                .unwrap_or_default(),
+            usage_period: UsagePeriod::Week,
+            usage_service: pages::default_usage_service(app),
+            usage_limits: UsageLimitsUi::default(),
+            model_discovery: ModelDiscoveryUi::default(),
+            saved_models: Vec::new(),
+            model_editor: None,
+            confirm_remove: false,
+            confirm_suggestions_enable: false,
+            suggestions_current: app.view_session.is_some(),
+            confirm_suggestions_current: false,
+            trash_confirm: None,
+            trash_id_draft: String::new(),
+            trash_id_error: false,
+            trash_id_focus: false,
+            workspace_cleanup: None,
+            workspace_id_draft: String::new(),
+            workspace_id_error: false,
+            workspace_id_focus: false,
+            workspace_promote: None,
+            workspace_destination: String::new(),
+            workspace_promote_error: None,
+            workspace_promote_focus: false,
+            close_requested: false,
+            mcp_form: None,
+            copilot: None,
+            chatgpt: None,
+            vertex: None,
+            usage_sessions: Vec::new(),
+            usage_sessions_key: (0, None, false, 0),
+            usage_reads: pages::UsageReads::default(),
+            side_prompt_editor: None,
+            models_view_last: None,
+            models_enter_sign: 1.0,
+            form_closing: None,
+        }
+    }
+
+    fn stop_connection_work(&mut self) {
+        self.model_discovery.reset();
+        self.copilot = None;
+        self.chatgpt = None;
+        self.vertex = None;
+    }
+
+    fn remember_unsaved_sign_in(&mut self, app: &App, connection_id: &str) {
+        if !app.connections.iter().any(|connection| connection.id == connection_id) {
+            self.signed_in_unsaved = Some(connection_id.to_owned());
+        }
+    }
+
+    fn forget_unsaved_sign_in(&mut self, connection_id: &str) {
+        if self.signed_in_unsaved.as_deref() == Some(connection_id) {
+            self.signed_in_unsaved = None;
+        }
+    }
+
+    fn begin_trash_delete(&mut self, id: &str) {
+        self.trash_confirm = Some(id.to_owned());
+        self.trash_id_draft.clear();
+        self.trash_id_error = false;
+        self.trash_id_focus = true;
+    }
+
+    fn clear_trash_delete(&mut self) {
+        self.trash_confirm = None;
+        self.trash_id_draft.clear();
+        self.trash_id_error = false;
+        self.trash_id_focus = false;
+    }
+
+    fn begin_workspace_cleanup(&mut self, id: &str) {
+        self.clear_workspace_promote();
+        self.workspace_cleanup = Some(id.to_owned());
+        self.workspace_id_draft.clear();
+        self.workspace_id_error = false;
+        self.workspace_id_focus = true;
+    }
+
+    fn clear_workspace_cleanup(&mut self) {
+        self.workspace_cleanup = None;
+        self.workspace_id_draft.clear();
+        self.workspace_id_error = false;
+        self.workspace_id_focus = false;
+    }
+
+    fn begin_workspace_promote(&mut self, id: &str) {
+        self.clear_workspace_cleanup();
+        self.workspace_promote = Some(id.to_owned());
+        self.workspace_destination.clear();
+        self.workspace_promote_error = None;
+        self.workspace_promote_focus = true;
+    }
+
+    fn clear_workspace_promote(&mut self) {
+        self.workspace_promote = None;
+        self.workspace_destination.clear();
+        self.workspace_promote_error = None;
+        self.workspace_promote_focus = false;
+    }
+}
+
+/// Start a form for a service, prefilled from the saved connection when there is one.
+/// The next free connection id for a service: the service id itself while it is unused, otherwise
+/// `service-2`, `service-3` and so on. Used when a person adds a second profile of one service.
+fn next_connection_id(app: &App, service_id: &str) -> String {
+    let occupied = |id: &str| {
+        app.cfg.connections.contains_key(id)
+            || app
+                .connections
+                .iter()
+                .any(|connection| connection.id == id && connection.connected)
+    };
+    if !occupied(service_id) {
+        return service_id.to_owned();
+    }
+    for index in 2..1_000 {
+        let candidate = format!("{service_id}-{index}");
+        if !occupied(&candidate) {
+            return candidate;
+        }
+    }
+    format!("{service_id}-{}", now_connection_suffix())
+}
+
+fn now_connection_suffix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+/// Why a user-chosen Custom API Provider ID cannot be used. `occupied` answers whether another
+/// connection already has that key (compared without ASCII case).
+fn custom_provider_id_error(candidate: &str, occupied: impl Fn(&str) -> bool) -> Option<String> {
+    if candidate.is_empty() {
+        return Some("Enter a Provider ID.".to_owned());
+    }
+    if candidate.trim() != candidate {
+        return Some("Provider ID cannot begin or end with whitespace.".to_owned());
+    }
+    if candidate.contains('/') {
+        return Some(
+            "Provider ID cannot contain '/'; it separates the provider from the model in a model reference.".to_owned(),
+        );
+    }
+    if candidate.chars().any(char::is_control) {
+        return Some("Provider ID cannot contain control characters.".to_owned());
+    }
+    if candidate.chars().count() > 80 {
+        return Some("Provider ID is too long (80 characters at most).".to_owned());
+    }
+    if SERVICES
+        .iter()
+        .any(|service| service.id.eq_ignore_ascii_case(candidate))
+        // Retired built-in ids still have friendly Usage names, so they must not become a custom
+        // connection key either.
+        || candidate.eq_ignore_ascii_case("openai")
+    {
+        return Some("That Provider ID is reserved by a built-in service.".to_owned());
+    }
+    if occupied(candidate) {
+        return Some("Another connection already uses that Provider ID.".to_owned());
+    }
+    None
+}
+
+fn custom_provider_id_occupied(app: &App, candidate: &str) -> bool {
+    app.cfg.connections.keys().any(|id| id.eq_ignore_ascii_case(candidate))
+        || app
+            .connections
+            .iter()
+            .any(|connection| connection.id.eq_ignore_ascii_case(candidate))
+}
+
+/// The key a Custom API save should write. New profiles use the typed Provider ID; an existing
+/// profile's key is read-only, so editing never has to migrate credentials or conversation refs.
+fn custom_connection_id(
+    state: &SettingsState,
+    service: &ServiceDef,
+    connection_id: &str,
+    occupied: impl Fn(&str) -> bool,
+) -> Result<String, String> {
+    save_connection_id(
+        service,
+        state.editing,
+        &state.provider_id_draft,
+        connection_id,
+        occupied,
+    )
+}
+
+/// The pure decision behind [`custom_connection_id`].
+fn save_connection_id(
+    service: &ServiceDef,
+    editing: bool,
+    provider_id_draft: &str,
+    connection_id: &str,
+    occupied: impl Fn(&str) -> bool,
+) -> Result<String, String> {
+    if service.id == "custom" && !editing {
+        if let Some(error) = custom_provider_id_error(provider_id_draft, occupied) {
+            return Err(error);
+        }
+        return Ok(provider_id_draft.to_owned());
+    }
+    Ok(connection_id.to_owned())
+}
+
+/// The name shown for a connection id: its saved label, else the service name.
+fn connection_label(app: &App, connection_id: &str, service_name: &str) -> String {
+    if let Some(connection) = app.connections.iter().find(|connection| connection.id == connection_id) {
+        return connection.label.clone();
+    }
+    app.cfg
+        .connections
+        .get(connection_id)
+        .and_then(|config| config.label.clone())
+        .map(|label| label.trim().to_owned())
+        .filter(|label| !label.is_empty())
+        .unwrap_or_else(|| service_name.to_owned())
+}
+
+/// Whether a service already has a profile other than this connection.
+fn has_sibling_profile(app: &App, service: &ServiceDef, connection_id: &str) -> bool {
+    app.cfg
+        .connections
+        .iter()
+        .any(|(id, config)| id != connection_id && config.service_id(id) == service.id)
+        || app.connections.iter().any(|connection| {
+            connection.id != connection_id
+                && connection.service.id == service.id
+                && connection.connected
+                && !app.cfg.connections.contains_key(&connection.id)
+        })
+}
+
+/// The label a saved profile effectively carries, including the service/id fallbacks.
+fn effective_profile_label(service: &ServiceDef, connection_id: &str, config: &ConnectionConfig) -> String {
+    config
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if connection_id == service.id {
+                service.name.to_owned()
+            } else {
+                connection_id.to_owned()
+            }
+        })
+}
+
+fn profile_label_taken(app: &App, service: &ServiceDef, connection_id: &str, candidate: &str) -> bool {
+    let candidate = candidate.trim();
+    if candidate.is_empty() {
+        return false;
+    }
+    app.cfg.connections.iter().any(|(id, config)| {
+        id != connection_id
+            && config.service_id(id) == service.id
+            && effective_profile_label(service, id, config).eq_ignore_ascii_case(candidate)
+    }) || app.connections.iter().any(|connection| {
+        connection.id != connection_id
+            && connection.service.id == service.id
+            && connection.connected
+            && !app.cfg.connections.contains_key(&connection.id)
+            && connection.label.eq_ignore_ascii_case(candidate)
+    })
+}
+
+/// A distinct starting label for another profile of the same provider, based on its id suffix.
+fn suggested_profile_label(app: &App, service: &ServiceDef, connection_id: &str) -> String {
+    let start = connection_id
+        .strip_prefix(service.id)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .and_then(|suffix| suffix.parse::<u32>().ok())
+        .unwrap_or(2)
+        .max(2);
+    for index in start..1_000 {
+        let candidate = format!("{} {index}", service.name);
+        if !profile_label_taken(app, service, connection_id, &candidate) {
+            return candidate;
+        }
+    }
+    format!("{} profile", service.name)
+}
+
+/// OAuth sign-ins own the endpoint: ChatGPT's request path and Copilot's exchanged endpoint are
+/// both supplied by the sign-in, so the address is not a person-editable field.
+fn auth_owns_base(service: &ServiceDef) -> bool {
+    service.auth == ServiceAuth::OAuth
+}
+
+/// When adding an OAuth connection the form shows only sign-in and saved models; editing keeps
+/// the meaningful connection defaults.
+fn add_form_is_sign_in_only(service: &ServiceDef, editing: bool) -> bool {
+    auth_owns_base(service) && !editing
+}
+
+fn start_form(app: &App, state: &mut SettingsState, connection_id: &str, service_id: &str, editing: bool) {
+    let service = SERVICES.iter().find(|service| service.id == service_id);
+    let saved = app.cfg.connections.get(connection_id);
+    state.tab = SettingsTab::Models;
+    state.adding = Some(connection_id.to_owned());
+    state.adding_service = Some(service_id.to_owned());
+    state.signed_in_unsaved = (!app.connections.iter().any(|connection| connection.id == connection_id)
+        && stored_secret(connection_id).is_some())
+    .then(|| connection_id.to_owned());
+    state.editing = editing;
+    state.key_draft.clear();
+    state.base_draft = saved.and_then(|config| config.api_base.clone()).unwrap_or_default();
+    state.label_draft = saved.and_then(|config| config.label.clone()).unwrap_or_default();
+    state.provider_id_draft = if service_id == "custom" && editing {
+        connection_id.to_owned()
+    } else {
+        String::new()
+    };
+    state.provider_id_touched = false;
+    if !editing
+        && state.label_draft.trim().is_empty()
+        && let Some(service) = service
+        && has_sibling_profile(app, service, connection_id)
+    {
+        state.label_draft = suggested_profile_label(app, service, connection_id);
+    }
+    state.model_draft = saved
+        .and_then(|config| config.default_model.clone())
+        .unwrap_or_default();
+    state.style_draft = saved
+        .and_then(|config| config.api_style)
+        .or_else(|| service.map(|service| service.api_style))
+        .unwrap_or(ApiStyle::Chat);
+    state.cache_keepalive_s_draft = saved
+        .and_then(|config| config.cache_keepalive_s)
+        .map(|seconds| seconds.to_string())
+        .unwrap_or_default();
+    state.cache_keepalive_max_draft = saved
+        .and_then(|config| config.cache_keepalive_max)
+        .map(|count| count.to_string())
+        .unwrap_or_default();
+    state.effort_draft = saved
+        .and_then(|config| config.default_effort.clone())
+        .unwrap_or_default();
+    state.extra_draft = saved.map(extra_request_text).unwrap_or_default();
+    state.status = None;
+    state.confirm_remove = false;
+    state.saved_models = saved.map(|config| config.models.clone()).unwrap_or_default();
+    state.model_editor = None;
+    state.stop_connection_work();
+}
+
+fn leave_form_to_list(state: &mut SettingsState) {
+    state.adding = None;
+    state.adding_service = None;
+    state.signed_in_unsaved = None;
+    state.editing = false;
+    state.pick_service = false;
+    state.status = None;
+    state.confirm_remove = false;
+    state.saved_models.clear();
+    state.model_editor = None;
+    state.provider_id_draft.clear();
+    state.provider_id_touched = false;
+    state.stop_connection_work();
+}
+
+fn open_state(app: &mut App, ctx: &Context, state: SettingsState) {
+    app.storage.invalidate();
+    ctx.memory_mut(|memory| memory.surrender_focus(Id::unique("composer-input")));
+    app.shortcut_recording = None;
+    app.settings = Some(state);
+}
+
+pub(super) fn open_default(app: &mut App, ctx: &Context) {
+    if app.settings.is_some() {
+        return;
+    }
+    let tab = if app.has_usable_model() {
+        SettingsTab::General
+    } else {
+        SettingsTab::Models
+    };
+    let state = SettingsState::new(app, tab);
+    open_state(app, ctx, state);
+}
+
+pub(super) fn open_general(app: &mut App, ctx: &Context) {
+    let state = SettingsState::new(app, SettingsTab::General);
+    open_state(app, ctx, state);
+}
+
+pub(super) fn open_about(app: &mut App, ctx: &Context) {
+    let state = SettingsState::new(app, SettingsTab::About);
+    open_state(app, ctx, state);
+}
+
+pub(super) fn open_shortcuts(app: &mut App, ctx: &Context) {
+    app.reload_user_commands();
+    let state = SettingsState::new(app, SettingsTab::Shortcuts);
+    open_state(app, ctx, state);
+}
+
+pub(super) fn open_tools(app: &mut App, ctx: &Context) {
+    let state = SettingsState::new(app, SettingsTab::Tools);
+    open_state(app, ctx, state);
+}
+
+pub(super) fn open_models(app: &mut App, ctx: &Context, service: Option<&str>, add_list: bool) {
+    let mut state = app
+        .settings
+        .take()
+        .unwrap_or_else(|| SettingsState::new(app, SettingsTab::Models));
+    state.tab = SettingsTab::Models;
+    if let Some(service_id) = service {
+        let editing = app.cfg.connections.contains_key(service_id);
+        start_form(app, &mut state, service_id, service_id, editing);
+    } else {
+        leave_form_to_list(&mut state);
+        state.pick_service = add_list;
+    }
+    open_state(app, ctx, state);
+}
+
+fn settings_panel(screen: Rect) -> Rect {
+    let margin: f32 = if screen.width() <= 760.0 { 8.0 } else { 24.0 };
+    let available = screen.shrink2(Vec2::new(
+        margin.min(screen.width() * 0.5),
+        margin.min(screen.height() * 0.5),
+    ));
+    Rect::from_center_size(screen.center(), available.size().min(Vec2::new(1120.0, 800.0)))
+}
+
+/// Paint the settings sheet over the window.
+pub(super) fn draw(app: &mut App, ctx: &Context, screen: Rect) {
+    let Some(mut state) = app.settings.take() else {
+        return;
+    };
+    let palette = app.palette;
+    let narrow = screen.width() <= 760.0;
+    let panel = settings_panel(screen);
+    if !motion::enabled(ctx) {
+        // Reduced motion snaps the form away, so any leftover exit guard must go with it.
+        state.form_closing = None;
+    }
+    let radius = if narrow { 14.0 } else { 20.0 };
+    let no_rail = narrow || panel.height() < 640.0;
+    let rail_width = if no_rail { 0.0 } else { RAIL_WIDTH };
+    let page_rect = Rect::from_min_max(Pos2::new(panel.left() + rail_width, panel.top()), panel.max);
+    let page_pad_x = if narrow { 16.0 } else { PAGE_PAD };
+    let page_pad_top = if no_rail { 76.0 } else { 60.0 };
+    let page_pad_bottom = if narrow { 40.0 } else { 88.0 };
+    // The compact tab strip shares the page column's left edge; nothing at the top of the sheet
+    // should start left of the heading below it.
+    let available = (page_rect.width() - page_pad_x * 2.0).max(0.0);
+    let content_w = available.min(COLUMN_MAX);
+    let content_left = page_rect.left() + page_pad_x + (available - content_w) * 0.5;
+
+    let recording = app.shortcut_recording.is_some();
+    let form_open = form_overlay_open(&state);
+    let modal_open = form_open
+        || state.form_closing.is_some()
+        || state.trash_confirm.is_some()
+        || state.workspace_cleanup.is_some()
+        || state.workspace_promote.is_some();
+    let mut close = false;
+    let mut chosen_tab: Option<SettingsTab> = None;
+    let entrance = motion::Entrance::swift(Id::unique("settings-enter"));
+
+    egui::Area::new(Id::unique("settings-area"))
+        .fade_in(false)
+        .order(Order::Foreground)
+        .movable(false)
+        .fixed_pos(screen.min)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let _ = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.multiply_opacity(entrance.opacity(ctx));
+            let painter = ui.painter().clone();
+
+            // The backdrop dims and blocks the window behind the sheet.
+            painter.rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(8, 9, 12, 142));
+            let sheet_mark = motion::mark(ctx, ui.layer_id());
+            widgets::elevated_panel(&painter, panel, radius, app.dark, palette.bg);
+
+            if rail_width > 0.0 {
+                let nav_rect = Rect::from_min_max(panel.min, Pos2::new(panel.left() + rail_width, panel.bottom()));
+                let nav_corners = CornerRadius {
+                    nw: radius.round() as u8,
+                    ne: 0,
+                    sw: radius.round() as u8,
+                    se: 0,
+                };
+                painter.rect_filled(nav_rect, nav_corners, palette.side);
+                painter.rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(panel.left() + rail_width - 0.5, panel.top()),
+                        Vec2::new(1.0, panel.height()),
+                    ),
+                    0.0,
+                    palette.hair,
+                );
+                if let Some(tab) = draw_nav(app, ui, panel, &state, palette) {
+                    chosen_tab = Some(tab);
+                }
+            }
+
+            draw_page(
+                app,
+                ui,
+                &mut state,
+                PageFrame {
+                    rect: page_rect,
+                    pad_x: page_pad_x,
+                    pad_top: page_pad_top,
+                    pad_bottom: page_pad_bottom,
+                },
+                palette,
+            );
+            if state.close_requested {
+                close = true;
+                state.close_requested = false;
+            }
+
+            if no_rail {
+                chosen_tab = draw_compact_tab_bar(app, ui, &state, panel, content_left, radius, palette);
+            }
+
+            // The close button sits above the page and above the compact tab bar.
+            let close_rect = if narrow {
+                Rect::from_min_size(
+                    Pos2::new(panel.right() - 10.0 - 34.0, panel.top() + 12.0),
+                    Vec2::new(34.0, 34.0),
+                )
+            } else {
+                Rect::from_min_size(
+                    Pos2::new(panel.right() - 18.0 - 34.0, panel.top() + 18.0),
+                    Vec2::new(34.0, 34.0),
+                )
+            };
+            if draw_close_button(app, ui, close_rect, palette) {
+                close = true;
+            }
+
+            // The hairline that reads as the outside of the sheet.
+            let ring = if app.dark {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 23)
+            } else {
+                Color32::from_rgba_unmultiplied(24, 24, 27, 18)
+            };
+            painter.rect_stroke(panel, radius, Stroke::new(1.0, ring), StrokeKind::Inside);
+
+            draw_form_overlays(app, &mut state, ctx, panel, palette);
+            // The form's exit snapshot is paint-only. Keep an invisible full-sheet guard while it
+            // fades so a click can never fall through to the page that was underneath the modal.
+            if state.form_closing.is_some() {
+                let _ = ui.interact(screen, Id::unique("settings-form-closing-blocker"), Sense::click());
+            }
+            entrance.dialog(ctx, ui.layer_id(), sheet_mark, panel.center());
+        });
+
+    let form_open_after = form_overlay_open(&state);
+    let now = ctx.input(|input| input.time);
+    advance_form_closing(
+        &mut state.form_closing,
+        form_open,
+        form_open_after,
+        now,
+        motion::enabled(ctx),
+    );
+
+    // Nested dialogs/dropdowns get first refusal; Escape dismisses only the top surface.
+    close |= sheet_escape(ctx, recording || modal_open);
+    if let Some(tab) = chosen_tab {
+        if tab != SettingsTab::Shortcuts {
+            app.shortcut_recording = None;
+        }
+        if tab != SettingsTab::Trash {
+            // A typed-ID confirmation applies to the row it names; another page does not show it,
+            // so it is dropped instead of hiding while the person edits a different page.
+            state.clear_trash_delete();
+        }
+        state.tab = tab;
+        state.status = None;
+    }
+    // An inventory belongs to the page that reads it: leaving it cancels the reader and drops
+    // the rows, so nothing is re-read on the next visit and no hidden page keeps scanning.
+    if state.tab != SettingsTab::Workspaces {
+        app.storage.workspaces.clear();
+    }
+    if state.tab != SettingsTab::Trash {
+        app.storage.trash.clear();
+    }
+    // The Models subpage's exit snapshot belongs to that tab. Cancel it when the page leaves, so
+    // switching tabs or closing the sheet cannot replay a stale Models page over the new surface.
+    if close || state.tab != SettingsTab::Models {
+        forget_models_subpage_snapshot(
+            ctx,
+            egui::LayerId::new(Order::Foreground, Id::unique("settings-area")),
+            &state,
+        );
+    }
+    if close {
+        app.storage.invalidate();
+        app.shortcut_recording = None;
+        app.settings = None;
+        app.focus_composer = true;
+    } else {
+        app.settings = Some(state);
+    }
+}
+
+fn sheet_escape(ctx: &Context, blocked: bool) -> bool {
+    !blocked && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+}
+
+/// Window-level dialogs for the two editable forms. They are intentionally drawn after the
+/// scrolled page, not inside it: a modal gets a fixed footer, a centered panel and an internal
+/// scroll body, while the page underneath keeps every one of its own actions.
+fn form_width(available: f32, preferred: f32) -> f32 {
+    (available - 24.0).max(0.0).min(preferred)
+}
+
+fn form_overlay_open(state: &SettingsState) -> bool {
+    state.model_editor.is_some() || state.mcp_form.is_some() || state.side_prompt_editor.is_some()
+}
+
+fn draw_form_overlays(app: &mut App, state: &mut SettingsState, ctx: &Context, area: Rect, palette: Palette) {
+    let body_max = (area.height() - 230.0).max(150.0);
+    if state.model_editor.is_some() {
+        let service_id = state.adding_service.clone();
+        let Some(service) = service_id
+            .as_deref()
+            .and_then(|id| SERVICES.iter().find(|service| service.id == id))
+        else {
+            state.model_editor = None;
+            return;
+        };
+        let panel_w = form_width(area.width(), 760.0);
+        let (cancelled, close) = pages::form_popup(
+            ctx,
+            "settings-model-editor",
+            pages::PopupFrame {
+                area,
+                width: panel_w,
+                body_max_height: body_max,
+            },
+            palette,
+            app.dark,
+            |popup_ui, max_body| draw_model_editor(app, popup_ui, state, service, panel_w - 40.0, max_body, palette),
+        );
+        if close || cancelled {
+            state.model_editor = None;
+        }
+        return;
+    }
+    if state.mcp_form.is_some() {
+        let panel_w = form_width(area.width(), 860.0);
+        let (cancelled, close) = pages::form_popup(
+            ctx,
+            "settings-mcp-form",
+            pages::PopupFrame {
+                area,
+                width: panel_w,
+                body_max_height: body_max,
+            },
+            palette,
+            app.dark,
+            |popup_ui, max_body| draw_mcp_form(app, popup_ui, state, panel_w - 40.0, max_body, palette),
+        );
+        if close || cancelled {
+            state.mcp_form = None;
+        }
+        return;
+    }
+    if state.side_prompt_editor.is_some() {
+        draw_side_prompt_editor(app, ctx, state, area);
+    }
+}
+
+fn draw_nav(app: &mut App, ui: &Ui, panel: Rect, state: &SettingsState, palette: Palette) -> Option<SettingsTab> {
+    let ctx = ui.ctx().clone();
+    let painter = ui.painter().clone();
+    let language = app.cfg.language;
+    let text_x = panel.left() + NAV_PAD + 12.0;
+    let row_x = panel.left() + NAV_PAD;
+    let row_w = RAIL_WIDTH - NAV_PAD * 2.0;
+    let mut y = panel.top() + 22.0;
+    let caption_line = 12.5 * 1.55;
+    let caption = layout_text(
+        &ctx,
+        "Settings",
+        FontId::new(12.5, fonts::named(fonts::SEMIBOLD)),
+        palette.muted,
+        row_w,
+        Some(caption_line),
+    );
+    painter.galley(Pos2::new(text_x, y + 2.0), caption, Color32::PLACEHOLDER);
+    y += 2.0 + caption_line + 12.0;
+
+    let selection_shape = painter.add(egui::Shape::Noop);
+    let mut clicked = None;
+    let mut first_child = false;
+    for tab in ALL_TABS {
+        if let Some(group) = tab.group_before(language) {
+            if !first_child {
+                y += 2.0;
+            }
+            first_child = false;
+            y += 22.0;
+            // A group heading reads as a heading, not as another tab: the sidebar's size and ink.
+            let heading = layout_text(
+                &ctx,
+                group,
+                FontId::new(11.5, fonts::named(fonts::SEMIBOLD)),
+                palette.faint,
+                row_w - 24.0,
+                Some(11.5 * super::BODY_LINE),
+            );
+            painter.galley(Pos2::new(text_x, y), heading, Color32::PLACEHOLDER);
+            y += 11.5 * super::BODY_LINE + 6.0;
+        }
+        if !first_child {
+            y += 2.0;
+        }
+        first_child = false;
+        let row = Rect::from_min_size(Pos2::new(row_x, y), Vec2::new(row_w, TAB_HEIGHT));
+        let response = ui
+            .interact(row, Id::unique(("settings-tab", tab.title(language))), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let selected = state.tab == tab;
+        if selected {
+            let plate = motion::selection_rect(&ctx, Id::unique("settings-nav-plate"), row);
+            painter.set(
+                selection_shape,
+                egui::epaint::RectShape::filled(
+                    plate,
+                    barehand_ui::theme::control_radius(row.height()),
+                    palette.fill_strong,
+                ),
+            );
+        } else {
+            let hover = motion::row_hover(
+                &ctx,
+                response.id.with("hover"),
+                response.hovered() || response.has_focus(),
+            );
+            painter.rect_filled(
+                row,
+                barehand_ui::theme::control_radius(row.height()),
+                palette.hover.gamma_multiply(hover),
+            );
+        }
+        let color = if selected || response.hovered() {
+            palette.ink
+        } else {
+            palette.soft
+        };
+        let family = if selected {
+            fonts::named(fonts::SEMIBOLD)
+        } else {
+            fonts::regular()
+        };
+        let label = layout_text(
+            &ctx,
+            tab.title(language),
+            FontId::new(TAB_FONT, family),
+            color,
+            row_w - 24.0,
+            Some(TAB_LINE),
+        );
+        widgets::paint_galley_text_band_centered(&painter, row.left() + 12.0, row.center().y, label);
+        if response.clicked() {
+            clicked = Some(tab);
+        }
+        y += TAB_HEIGHT;
+    }
+    let _ = app;
+    clicked
+}
+
+fn draw_close_button(app: &mut App, ui: &Ui, rect: Rect, palette: Palette) -> bool {
+    let ctx = ui.ctx().clone();
+    let painter = ui.painter().clone();
+    let response = ui
+        .interact(rect, Id::unique("settings-close"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let color = widgets::paint_button(ui, rect, &response, widgets::ButtonKind::Quiet, palette);
+    app.icons.paint(
+        &ctx,
+        &painter,
+        "close",
+        Rect::from_center_size(rect.center(), Vec2::new(18.0, 18.0)),
+        color,
+    );
+    response.clicked()
+}
+
+fn draw_compact_tab_bar(
+    app: &mut App,
+    ui: &mut Ui,
+    state: &SettingsState,
+    panel: Rect,
+    content_left: f32,
+    radius: f32,
+    palette: Palette,
+) -> Option<SettingsTab> {
+    let painter = ui.painter().clone();
+    let height = 60.0;
+    let strip = Rect::from_min_size(panel.min, Vec2::new(panel.width(), height));
+    let corners = CornerRadius {
+        nw: radius.round() as u8,
+        ne: radius.round() as u8,
+        sw: 0,
+        se: 0,
+    };
+    painter.rect_filled(strip, corners, palette.bg);
+    painter.rect_filled(
+        Rect::from_min_size(
+            Pos2::new(panel.left(), panel.top() + height - 1.0),
+            Vec2::new(panel.width(), 1.0),
+        ),
+        0.0,
+        palette.hair,
+    );
+    let _ = ui.interact(strip, Id::unique("settings-compact-bar"), Sense::click());
+
+    let narrow = panel.width() < 760.0;
+    let left = content_left.max(panel.left() + if narrow { 16.0 } else { 24.0 });
+    let available = (panel.right() - 54.0 - left).max(120.0);
+    let width = available.min(200.0);
+    let rect = Rect::from_min_size(
+        Pos2::new(left, panel.top() + if narrow { 12.0 } else { 16.0 }),
+        Vec2::new(width, 34.0),
+    );
+
+    let mut selected = None;
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    egui::ComboBox::from_id_salt("settings-compact-tab")
+        .selected_text(state.tab.title(app.cfg.language))
+        .width(width)
+        // The default combo height clips the last tabs on a short sheet. Give the menu the
+        // room between the strip and the sheet's bottom edge instead.
+        .height((panel.bottom() - rect.bottom() - 12.0).max(160.0))
+        .show_ui(&mut child, |ui| {
+            for tab in ALL_TABS {
+                if ui
+                    .selectable_label(state.tab == tab, tab.title(app.cfg.language))
+                    .clicked()
+                {
+                    selected = Some(tab);
+                    ui.close();
+                }
+            }
+        });
+    selected
+}
+
+fn draw_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, frame: PageFrame, palette: Palette) {
+    let PageFrame {
+        rect: page_rect,
+        pad_x,
+        pad_top,
+        pad_bottom,
+    } = frame;
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(page_rect)
+            .layout(Layout::top_down(Align::Min)),
+        |ui| {
+            ui.set_clip_rect(page_rect.intersect(ui.clip_rect()));
+            let id = (
+                "settings-page",
+                state.tab.title(app.cfg.language),
+                state.adding.as_deref(),
+                state.editing,
+                state.pick_service,
+                state.usage_period,
+            );
+            ui.spacing_mut().scroll.bar_width = 8.0;
+            ScrollArea::vertical()
+                .id_salt(id)
+                .auto_shrink([false, false])
+                .scroll_bar_visibility(barehand_ui::widgets::scroll_bar_visibility(ui.ctx()))
+                .show(ui, |ui| {
+                    // The reference layout has explicit margins; let no implicit egui spacing shift
+                    // its heading and section rhythm.
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let viewport = ui.available_width();
+                    let available = (viewport - pad_x * 2.0).max(0.0);
+                    let content_w = available.min(COLUMN_MAX);
+                    let left = pad_x + (available - content_w) * 0.5;
+                    ui.add_space(pad_top);
+                    let gap_x = ui.spacing().item_spacing.x;
+                    ui.scope(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.horizontal(|ui| {
+                            ui.add_space(left);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap_x;
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                ui.set_width(content_w);
+                                page_head(ui, state.tab, content_w, app.cfg.language, palette);
+                                draw_tab(app, ui, state, content_w, palette);
+                            });
+                        });
+                    });
+                    ui.add_space(pad_bottom);
+                });
+        },
+    );
+}
+
+fn page_head(ui: &mut Ui, tab: SettingsTab, width: f32, language: Language, palette: Palette) {
+    let ctx = ui.ctx().clone();
+    let title = layout_text_tracking(
+        &ctx,
+        tab.title(language),
+        FontId::new(28.0, fonts::named(fonts::SEMIBOLD)),
+        palette.ink,
+        width,
+        Some(33.6),
+        -0.616,
+    );
+    let title_h = title.size().y;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, title_h), Sense::hover());
+    ui.painter().galley(rect.min, title, Color32::PLACEHOLDER);
+    if !tab.lede(language).is_empty() {
+        ui.add_space(10.0);
+        let lede = layout_text(
+            &ctx,
+            tab.lede(language),
+            FontId::new(14.5, fonts::regular()),
+            palette.muted,
+            width,
+            Some(14.5 * 1.55),
+        );
+        let lede_h = lede.size().y;
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, lede_h), Sense::hover());
+        ui.painter().galley(rect.min, lede, Color32::PLACEHOLDER);
+    }
+    ui.add_space(SECTION_GAP);
+}
+
+fn draw_tab(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width: f32, palette: Palette) {
+    match state.tab {
+        SettingsTab::General => draw_general_page(app, ui, state, width, palette),
+        SettingsTab::Appearance => draw_appearance_page(app, ui, state, width, palette),
+        SettingsTab::Models => draw_models_page(app, ui, state, width, palette),
+        SettingsTab::Shortcuts => draw_shortcuts_page(app, ui, width, palette),
+        SettingsTab::Tools => draw_tools_page(app, ui, state, width, palette),
+        SettingsTab::Usage => pages::draw_usage_page(app, ui, state, width, palette),
+        SettingsTab::Workspaces => pages::draw_workspaces_page(app, ui, state, width, palette),
+        SettingsTab::Trash => pages::draw_trash_page(app, ui, state, width, palette),
+        SettingsTab::About => pages::draw_about_page(app, ui, width, palette),
+    }
+}
+
+// ---- shared drawing helpers -------------------------------------------------------------------
+
+fn set_card(palette: Palette) -> Color32 {
+    mix(palette.bg, palette.ink, 0.016)
+}
+
+fn thumb_color(palette: Palette) -> Color32 {
+    if palette.dark {
+        Color32::from_rgb(0x3b, 0x3b, 0x42)
+    } else {
+        Color32::WHITE
+    }
+}
+
+fn row_text_width(width: f32, control_width: f32) -> f32 {
+    if row_stacked(width, control_width) {
+        (width - ROW_PAD_X * 2.0).max(0.0)
+    } else {
+        (width - ROW_PAD_X * 2.0 - control_width - ROW_GAP).max(0.0)
+    }
+}
+
+/// A two-column row needs room for its copy as well as its control. When the copy would be
+/// squeezed below this width, the control moves under the text instead of overlapping it.
+fn row_stacked(width: f32, control_width: f32) -> bool {
+    control_width > 0.0 && row_text_width_side_by_side(width, control_width) < 200.0
+}
+
+fn row_text_width_side_by_side(width: f32, control_width: f32) -> f32 {
+    (width - ROW_PAD_X * 2.0 - control_width - ROW_GAP).max(0.0)
+}
+
+fn measure_row(ui: &Ui, width: f32, spec: &RowSpec) -> f32 {
+    let text_w = row_text_width(width, spec.control_width);
+    let title = layout_text(
+        ui.ctx(),
+        spec.title,
+        FontId::new(14.0, fonts::named(fonts::SEMIBOLD)),
+        Color32::WHITE,
+        text_w,
+        Some(19.6),
+    );
+    let mut h = title.size().y;
+    if let Some(desc) = spec.desc {
+        let desc = layout_text(
+            ui.ctx(),
+            desc,
+            FontId::new(13.0, fonts::regular()),
+            Color32::WHITE,
+            text_w,
+            Some(19.5),
+        );
+        h += 3.0 + desc.size().y;
+    }
+    if row_stacked(width, spec.control_width) {
+        (h + 10.0 + CONTROL_HEIGHT + ROW_PAD_Y * 2.0).max(ROW_MIN)
+    } else {
+        (h + ROW_PAD_Y * 2.0).max(ROW_MIN)
+    }
+}
+
+fn row_heights(ui: &Ui, width: f32, specs: &[RowSpec]) -> Vec<f32> {
+    specs.iter().map(|spec| measure_row(ui, width, spec)).collect()
+}
+
+/// Allocate a run of rows and paint its rounded card, returning each row's rect.
+fn allocate_run(ui: &mut Ui, width: f32, heights: &[f32], palette: Palette) -> Vec<Rect> {
+    if heights.is_empty() {
+        return Vec::new();
+    }
+    let total: f32 = heights.iter().sum();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, total), Sense::hover());
+    paint_run(ui, rect, heights, palette);
+    let mut out = Vec::with_capacity(heights.len());
+    let mut y = rect.top();
+    for height in heights {
+        out.push(Rect::from_min_size(
+            Pos2::new(rect.left(), y),
+            Vec2::new(width, *height),
+        ));
+        y += *height;
+    }
+    out
+}
+
+const FORM_FOOTER_GAP: f32 = 14.0;
+const FORM_FOOTER_PAD: f32 = 18.0;
+
+fn paint_run(ui: &Ui, rect: Rect, heights: &[f32], palette: Palette) {
+    let painter = ui.painter();
+    painter.rect_filled(rect, CARD_RADIUS, set_card(palette));
+    painter.rect_stroke(rect, CARD_RADIUS, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
+    let mut y = rect.top();
+    for height in heights.iter().take(heights.len().saturating_sub(1)) {
+        y += *height;
+        painter.rect_filled(
+            Rect::from_min_size(Pos2::new(rect.left(), y - 0.5), Vec2::new(rect.width(), 1.0)),
+            0.0,
+            palette.hair,
+        );
+    }
+}
+
+fn draw_row_text(ui: &Ui, row: Rect, spec: &RowSpec, palette: Palette) {
+    let ctx = ui.ctx();
+    let text_w = row_text_width(row.width(), spec.control_width);
+    let title_galley = layout_text(
+        ctx,
+        spec.title,
+        FontId::new(14.0, fonts::named(fonts::SEMIBOLD)),
+        palette.ink,
+        text_w,
+        Some(19.6),
+    );
+    let desc_galley = spec.desc.map(|desc| {
+        layout_text(
+            ctx,
+            desc,
+            FontId::new(13.0, fonts::regular()),
+            palette.muted,
+            text_w,
+            Some(19.5),
+        )
+    });
+    let mut content_h = title_galley.size().y;
+    if let Some(desc) = &desc_galley {
+        content_h += 3.0 + desc.size().y;
+    }
+    let top = if row_stacked(row.width(), spec.control_width) {
+        row.top() + ROW_PAD_Y
+    } else {
+        row.center().y - content_h * 0.5
+    };
+    let painter = ui.painter();
+    painter.galley(
+        Pos2::new(row.left() + ROW_PAD_X, top),
+        title_galley.clone(),
+        Color32::PLACEHOLDER,
+    );
+    if let Some(desc) = desc_galley {
+        painter.galley(
+            Pos2::new(row.left() + ROW_PAD_X, top + title_galley.size().y + 3.0),
+            desc,
+            Color32::PLACEHOLDER,
+        );
+    }
+}
+
+fn control_rect(row: Rect, control_width: f32) -> Rect {
+    text_area_rect(row, control_width, CONTROL_HEIGHT)
+}
+
+fn section_head(
+    app: &mut App,
+    ui: &mut Ui,
+    width: f32,
+    title: &str,
+    action: Option<(&str, Option<&str>, Id)>,
+    lead: SectionLead,
+    palette: Palette,
+) -> bool {
+    let actions: Vec<_> = action.into_iter().collect();
+    section_head_actions(app, ui, width, title, &actions, lead, palette).is_some()
+}
+
+fn section_top_space(lead: SectionLead) -> f32 {
+    match lead {
+        SectionLead::ColumnTop => 0.0,
+        SectionLead::BetweenSections => SECTION_GAP,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn section_head_actions(
+    app: &mut App,
+    ui: &mut Ui,
+    width: f32,
+    title: &str,
+    actions: &[(&str, Option<&str>, Id)],
+    lead: SectionLead,
+    palette: Palette,
+) -> Option<usize> {
+    ui.add_space(section_top_space(lead));
+    let widths: Vec<f32> = actions
+        .iter()
+        .map(|(label, icon, _)| button_width(ui, label, *icon))
+        .collect();
+    let action_w = section_actions_width(&widths);
+    let stacked = !actions.is_empty() && width < action_w + 160.0;
+    let title_w = if stacked || actions.is_empty() {
+        width
+    } else {
+        (width - action_w - 16.0).max(0.0)
+    };
+    let heading = layout_text(
+        ui.ctx(),
+        title,
+        FontId::new(15.0, fonts::named(fonts::SEMIBOLD)),
+        palette.ink,
+        title_w,
+        Some(23.25),
+    );
+    let row_height = if stacked {
+        heading.size().y + 12.0 + CONTROL_HEIGHT
+    } else if actions.is_empty() {
+        heading.size().y.max(23.25)
+    } else {
+        CONTROL_HEIGHT.max(heading.size().y)
+    };
+    let (row, _) = ui.allocate_exact_size(Vec2::new(width, row_height), Sense::hover());
+    let heading_rect = Rect::from_min_size(
+        row.min,
+        Vec2::new(title_w, if stacked { heading.size().y } else { row_height }),
+    );
+    widgets::paint_galley_text_band_centered(
+        &ui.painter().with_clip_rect(heading_rect.intersect(ui.clip_rect())),
+        row.left(),
+        heading_rect.center().y,
+        heading,
+    );
+    let mut clicked = None;
+    for (index, ((label, icon, id), btn)) in actions
+        .iter()
+        .zip(section_action_rects(row, &widths, stacked))
+        .enumerate()
+    {
+        if button_at(app, ui, btn, label, *icon, ButtonKind::Quiet, *id, palette) {
+            clicked = Some(index);
+        }
+    }
+    ui.add_space(14.0);
+    clicked
+}
+
+fn section_actions_width(widths: &[f32]) -> f32 {
+    widths.iter().sum::<f32>() + 8.0 * widths.len().saturating_sub(1) as f32
+}
+
+fn section_action_rects(row: Rect, widths: &[f32], stacked: bool) -> Vec<Rect> {
+    let width = section_actions_width(widths).min(row.width());
+    let top = if stacked {
+        row.bottom() - CONTROL_HEIGHT
+    } else {
+        row.center().y - CONTROL_HEIGHT * 0.5
+    };
+    widgets::fitted_columns(
+        Rect::from_min_size(Pos2::new(row.right() - width, top), Vec2::new(width, CONTROL_HEIGHT)),
+        widths,
+        8.0,
+    )
+}
+
+fn button_width(ui: &Ui, label: &str, icon: Option<&str>) -> f32 {
+    let text = layout_text(
+        ui.ctx(),
+        label,
+        FontId::new(13.0, fonts::named(fonts::SEMIBOLD)),
+        Color32::WHITE,
+        f32::INFINITY,
+        None,
+    );
+    32.0 + text.size().x + if icon.is_some() { 23.0 } else { 0.0 }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn button_at(
+    app: &mut App,
+    ui: &Ui,
+    rect: Rect,
+    label: &str,
+    icon: Option<&str>,
+    kind: ButtonKind,
+    id: Id,
+    palette: Palette,
+) -> bool {
+    let response = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let clicked = response.clicked();
+    let style = match kind {
+        ButtonKind::Normal => widgets::ButtonKind::Secondary,
+        ButtonKind::Quiet => widgets::ButtonKind::Quiet,
+        ButtonKind::Primary => widgets::ButtonKind::Primary,
+        ButtonKind::Danger => widgets::ButtonKind::Danger,
+    };
+    let fg = widgets::paint_button(ui, rect, &response, style, palette);
+    let icon_w = if icon.is_some() { 15.0 } else { 0.0 };
+    let gap = if icon.is_some() { 8.0 } else { 0.0 };
+    let text = widgets::truncated_line(
+        ui.ctx(),
+        label,
+        FontId::new(barehand_ui::theme::CONTROL_FONT, fonts::named(fonts::SEMIBOLD)),
+        Color32::WHITE,
+        (rect.width() - 20.0 - icon_w - gap).max(0.0),
+    );
+    let total = icon_w + gap + text.size().x;
+    let mut x = rect.center().x - total * 0.5;
+    if let Some(icon) = icon {
+        app.icons.paint(
+            ui.ctx(),
+            ui.painter(),
+            icon,
+            Rect::from_min_size(Pos2::new(x, rect.center().y - 7.5), Vec2::new(15.0, 15.0)),
+            fg,
+        );
+        x += icon_w + gap;
+    }
+    ui.painter()
+        .with_clip_rect(rect.intersect(ui.clip_rect()))
+        .galley_with_override_text_color(widgets::text_band_centered_top(&text, x, rect.center().y), text, fg);
+    clicked
+}
+
+/// A 30 x 30 caption-style icon button: rounded hover plate, brighter icon and tooltip.
+fn caption_icon_button(
+    app: &mut App,
+    ui: &mut Ui,
+    rect: Rect,
+    icon: &str,
+    id: Id,
+    palette: Palette,
+    hover: &str,
+) -> bool {
+    let response = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(hover);
+    let painter = ui.painter().clone();
+    let color = widgets::paint_button(ui, rect, &response, widgets::ButtonKind::Quiet, palette);
+    app.icons.paint(
+        ui.ctx(),
+        &painter,
+        icon,
+        Rect::from_center_size(rect.center(), Vec2::splat(18.0)),
+        color,
+    );
+    response.clicked()
+}
+
+fn toggle_at(ui: &Ui, rect: Rect, on: bool, id: Id, palette: Palette) -> bool {
+    let response = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    // One shared progress drives both track colour and knob position so the knob never arrives
+    // before or after its track changes state. 40x24 track with a 20px knob at 2px inset travels
+    // from centre-8 to centre+8 (2px on the left, 2px on the right, matching FreeHand `.switch`).
+    let progress = motion::fraction(ui.ctx(), id.with("position"), f32::from(on));
+    let track = Rect::from_center_size(rect.center(), Vec2::new(40.0, 24.0));
+    let painter = ui.painter();
+    painter.rect_filled(
+        track,
+        track.height() * 0.5,
+        palette.fill_strong.lerp_to_gamma(palette.accent, progress),
+    );
+    let knob = track.center() + Vec2::new(-8.0 + 16.0 * progress, 0.0);
+    painter.circle_filled(knob, 10.0, Color32::WHITE);
+    if response.has_focus() {
+        painter.rect_stroke(
+            track.expand(2.0),
+            track.height() * 0.5 + 2.0,
+            Stroke::new(1.5, palette.accent),
+            StrokeKind::Inside,
+        );
+    }
+    response.clicked()
+}
+
+fn segment_width(ui: &Ui, option: &SegOption, metrics: SegMetrics) -> f32 {
+    if option.glyph.is_some() {
+        38.0
+    } else {
+        layout_text(
+            ui.ctx(),
+            option.label,
+            FontId::new(metrics.font_size, fonts::named(fonts::SEMIBOLD)),
+            Color32::WHITE,
+            f32::INFINITY,
+            None,
+        )
+        .size()
+        .x + metrics.padding_x * 2.0
+    }
+}
+
+fn seg_width(ui: &Ui, options: &[SegOption], metrics: SegMetrics) -> f32 {
+    options
+        .iter()
+        .map(|option| segment_width(ui, option, metrics))
+        .sum::<f32>()
+        + options.len().saturating_sub(1) as f32 * metrics.gap
+        + (metrics.outer_padding + metrics.border) * 2.0
+}
+
+fn seg_at(app: &mut App, ui: &Ui, rect: Rect, control: SegControl, palette: Palette) -> Option<usize> {
+    let SegControl {
+        options,
+        selected,
+        metrics,
+        id,
+    } = control;
+    let painter = ui.painter().clone();
+    // A segmented control is exactly as wide as its segments. Stretching the segments to fill
+    // whatever row they were given was what made the gaps between labels read as separate
+    // buttons; the spacing between labels is now one number in `SegMetrics`, and the pill hugs
+    // the group instead of the row. Callers that right-align it simply get a narrower pill.
+    let natural = seg_width(ui, options, metrics);
+    let rect = if natural < rect.width() {
+        // Keep the caller's right alignment: rows put their control against the row's right edge.
+        Rect::from_min_size(
+            Pos2::new(rect.right() - natural.max(0.0), rect.top()),
+            Vec2::new(natural.max(0.0), rect.height()),
+        )
+    } else {
+        rect
+    };
+    let radius = rect.height() * 0.5;
+    painter.rect_filled(rect, radius, palette.fill);
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(metrics.border, palette.hair),
+        StrokeKind::Inside,
+    );
+    let inner = rect.shrink(metrics.outer_padding + metrics.border);
+    let widths: Vec<_> = options
+        .iter()
+        .map(|option| segment_width(ui, option, metrics))
+        .collect();
+    let columns = widgets::natural_columns(inner, &widths, metrics.gap);
+    if let Some(target) = columns.get(selected) {
+        let plate = motion::selection_rect(ui.ctx(), Id::unique(("seg-plate", id)), *target);
+        painter.rect_filled(plate.intersect(inner), inner.height() * 0.5, thumb_color(palette));
+    }
+    let mut clicked = None;
+    for (index, (option, button)) in options.iter().zip(columns).enumerate() {
+        let response = ui
+            .interact(button, Id::unique(("seg", id, index)), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        if response.has_focus() {
+            painter.rect_stroke(
+                button,
+                button.height() * 0.5,
+                Stroke::new(1.0, palette.accent),
+                StrokeKind::Inside,
+            );
+        }
+        let color = if index == selected || response.hovered() {
+            palette.ink
+        } else {
+            palette.muted
+        };
+        if let Some(glyph) = option.glyph {
+            app.icons.paint(
+                ui.ctx(),
+                &painter,
+                glyph,
+                Rect::from_center_size(button.center(), Vec2::new(17.0, 17.0)),
+                color,
+            );
+        } else {
+            let family = if index == selected {
+                fonts::named(fonts::SEMIBOLD)
+            } else {
+                fonts::regular()
+            };
+            let text = widgets::truncated_line(
+                ui.ctx(),
+                option.label,
+                FontId::new(metrics.font_size, family),
+                color,
+                (button.width() - 12.0).max(0.0),
+            );
+            widgets::paint_galley_text_band_centered(
+                &painter.with_clip_rect(button.intersect(ui.clip_rect())),
+                button.center().x - text.size().x * 0.5,
+                button.center().y,
+                text,
+            );
+        }
+        if response.clicked() {
+            clicked = Some(index);
+        }
+    }
+    clicked
+}
+
+fn select_at(
+    app: &mut App,
+    ui: &mut Ui,
+    rect: Rect,
+    id: &'static str,
+    selected: &str,
+    options: &[String],
+    _palette: Palette,
+) -> Option<usize> {
+    let mut picked = None;
+    // Picker controls share INPUT_RADIUS with text fields, not the action-button radius.
+    // `new_child` does not advance the parent cursor: these controls paint inside `rows[k]`.
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    let r = barehand_ui::theme::INPUT_RADIUS.into();
+    child.style_mut().visuals.widgets.inactive.corner_radius = r;
+    child.style_mut().visuals.widgets.hovered.corner_radius = r;
+    child.style_mut().visuals.widgets.active.corner_radius = r;
+    child.style_mut().visuals.widgets.open.corner_radius = r;
+    child.style_mut().visuals.widgets.noninteractive.corner_radius = r;
+    child.spacing_mut().interact_size.y = rect.height();
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(selected)
+        .width(rect.width())
+        .height(280.0)
+        .show_ui(&mut child, |ui| {
+            for (index, option) in options.iter().enumerate() {
+                if ui.selectable_label(selected == option.as_str(), option).clicked() {
+                    picked = Some(index);
+                    ui.close();
+                }
+            }
+        });
+    let _ = app;
+    picked
+}
+
+#[allow(clippy::too_many_arguments)]
+fn text_input_at(
+    ui: &mut Ui,
+    rect: Rect,
+    id: Id,
+    value: &mut String,
+    hint: &str,
+    password: bool,
+    palette: Palette,
+) -> bool {
+    ui.put(
+        rect,
+        egui::TextEdit::singleline(value)
+            .id(id)
+            .font(FontId::new(14.0, fonts::regular()))
+            .text_color(palette.ink)
+            .hint_text(hint.to_owned())
+            .password(password)
+            .desired_width(rect.width().max(20.0)),
+    )
+    .changed()
+}
+
+/// A read-only field in the same surface as [`text_input_at`], used for an existing Provider ID
+/// so editing a profile can never strand its credential or conversation references.
+fn read_only_text_at(ui: &mut Ui, rect: Rect, id: Id, value: &str, palette: Palette) {
+    let mut text = value.to_owned();
+    ui.put(
+        rect,
+        egui::TextEdit::singleline(&mut text)
+            .id(id)
+            .interactive(false)
+            .font(FontId::new(14.0, fonts::regular()))
+            .text_color(palette.muted)
+            .desired_width(rect.width().max(20.0)),
+    );
+}
+
+fn text_area_rect(row: Rect, control_width: f32, height: f32) -> Rect {
+    let width = control_width.max(0.0).min((row.width() - ROW_PAD_X * 2.0).max(0.0));
+    let top = if row_stacked(row.width(), control_width) {
+        row.bottom() - ROW_PAD_Y - height
+    } else {
+        row.center().y - height * 0.5
+    };
+    Rect::from_min_size(
+        Pos2::new(row.right() - ROW_PAD_X - width, top),
+        Vec2::new(width, height),
+    )
+}
+
+fn text_area_at(ui: &mut Ui, rect: Rect, id: Id, value: &mut String, hint: &str, palette: Palette) {
+    ui.put(
+        rect,
+        egui::TextEdit::multiline(value)
+            .id(id)
+            .desired_rows(3)
+            .desired_width(rect.width().max(20.0))
+            .hint_text(hint.to_owned())
+            .font(FontId::new(13.5, fonts::regular()))
+            .text_color(palette.ink),
+    );
+}
+
+// ---- General ----------------------------------------------------------------------------------
+
+fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width: f32, palette: Palette) {
+    let language = app.cfg.language;
+    let _ = section_head(
+        app,
+        ui,
+        width,
+        t(language, "Conversation", "对话"),
+        None,
+        SectionLead::ColumnTop,
+        palette,
+    );
+    let editors = ["VS Code", "Cursor", "Windsurf", "Zed"];
+    let editor_values = ["code", "cursor", "windsurf", "zed"];
+    let editor_index = editor_values
+        .iter()
+        .position(|value| *value == app.cfg.editor)
+        .unwrap_or(0);
+    let current_session = app
+        .view_session
+        .clone()
+        .filter(|id| app.sessions.iter().any(|meta| &meta.id == id));
+    let scope_current = state.suggestions_current && current_session.is_some();
+    let suggestions_on = current_session
+        .as_deref()
+        .filter(|_| scope_current)
+        .map_or(app.cfg.suggestions, |id| app.suggestion_enabled(id));
+    let mut conversation = vec![
+        RowSpec {
+            title: t(language, "Progress updates", "进度提示"),
+            desc: Some(t(
+                language,
+                "Brief updates before tools, at key findings and when work goes quiet. On by default.",
+                "在调用工具前、有关键发现时以及长时间无输出时给出简短提示。默认开启。",
+            )),
+            control_width: 40.0,
+        },
+        RowSpec {
+            title: t(language, "Next question", "下一个问题"),
+            desc: Some(t(
+                language,
+                "A suggested next message after a reply, using one separate request to this conversation's model. Tab or → accepts; nothing is sent. Off by default.",
+                "回复后给出一条可选的下一句，会单独请求本对话的模型。按 Tab 或 → 采纳，不会自动发送。默认关闭。",
+            )),
+            control_width: 40.0,
+        },
+    ];
+    let has_scope = current_session.is_some();
+    if has_scope {
+        conversation.push(RowSpec {
+            title: t(language, "Next-question scope", "下一句适用范围"),
+            desc: Some(t(
+                language,
+                "Apply a change to this conversation and new ones, or to new conversations only.",
+                "把改动应用到本对话和新对话，或只应用到新对话。",
+            )),
+            control_width: 240.0,
+        });
+    }
+    conversation.extend([
+        RowSpec {
+            title: t(language, "Open files in", "用哪个编辑器打开"),
+            desc: Some(t(
+                language,
+                "The editor that Open in editor uses",
+                "“在编辑器中打开”使用的编辑器",
+            )),
+            control_width: 163.0,
+        },
+        RowSpec {
+            title: t(language, "Name conversations automatically", "自动命名对话"),
+            desc: Some(t(
+                language,
+                "Use one small request after a new conversation's first reply to give it a short name. Manual renames are kept. On by default.",
+                "新对话首次回复后，用一个很小的请求生成简短名称。手动改名会保留。默认开启。",
+            )),
+            control_width: 40.0,
+        },
+    ]);
+    let open_row = if has_scope { 3 } else { 2 };
+    let name_row = open_row + 1;
+    let heights = row_heights(ui, width, &conversation);
+    let rows = allocate_run(ui, width, &heights, palette);
+    for (index, spec) in conversation.iter().enumerate() {
+        draw_row_text(ui, rows[index], spec, palette);
+    }
+    let control = control_rect(rows[0], conversation[0].control_width);
+    if toggle_at(
+        ui,
+        control,
+        app.cfg.progress_updates,
+        Id::unique("settings-progress-updates"),
+        palette,
+    ) {
+        app.cfg.progress_updates = !app.cfg.progress_updates;
+        app.save_config();
+    }
+    let control = control_rect(rows[1], conversation[1].control_width);
+    if toggle_at(ui, control, suggestions_on, Id::unique("settings-suggestions"), palette) {
+        if state.confirm_suggestions_enable {
+            let session = state
+                .confirm_suggestions_current
+                .then(|| current_session.clone())
+                .flatten();
+            app.apply_suggestions(true, session.as_deref());
+            state.confirm_suggestions_enable = false;
+        } else if suggestions_on {
+            let session = scope_current.then(|| current_session.clone()).flatten();
+            app.apply_suggestions(false, session.as_deref());
+        } else {
+            state.confirm_suggestions_enable = true;
+            state.confirm_suggestions_current = scope_current;
+        }
+    }
+    let editor_options: Vec<String> = editors.iter().map(|label| (*label).to_owned()).collect();
+    if let Some(index) = select_at(
+        app,
+        ui,
+        control_rect(rows[open_row], conversation[open_row].control_width),
+        "settings-editor",
+        editors[editor_index],
+        &editor_options,
+        palette,
+    ) {
+        app.cfg.editor = editor_values[index].to_owned();
+        app.save_config();
+    }
+    let control = control_rect(rows[name_row], conversation[name_row].control_width);
+    if toggle_at(
+        ui,
+        control,
+        app.cfg.auto_titles,
+        Id::unique("settings-auto-titles"),
+        palette,
+    ) {
+        app.cfg.auto_titles = !app.cfg.auto_titles;
+        app.save_config();
+    }
+    if has_scope {
+        let options = vec![
+            t(language, "This conversation and new ones", "本对话和新对话").to_owned(),
+            t(language, "New conversations", "新对话").to_owned(),
+        ];
+        let selected = if scope_current {
+            options[0].as_str()
+        } else {
+            options[1].as_str()
+        };
+        if let Some(index) = select_at(
+            app,
+            ui,
+            control_rect(rows[2], conversation[2].control_width),
+            "settings-suggestions-scope",
+            selected,
+            &options,
+            palette,
+        ) {
+            state.suggestions_current = index == 0;
+        }
+    }
+
+    if state.confirm_suggestions_enable {
+        ui.add_space(10.0);
+        let title_text = if state.confirm_suggestions_current {
+            t(
+                language,
+                "Enable next-question suggestions for this conversation and new ones?",
+                "为本对话和新对话启用下一句建议？",
+            )
+        } else {
+            t(
+                language,
+                "Enable next-question suggestions for new conversations?",
+                "为新对话启用下一句建议？",
+            )
+        };
+        let title = layout_text(
+            ui.ctx(),
+            title_text,
+            FontId::new(14.0, fonts::named(fonts::SEMIBOLD)),
+            palette.ink,
+            (width - 40.0).max(120.0),
+            Some(19.6),
+        );
+        let warning = layout_text(
+            ui.ctx(),
+            t(
+                language,
+                "Each suggestion sends recent conversation text to this conversation's model in a separate request, and its tokens are counted separately from the reply. Cancelling cannot undo requests already sent. Suggestions never send themselves.",
+                "每条建议都会单独请求本对话的模型，发送最近的对话文本，其 Token 单独计数。取消无法撤销已经发出的请求。建议不会自动发送。",
+            ),
+            FontId::new(13.0, fonts::regular()),
+            palette.muted,
+            (width - 40.0).max(120.0),
+            Some(19.5),
+        );
+        let cancel_label = t(language, "Cancel", "取消");
+        let enable_label = t(language, "Enable suggestions", "启用建议");
+        let cancel_w = button_width(ui, cancel_label, None);
+        let enable_w = button_width(ui, enable_label, None);
+        let warning_height = warning.size().y;
+        let panel_h = 16.0 + title.size().y + 5.0 + warning_height + 14.0 + 32.0 + 16.0;
+        let (panel, _) = ui.allocate_exact_size(Vec2::new(width, panel_h), Sense::hover());
+        let painter = ui.painter().clone();
+        painter.rect_filled(panel, 12.0, palette.raised);
+        painter.rect_stroke(panel, 12.0, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
+        let title_top = panel.top() + 16.0;
+        let warning_top = title_top + title.size().y + 5.0;
+        painter.galley(Pos2::new(panel.left() + 20.0, title_top), title, Color32::PLACEHOLDER);
+        painter.galley(
+            Pos2::new(panel.left() + 20.0, warning_top),
+            warning,
+            Color32::PLACEHOLDER,
+        );
+        let buttons_top = warning_top + warning_height + 14.0;
+        let enable_rect = Rect::from_min_size(
+            Pos2::new(panel.right() - 20.0 - enable_w, buttons_top),
+            Vec2::new(enable_w, 32.0),
+        );
+        let cancel_rect = Rect::from_min_size(
+            Pos2::new(enable_rect.left() - 8.0 - cancel_w, buttons_top),
+            Vec2::new(cancel_w, 32.0),
+        );
+        if button_at(
+            app,
+            ui,
+            cancel_rect,
+            cancel_label,
+            None,
+            ButtonKind::Quiet,
+            Id::unique("settings-suggestions-confirm-cancel"),
+            palette,
+        ) {
+            state.confirm_suggestions_enable = false;
+            state.confirm_suggestions_current = false;
+        }
+        if button_at(
+            app,
+            ui,
+            enable_rect,
+            enable_label,
+            None,
+            ButtonKind::Primary,
+            Id::unique("settings-suggestions-confirm-enable"),
+            palette,
+        ) {
+            let session = state
+                .confirm_suggestions_current
+                .then(|| current_session.clone())
+                .flatten();
+            app.apply_suggestions(true, session.as_deref());
+            state.confirm_suggestions_enable = false;
+            state.confirm_suggestions_current = false;
+        }
+        ui.add_space(12.0);
+    }
+
+    draw_side_chat_prompt(app, ui, state, width, palette);
+
+    section_head(
+        app,
+        ui,
+        width,
+        t(language, "Notifications", "通知"),
+        None,
+        SectionLead::BetweenSections,
+        palette,
+    );
+    let specs = [
+        RowSpec {
+            title: t(language, "Toast when a reply is ready", "回复就绪时弹出提示"),
+            desc: Some(t(
+                language,
+                "Show an in-app toast when a turn ends while you are elsewhere.",
+                "回合结束时你不在窗口前，就在应用内显示一条提示。",
+            )),
+            control_width: 40.0,
+        },
+        RowSpec {
+            title: t(language, "Play a sound when a reply is ready", "回复就绪时播放提示音"),
+            desc: Some(t(
+                language,
+                "Play a short system sound when a turn ends while you are elsewhere.",
+                "回合结束时你不在窗口前，就播放一段短系统提示音。",
+            )),
+            control_width: 40.0,
+        },
+        RowSpec {
+            title: t(language, "Flash the taskbar", "闪烁任务栏"),
+            desc: Some(t(
+                language,
+                "Request attention when a turn ends while the window is unfocused.",
+                "窗口未获得焦点时回合结束，就请求注意。",
+            )),
+            control_width: 40.0,
+        },
+    ];
+    let heights = row_heights(ui, width, &specs);
+    let rows = allocate_run(ui, width, &heights, palette);
+    for (index, spec) in specs.iter().enumerate() {
+        draw_row_text(ui, rows[index], spec, palette);
+    }
+    let toast_rect = control_rect(rows[0], specs[0].control_width);
+    if toggle_at(
+        ui,
+        toast_rect,
+        app.cfg.notifications.toast,
+        Id::unique("settings-notify-toast"),
+        palette,
+    ) {
+        app.cfg.notifications.toast = !app.cfg.notifications.toast;
+        app.save_config();
+    }
+    let sound_rect = control_rect(rows[1], specs[1].control_width);
+    if toggle_at(
+        ui,
+        sound_rect,
+        app.cfg.notifications.sound,
+        Id::unique("settings-notify-sound"),
+        palette,
+    ) {
+        app.cfg.notifications.sound = !app.cfg.notifications.sound;
+        app.save_config();
+    }
+    let taskbar_rect = control_rect(rows[2], specs[2].control_width);
+    if toggle_at(
+        ui,
+        taskbar_rect,
+        app.cfg.notifications.taskbar_flash,
+        Id::unique("settings-notify-taskbar"),
+        palette,
+    ) {
+        app.cfg.notifications.taskbar_flash = !app.cfg.notifications.taskbar_flash;
+        app.save_config();
+    }
+
+    section_head(
+        app,
+        ui,
+        width,
+        t(language, "Task Execution", "任务执行"),
+        None,
+        SectionLead::BetweenSections,
+        palette,
+    );
+    let specs = [
+        RowSpec {
+            title: t(language, "Headless instance cap", "无界面实例上限"),
+            desc: Some(t(
+                language,
+                "Delegated runs allowed at the same time.",
+                "允许同时运行的委派任务数量。",
+            )),
+            control_width: 128.0,
+        },
+        RowSpec {
+            title: t(language, "Request retries", "请求重试"),
+            desc: Some(t(
+                language,
+                "HTTP retries when a request fails before any reply text arrives.",
+                "请求在返回任何回复文本前失败时的 HTTP 重试次数。",
+            )),
+            control_width: 128.0,
+        },
+        RowSpec {
+            title: t(language, "Empty-stream retries", "空响应流重试"),
+            desc: Some(t(
+                language,
+                "Retry an interrupted stream only before any output. Partial replies are never replayed.",
+                "仅在没有任何输出时重试中断的响应流；已有部分回复时不会重放请求。",
+            )),
+            control_width: 128.0,
+        },
+        RowSpec {
+            title: t(language, "Stream silence timeout", "响应流静默超时"),
+            desc: Some(t(
+                language,
+                "Milliseconds without response data before the stream is treated as interrupted.",
+                "多少毫秒收不到响应数据后，将流视为中断。",
+            )),
+            control_width: 128.0,
+        },
+        RowSpec {
+            title: t(language, "Retry wait budget", "重试等待预算"),
+            desc: Some(t(
+                language,
+                "Optional cap on accumulated retry waits per model call, in seconds. Leave empty for no cap.",
+                "单次模型调用累计重试等待的上限，单位为秒。留空表示不限制。",
+            )),
+            control_width: 128.0,
+        },
+        RowSpec {
+            title: t(language, "Wait for the network", "等待网络"),
+            desc: Some(t(
+                language,
+                "Wait for a remote connection before output starts. Local services keep their retry limits.",
+                "输出开始前等待远程连接恢复；本地服务仍保留各自的重试上限。",
+            )),
+            control_width: 40.0,
+        },
+    ];
+    let heights = row_heights(ui, width, &specs);
+    let rows = allocate_run(ui, width, &heights, palette);
+    for (index, spec) in specs.iter().enumerate() {
+        draw_row_text(ui, rows[index], spec, palette);
+    }
+
+    let headless_rect = control_rect(rows[0], specs[0].control_width);
+    let changed = text_input_at(
+        ui,
+        headless_rect,
+        Id::unique("settings-headless"),
+        &mut state.headless_draft,
+        "1",
+        false,
+        palette,
+    );
+    let value = state.headless_draft.trim().parse::<u32>().ok();
+    if changed && let Some(value) = value.filter(|value| *value > 0 && *value != app.cfg.headless_max_instances) {
+        app.cfg.headless_max_instances = value;
+        app.save_config();
+    }
+    let request_rect = control_rect(rows[1], specs[1].control_width);
+    let changed = text_input_at(
+        ui,
+        request_rect,
+        Id::unique("settings-request-retries"),
+        &mut state.request_retries_draft,
+        "4",
+        false,
+        palette,
+    );
+    let value = state.request_retries_draft.trim().parse::<u32>().ok();
+    if changed && let Some(value) = value.filter(|value| *value <= 100 && *value != app.cfg.request_max_retries) {
+        app.cfg.request_max_retries = value;
+        app.save_config();
+    }
+    let stream_rect = control_rect(rows[2], specs[2].control_width);
+    let changed = text_input_at(
+        ui,
+        stream_rect,
+        Id::unique("settings-stream-retries"),
+        &mut state.stream_retries_draft,
+        "5",
+        false,
+        palette,
+    );
+    let value = state.stream_retries_draft.trim().parse::<u32>().ok();
+    if changed && let Some(value) = value.filter(|value| *value <= 100 && *value != app.cfg.stream_max_retries) {
+        app.cfg.stream_max_retries = value;
+        app.save_config();
+    }
+    let idle_rect = control_rect(rows[3], specs[3].control_width);
+    let changed = text_input_at(
+        ui,
+        idle_rect,
+        Id::unique("settings-stream-idle"),
+        &mut state.idle_timeout_draft,
+        "300000",
+        false,
+        palette,
+    );
+    let value = state.idle_timeout_draft.trim().parse::<u32>().ok();
+    if changed
+        && let Some(value) =
+            value.filter(|value| (1..=86_400_000).contains(value) && *value != app.cfg.stream_idle_timeout_ms)
+    {
+        app.cfg.stream_idle_timeout_ms = value;
+        app.save_config();
+    }
+    let budget_rect = control_rect(rows[4], specs[4].control_width);
+    let changed = text_input_at(
+        ui,
+        budget_rect,
+        Id::unique("settings-retry-budget"),
+        &mut state.retry_budget_draft,
+        "None",
+        false,
+        palette,
+    );
+    // A blank field means "no cap"; anything else applies once it parses in range, so a
+    // half-typed number never replaces the saved value.
+    if changed {
+        let text = state.retry_budget_draft.trim();
+        let next = if text.is_empty() {
+            Some(None)
+        } else {
+            text.parse::<f64>()
+                .ok()
+                .filter(|value| value.is_finite() && (1.0..=86_400.0).contains(value))
+                .map(Some)
+        };
+        if let Some(next) = next
+            && app.cfg.retry_budget_s != next
+        {
+            app.cfg.retry_budget_s = next;
+            app.save_config();
+        }
+    }
+    let network_rect = control_rect(rows[5], specs[5].control_width);
+    if toggle_at(
+        ui,
+        network_rect,
+        app.cfg.unbounded_connection_retries,
+        Id::unique("settings-wait-network"),
+        palette,
+    ) {
+        app.cfg.unbounded_connection_retries = !app.cfg.unbounded_connection_retries;
+        app.save_config();
+    }
+}
+
+/// The Side Chat default prompt is edited in its own Rename-style overlay over the sheet, like the
+/// model and MCP forms. The Settings row only owns the door.
+fn draw_side_chat_prompt(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width: f32, palette: Palette) {
+    let language = app.cfg.language;
+    section_head(
+        app,
+        ui,
+        width,
+        t(language, "Side Chat", "过问"),
+        None,
+        SectionLead::BetweenSections,
+        palette,
+    );
+    let edit_label = t(language, "Edit", "编辑");
+    let control_width = button_width(ui, edit_label, None);
+    let spec = RowSpec {
+        title: t(language, "Default Prompt", "默认提示词"),
+        desc: Some(t(
+            language,
+            "The prompt sent by Ctrl+Enter when the composer is empty and the Side Chat lane is idle.",
+            "输入框为空且过问空闲时，按 Ctrl+Enter 发送的提示词。",
+        )),
+        control_width,
+    };
+    let height = measure_row(ui, width, &spec);
+    let rows = allocate_run(ui, width, &[height], palette);
+    draw_row_text(ui, rows[0], &spec, palette);
+    if button_at(
+        app,
+        ui,
+        control_rect(rows[0], control_width),
+        edit_label,
+        None,
+        ButtonKind::Normal,
+        Id::unique("settings-side-chat-edit"),
+        palette,
+    ) {
+        let text = app
+            .cfg
+            .side_chat_default_prompt
+            .clone()
+            .unwrap_or_else(|| super::side_chat::DEFAULT_PROMPT.to_owned());
+        state.side_prompt_editor = Some(SidePromptEditor { text, focus: true });
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SidePromptDialogAction {
+    Keep,
+    Save,
+    Cancel,
+}
+
+fn side_prompt_config_value(text: &str) -> Option<String> {
+    if text.trim().is_empty() {
+        // An explicitly empty prompt is the user's "off" switch for empty Side Chat sends.
+        Some(String::new())
+    } else if text == super::side_chat::DEFAULT_PROMPT {
+        None
+    } else {
+        Some(text.to_owned())
+    }
+}
+
+fn draw_side_prompt_editor(app: &mut App, ctx: &Context, state: &mut SettingsState, area: Rect) {
+    let Some(mut editor) = state.side_prompt_editor.take() else {
+        return;
+    };
+    let palette = app.palette;
+    let language = app.cfg.language;
+    let title = t(language, "Edit Default Prompt", "编辑默认提示词");
+    let description = t(
+        language,
+        "The prompt sent by Ctrl+Enter when the composer is empty and the Side Chat lane is idle.",
+        "输入框为空且过问空闲时，按 Ctrl+Enter 发送的提示词。",
+    );
+    let placeholder = t(
+        language,
+        "Left blank - nothing will be sent by Ctrl+Enter with the composer empty.",
+        "留空后，输入框为空时按 Ctrl+Enter 将不发送任何内容。",
+    );
+    let use_default_label = t(language, "Use default", "使用默认");
+    let cancel_label = t(language, "Cancel", "取消");
+    let save_label = t(language, "Save", "保存");
+    let input_id = Id::unique("settings-side-prompt-input");
+    let mut text = editor.text.clone();
+    let mut focus = editor.focus;
+    let (action, dismissed) = pages::form_popup(
+        ctx,
+        "settings-side-prompt-editor",
+        pages::PopupFrame {
+            area,
+            width: form_width(area.width(), 640.0),
+            body_max_height: 260.0,
+        },
+        palette,
+        app.dark,
+        |ui, _| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.add(egui::Label::new(
+                egui::RichText::new(title)
+                    .font(FontId::new(15.5, fonts::named(fonts::SEMIBOLD)))
+                    .color(palette.ink),
+            ));
+            ui.add_space(6.0);
+            ui.add(egui::Label::new(
+                egui::RichText::new(description)
+                    .font(FontId::new(13.0, fonts::regular()))
+                    .color(palette.muted),
+            ));
+            ui.add_space(12.0);
+            let mut action = SidePromptDialogAction::Keep;
+            let card = egui::Frame::new()
+                .fill(palette.fill)
+                .stroke(Stroke::new(1.0, palette.hair))
+                .corner_radius(14.0)
+                .inner_margin(egui::Margin::symmetric(14, 12));
+            card.show(ui, |ui| {
+                if focus {
+                    ctx.memory_mut(|memory| memory.request_focus(input_id));
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt("settings-side-prompt-scroll")
+                    .max_height(200.0)
+                    .min_scrolled_height(200.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let response = ui.add(
+                            egui::TextEdit::multiline(&mut text)
+                                .id(input_id)
+                                .frame(egui::Frame::NONE)
+                                .margin(egui::Margin::ZERO)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(7)
+                                .hint_text(placeholder)
+                                .font(FontId::new(13.5, fonts::regular()))
+                                .text_color(palette.ink),
+                        );
+                        if response.has_focus() {
+                            focus = false;
+                        }
+                    });
+                ui.add_space(8.0);
+                let row_width = ui.available_width();
+                let (row_rect, _) = ui.allocate_exact_size(Vec2::new(row_width, 34.0), Sense::hover());
+                let use_rect = Rect::from_min_size(row_rect.min, Vec2::new(112.0, 34.0));
+                let save_rect = Rect::from_min_size(
+                    Pos2::new(row_rect.right() - 82.0, row_rect.top()),
+                    Vec2::new(82.0, 34.0),
+                );
+                let cancel_rect = Rect::from_min_size(
+                    Pos2::new(save_rect.left() - 8.0 - 82.0, row_rect.top()),
+                    Vec2::new(82.0, 34.0),
+                );
+                let painter = ui.painter().clone();
+                if super::overlays::dialog_button(ui, &painter, ctx, use_rect, use_default_label, false, false, palette)
+                {
+                    text = super::side_chat::DEFAULT_PROMPT.to_owned();
+                    focus = true;
+                }
+                if super::overlays::dialog_button(ui, &painter, ctx, cancel_rect, cancel_label, false, false, palette) {
+                    action = SidePromptDialogAction::Cancel;
+                }
+                if super::overlays::dialog_button(ui, &painter, ctx, save_rect, save_label, true, false, palette) {
+                    action = SidePromptDialogAction::Save;
+                }
+            });
+            action
+        },
+    );
+    let action = if dismissed {
+        SidePromptDialogAction::Cancel
+    } else {
+        action
+    };
+    match action {
+        SidePromptDialogAction::Save => {
+            app.cfg.side_chat_default_prompt = side_prompt_config_value(&text);
+            app.save_config();
+            state.side_prompt_editor = None;
+        }
+        SidePromptDialogAction::Cancel => {
+            state.side_prompt_editor = None;
+        }
+        SidePromptDialogAction::Keep => {
+            editor.text = text;
+            editor.focus = focus;
+            state.side_prompt_editor = Some(editor);
+        }
+    }
+}
+
+// ---- Appearance -------------------------------------------------------------------------------
+
+fn draw_appearance_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width: f32, palette: Palette) {
+    let _ = state;
+    let language = app.cfg.language;
+    section_head(
+        app,
+        ui,
+        width,
+        t(language, "Appearance", "外观"),
+        None,
+        SectionLead::ColumnTop,
+        palette,
+    );
+
+    let theme_options = [
+        SegOption {
+            label: t(language, "System", "跟随系统"),
+            glyph: Some("monitor"),
+        },
+        SegOption {
+            label: t(language, "Light", "浅色"),
+            glyph: Some("sun"),
+        },
+        SegOption {
+            label: t(language, "Dark", "深色"),
+            glyph: Some("moon"),
+        },
+    ];
+    let density_options = [
+        SegOption {
+            label: t(language, "Comfortable", "宽松"),
+            glyph: None,
+        },
+        SegOption {
+            label: t(language, "Compact", "紧凑"),
+            glyph: None,
+        },
+    ];
+    let language_options = [
+        SegOption {
+            label: i18n::OPTIONS[0].0,
+            glyph: None,
+        },
+        SegOption {
+            label: i18n::OPTIONS[1].0,
+            glyph: None,
+        },
+    ];
+    let font_options = [
+        t(language, "System", "系统"),
+        t(language, "Serif", "衬线"),
+        t(language, "Monospace", "等宽"),
+    ];
+    let theme_selected = match app.cfg.theme {
+        ThemeMode::System => 0,
+        ThemeMode::Light => 1,
+        ThemeMode::Dark => 2,
+    };
+    let density_selected = match app.cfg.density {
+        Density::Comfortable => 0,
+        Density::Compact => 1,
+    };
+    let language_selected = i18n::option_index(language);
+    let font_selected = match app.cfg.font {
+        FontChoice::System => 0,
+        FontChoice::Serif => 1,
+        FontChoice::Mono => 2,
+    };
+
+    let theme_width = seg_width(ui, &theme_options, SegMetrics::settings());
+    let density_width = seg_width(ui, &density_options, SegMetrics::settings());
+    let language_width = seg_width(ui, &language_options, SegMetrics::settings());
+    let specs = [
+        RowSpec {
+            title: t(language, "Theme", "主题"),
+            desc: Some(t(
+                language,
+                "System follows your computer's light or dark setting",
+                "跟随系统时按电脑的浅色或深色设置",
+            )),
+            control_width: theme_width,
+        },
+        RowSpec {
+            title: t(language, "Interface language", "界面语言"),
+            desc: Some(t(
+                language,
+                "The language Settings uses. Other parts of the interface follow page by page.",
+                "设置界面使用的语言，其余界面会逐页跟进。",
+            )),
+            control_width: language_width,
+        },
+        RowSpec {
+            title: t(language, "Density", "密度"),
+            desc: Some(t(
+                language,
+                "Room between lines of lists and messages",
+                "列表与消息行之间的留白",
+            )),
+            control_width: density_width,
+        },
+    ];
+    let heights = row_heights(ui, width, &specs);
+    let rows = allocate_run(ui, width, &heights, palette);
+    for (index, spec) in specs.iter().enumerate() {
+        draw_row_text(ui, rows[index], spec, palette);
+    }
+    if let Some(index) = seg_at(
+        app,
+        ui,
+        control_rect(rows[0], specs[0].control_width),
+        SegControl {
+            options: &theme_options,
+            selected: theme_selected,
+            metrics: SegMetrics::settings(),
+            id: "settings-theme",
+        },
+        palette,
+    ) {
+        app.cfg.theme = [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark][index];
+        app.save_config();
+        app.apply_theme(ui.ctx());
+    }
+    if let Some(index) = seg_at(
+        app,
+        ui,
+        control_rect(rows[1], specs[1].control_width),
+        SegControl {
+            options: &language_options,
+            selected: language_selected,
+            metrics: SegMetrics::settings(),
+            id: "settings-language",
+        },
+        palette,
+    ) {
+        let picked = i18n::OPTIONS[index].1;
+        if picked != app.cfg.language {
+            app.cfg.language = picked;
+            app.save_config();
+            app.notify(
+                i18n::t(picked, "Language: English", "语言：简体中文"),
+                3.0,
+                Some("check"),
+            );
+        }
+    }
+    if let Some(index) = seg_at(
+        app,
+        ui,
+        control_rect(rows[2], specs[2].control_width),
+        SegControl {
+            options: &density_options,
+            selected: density_selected,
+            metrics: SegMetrics::settings(),
+            id: "settings-density",
+        },
+        palette,
+    ) {
+        app.cfg.density = [Density::Comfortable, Density::Compact][index];
+        app.save_config();
+    }
+
+    section_head(
+        app,
+        ui,
+        width,
+        t(language, "Text", "文字"),
+        None,
+        SectionLead::BetweenSections,
+        palette,
+    );
+    let sizes = [12.0_f32, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 20.0, 22.0];
+    let size_selected = sizes
+        .iter()
+        .position(|size| (*size - app.cfg.font_size).abs() < 0.01)
+        .unwrap_or(2);
+    let specs = [
+        RowSpec {
+            title: t(language, "Font", "字体"),
+            desc: Some(t(
+                language,
+                "Of conversations and the message box",
+                "用于对话与消息输入框",
+            )),
+            control_width: 163.0,
+        },
+        RowSpec {
+            title: t(language, "Font size", "字号"),
+            desc: None,
+            control_width: 163.0,
+        },
+    ];
+    let heights = row_heights(ui, width, &specs);
+    let rows = allocate_run(ui, width, &heights, palette);
+    for (index, spec) in specs.iter().enumerate() {
+        draw_row_text(ui, rows[index], spec, palette);
+    }
+    let options: Vec<String> = font_options.iter().map(|label| (*label).to_owned()).collect();
+    if let Some(index) = select_at(
+        app,
+        ui,
+        control_rect(rows[0], specs[0].control_width),
+        "settings-font",
+        font_options[font_selected],
+        &options,
+        palette,
+    ) {
+        app.cfg.font = [FontChoice::System, FontChoice::Serif, FontChoice::Mono][index];
+        app.save_config();
+    }
+    let size_options: Vec<String> = sizes.iter().map(|size| format!("{} px", *size as u32)).collect();
+    if let Some(index) = select_at(
+        app,
+        ui,
+        control_rect(rows[1], specs[1].control_width),
+        "settings-font-size",
+        &size_options[size_selected],
+        &size_options,
+        palette,
+    ) {
+        app.cfg.font_size = sizes[index];
+        app.save_config();
+    }
+}
+
+// ---- Models -----------------------------------------------------------------------------------
+
+/// A stable key for one Models subpage's entrance and remembered exit snapshot.
+fn models_view_key(view: ModelsView) -> &'static str {
+    match view {
+        ModelsView::List => "settings-models-list",
+        ModelsView::PickService => "settings-models-pick",
+        ModelsView::Form => "settings-models-form",
+    }
+}
+
+/// Replace the Models subpage's remembered exit snapshot with an invisible shape. Called whenever
+/// the Models tab is not the visible page (and when the sheet closes), so leaving the tab or the
+/// sheet cannot replay the page's contents as a ghost over the next surface.
+fn forget_models_subpage_snapshot(ctx: &Context, layer: egui::LayerId, state: &SettingsState) {
+    let Some(view) = state.models_view_last else {
+        return;
+    };
+    let painter = ctx.layer_painter(layer);
+    let start = motion::mark(ctx, layer);
+    painter.add(egui::Shape::Noop);
+    let end = motion::mark(ctx, layer);
+    motion::remember_slide(
+        ctx,
+        Id::unique(("settings-models-page", models_view_key(view))),
+        layer,
+        start..end,
+        Vec2::ZERO,
+        motion::SLIDE_SECONDS,
+    );
+}
+
+fn draw_models_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width: f32, palette: Palette) {
+    let hero = hero_info(app);
+    draw_hero(app, ui, width, hero.as_ref(), palette);
+
+    // The hero stays put. Only the subpage below it enters and exits, so the list or form swaps
+    // as a crossfade: the old page's last full frame fades and lifts while the new one fades and
+    // rises into place. Both are paint-only transforms, leaving hit rectangles and focus alone.
+    let drawn_view = ModelsView::of(state);
+    if state.models_view_last != Some(drawn_view) {
+        state.models_enter_sign = models_enter_sign(state.models_view_last, drawn_view);
+        state.models_view_last = Some(drawn_view);
+    }
+    let layer = ui.layer_id();
+    let start = motion::mark(ui.ctx(), layer);
+    let entrance = motion::Entrance::swift(Id::unique(("settings-models-enter", models_view_key(drawn_view))));
+    let opacity = entrance.opacity(ui.ctx());
+    ui.add_space(SECTION_GAP);
+    ui.scope(|ui| {
+        ui.multiply_opacity(opacity);
+        draw_models_view(app, ui, state, width, palette, hero.as_ref());
+    });
+    let end = motion::mark(ui.ctx(), layer);
+    let target_view = ModelsView::of(state);
+    if target_view == drawn_view {
+        // Keep a full-frame snapshot current. On a change frame the snapshot is deliberately not
+        // refreshed: the previous complete frame is what the exit replay should show.
+        motion::remember_slide(
+            ui.ctx(),
+            Id::unique(("settings-models-page", models_view_key(drawn_view))),
+            layer,
+            start..end,
+            Vec2::new(0.0, -motion::RISE_FROM),
+            motion::SLIDE_SECONDS,
+        );
+    }
+    entrance.settle(
+        ui.ctx(),
+        layer,
+        start,
+        Vec2::new(0.0, state.models_enter_sign * motion::RISE_FROM),
+    );
+}
+
+fn draw_models_view(
+    app: &mut App,
+    ui: &mut Ui,
+    state: &mut SettingsState,
+    width: f32,
+    palette: Palette,
+    hero: Option<&HeroInfo>,
+) {
+    let language = app.cfg.language;
+    if let Some(service_id) = state.adding.clone() {
+        draw_connection_form(app, ui, state, &service_id, width, palette);
+        return;
+    }
+
+    if state.pick_service {
+        let has_items = !connection_rows(app, hero).is_empty();
+        let cancel = has_items.then_some(("Cancel", None, Id::unique("settings-add-cancel")));
+        let cancel = cancel.map(|(label, icon, id)| (t(language, label, "取消"), icon, id));
+        if section_head(
+            app,
+            ui,
+            width,
+            t(language, "Add a connection", "添加连接"),
+            cancel,
+            SectionLead::ColumnTop,
+            palette,
+        ) {
+            leave_form_to_list(state);
+        }
+        let lede = layout_text(
+            ui.ctx(),
+            t(
+                language,
+                "Choose the service you have an account with.",
+                "选择你已拥有账号的服务。",
+            ),
+            FontId::new(13.0, fonts::regular()),
+            palette.muted,
+            width,
+            Some(13.0 * 1.55),
+        );
+        let lede_h = lede.size().y;
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, lede_h), Sense::hover());
+        ui.painter().galley(rect.min, lede, Color32::PLACEHOLDER);
+        ui.add_space(14.0);
+        let clicked = draw_service_grid(app, ui, width, palette);
+        if let Some(service_id) = clicked {
+            // Custom profiles choose their own Provider ID; never auto-number them.
+            let connection_id = if service_id == "custom" {
+                String::new()
+            } else {
+                next_connection_id(app, &service_id)
+            };
+            start_form(app, state, &connection_id, &service_id, false);
+        }
+        return;
+    }
+
+    let rows = connection_rows(app, hero);
+    let add = Some((
+        t(language, "Add connection", "添加连接"),
+        Some("plus"),
+        Id::unique("settings-add-connection"),
+    ));
+    if section_head(
+        app,
+        ui,
+        width,
+        t(language, "Your connections", "你的连接"),
+        add,
+        SectionLead::ColumnTop,
+        palette,
+    ) {
+        state.pick_service = true;
+        state.adding = None;
+        state.editing = false;
+        state.status = None;
+    }
+    if rows.is_empty() {
+        let empty_h = 88.0;
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, empty_h), Sense::hover());
+        ui.painter().rect_filled(rect, CARD_RADIUS, set_card(palette));
+        ui.painter()
+            .rect_stroke(rect, CARD_RADIUS, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
+        let text = layout_text(
+            ui.ctx(),
+            t(language, "No connections yet.", "还没有连接。"),
+            FontId::new(13.5, fonts::regular()),
+            palette.muted,
+            width,
+            None,
+        );
+        ui.painter().galley(
+            Pos2::new(
+                rect.center().x - text.size().x * 0.5,
+                barehand_ui::widgets::text_band_centered_top(&text, 0.0, rect.center().y).y,
+            ),
+            text,
+            Color32::PLACEHOLDER,
+        );
+        return;
+    }
+    let clicked = draw_connection_rows(app, ui, width, &rows, palette);
+    if let Some(connection_id) = clicked {
+        let service_id = rows
+            .iter()
+            .find(|row| row.connection_id == connection_id)
+            .map(|row| row.service_id.clone())
+            .unwrap_or_else(|| connection_id.clone());
+        start_form(app, state, &connection_id, &service_id, true);
+    }
+}
+
+fn hero_info(app: &App) -> Option<HeroInfo> {
+    let language = app.cfg.language;
+    if let Some(reference) = app.cfg.default_model()
+        && let Some(connection) = app
+            .connections
+            .iter()
+            .find(|connection| connection.id == reference.provider)
+        && let Some(model) = connection.models.iter().find(|model| model.id == reference.model)
+    {
+        let (status, ready) = connection_status(connection, language);
+        return Some(HeroInfo {
+            connection_id: connection.id.clone(),
+            service_id: connection.service.id.to_owned(),
+            model_id: model.id.clone(),
+            service_name: connection.label.clone(),
+            model_label: if model.label.trim().is_empty() {
+                model.id.clone()
+            } else {
+                model.label.clone()
+            },
+            status,
+            ready,
+        });
+    }
+    if let Some(connection) = app
+        .connections
+        .iter()
+        .find(|connection| connection.config.is_some() && connection.service.supported && !connection.models.is_empty())
+    {
+        let model = connection
+            .default_model
+            .as_deref()
+            .and_then(|id| connection.models.iter().find(|model| model.id == id))
+            .or_else(|| connection.models.first());
+        if let Some(model) = model {
+            let (status, ready) = connection_status(connection, language);
+            return Some(HeroInfo {
+                connection_id: connection.id.clone(),
+                service_id: connection.service.id.to_owned(),
+                model_id: model.id.clone(),
+                service_name: connection.label.clone(),
+                model_label: if model.label.trim().is_empty() {
+                    model.id.clone()
+                } else {
+                    model.label.clone()
+                },
+                status,
+                ready,
+            });
+        }
+    }
+    for connection in app
+        .connections
+        .iter()
+        .filter(|connection| connection.service.supported && !connection.models.is_empty())
+    {
+        let model = connection
+            .default_model
+            .as_deref()
+            .and_then(|id| connection.models.iter().find(|model| model.id == id))
+            .or_else(|| connection.models.first());
+        if let Some(model) = model {
+            let (status, ready) = connection_status(connection, language);
+            return Some(HeroInfo {
+                connection_id: connection.id.clone(),
+                service_id: connection.service.id.to_owned(),
+                model_id: model.id.clone(),
+                service_name: connection.label.clone(),
+                model_label: if model.label.trim().is_empty() {
+                    model.id.clone()
+                } else {
+                    model.label.clone()
+                },
+                status,
+                ready,
+            });
+        }
+    }
+    None
+}
+
+struct HeroInfo {
+    connection_id: String,
+    service_id: String,
+    model_id: String,
+    service_name: String,
+    model_label: String,
+    status: String,
+    ready: bool,
+}
+
+fn connection_status(connection: &crate::connections::ResolvedConnection, language: Language) -> (String, bool) {
+    if connection.connected {
+        return (t(language, "Ready", "就绪").to_owned(), true);
+    }
+    let status = if !connection.service.supported {
+        t(language, "Not available yet", "暂不可用")
+    } else if connection.config.as_ref().is_some_and(|config| !config.enabled) {
+        t(language, "Disabled", "已停用")
+    } else if connection.base_url.trim().is_empty() {
+        t(language, "Needs an API address", "需要 API 地址")
+    } else {
+        match connection.service.auth {
+            ServiceAuth::ApiKey => {
+                if connection.api_key.is_none() {
+                    t(language, "Needs an API key", "需要 API 密钥")
+                } else {
+                    t(language, "Not ready", "未就绪")
+                }
+            }
+            ServiceAuth::None => t(language, "Not ready", "未就绪"),
+            ServiceAuth::OAuth => t(language, "Needs you to sign in", "需要登录"),
+            ServiceAuth::Cloud => t(language, "Needs a Google sign-in", "需要 Google 登录"),
+        }
+    };
+    (status.to_owned(), false)
+}
+
+fn draw_hero(app: &mut App, ui: &mut Ui, width: f32, hero: Option<&HeroInfo>, palette: Palette) {
+    let card_h = 115.875;
+    let (card, _) = ui.allocate_exact_size(Vec2::new(width, card_h), Sense::hover());
+    ui.painter().rect_filled(card, CARD_RADIUS, set_card(palette));
+    ui.painter()
+        .rect_stroke(card, CARD_RADIUS, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
+    let painter = ui.painter().clone();
+    if let Some(hero) = hero {
+        let mark_box = Rect::from_center_size(
+            Pos2::new(card.left() + 22.0 + 20.0, card.center().y),
+            Vec2::new(40.0, 40.0),
+        );
+        draw_service_mark(
+            app,
+            ui,
+            &hero.service_id,
+            Some((&hero.model_id, &hero.model_label)),
+            mark_box,
+            true,
+            palette,
+        );
+        let text_x = card.left() + 22.0 + 40.0 + 16.0;
+        let text_width = card.right() - 22.0 - text_x;
+        let eyebrow = layout_text(
+            ui.ctx(),
+            t(app.cfg.language, "New conversations use", "新对话使用"),
+            FontId::new(12.0, fonts::regular()),
+            palette.muted,
+            text_width,
+            Some(12.0 * 1.55),
+        );
+        let label = layout_text_tracking(
+            ui.ctx(),
+            &hero.model_label,
+            FontId::new(18.0, fonts::named(fonts::SEMIBOLD)),
+            palette.ink,
+            text_width,
+            Some(18.0 * 1.55),
+            -0.18,
+        );
+        let status_text = format!("{} · {}", hero.service_name, hero.status);
+        let status = layout_text(
+            ui.ctx(),
+            &status_text,
+            FontId::new(12.5, fonts::regular()),
+            palette.muted,
+            text_width,
+            Some(12.5 * 1.55),
+        );
+        let mut y = card.top() + 20.0 + 1.0;
+        painter.galley(Pos2::new(text_x, y), eyebrow.clone(), Color32::PLACEHOLDER);
+        y += eyebrow.size().y + 3.0;
+        painter.galley(Pos2::new(text_x, y), label.clone(), Color32::PLACEHOLDER);
+        y += label.size().y + 5.0;
+        let dot = Pos2::new(text_x + 3.5, y + status.size().y * 0.5);
+        painter.circle_filled(dot, 3.5, if hero.ready { palette.ok } else { palette.amber });
+        painter.galley(Pos2::new(text_x + 14.0, y), status, Color32::PLACEHOLDER);
+    } else {
+        let text = layout_text(
+            ui.ctx(),
+            "No model is set up yet. Pick a service below to start.",
+            FontId::new(14.0, fonts::regular()),
+            palette.soft,
+            width - 44.0,
+            Some(14.0 * 1.55),
+        );
+        painter.galley(
+            barehand_ui::widgets::text_band_centered_top(&text, card.left() + 22.0, card.center().y),
+            text,
+            Color32::PLACEHOLDER,
+        );
+    }
+}
+
+fn draw_service_mark(
+    app: &mut App,
+    ui: &Ui,
+    service_id: &str,
+    model: Option<(&str, &str)>,
+    box_rect: Rect,
+    large: bool,
+    palette: Palette,
+) {
+    let mark = model
+        .and_then(|(model_id, label)| super::model_picker::model_mark(model_id, label))
+        .map(|mark| (mark, palette.ink))
+        .or_else(|| service_mark(service_id, &palette));
+    if let Some((mark, color)) = mark {
+        let size = if large { 34.0 } else { 24.0 };
+        app.icons.paint_mark(
+            ui.ctx(),
+            ui.painter(),
+            mark,
+            Rect::from_center_size(box_rect.center(), Vec2::new(size, size)),
+            color,
+        );
+        return;
+    }
+    let name = SERVICES
+        .iter()
+        .find(|service| service.id == service_id)
+        .map(|service| service.name)
+        .unwrap_or(service_id);
+    let initial: String = name
+        .chars()
+        .next()
+        .map(|character| character.to_uppercase().to_string())
+        .unwrap_or_else(|| "?".to_owned());
+    let diameter = if large { 36.0 } else { 24.0 };
+    let font_size = if large { 16.0 } else { 12.5 };
+    let painter = ui.painter();
+    painter.circle_filled(box_rect.center(), diameter * 0.5, palette.fill);
+    let letter = layout_text(
+        ui.ctx(),
+        &initial,
+        FontId::new(font_size, fonts::regular()),
+        palette.muted,
+        diameter,
+        None,
+    );
+    painter.galley(
+        Pos2::new(
+            box_rect.center().x - letter.size().x * 0.5,
+            box_rect.center().y - letter.size().y * 0.5,
+        ),
+        letter,
+        Color32::PLACEHOLDER,
+    );
+}
+
+/// Services offered when adding a connection. Only real sign-ins and the one custom entry remain;
+/// manual API-address/key presets are configured through `Custom API`.
+fn addable_services() -> Vec<&'static ServiceDef> {
+    SERVICES
+        .iter()
+        .filter(|service| {
+            matches!(
+                service.id,
+                "copilot" | "chatgpt" | "vertex" | "vertex-claude" | "custom"
+            )
+        })
+        .collect()
+}
+
+fn draw_service_grid(app: &mut App, ui: &mut Ui, width: f32, palette: Palette) -> Option<String> {
+    let gap = 10.0;
+    let columns = (((width + gap) / (196.0 + gap)).floor() as usize).max(1);
+    let tile_w = (width - gap * (columns.saturating_sub(1)) as f32) / columns as f32;
+    let mut clicked = None;
+    let services = addable_services();
+    let mut start = 0;
+    while start < services.len() {
+        let end = (start + columns).min(services.len());
+        let row = &services[start..end];
+        let mut galleys: Vec<(String, String, Arc<egui::Galley>, Arc<egui::Galley>)> = Vec::new();
+        let mut max_content = 0.0f32;
+        for service in row {
+            let is_copilot = service.id == "copilot";
+            let name = if is_copilot { "GitHub Copilot" } else { service.name };
+            let text_w = (tile_w - 2.0 - 28.0 - 28.0 - 12.0).max(40.0);
+            let title = layout_text(
+                ui.ctx(),
+                name,
+                FontId::new(13.5, fonts::named(fonts::SEMIBOLD)),
+                palette.ink,
+                text_w,
+                Some(13.5 * 1.55),
+            );
+            let subtitle = layout_text(
+                ui.ctx(),
+                service.subtitle,
+                FontId::new(12.0, fonts::regular()),
+                palette.muted,
+                text_w,
+                Some(12.0 * 1.55),
+            );
+            max_content = max_content.max(title.size().y + 2.0 + subtitle.size().y);
+            galleys.push((service.id.to_owned(), name.to_owned(), title, subtitle));
+        }
+        let row_h = max_content + 28.0 + 2.0;
+        let (row_rect, _) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::hover());
+        for (column, service) in row.iter().enumerate() {
+            let tile = Rect::from_min_size(
+                Pos2::new(row_rect.left() + column as f32 * (tile_w + gap), row_rect.top()),
+                Vec2::new(tile_w, row_h),
+            );
+            let response = ui
+                .interact(tile, Id::unique(("settings-service-tile", service.id)), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let painter = ui.painter();
+            let emphasis = barehand_ui::motion::hover(
+                ui.ctx(),
+                response.id.with("tile"),
+                response.hovered() || response.has_focus(),
+            );
+            painter.rect_filled(tile, 14.0, mix(set_card(palette), palette.ink, 0.03 * emphasis));
+            let border = palette
+                .hair
+                .lerp_to_gamma(super::with_alpha(palette.ink, 0.22), emphasis);
+            painter.rect_stroke(tile, 14.0, Stroke::new(1.0, border), StrokeKind::Inside);
+            let mark_box = Rect::from_center_size(
+                Pos2::new(tile.left() + 14.0 + 14.0, tile.center().y),
+                Vec2::new(28.0, 28.0),
+            );
+            draw_service_mark(app, ui, service.id, None, mark_box, false, palette);
+            let (_, _, title, subtitle) = &galleys[column];
+            // Centre every tile's copy against the tallest copy in the row, so titles and
+            // subtitles share a baseline even when one service needs fewer lines.
+            let top = tile.center().y - max_content * 0.5;
+            let text_x = tile.left() + 14.0 + 28.0 + 12.0;
+            painter.galley(Pos2::new(text_x, top), title.clone(), Color32::PLACEHOLDER);
+            painter.galley(
+                Pos2::new(text_x, top + title.size().y + 2.0),
+                subtitle.clone(),
+                Color32::PLACEHOLDER,
+            );
+            if response.clicked() {
+                clicked = Some(service.id.to_owned());
+            }
+        }
+        start = end;
+        if start < services.len() {
+            ui.add_space(gap);
+        }
+    }
+    clicked
+}
+
+struct ConnectionRow {
+    /// The key in `config.connections`; clicking a row opens this profile.
+    connection_id: String,
+    /// The service definition, used for the mark and the form.
+    service_id: String,
+    model_id: String,
+    name: String,
+    model_label: String,
+    status: String,
+    ready: bool,
+    is_default: bool,
+}
+
+fn connection_rows(app: &App, hero: Option<&HeroInfo>) -> Vec<ConnectionRow> {
+    let language = app.cfg.language;
+    let active = hero.map(|hero| hero.connection_id.as_str());
+    let mut out = Vec::new();
+    for connection in &app.connections {
+        let is_default = active == Some(connection.id.as_str());
+        let discovered = connection.connected && !connection.models.is_empty();
+        if connection.config.is_none() && !discovered && !is_default {
+            continue;
+        }
+        let model_label = if is_default {
+            hero.map(|hero| hero.model_label.clone()).unwrap_or_default()
+        } else {
+            connection
+                .default_model
+                .as_deref()
+                .and_then(|id| connection.models.iter().find(|model| model.id == id))
+                .map(|model| {
+                    if model.label.trim().is_empty() {
+                        model.id.clone()
+                    } else {
+                        model.label.clone()
+                    }
+                })
+                .unwrap_or_default()
+        };
+        let (status, ready) = connection_status(connection, language);
+        out.push(ConnectionRow {
+            connection_id: connection.id.clone(),
+            service_id: connection.service.id.to_owned(),
+            model_id: connection
+                .models
+                .first()
+                .map(|model| model.id.clone())
+                .unwrap_or_default(),
+            name: connection.label.clone(),
+            model_label,
+            status,
+            ready,
+            is_default,
+        });
+    }
+    out
+}
+
+fn draw_connection_rows(
+    app: &mut App,
+    ui: &mut Ui,
+    width: f32,
+    rows: &[ConnectionRow],
+    palette: Palette,
+) -> Option<String> {
+    let language = app.cfg.language;
+    let heights: Vec<f32> = std::iter::repeat_n(70.0, rows.len()).collect();
+    let row_rects = allocate_run(ui, width, &heights, palette);
+    let mut clicked = None;
+    for (index, row) in rows.iter().enumerate() {
+        let rect = row_rects[index];
+        let response = ui
+            .interact(
+                rect,
+                Id::unique(("settings-connection", row.connection_id.as_str())),
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let painter = ui.painter().clone();
+        let mark_box = Rect::from_center_size(
+            Pos2::new(rect.left() + 20.0 + 14.0, rect.center().y),
+            Vec2::new(28.0, 28.0),
+        );
+        draw_service_mark(
+            app,
+            ui,
+            &row.service_id,
+            Some((&row.model_id, &row.model_label)),
+            mark_box,
+            false,
+            palette,
+        );
+        let chevron_left = rect.right() - 20.0 - 15.0;
+        let default_text = t(language, "Default", "默认");
+        let default_text_galley = layout_text(
+            ui.ctx(),
+            default_text,
+            FontId::new(12.0, fonts::named(fonts::SEMIBOLD)),
+            palette.soft,
+            f32::INFINITY,
+            None,
+        );
+        let badge_w = 8.0 + 13.0 + 5.0 + default_text_galley.size().x + 10.0;
+        let badge_rect = if row.is_default {
+            Some(Rect::from_min_size(
+                Pos2::new(chevron_left - 14.0 - badge_w, rect.center().y - 13.0),
+                Vec2::new(badge_w, 26.0),
+            ))
+        } else {
+            None
+        };
+        let text_right = if let Some(badge) = badge_rect {
+            badge.left() - 14.0
+        } else {
+            chevron_left - 14.0
+        };
+        let text_x = rect.left() + 20.0 + 28.0 + 14.0;
+        let text_width = (text_right - text_x).max(40.0);
+        let title = layout_text(
+            ui.ctx(),
+            &row.name,
+            FontId::new(14.0, fonts::named(fonts::SEMIBOLD)),
+            palette.ink,
+            text_width,
+            Some(19.6),
+        );
+        let mut content_h = title.size().y;
+        let status_galley = layout_text(
+            ui.ctx(),
+            &row.status,
+            FontId::new(12.0, fonts::regular()),
+            if row.ready { palette.ok } else { palette.amber },
+            f32::INFINITY,
+            Some(18.0),
+        );
+        content_h += 2.0 + 19.5;
+        let top = rect.center().y - content_h * 0.5;
+        painter.galley(Pos2::new(text_x, top), title, Color32::PLACEHOLDER);
+        let sub_y = top + 19.6 + 2.0;
+        let dot = "·";
+        let dot_galley = layout_text(
+            ui.ctx(),
+            dot,
+            FontId::new(13.0, fonts::regular()),
+            palette.faint,
+            f32::INFINITY,
+            Some(19.5),
+        );
+        let state_w = status_galley.size().x;
+        let dot_w = dot_galley.size().x;
+        let model_galley = (!row.model_label.trim().is_empty()).then(|| {
+            let available = (text_width - state_w - dot_w - 16.0).max(20.0);
+            layout_text(
+                ui.ctx(),
+                &row.model_label,
+                FontId::new(13.0, fonts::regular()),
+                palette.muted,
+                available,
+                Some(19.5),
+            )
+        });
+        let mut x = text_x;
+        if let Some(model_galley) = model_galley {
+            let w = model_galley.size().x;
+            painter.galley(Pos2::new(x, sub_y), model_galley, Color32::PLACEHOLDER);
+            x += w + 8.0;
+            painter.galley(Pos2::new(x, sub_y), dot_galley, Color32::PLACEHOLDER);
+            x += dot_w + 8.0;
+        }
+        painter.galley(
+            Pos2::new(x, sub_y + (19.5 - 18.0) * 0.5),
+            status_galley,
+            Color32::PLACEHOLDER,
+        );
+        if let Some(badge) = badge_rect {
+            painter.rect_filled(badge, 13.0, palette.fill);
+            app.icons.paint(
+                ui.ctx(),
+                &painter,
+                "check",
+                Rect::from_center_size(
+                    Pos2::new(badge.left() + 8.0 + 6.5, badge.center().y),
+                    Vec2::new(13.0, 13.0),
+                ),
+                palette.ok,
+            );
+            painter.galley(
+                Pos2::new(
+                    badge.left() + 8.0 + 13.0 + 5.0,
+                    barehand_ui::widgets::text_band_centered_top(&default_text_galley, 0.0, badge.center().y).y,
+                ),
+                default_text_galley,
+                Color32::PLACEHOLDER,
+            );
+        }
+        app.icons.paint(
+            ui.ctx(),
+            &painter,
+            "down",
+            Rect::from_center_size(Pos2::new(chevron_left + 7.5, rect.center().y), Vec2::new(15.0, 15.0)),
+            palette.faint,
+        );
+        if response.clicked() {
+            clicked = Some(row.connection_id.clone());
+        }
+    }
+    clicked
+}
+
+fn draw_connection_form(
+    app: &mut App,
+    ui: &mut Ui,
+    state: &mut SettingsState,
+    connection_id: &str,
+    width: f32,
+    palette: Palette,
+) {
+    let service_id = state.adding_service.clone().unwrap_or_else(|| connection_id.to_owned());
+    let service_id = service_id.as_str();
+    let Some(service) = SERVICES.iter().find(|service| service.id == service_id) else {
+        leave_form_to_list(state);
+        return;
+    };
+    let language = app.cfg.language;
+    let title = if service.id == "custom" {
+        if state.editing {
+            format!(
+                "{} {}",
+                t(language, "Edit", "编辑"),
+                connection_label(app, connection_id, service.name)
+            )
+        } else {
+            t(language, "Connect Your Custom Service", "连接你的自定义服务").to_owned()
+        }
+    } else if state.editing {
+        format!(
+            "{} {}",
+            t(language, "Edit", "编辑"),
+            connection_label(app, connection_id, service.name)
+        )
+    } else {
+        format!("{} {}", t(language, "Connect", "连接"), service.name)
+    };
+    // OAuth sign-in owns the endpoint (ChatGPT's backend and Copilot's exchanged account
+    // endpoint), so its address is never a form field. When adding one, only the sign-in and
+    // the saved-model list belong in the form; editing keeps the meaningful defaults.
+    let oauth = auth_owns_base(service);
+    let minimal = add_form_is_sign_in_only(service, state.editing);
+    let can_fetch = model_discovery::supports(service);
+    let discovery_base = {
+        let base = state.base_draft.trim();
+        if base.is_empty() {
+            service.default_base.trim().to_owned()
+        } else {
+            base.to_owned()
+        }
+    };
+    let discovery_style = if service.id == "custom" {
+        state.style_draft
+    } else {
+        app.cfg
+            .connections
+            .get(connection_id)
+            .and_then(|config| config.api_style)
+            .unwrap_or(service.api_style)
+    };
+    state.model_discovery.sync_target(&discovery_base, discovery_style);
+    if let Some(result) = state.model_discovery.poll() {
+        if service.id == "chatgpt" {
+            // A plan catalog request may have rotated and saved the refresh token.
+            app.refresh_runtime();
+        }
+        match result {
+            Ok(models) => {
+                let added = merge_discovered_models(service, &mut state.saved_models, &models);
+                let selected = select_first_default(service, &mut state.model_draft, &models);
+                let count = models.len();
+                let message = match (added > 0, selected) {
+                    (true, true) => format!(
+                        "Found {count} models. Added {added} to the saved list; the first is selected. Save the connection to keep them."
+                    ),
+                    (true, false) => format!(
+                        "Found {count} models. Added {added} to the saved list. Save the connection to keep them."
+                    ),
+                    (false, true) => {
+                        format!("Found {count} models. The first is selected. Save the connection to keep it.")
+                    }
+                    (false, false) => {
+                        format!("Found {count} models. No new saved models.")
+                    }
+                };
+                state.model_discovery.set_note(DiscoveryNoteTone::Ok, message);
+            }
+            Err(message) => {
+                state.model_discovery.set_note(DiscoveryNoteTone::Error, message);
+            }
+        }
+    }
+
+    let fetch_label = if state.model_discovery.worker.is_some() {
+        t(language, "Fetching models…", "正在获取模型…")
+    } else {
+        t(language, "Fetch models", "获取模型")
+    };
+    let mut actions: Vec<(&str, Option<&str>, Id)> = Vec::new();
+    if can_fetch {
+        actions.push((
+            fetch_label,
+            Some("refresh"),
+            Id::unique(("settings-fetch-models", service.id)),
+        ));
+    }
+    actions.push((t(language, "Cancel", "取消"), None, Id::unique("settings-form-cancel")));
+    let clicked = section_head_actions(app, ui, width, &title, &actions, SectionLead::ColumnTop, palette);
+    if can_fetch && clicked == Some(0) && state.model_discovery.worker.is_none() {
+        match discovery_target(app, service, state, connection_id) {
+            Ok(target) => state.model_discovery.start(ui.ctx(), target),
+            Err(message) => {
+                state.model_discovery.discard();
+                state.model_discovery.set_note(DiscoveryNoteTone::Error, message);
+            }
+        }
+    }
+    let cancel_clicked = if can_fetch {
+        clicked == Some(1)
+    } else {
+        clicked == Some(0)
+    };
+    if cancel_clicked {
+        leave_form_to_list(state);
+        return;
+    }
+
+    if !service.supported {
+        let (card, _) = ui.allocate_exact_size(Vec2::new(width, 88.0), Sense::hover());
+        ui.painter().rect_filled(card, CARD_RADIUS, set_card(palette));
+        ui.painter()
+            .rect_stroke(card, CARD_RADIUS, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
+        let text = layout_text(
+            ui.ctx(),
+            t(
+                language,
+                "This sign-in is not available in this build.",
+                "此版本尚未提供该登录方式。",
+            ),
+            FontId::new(13.5, fonts::regular()),
+            palette.muted,
+            width - 40.0,
+            None,
+        );
+        ui.painter().galley(
+            Pos2::new(
+                card.center().x - text.size().x * 0.5,
+                barehand_ui::widgets::text_band_centered_top(&text, 0.0, card.center().y).y,
+            ),
+            text,
+            Color32::PLACEHOLDER,
+        );
+        return;
+    }
+
+    let has_saved = app.cfg.connections.contains_key(connection_id);
+    let deployment = matches!(service.id, "azure-openai" | "azure-claude");
+    let base_hint = match service.id {
+        "azure-openai" => "https://<resource>.openai.azure.com/openai/v1".to_owned(),
+        "azure-claude" => "https://<resource>.services.ai.azure.com/anthropic/v1".to_owned(),
+        _ if service.default_base.trim().is_empty() => "https://…/v1".to_owned(),
+        _ => service.default_base.to_owned(),
+    };
+    let base_desc = match service.id {
+        "azure-openai" => t(
+            language,
+            "Your Azure OpenAI resource's base address, ending in /openai/v1.",
+            "Azure OpenAI 资源的基地址，以 /openai/v1 结尾。",
+        ),
+        "azure-claude" => t(
+            language,
+            "Your Foundry resource's base address, ending in /anthropic/v1.",
+            "Foundry 资源的基地址，以 /anthropic/v1 结尾。",
+        ),
+        "bedrock" => t(
+            language,
+            "The Bedrock runtime address for your AWS region, ending in /anthropic/v1.",
+            "你所在 AWS 区域的 Bedrock 运行时地址，以 /anthropic/v1 结尾。",
+        ),
+        "bedrock-openai" => t(
+            language,
+            "The Bedrock runtime address for your AWS region, ending in /openai/v1.",
+            "你所在 AWS 区域的 Bedrock 运行时地址，以 /openai/v1 结尾。",
+        ),
+        _ => t(
+            language,
+            "The service's API address, usually ending in /v1.",
+            "服务的 API 地址，通常以 /v1 结尾。",
+        ),
+    };
+    let model_title = if deployment {
+        t(language, "Deployment", "部署名")
+    } else {
+        t(language, "Model", "模型")
+    };
+    let model_desc = if deployment {
+        t(
+            language,
+            "The name the model was given when it was deployed.",
+            "模型部署时使用的名称。",
+        )
+    } else {
+        t(
+            language,
+            "The model new conversations on this connection use.",
+            "此连接上新对话使用的模型。",
+        )
+    };
+    let model_hint = if deployment {
+        "Deployment name".to_owned()
+    } else if let Some(model_id) = service.default_model {
+        let label = service
+            .models
+            .iter()
+            .find(|model| model.id == model_id)
+            .map(|model| model.label.to_owned())
+            .unwrap_or_else(|| model_id.to_owned());
+        format!("Service default ({label})")
+    } else {
+        "Model ID".to_owned()
+    };
+    let style_options = [
+        SegOption {
+            label: "Chat",
+            glyph: None,
+        },
+        SegOption {
+            label: "Responses",
+            glyph: None,
+        },
+        SegOption {
+            label: "Anthropic",
+            glyph: None,
+        },
+    ];
+    let style_width = seg_width(ui, &style_options, SegMetrics::settings());
+
+    let key_static;
+    let key_title = if matches!(service.id, "vertex" | "vertex-claude") {
+        t(language, "Google Cloud account", "Google Cloud 账号")
+    } else if service.id == "chatgpt" {
+        t(language, "ChatGPT account", "ChatGPT 账号")
+    } else if service.id == "copilot" {
+        t(language, "GitHub account", "GitHub 账号")
+    } else if service.auth == ServiceAuth::ApiKey {
+        key_static = t(language, "API key", "API 密钥").to_owned();
+        key_static.as_str()
+    } else {
+        t(language, "Key", "密钥")
+    };
+    let key_desc = if matches!(service.id, "vertex" | "vertex-claude") {
+        t(
+            language,
+            "Uses Application Default Credentials or the gcloud CLI; no key is needed.",
+            "使用 Application Default Credentials 或 gcloud CLI；无需密钥。",
+        )
+    } else if service.id == "chatgpt" {
+        t(
+            language,
+            "Sign in with your ChatGPT plan; no API key is needed.",
+            "使用你的 ChatGPT 订阅登录；无需 API 密钥。",
+        )
+    } else if service.id == "copilot" {
+        t(
+            language,
+            "Sign in to use your GitHub Copilot subscription.",
+            "登录后即可使用你的 GitHub Copilot 订阅。",
+        )
+    } else if service.auth == ServiceAuth::ApiKey {
+        t(
+            language,
+            "Paste the key from your account with this service.",
+            "粘贴你在此服务账号下的密钥。",
+        )
+    } else {
+        t(language, "Not needed for this service.", "此服务不需要密钥。")
+    };
+    let mut specs: Vec<RowSpec> = Vec::new();
+    let provider_id_row = (service.id == "custom" && !minimal).then(|| {
+        specs.push(RowSpec {
+            title: t(language, "Provider ID", "Provider ID"),
+            desc: Some(if state.editing {
+                t(
+                    language,
+                    "The connection key and the provider half of model references. It cannot be changed after saving.",
+                    "此连接的键，也是模型引用中的 Provider 部分；保存后不可更改。",
+                )
+            } else {
+                t(
+                    language,
+                    "Your name for this provider in model references, such as ID/model. It cannot be changed after saving.",
+                    "你在模型引用中使用的 Provider 名称，例如 ID/model；保存后不可更改。",
+                )
+            }),
+            control_width: 280.0,
+        });
+        specs.len() - 1
+    });
+    let name_row = (!minimal || has_sibling_profile(app, service, connection_id)).then(|| {
+        specs.push(RowSpec {
+            title: t(language, "Name", "名称"),
+            desc: Some(t(
+                language,
+                "What this connection is called in pickers; optional.",
+                "此连接在选择器中显示的名字；可选。",
+            )),
+            control_width: 280.0,
+        });
+        specs.len() - 1
+    });
+    specs.push(RowSpec {
+        title: key_title,
+        desc: Some(key_desc),
+        control_width: if service.auth == ServiceAuth::ApiKey
+            || matches!(service.id, "copilot" | "chatgpt" | "vertex" | "vertex-claude")
+        {
+            280.0
+        } else {
+            0.0
+        },
+    });
+    let key_row = specs.len() - 1;
+    let address_row = (!oauth).then(|| {
+        specs.push(RowSpec {
+            title: t(language, "Address", "地址"),
+            desc: Some(base_desc),
+            control_width: 280.0,
+        });
+        specs.len() - 1
+    });
+    let model_row = (!minimal).then(|| {
+        specs.push(RowSpec {
+            title: model_title,
+            desc: Some(model_desc),
+            control_width: 280.0,
+        });
+        specs.len() - 1
+    });
+    let mut style_row = None;
+    if !minimal && service.id == "custom" {
+        style_row = Some(specs.len());
+        specs.push(RowSpec {
+            title: t(language, "API style", "API 类型"),
+            desc: Some(t(
+                language,
+                "The shape of requests this endpoint expects.",
+                "此端点期望的请求格式。",
+            )),
+            control_width: style_width,
+        });
+    }
+    if !minimal {
+        specs.push(RowSpec {
+            title: t(language, "Default effort", "默认推理档位"),
+            desc: Some(t(
+                language,
+                "New conversations on this connection start here; optional.",
+                "此连接上的新对话默认使用该档位；可选。",
+            )),
+            control_width: 280.0,
+        });
+        specs.push(RowSpec {
+            title: t(language, "Extra request fields", "额外请求字段"),
+            desc: Some(t(
+                language,
+                "One JSON object merged into every request; optional.",
+                "一个 JSON 对象，会合并进每个请求；可选。",
+            )),
+            control_width: 280.0,
+        });
+    }
+    let effort_row = (!minimal).then(|| specs.len().saturating_sub(2));
+    let extra_row = (!minimal).then(|| specs.len().saturating_sub(1));
+    let anthropic = !minimal && shows_cache_keepalive(state.style_draft);
+    let cache_interval_row = anthropic.then(|| {
+        specs.push(RowSpec {
+            title: t(language, "Cache keep-alive", "缓存保活间隔"),
+            desc: Some(t(
+                language,
+                "Seconds after a request begins at which a running command refreshes the prompt cache; 0 turns it off; empty uses the global value.",
+                "请求开始多少秒后为运行中的命令刷新提示缓存；0 关闭，留空使用全局值。",
+            )),
+            control_width: 128.0,
+        });
+        specs.len() - 1
+    });
+    let cache_max_row = anthropic.then(|| {
+        specs.push(RowSpec {
+            title: t(language, "Cache refresh cap", "缓存刷新上限"),
+            desc: Some(t(
+                language,
+                "Most refreshes during one command; empty uses the default limit.",
+                "单条命令最多刷新次数；留空时使用默认上限。",
+            )),
+            control_width: 128.0,
+        });
+        specs.len() - 1
+    });
+    let heights = row_heights(ui, width, &specs);
+    let rows = allocate_run(ui, width, &heights, palette);
+    for (index, spec) in specs.iter().enumerate() {
+        draw_row_text(ui, rows[index], spec, palette);
+    }
+    if let Some(row) = name_row {
+        text_input_at(
+            ui,
+            control_rect(rows[row], specs[row].control_width),
+            Id::unique("settings-connection-name"),
+            &mut state.label_draft,
+            &format!("e.g. {} work", service.name),
+            false,
+            palette,
+        );
+    }
+    if let Some(row) = provider_id_row {
+        let rect = control_rect(rows[row], specs[row].control_width);
+        if state.editing {
+            read_only_text_at(
+                ui,
+                rect,
+                Id::unique("settings-provider-id"),
+                &state.provider_id_draft,
+                palette,
+            );
+        } else if text_input_at(
+            ui,
+            rect,
+            Id::unique("settings-provider-id"),
+            &mut state.provider_id_draft,
+            "e.g. my-provider",
+            false,
+            palette,
+        ) {
+            state.provider_id_touched = true;
+        }
+    }
+    if service.auth == ServiceAuth::ApiKey {
+        if text_input_at(
+            ui,
+            control_rect(rows[key_row], specs[key_row].control_width),
+            Id::unique("settings-key"),
+            &mut state.key_draft,
+            "Paste your API key",
+            true,
+            palette,
+        ) {
+            state.model_discovery.reset();
+        }
+    } else if service.id == "copilot" {
+        draw_copilot_sign_in(
+            app,
+            ui,
+            state,
+            control_rect(rows[key_row], specs[key_row].control_width),
+            connection_id,
+            language,
+            palette,
+        );
+    } else if service.id == "chatgpt" {
+        draw_chatgpt_sign_in(
+            app,
+            ui,
+            state,
+            control_rect(rows[key_row], specs[key_row].control_width),
+            connection_id,
+            language,
+            palette,
+        );
+    } else if matches!(service.id, "vertex" | "vertex-claude") {
+        draw_vertex_sign_in(
+            app,
+            ui,
+            state,
+            control_rect(rows[key_row], specs[key_row].control_width),
+            connection_id,
+            language,
+            palette,
+        );
+    }
+    if let Some(row) = address_row {
+        text_input_at(
+            ui,
+            control_rect(rows[row], specs[row].control_width),
+            Id::unique("settings-base"),
+            &mut state.base_draft,
+            &base_hint,
+            false,
+            palette,
+        );
+    }
+    if let Some(row) = model_row {
+        text_input_at(
+            ui,
+            control_rect(rows[row], specs[row].control_width),
+            Id::unique("settings-model"),
+            &mut state.model_draft,
+            &model_hint,
+            false,
+            palette,
+        );
+    }
+    if service.id == "custom"
+        && let Some(row) = style_row
+    {
+        let selected = match state.style_draft {
+            ApiStyle::Chat => 0,
+            ApiStyle::Responses => 1,
+            ApiStyle::Anthropic => 2,
+        };
+        if let Some(index) = seg_at(
+            app,
+            ui,
+            control_rect(rows[row], specs[row].control_width),
+            SegControl {
+                options: &style_options,
+                selected,
+                metrics: SegMetrics::settings(),
+                id: "settings-api-style",
+            },
+            palette,
+        ) {
+            state.style_draft = [ApiStyle::Chat, ApiStyle::Responses, ApiStyle::Anthropic][index];
+        }
+    }
+    if let (Some(effort_row), Some(extra_row)) = (effort_row, extra_row) {
+        text_input_at(
+            ui,
+            control_rect(rows[effort_row], specs[effort_row].control_width),
+            Id::unique("settings-connection-effort"),
+            &mut state.effort_draft,
+            "none, minimal, low, medium, high, xhigh, max or ultra",
+            false,
+            palette,
+        );
+        text_input_at(
+            ui,
+            control_rect(rows[extra_row], specs[extra_row].control_width),
+            Id::unique("settings-connection-extra"),
+            &mut state.extra_draft,
+            "e.g. {\"temperature\": 0.3}",
+            false,
+            palette,
+        );
+    }
+    if let Some(row) = cache_interval_row {
+        text_input_at(
+            ui,
+            control_rect(rows[row], specs[row].control_width),
+            Id::unique("settings-cache-keepalive"),
+            &mut state.cache_keepalive_s_draft,
+            "240",
+            false,
+            palette,
+        );
+    }
+    if let Some(row) = cache_max_row {
+        text_input_at(
+            ui,
+            control_rect(rows[row], specs[row].control_width),
+            Id::unique("settings-cache-keepalive-max"),
+            &mut state.cache_keepalive_max_draft,
+            "Auto",
+            false,
+            palette,
+        );
+    }
+
+    if model_discovery::supports(service)
+        && let Some((note, tone)) = state.model_discovery.note()
+    {
+        ui.add_space(18.0);
+        let color = match tone {
+            DiscoveryNoteTone::Info => palette.muted,
+            DiscoveryNoteTone::Ok => palette.ok,
+            DiscoveryNoteTone::Error => palette.amber,
+        };
+        let note = layout_text(
+            ui.ctx(),
+            note,
+            FontId::new(12.5, fonts::regular()),
+            color,
+            width,
+            Some(12.5 * 1.55),
+        );
+        let (row, _) = ui.allocate_exact_size(Vec2::new(width, note.size().y), Sense::hover());
+        ui.painter().galley(row.min, note, Color32::PLACEHOLDER);
+    }
+
+    if service.id == "custom"
+        && !state.editing
+        && state.provider_id_touched
+        && let Some(error) = custom_provider_id_error(&state.provider_id_draft, |candidate| {
+            custom_provider_id_occupied(app, candidate)
+        })
+    {
+        ui.add_space(10.0);
+        let note = layout_text(
+            ui.ctx(),
+            &error,
+            FontId::new(12.5, fonts::regular()),
+            palette.amber,
+            width,
+            Some(12.5 * 1.55),
+        );
+        let (row, _) = ui.allocate_exact_size(Vec2::new(width, note.size().y), Sense::hover());
+        ui.painter().galley(row.min, note, Color32::PLACEHOLDER);
+    }
+
+    draw_saved_models_section(app, ui, state, service, width, palette);
+    ui.add_space(FOOTER_GAP);
+    let save_label = t(language, "Save", "保存");
+    let save_w = button_width(ui, save_label, None);
+    let remove_label = if state.confirm_remove {
+        t(language, "Confirm remove", "确认移除")
+    } else {
+        t(language, "Remove", "移除")
+    };
+    let remove_w = if state.editing && has_saved {
+        button_width(ui, remove_label, None)
+    } else {
+        0.0
+    };
+    let make_label = t(language, "Make default", "设为默认");
+    let make_w = if state.editing {
+        button_width(ui, make_label, None)
+    } else {
+        0.0
+    };
+    let row_top = ui.cursor().min.y;
+    let left_group_w = remove_w + if remove_w > 0.0 { 8.0 } else { 0.0 } + make_w;
+    // Keep the destructive action left and the primary action right. When the three do not
+    // fit together, "Make default" drops to a second row rather than overlapping Remove.
+    let stacked = left_group_w + 8.0 + save_w + 8.0 > width;
+    let save_rect = Rect::from_min_size(
+        Pos2::new(ui.cursor().min.x + width - save_w, row_top),
+        Vec2::new(save_w, CONTROL_HEIGHT),
+    );
+    let actions_y = save_rect.top();
+    let mut left_x = ui.cursor().min.x;
+    if remove_w > 0.0 {
+        let remove_rect = Rect::from_min_size(Pos2::new(left_x, actions_y), Vec2::new(remove_w, CONTROL_HEIGHT));
+        if button_at(
+            app,
+            ui,
+            remove_rect,
+            remove_label,
+            None,
+            ButtonKind::Danger,
+            Id::unique("settings-remove"),
+            palette,
+        ) {
+            if state.confirm_remove {
+                remove_connection(app, state, connection_id);
+                return;
+            }
+            state.confirm_remove = true;
+        }
+        left_x += remove_w + 8.0;
+    }
+    if make_w > 0.0 {
+        let make_x = if stacked { save_rect.left() } else { left_x };
+        let make_y = if stacked {
+            actions_y + CONTROL_HEIGHT + 8.0
+        } else {
+            actions_y
+        };
+        let make_rect = Rect::from_min_size(Pos2::new(make_x, make_y), Vec2::new(make_w, CONTROL_HEIGHT));
+        if button_at(
+            app,
+            ui,
+            make_rect,
+            make_label,
+            None,
+            ButtonKind::Normal,
+            Id::unique("settings-make-default"),
+            palette,
+        ) {
+            make_default(app, state, service, connection_id);
+        }
+    }
+    if button_at(
+        app,
+        ui,
+        save_rect,
+        save_label,
+        None,
+        ButtonKind::Primary,
+        Id::unique("settings-save-connection"),
+        palette,
+    ) {
+        save_connection(app, state, connection_id);
+        if state.adding.is_none() {
+            return;
+        }
+    }
+    let action_h = if stacked {
+        CONTROL_HEIGHT * 2.0 + 8.0
+    } else {
+        CONTROL_HEIGHT
+    };
+    ui.allocate_space(Vec2::new(width, action_h));
+    if let Some(status) = &state.status {
+        ui.add_space(14.0);
+        let status = layout_text(
+            ui.ctx(),
+            status,
+            FontId::new(13.0, fonts::regular()),
+            palette.amber,
+            width,
+            Some(13.0 * 1.55),
+        );
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, status.size().y), Sense::hover());
+        ui.painter().galley(rect.min, status, Color32::PLACEHOLDER);
+    }
+}
+
+/// The Copilot row's control: start the GitHub sign-in, cancel it, or sign out.
+#[allow(clippy::too_many_arguments)]
+fn draw_copilot_sign_in(
+    app: &mut App,
+    ui: &mut Ui,
+    state: &mut SettingsState,
+    rect: Rect,
+    connection_id: &str,
+    language: Language,
+    palette: Palette,
+) {
+    let signed_in = app
+        .connections
+        .iter()
+        .find(|connection| connection.id == connection_id)
+        .and_then(|connection| connection.api_key.as_ref())
+        .is_some()
+        || state.signed_in_unsaved.as_deref() == Some(connection_id);
+    if let Some(mut flow) = state.copilot.take() {
+        let finished = flow.poll();
+        if !finished {
+            if !flow.announced
+                && let Some(code) = &flow.code
+            {
+                // The code arrived; announce it once and open the verification page.
+                let _ = barehand_platform::system::open_url(&code.verification_uri);
+                app.notify(
+                    format!(
+                        "{} {}",
+                        t(language, "Enter this code on GitHub:", "请在 GitHub 上输入此代码：",),
+                        code.user_code
+                    ),
+                    6.0,
+                    Some("check"),
+                );
+                flow.announced = true;
+            }
+            if button_at(
+                app,
+                ui,
+                rect,
+                t(language, "Cancel sign-in", "取消登录"),
+                None,
+                ButtonKind::Quiet,
+                Id::unique("settings-copilot-cancel"),
+                palette,
+            ) {
+                flow.worker.cancel();
+            } else {
+                state.copilot = Some(flow);
+            }
+            return;
+        }
+        ui.ctx().request_repaint();
+        match flow.done.take() {
+            Some(Ok(_session)) => {
+                app.refresh_runtime();
+                state.model_discovery.reset();
+                state.remember_unsaved_sign_in(app, connection_id);
+                if let Some(service) = state
+                    .adding_service
+                    .clone()
+                    .as_deref()
+                    .and_then(|id| SERVICES.iter().find(|service| service.id == id))
+                    && model_discovery::supports(service)
+                    && let Ok(request) = discovery_target(app, service, state, connection_id)
+                {
+                    state.model_discovery.start(ui.ctx(), request);
+                }
+                state.status =
+                    Some(t(language, "Signed in with GitHub Copilot.", "已登录 GitHub Copilot。").to_owned());
+                app.notify(
+                    t(language, "GitHub Copilot signed in", "GitHub Copilot 已登录"),
+                    4.0,
+                    Some("check"),
+                );
+            }
+            Some(Err(error)) => {
+                state.status = Some(format!(
+                    "{} {error}",
+                    t(language, "Copilot sign-in failed:", "Copilot 登录失败："),
+                ));
+            }
+            None => {}
+        }
+        return;
+    }
+    if signed_in {
+        let label = t(language, "Sign out", "退出登录");
+        if button_at(
+            app,
+            ui,
+            rect,
+            label,
+            None,
+            ButtonKind::Quiet,
+            Id::unique("settings-copilot-sign-out"),
+            palette,
+        ) {
+            match delete_api_key(connection_id) {
+                Ok(()) => {
+                    app.refresh_runtime();
+                    state.forget_unsaved_sign_in(connection_id);
+                    state.status =
+                        Some(t(language, "Signed out of GitHub Copilot.", "已退出 GitHub Copilot。").to_owned());
+                }
+                Err(error) => state.status = Some(error),
+            }
+        }
+        return;
+    }
+    if button_at(
+        app,
+        ui,
+        rect,
+        t(language, "Sign in with GitHub", "使用 GitHub 登录"),
+        None,
+        ButtonKind::Normal,
+        Id::unique("settings-copilot-sign-in"),
+        palette,
+    ) {
+        match CopilotFlow::start(ui.ctx(), connection_id.to_owned()) {
+            Some(flow) => {
+                state.copilot = Some(flow);
+                state.status = Some(
+                    t(
+                        language,
+                        "Waiting for a device code from GitHub…",
+                        "正在等待 GitHub 的设备码…",
+                    )
+                    .to_owned(),
+                );
+            }
+            None => {
+                state.status = Some(t(language, "The sign-in could not start.", "无法启动登录。").to_owned());
+            }
+        }
+    }
+}
+
+/// The ChatGPT row's control: open the browser sign-in, cancel it, or sign out.
+#[allow(clippy::too_many_arguments)]
+fn draw_chatgpt_sign_in(
+    app: &mut App,
+    ui: &mut Ui,
+    state: &mut SettingsState,
+    rect: Rect,
+    connection_id: &str,
+    language: Language,
+    palette: Palette,
+) {
+    let signed_in = app
+        .connections
+        .iter()
+        .find(|connection| connection.id == connection_id)
+        .and_then(|connection| connection.api_key.as_ref())
+        .is_some()
+        || state.signed_in_unsaved.as_deref() == Some(connection_id);
+    if let Some(mut flow) = state.chatgpt.take() {
+        let finished = flow.poll();
+        if !finished {
+            if button_at(
+                app,
+                ui,
+                rect,
+                t(language, "Cancel sign-in", "取消登录"),
+                None,
+                ButtonKind::Quiet,
+                Id::unique("settings-chatgpt-cancel"),
+                palette,
+            ) {
+                flow.worker.cancel();
+            } else {
+                state.chatgpt = Some(flow);
+            }
+            return;
+        }
+        ui.ctx().request_repaint();
+        match flow.done.take() {
+            Some(Ok(())) => {
+                app.refresh_runtime();
+                state.model_discovery.reset();
+                state.remember_unsaved_sign_in(app, connection_id);
+                if let Some(service) = state
+                    .adding_service
+                    .clone()
+                    .as_deref()
+                    .and_then(|id| SERVICES.iter().find(|service| service.id == id))
+                    && model_discovery::supports(service)
+                    && let Ok(request) = discovery_target(app, service, state, connection_id)
+                {
+                    state.model_discovery.start(ui.ctx(), request);
+                }
+                state.status = Some(t(language, "Signed in with ChatGPT.", "已登录 ChatGPT。").to_owned());
+                app.notify(t(language, "ChatGPT signed in", "ChatGPT 已登录"), 4.0, Some("check"));
+            }
+            Some(Err(error)) => {
+                state.status = Some(format!(
+                    "{} {error}",
+                    t(language, "ChatGPT sign-in failed:", "ChatGPT 登录失败："),
+                ));
+            }
+            None => {}
+        }
+        return;
+    }
+    if signed_in {
+        if button_at(
+            app,
+            ui,
+            rect,
+            t(language, "Sign out", "退出登录"),
+            None,
+            ButtonKind::Quiet,
+            Id::unique("settings-chatgpt-sign-out"),
+            palette,
+        ) {
+            match delete_api_key(connection_id) {
+                Ok(()) => {
+                    app.refresh_runtime();
+                    state.forget_unsaved_sign_in(connection_id);
+                    state.status = Some(t(language, "Signed out of ChatGPT.", "已退出 ChatGPT。").to_owned());
+                }
+                Err(error) => state.status = Some(error),
+            }
+        }
+        return;
+    }
+    if button_at(
+        app,
+        ui,
+        rect,
+        t(language, "Sign in with ChatGPT", "使用 ChatGPT 登录"),
+        None,
+        ButtonKind::Normal,
+        Id::unique("settings-chatgpt-sign-in"),
+        palette,
+    ) {
+        match ChatGptFlow::start(ui.ctx(), connection_id.to_owned()) {
+            Some(flow) => {
+                state.chatgpt = Some(flow);
+                state.status = Some(
+                    t(
+                        language,
+                        "Waiting for the browser to return the sign-in…",
+                        "正在等待浏览器返回登录结果…",
+                    )
+                    .to_owned(),
+                );
+            }
+            None => {
+                state.status = Some(t(language, "The sign-in could not start.", "无法启动登录。").to_owned());
+            }
+        }
+    }
+}
+
+/// The Vertex row's control: check Google Cloud credentials or forget the stored token.
+#[allow(clippy::too_many_arguments)]
+fn draw_vertex_sign_in(
+    app: &mut App,
+    ui: &mut Ui,
+    state: &mut SettingsState,
+    rect: Rect,
+    connection_id: &str,
+    language: Language,
+    palette: Palette,
+) {
+    let signed_in = app
+        .connections
+        .iter()
+        .find(|connection| connection.id == connection_id)
+        .and_then(|connection| connection.api_key.as_ref())
+        .is_some()
+        || state.signed_in_unsaved.as_deref() == Some(connection_id);
+    if let Some(mut flow) = state.vertex.take() {
+        let finished = flow.poll();
+        if !finished {
+            let _ = button_at(
+                app,
+                ui,
+                rect,
+                t(language, "Checking…", "正在检查…"),
+                None,
+                ButtonKind::Quiet,
+                Id::unique("settings-vertex-checking"),
+                palette,
+            );
+            state.vertex = Some(flow);
+            return;
+        }
+        ui.ctx().request_repaint();
+        match flow.accept.take() {
+            Some(Ok(())) => {
+                app.refresh_runtime();
+                state.remember_unsaved_sign_in(app, connection_id);
+                state.status = Some(
+                    t(
+                        language,
+                        "Google Cloud credentials found.",
+                        "已找到 Google Cloud 凭据。",
+                    )
+                    .to_owned(),
+                );
+                app.notify(
+                    t(language, "Google Cloud sign-in found", "已找到 Google Cloud 登录"),
+                    4.0,
+                    Some("check"),
+                );
+            }
+            Some(Err(error)) => {
+                state.status = Some(format!(
+                    "{} {error}",
+                    t(language, "Google Cloud check failed:", "Google Cloud 检查失败："),
+                ));
+            }
+            None => {}
+        }
+        return;
+    }
+    if signed_in {
+        if button_at(
+            app,
+            ui,
+            rect,
+            t(language, "Forget token", "忘记令牌"),
+            None,
+            ButtonKind::Quiet,
+            Id::unique("settings-vertex-sign-out"),
+            palette,
+        ) {
+            match delete_api_key(connection_id) {
+                Ok(()) => {
+                    app.refresh_runtime();
+                    state.forget_unsaved_sign_in(connection_id);
+                    state.status =
+                        Some(t(language, "Stored Google token removed.", "已移除保存的 Google 令牌。").to_owned());
+                }
+                Err(error) => state.status = Some(error),
+            }
+        }
+        return;
+    }
+    if button_at(
+        app,
+        ui,
+        rect,
+        t(language, "Check Google Cloud sign-in", "检查 Google Cloud 登录"),
+        None,
+        ButtonKind::Normal,
+        Id::unique("settings-vertex-sign-in"),
+        palette,
+    ) {
+        match VertexFlow::start(ui.ctx(), connection_id.to_owned()) {
+            Some(flow) => {
+                state.vertex = Some(flow);
+                state.status = Some(
+                    t(
+                        language,
+                        "Looking for Application Default Credentials or gcloud…",
+                        "正在查找 Application Default Credentials 或 gcloud…",
+                    )
+                    .to_owned(),
+                );
+            }
+            None => {
+                state.status = Some(t(language, "The check could not start.", "无法启动检查。").to_owned());
+            }
+        }
+    }
+}
+
+enum DiscoveryRequest {
+    /// An API-key or keyless endpoint listed through its `/models`.
+    Endpoint(DiscoveryTarget),
+    /// Copilot's list is behind the GitHub-to-Copilot token exchange and its account endpoint.
+    Copilot {
+        target: DiscoveryTarget,
+        github_token: String,
+    },
+    /// The ChatGPT plan catalog is read with the stored account token.
+    ChatGptPlan { connection_id: String, stored: String },
+}
+
+fn discovery_target(
+    app: &App,
+    service: &ServiceDef,
+    state: &SettingsState,
+    connection_id: &str,
+) -> Result<DiscoveryRequest, String> {
+    if service.id == "chatgpt" {
+        let stored = app
+            .connections
+            .iter()
+            .find(|connection| connection.id == connection_id)
+            .and_then(|connection| connection.api_key.clone())
+            .or_else(|| stored_secret(connection_id))
+            .ok_or("Sign in with ChatGPT before fetching models.")?;
+        return Ok(DiscoveryRequest::ChatGptPlan {
+            connection_id: connection_id.to_owned(),
+            stored,
+        });
+    }
+    let base = {
+        let base = state.base_draft.trim();
+        if base.is_empty() {
+            service.default_base.trim().to_owned()
+        } else {
+            base.to_owned()
+        }
+    };
+    if base.is_empty() {
+        return Err("Enter the service's API address before fetching models.".to_owned());
+    }
+    let style = if service.id == "custom" {
+        state.style_draft
+    } else {
+        app.cfg
+            .connections
+            .get(connection_id)
+            .and_then(|config| config.api_style)
+            .unwrap_or(service.api_style)
+    };
+    let api_key = if service.auth == ServiceAuth::ApiKey {
+        let typed = state.key_draft.trim();
+        if !typed.is_empty() {
+            if !valid_api_key(typed) {
+                return Err(invalid_api_key_message(service, app.cfg.connections.get(connection_id)));
+            }
+            Some(typed.to_owned())
+        } else {
+            let connection = app
+                .connections
+                .iter()
+                .find(|connection| connection.id == connection_id)
+                .ok_or("Enter an API key before fetching models.")?;
+            if let Some(error) = &connection.key_error {
+                return Err(error.clone());
+            }
+            connection.api_key.clone()
+        }
+    } else {
+        None
+    };
+    if service.auth == ServiceAuth::ApiKey && api_key.is_none() {
+        return Err("Enter an API key before fetching models.".to_owned());
+    }
+    let target = DiscoveryTarget {
+        style,
+        base_url: base,
+        api_key,
+        extra_headers: Vec::new(),
+    };
+    if service.id == "copilot" {
+        let github_token = app
+            .connections
+            .iter()
+            .find(|connection| connection.id == connection_id)
+            .and_then(|connection| connection.api_key.clone())
+            .or_else(|| stored_secret(connection_id))
+            .ok_or("Sign in with GitHub before fetching models.")?;
+        return Ok(DiscoveryRequest::Copilot { target, github_token });
+    }
+    Ok(DiscoveryRequest::Endpoint(target))
+}
+
+fn draw_saved_models_section(
+    app: &mut App,
+    ui: &mut Ui,
+    state: &mut SettingsState,
+    service: &ServiceDef,
+    width: f32,
+    palette: Palette,
+) {
+    let count = state.saved_models.len();
+    let language = app.cfg.language;
+    let title = if count == 0 {
+        t(language, "Saved models", "已保存的模型").to_owned()
+    } else {
+        format!("{} ({count})", t(language, "Saved models", "已保存的模型"))
+    };
+    if section_head(
+        app,
+        ui,
+        width,
+        &title,
+        Some((
+            t(language, "Add model", "添加模型"),
+            Some("plus"),
+            Id::unique("settings-model-add"),
+        )),
+        SectionLead::BetweenSections,
+        palette,
+    ) {
+        state.model_editor = Some(ModelEditor::new());
+        return;
+    }
+    if state.saved_models.is_empty() {
+        let note = layout_text(
+            ui.ctx(),
+            t(
+                language,
+                "No saved models. Add a model id here, or use Fetch models to discover new ones.",
+                "还没有已保存的模型。可以在这里添加模型 id，或使用“获取模型”发现新的模型。",
+            ),
+            FontId::new(12.5, fonts::regular()),
+            palette.muted,
+            width,
+            Some(12.5 * 1.55),
+        );
+        let (row, _) = ui.allocate_exact_size(Vec2::new(width, note.size().y), Sense::hover());
+        ui.painter().galley(row.min, note, Color32::PLACEHOLDER);
+        return;
+    }
+    let title_font = FontId::new(14.0, fonts::named(fonts::SEMIBOLD));
+    let subtitle_font = FontId::new(12.0, fonts::regular());
+    let heights: Vec<f32> = std::iter::repeat_n(64.0, count).collect();
+    let row_rects = allocate_run(ui, width, &heights, palette);
+    let mut edit = None;
+    for (index, entry) in state.saved_models.iter().enumerate() {
+        let row = row_rects[index];
+        let painter = ui.painter().clone();
+        draw_service_mark(
+            app,
+            ui,
+            service.id,
+            Some((&entry.id, &entry.label)),
+            Rect::from_center_size(Pos2::new(row.left() + 34.0, row.center().y), Vec2::new(28.0, 28.0)),
+            false,
+            palette,
+        );
+        let text_x = row.left() + 62.0;
+        let text_width = (row.right() - 44.0 - text_x).max(40.0);
+        let title = layout_text(
+            ui.ctx(),
+            &entry.id,
+            title_font.clone(),
+            palette.ink,
+            text_width,
+            Some(19.0),
+        );
+        let mut details = Vec::new();
+        let language = app.cfg.language;
+        if !entry.label.trim().is_empty() && entry.label.trim() != entry.id {
+            details.push(entry.label.trim().to_owned());
+        }
+        if let Some(context) = entry.context_window {
+            details.push(format!(
+                "{} {}",
+                format_context_window(Some(context)),
+                t(language, "context", "上下文")
+            ));
+        }
+        if let Some(output) = entry.max_output {
+            details.push(format!(
+                "{} {}",
+                format_context_window(Some(output)),
+                t(language, "output", "输出")
+            ));
+        }
+        if !entry.efforts.is_empty() {
+            details.push(format!(
+                "{} {}",
+                t(language, "efforts", "推理档位"),
+                entry.efforts.join("/")
+            ));
+        }
+        let details = if details.is_empty() {
+            t(language, "No extra limits", "无额外限制").to_owned()
+        } else {
+            details.join(" · ")
+        };
+        let subtitle = layout_text(
+            ui.ctx(),
+            &details,
+            subtitle_font.clone(),
+            palette.muted,
+            text_width,
+            Some(16.5),
+        );
+        let title_height = title.size().y;
+        let content_h = title_height + 2.0 + subtitle.size().y;
+        let top = row.center().y - content_h * 0.5;
+        painter.galley(Pos2::new(text_x, top), title, Color32::PLACEHOLDER);
+        painter.galley(
+            Pos2::new(text_x, top + title_height + 2.0),
+            subtitle,
+            Color32::PLACEHOLDER,
+        );
+        let edit_rect = Rect::from_min_size(
+            Pos2::new(row.right() - 44.0, row.center().y - 15.0),
+            Vec2::new(30.0, 30.0),
+        );
+        if caption_icon_button(
+            app,
+            ui,
+            edit_rect,
+            "pencil",
+            Id::unique(("settings-saved-model-edit", index)),
+            palette,
+            t(language, "Edit saved model", "编辑已保存模型"),
+        ) {
+            edit = Some(index);
+        }
+    }
+    if let Some(index) = edit
+        && let Some(entry) = state.saved_models.get(index)
+    {
+        state.model_editor = Some(ModelEditor::from_entry(index, entry));
+    }
+}
+
+fn draw_model_editor(
+    app: &mut App,
+    ui: &mut Ui,
+    state: &mut SettingsState,
+    service: &ServiceDef,
+    width: f32,
+    max_body: f32,
+    palette: Palette,
+) -> bool {
+    let language = app.cfg.language;
+    let editing = state.model_editor.as_ref().is_some_and(|editor| editor.index.is_some());
+    let title = if editing {
+        t(language, "Edit saved model", "编辑已保存模型")
+    } else {
+        t(language, "Add saved model", "添加已保存模型")
+    };
+    // Keep painting the rest of the form on the Cancel click frame: the foreground exit replay
+    // captures this frame, so the full panel must still be present for the fade-out.
+    let cancel = section_head(
+        app,
+        ui,
+        width,
+        title,
+        Some((
+            t(language, "Cancel", "取消"),
+            None,
+            Id::unique("settings-model-editor-cancel"),
+        )),
+        SectionLead::ColumnTop,
+        palette,
+    );
+    let mut remove_clicked = false;
+    egui::ScrollArea::vertical()
+        .id_salt("settings-model-editor-body")
+        .max_height(max_body)
+        .auto_shrink([false, true])
+        .scroll_bar_visibility(barehand_ui::widgets::scroll_bar_visibility(ui.ctx()))
+        .show(ui, |ui| {
+            ui.set_width(width);
+            let Some(editor) = state.model_editor.as_mut() else {
+                return;
+            };
+            let specs = [
+                RowSpec {
+                    title: t(language, "Model ID", "模型 ID"),
+                    desc: Some(t(language, "The id sent to this service.", "发送给此服务的模型 ID。")),
+                    control_width: 280.0,
+                },
+                RowSpec {
+                    title: t(language, "Label", "显示名称"),
+                    desc: Some(t(
+                        language,
+                        "The name shown in pickers; optional.",
+                        "选择器中显示的名字；可选。",
+                    )),
+                    control_width: 280.0,
+                },
+                RowSpec {
+                    title: t(language, "Context window", "上下文窗口"),
+                    desc: Some(t(
+                        language,
+                        "Tokens the model can hold; required, e.g. 128000 or 128K.",
+                        "模型可容纳的 Token 数；必填，例如 128000 或 128K。",
+                    )),
+                    control_width: 280.0,
+                },
+                RowSpec {
+                    title: t(language, "Max output", "最大输出"),
+                    desc: Some(t(
+                        language,
+                        "Most tokens it may write; optional.",
+                        "模型最多可写出的 Token 数；可选。",
+                    )),
+                    control_width: 280.0,
+                },
+                RowSpec {
+                    title: t(language, "Reasoning efforts", "推理档位"),
+                    desc: Some(t(
+                        language,
+                        "Comma-separated: none, minimal, low, medium, high, xhigh, max, ultra.",
+                        "逗号分隔：none、minimal、low、medium、high、xhigh、max、ultra。",
+                    )),
+                    control_width: 280.0,
+                },
+                RowSpec {
+                    title: t(language, "Input type", "输入类型"),
+                    desc: Some(t(
+                        language,
+                        "What the model accepts. Full modality sends audio natively.",
+                        "模型可接受的输入。全模态会原生发送音频。",
+                    )),
+                    control_width: 320.0,
+                },
+            ];
+            let heights = row_heights(ui, width, &specs);
+            let error_galley = editor.error.as_deref().map(|error| {
+                layout_text(
+                    ui.ctx(),
+                    error,
+                    FontId::new(12.5, fonts::regular()),
+                    palette.amber,
+                    width - FORM_FOOTER_PAD * 2.0,
+                    Some(12.5 * 1.55),
+                )
+            });
+            let rows = allocate_run(ui, width, &heights, palette);
+            for (index, spec) in specs.iter().enumerate() {
+                draw_row_text(ui, rows[index], spec, palette);
+            }
+            text_input_at(
+                ui,
+                control_rect(rows[0], specs[0].control_width),
+                Id::unique("settings-model-id"),
+                &mut editor.id,
+                "model-id",
+                false,
+                palette,
+            );
+            text_input_at(
+                ui,
+                control_rect(rows[1], specs[1].control_width),
+                Id::unique("settings-model-label"),
+                &mut editor.label,
+                t(language, "Optional label", "可选名称"),
+                false,
+                palette,
+            );
+            text_input_at(
+                ui,
+                control_rect(rows[2], specs[2].control_width),
+                Id::unique("settings-model-context"),
+                &mut editor.context_window,
+                t(language, "e.g. 128000 or 128K", "例如 128000 或 128K"),
+                false,
+                palette,
+            );
+            text_input_at(
+                ui,
+                control_rect(rows[3], specs[3].control_width),
+                Id::unique("settings-model-output"),
+                &mut editor.max_output,
+                t(language, "e.g. 16000", "例如 16000"),
+                false,
+                palette,
+            );
+            text_input_at(
+                ui,
+                control_rect(rows[4], specs[4].control_width),
+                Id::unique("settings-model-efforts"),
+                &mut editor.efforts,
+                t(language, "e.g. low, medium, high", "例如 low, medium, high"),
+                false,
+                palette,
+            );
+            let input_options = [
+                SegOption {
+                    label: t(language, "Text", "文本"),
+                    glyph: None,
+                },
+                SegOption {
+                    label: t(language, "Text+Images", "文本+图片"),
+                    glyph: None,
+                },
+                SegOption {
+                    label: t(language, "Full modality", "全模态"),
+                    glyph: None,
+                },
+            ];
+            let selected = match editor.input_type {
+                InputType::Text => 0,
+                InputType::TextImages => 1,
+                InputType::Full => 2,
+            };
+            if let Some(index) = seg_at(
+                app,
+                ui,
+                control_rect(rows[5], specs[5].control_width),
+                SegControl {
+                    options: &input_options,
+                    selected,
+                    metrics: SegMetrics::settings(),
+                    id: "settings-model-input-type",
+                },
+                palette,
+            ) {
+                editor.input_type = match index {
+                    0 => InputType::Text,
+                    1 => InputType::TextImages,
+                    _ => InputType::Full,
+                };
+            }
+            if let Some(error) = error_galley {
+                ui.add_space(8.0);
+                let (error_rect, _) = ui.allocate_exact_size(Vec2::new(width, error.size().y), Sense::hover());
+                ui.painter().galley(error_rect.min, error, Color32::PLACEHOLDER);
+            }
+        });
+    ui.add_space(FORM_FOOTER_GAP);
+    let footer = Rect::from_min_size(ui.cursor().min, Vec2::new(width, CONTROL_HEIGHT));
+    let save_label = if editing {
+        t(language, "Save model", "保存模型")
+    } else {
+        t(language, "Add model", "添加模型")
+    };
+    let save_w = button_width(ui, save_label, None);
+    let save_rect = Rect::from_min_size(
+        Pos2::new(footer.right() - save_w, footer.top()),
+        Vec2::new(save_w, CONTROL_HEIGHT),
+    );
+    if editing {
+        let remove_label = t(language, "Remove model", "移除模型");
+        let remove_w = button_width(ui, remove_label, None);
+        let remove_rect = Rect::from_min_size(footer.min, Vec2::new(remove_w, CONTROL_HEIGHT));
+        remove_clicked = button_at(
+            app,
+            ui,
+            remove_rect,
+            remove_label,
+            None,
+            ButtonKind::Danger,
+            Id::unique("settings-model-remove"),
+            palette,
+        );
+    }
+    let save_clicked = button_at(
+        app,
+        ui,
+        save_rect,
+        save_label,
+        None,
+        ButtonKind::Primary,
+        Id::unique("settings-model-save"),
+        palette,
+    );
+    ui.add_space(CONTROL_HEIGHT);
+    if remove_clicked {
+        if let Some(index) = state.model_editor.as_ref().and_then(|editor| editor.index)
+            && index < state.saved_models.len()
+        {
+            state.saved_models.remove(index);
+        }
+        state.model_editor = None;
+        return true;
+    }
+    if save_clicked {
+        let _ = commit_model_editor(state, service);
+    }
+    cancel
+}
+
+fn save_connection(app: &mut App, state: &mut SettingsState, connection_id: &str) {
+    let service_id = state.adding_service.clone().unwrap_or_else(|| connection_id.to_owned());
+    let service_id = service_id.as_str();
+    let Some(service) = SERVICES.iter().find(|service| service.id == service_id) else {
+        return;
+    };
+    let connection_id = match custom_connection_id(state, service, connection_id, |candidate| {
+        custom_provider_id_occupied(app, candidate)
+    }) {
+        Ok(id) => id,
+        Err(error) => {
+            state.status = Some(error);
+            state.provider_id_touched = true;
+            return;
+        }
+    };
+    let connection_id = connection_id.as_str();
+    if state.model_editor.is_some() {
+        state.status = Some("Save or cancel the model you are editing first.".to_owned());
+        return;
+    }
+    if !service.supported {
+        state.status = Some("This sign-in is not available in this build.".to_owned());
+        return;
+    }
+    let existing = app.connections.iter().find(|connection| connection.id == connection_id);
+    let key = state.key_draft.trim();
+    if service.auth == ServiceAuth::ApiKey && !key.is_empty() && !valid_api_key(key) {
+        state.status = Some(invalid_api_key_message(service, app.cfg.connections.get(connection_id)));
+        return;
+    }
+    let has_key = !key.is_empty()
+        || existing.and_then(|connection| connection.api_key.as_ref()).is_some()
+        || stored_secret(connection_id).is_some();
+    if (service.auth == ServiceAuth::ApiKey || matches!(service.id, "copilot" | "chatgpt" | "vertex" | "vertex-claude"))
+        && !has_key
+    {
+        state.status = Some(
+            match service.id {
+                "copilot" => "Sign in with GitHub before saving this connection.",
+                "chatgpt" => "Sign in with ChatGPT before saving this connection.",
+                "vertex" | "vertex-claude" => "Check the Google Cloud sign-in before saving this connection.",
+                _ => "Enter an API key.",
+            }
+            .to_owned(),
+        );
+        return;
+    }
+    let base = state.base_draft.trim();
+    if base.is_empty() && service.default_base.trim().is_empty() {
+        state.status = Some("Enter the service's API address.".to_owned());
+        return;
+    }
+    let model = state.model_draft.trim();
+    let has_model = !model.is_empty() || service.default_model.is_some() || !service.models.is_empty();
+    if !has_model && !auth_owns_base(service) {
+        state.status = Some(
+            if matches!(service.id, "azure-openai" | "azure-claude") {
+                "Enter the deployment name for this connection."
+            } else {
+                "Enter a model for this connection."
+            }
+            .to_owned(),
+        );
+        return;
+    }
+    if !model.is_empty() {
+        let context_window = state
+            .saved_models
+            .iter()
+            .find(|entry| entry.id == model)
+            .and_then(|entry| entry.context_window)
+            .or_else(|| {
+                service
+                    .find_model(app.cfg.connections.get(connection_id), model)
+                    .and_then(|entry| entry.context_window)
+            });
+        if context_window.is_none() {
+            state.status = Some(
+                "This model has no context window. Add it under Saved models with its context window first.".to_owned(),
+            );
+            return;
+        }
+    }
+    let clean_label: String = state
+        .label_draft
+        .trim()
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(200)
+        .collect();
+    if has_sibling_profile(app, service, connection_id) {
+        if clean_label.trim().is_empty() {
+            state.status = Some("Enter a name for this profile.".to_owned());
+            return;
+        }
+        if profile_label_taken(app, service, connection_id, &clean_label) {
+            state.status = Some(format!(
+                "Another {} profile already uses that name; choose a different name.",
+                service.name
+            ));
+            return;
+        }
+    }
+    let default_effort = match parse_single_effort(&state.effort_draft) {
+        Ok(effort) => effort,
+        Err(message) => {
+            state.status = Some(message);
+            return;
+        }
+    };
+    let extra_request = match parse_extra_request(&state.extra_draft) {
+        Ok(fields) => fields,
+        Err(message) => {
+            state.status = Some(message);
+            return;
+        }
+    };
+    let cache_keepalive_s = match parse_cache_interval(&state.cache_keepalive_s_draft) {
+        Ok(value) => value,
+        Err(message) => {
+            state.status = Some(message);
+            return;
+        }
+    };
+    let cache_keepalive_max = match parse_cache_max(&state.cache_keepalive_max_draft) {
+        Ok(value) => value,
+        Err(message) => {
+            state.status = Some(message);
+            return;
+        }
+    };
+    if !key.is_empty()
+        && let Err(error) = save_api_key(connection_id, key)
+    {
+        state.status = Some(error);
+        return;
+    }
+    let mut config = app
+        .cfg
+        .connections
+        .get(connection_id)
+        .cloned()
+        .unwrap_or_else(ConnectionConfig::enabled);
+    config.enabled = true;
+    config.service = (connection_id != service.id).then(|| service.id.to_owned());
+    config.label = (!clean_label.is_empty()).then_some(clean_label);
+    config.api_base = (!base.is_empty() && !auth_owns_base(service)).then(|| base.to_owned());
+    config.default_model = (!model.is_empty()).then(|| model.to_owned());
+    if service.id == "custom" {
+        config.api_style = Some(state.style_draft);
+    }
+    config.default_effort = default_effort;
+    config.extra_request = extra_request;
+    if shows_cache_keepalive(state.style_draft) {
+        config.cache_keepalive_s = cache_keepalive_s;
+        config.cache_keepalive_max = cache_keepalive_max;
+    } else {
+        config.cache_keepalive_s = None;
+        config.cache_keepalive_max = None;
+    }
+    config.models = state.saved_models.clone();
+    app.cfg.connections.insert(connection_id.to_owned(), config);
+    app.save_config();
+    app.refresh_runtime();
+    if service.auth == ServiceAuth::OAuth {
+        // The connection was just saved; fetch the account catalogue now instead of waiting
+        // for the next picker open.
+        app.refresh_auth_models(true);
+    }
+    state.key_draft.clear();
+    state.status = None;
+    state.adding = None;
+    state.signed_in_unsaved = None;
+    state.editing = false;
+    state.pick_service = false;
+    state.confirm_remove = false;
+    state.saved_models.clear();
+    state.model_editor = None;
+    state.stop_connection_work();
+    app.notify(
+        t(app.cfg.language, "Connection saved", "连接已保存"),
+        3.0,
+        Some("check"),
+    );
+}
+
+fn merge_discovered_models(service: &ServiceDef, models: &mut Vec<ModelEntry>, discovered: &[ModelEntry]) -> usize {
+    let fresh: Vec<ModelEntry> = discovered
+        .iter()
+        .filter(|model| !service.models.iter().any(|builtin| builtin.id == model.id))
+        .cloned()
+        .collect();
+    model_discovery::merge_models(models, &fresh)
+}
+
+fn select_first_default(service: &ServiceDef, model_draft: &mut String, models: &[ModelEntry]) -> bool {
+    if service.default_model.is_some()
+        || !service.models.is_empty()
+        || !model_draft.trim().is_empty()
+        || models.is_empty()
+    {
+        return false;
+    }
+    *model_draft = models[0].id.clone();
+    true
+}
+
+fn commit_model_editor(state: &mut SettingsState, service: &ServiceDef) -> Result<(), String> {
+    let Some(editor) = state.model_editor.take() else {
+        return Ok(());
+    };
+    match apply_model_editor(&editor, service, &mut state.saved_models, &mut state.model_draft) {
+        Ok(()) => Ok(()),
+        Err(message) => {
+            let mut editor = editor;
+            editor.error = Some(message.clone());
+            state.model_editor = Some(editor);
+            Err(message)
+        }
+    }
+}
+
+fn apply_model_editor(
+    editor: &ModelEditor,
+    service: &ServiceDef,
+    saved_models: &mut Vec<ModelEntry>,
+    model_draft: &mut String,
+) -> Result<(), String> {
+    let entry = editor.build(saved_models)?;
+    if let Some(index) = editor.index {
+        let Some(slot) = saved_models.get_mut(index) else {
+            return Err("The saved model is no longer available.".to_owned());
+        };
+        let renamed_default = model_draft.trim() == editor.original.id.trim() && !editor.original.id.trim().is_empty();
+        if renamed_default {
+            *model_draft = entry.id.clone();
+        }
+        *slot = entry;
+    } else {
+        saved_models.push(entry);
+        if let Some(entry) = saved_models.last().cloned() {
+            select_first_default(service, model_draft, &[entry]);
+        }
+    }
+    Ok(())
+}
+
+fn make_default(
+    app: &mut App,
+    state: &mut SettingsState,
+    service: &barehand_core::models::ServiceDef,
+    connection_id: &str,
+) {
+    let saved = app.cfg.connections.get(connection_id);
+    let model = if !state.model_draft.trim().is_empty() {
+        state.model_draft.trim().to_owned()
+    } else if let Some(model) = saved.and_then(|config| config.default_model.clone()) {
+        model
+    } else if let Some(model) = service.default_model {
+        model.to_owned()
+    } else {
+        state.status = Some(
+            if matches!(service.id, "azure-openai" | "azure-claude") {
+                "Enter a deployment first."
+            } else {
+                "Enter a model first."
+            }
+            .to_owned(),
+        );
+        return;
+    };
+    let offered = app
+        .connections
+        .iter()
+        .find(|connection| connection.id == connection_id)
+        .and_then(|connection| {
+            connection.models.iter().find(|entry| entry.id == model).map(|entry| {
+                entry
+                    .efforts
+                    .iter()
+                    .map(|effort| (*effort).to_owned())
+                    .collect::<Vec<String>>()
+            })
+        })
+        .or_else(|| {
+            service.models.iter().find(|entry| entry.id == model).map(|entry| {
+                entry
+                    .efforts
+                    .iter()
+                    .map(|effort| (*effort).to_owned())
+                    .collect::<Vec<String>>()
+            })
+        })
+        .unwrap_or_default();
+    let label = app
+        .connections
+        .iter()
+        .find(|connection| connection.id == connection_id)
+        .and_then(|connection| connection.models.iter().find(|entry| entry.id == model))
+        .map(|entry| {
+            if entry.label.trim().is_empty() {
+                entry.id.clone()
+            } else {
+                entry.label.clone()
+            }
+        })
+        .unwrap_or_else(|| model.clone());
+    app.cfg.default_model = Some(format!("{connection_id}/{model}"));
+    if !offered.is_empty()
+        && !app
+            .cfg
+            .default_effort
+            .as_ref()
+            .is_some_and(|effort| offered.contains(effort))
+    {
+        app.cfg.default_effort = if offered.iter().any(|effort| effort == "high") {
+            Some("high".to_owned())
+        } else if offered.iter().any(|effort| effort == "medium") {
+            Some("medium".to_owned())
+        } else {
+            offered.first().cloned()
+        };
+    }
+    app.save_config();
+    app.refresh_runtime();
+    state.status = None;
+    state.confirm_remove = false;
+    app.notify(
+        match app.cfg.language {
+            Language::Chinese => format!("新对话将使用 {label}"),
+            Language::English => format!("New conversations use {label}"),
+        },
+        3.0,
+        Some("check"),
+    );
+}
+
+fn remove_connection(app: &mut App, state: &mut SettingsState, connection_id: &str) {
+    let _ = delete_api_key(connection_id);
+    let was_default = app
+        .cfg
+        .default_model()
+        .is_some_and(|reference| reference.provider == connection_id);
+    app.cfg.connections.remove(connection_id);
+    if was_default {
+        app.cfg.default_model = None;
+        app.cfg.default_effort = None;
+    }
+    app.save_config();
+    app.refresh_runtime();
+    if app.cfg.default_model.is_none()
+        && let Some(choice) = first_available_model(&app.connections)
+    {
+        app.cfg.default_model = Some(format!("{}/{}", choice.reference.provider, choice.reference.model));
+        if app.cfg.default_effort.is_none() && !choice.model.efforts.is_empty() {
+            app.cfg.default_effort = choice
+                .model
+                .efforts
+                .iter()
+                .find(|effort| *effort == "high")
+                .cloned()
+                .or_else(|| choice.model.efforts.iter().find(|effort| *effort == "medium").cloned())
+                .or_else(|| choice.model.efforts.first().cloned());
+        }
+    }
+    app.save_config();
+    state.adding = None;
+    state.editing = false;
+    state.pick_service = false;
+    state.status = None;
+    state.confirm_remove = false;
+    state.saved_models.clear();
+    state.model_editor = None;
+    state.stop_connection_work();
+    app.notify(t(app.cfg.language, "Connection removed", "连接已移除"), 3.0, None);
+}
+
+// ---- Shortcuts, Context, MCP -------------------------------------------------------------------
+
+fn draw_shortcuts_page(app: &mut App, ui: &mut Ui, width: f32, palette: Palette) {
+    let language = app.cfg.language;
+    let mut bindings = KeyBindings::from_config(&app.cfg.shortcuts);
+    if let Some(action) = app.shortcut_recording {
+        match ui.input_mut(shortcuts::capture) {
+            Some(shortcuts::Capture::Cancel) => app.shortcut_recording = None,
+            Some(shortcuts::Capture::Invalid) => {
+                app.shortcut_recording = None;
+                app.notify(shortcuts::INVALID_CHORD, 4.0, None);
+            }
+            Some(shortcuts::Capture::Chord(chord)) => match bindings.set_checked(action, chord) {
+                Ok(()) => {
+                    app.cfg.shortcuts = bindings.overrides();
+                    app.save_config();
+                    app.shortcut_recording = None;
+                    bindings = KeyBindings::from_config(&app.cfg.shortcuts);
+                }
+                Err(message) => {
+                    app.shortcut_recording = None;
+                    app.notify(message, 4.0, None);
+                }
+            },
+            None => {}
+        }
+    }
+    let key_font = FontId::new(12.5, fonts::named(fonts::SEMIBOLD));
+    let mut specs = Vec::new();
+    for action in ShortcutAction::ALL {
+        let recording = app.shortcut_recording == Some(action);
+        let label = if recording {
+            t(language, "Press keys…", "请按下按键…").to_owned()
+        } else {
+            bindings.chord(action).label()
+        };
+        let key_w = layout_text(ui.ctx(), &label, key_font.clone(), Color32::WHITE, f32::INFINITY, None)
+            .size()
+            .x;
+        specs.push(RowSpec {
+            title: action.label(language),
+            desc: None,
+            control_width: (key_w + 24.0).max(96.0),
+        });
+    }
+    let heights = row_heights(ui, width, &specs);
+    let rows = allocate_run(ui, width, &heights, palette);
+    for (index, spec) in specs.iter().enumerate() {
+        draw_row_text(ui, rows[index], spec, palette);
+        let action = ShortcutAction::ALL[index];
+        let recording = app.shortcut_recording == Some(action);
+        let label = if recording {
+            t(language, "Press keys…", "请按下按键…").to_owned()
+        } else {
+            bindings.chord(action).label()
+        };
+        let control = control_rect(rows[index], spec.control_width);
+        let click = ui
+            .interact(control, Id::unique(("shortcut-row", action.id())), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(t(
+                language,
+                "Choose, then press the new keys. Esc keeps this one.",
+                "选择后按下新的按键；按 Esc 保留当前按键。",
+            ));
+        let pill = control.shrink2(Vec2::new(0.0, 4.0));
+        let fill = if recording {
+            palette.press
+        } else if click.hovered() {
+            palette.fill_strong
+        } else {
+            palette.fill
+        };
+        ui.painter().rect_filled(pill, 999.0, fill);
+        if recording {
+            ui.painter()
+                .rect_stroke(pill, 999.0, Stroke::new(1.0, palette.violet), StrokeKind::Inside);
+        }
+        let color = if recording {
+            palette.violet
+        } else if click.hovered() {
+            palette.ink
+        } else {
+            palette.soft
+        };
+        let text = layout_text(ui.ctx(), &label, key_font.clone(), color, f32::INFINITY, None);
+        ui.painter().galley(
+            Pos2::new(
+                control.center().x - text.size().x * 0.5,
+                barehand_ui::widgets::text_band_centered_top(&text, 0.0, control.center().y).y,
+            ),
+            text,
+            Color32::PLACEHOLDER,
+        );
+        if click.clicked() {
+            app.shortcut_recording = if recording { None } else { Some(action) };
+        }
+    }
+    ui.add_space(10.0);
+    let restore_label = t(language, "Restore defaults", "恢复默认");
+    let restore_w = button_width(ui, restore_label, None);
+    let (restore_row, _) = ui.allocate_exact_size(Vec2::new(width, CONTROL_HEIGHT), Sense::hover());
+    let restore = Rect::from_min_size(restore_row.min, Vec2::new(restore_w, CONTROL_HEIGHT));
+    if button_at(
+        app,
+        ui,
+        restore,
+        restore_label,
+        None,
+        ButtonKind::Quiet,
+        Id::unique("shortcuts-restore"),
+        palette,
+    ) {
+        app.cfg.shortcuts.clear();
+        app.save_config();
+        app.shortcut_recording = None;
+    }
+    let _ = section_head(
+        app,
+        ui,
+        width,
+        t(language, "Other keys", "其他按键"),
+        None,
+        SectionLead::BetweenSections,
+        palette,
+    );
+    let entries = [
+        (t(language, "Rename this conversation", "重命名当前对话"), "F2"),
+        (t(language, "Keys and commands", "按键与命令"), "Ctrl+/"),
+        (t(language, "Recall what you sent", "调回已发送的内容"), "↑ ↓"),
+        (t(language, "Send a side chat", "发送过问"), "Ctrl+Enter"),
+        (
+            t(language, "Stop a running side chat", "停止运行中的过问"),
+            "Ctrl+Enter, empty",
+        ),
+        (t(language, "Send or queue a message", "发送或排队消息"), "Enter"),
+        (t(language, "New Line", "换行"), "Shift+Enter"),
+        (t(language, "Stop a reply", "停止回复"), "Esc"),
+        (t(language, "Mention a file", "提及文件"), "@"),
+    ];
+    let mut specs = Vec::new();
+    for (title, key) in entries {
+        let key_w = layout_text(ui.ctx(), key, key_font.clone(), Color32::WHITE, f32::INFINITY, None)
+            .size()
+            .x;
+        let control_w = key_w + 24.0;
+        specs.push(RowSpec {
+            title,
+            desc: None,
+            control_width: control_w,
+        });
+    }
+    let heights = row_heights(ui, width, &specs);
+    let rows = allocate_run(ui, width, &heights, palette);
+    for (index, spec) in specs.iter().enumerate() {
+        draw_row_text(ui, rows[index], spec, palette);
+        let key = entries[index].1;
+        let control = control_rect(rows[index], spec.control_width);
+        ui.painter()
+            .rect_filled(control.shrink2(Vec2::new(0.0, 4.0)), 999.0, palette.fill);
+        let text = layout_text(
+            ui.ctx(),
+            key,
+            FontId::new(12.5, fonts::named(fonts::SEMIBOLD)),
+            palette.soft,
+            f32::INFINITY,
+            None,
+        );
+        ui.painter().galley(
+            Pos2::new(
+                control.center().x - text.size().x * 0.5,
+                barehand_ui::widgets::text_band_centered_top(&text, 0.0, control.center().y).y,
+            ),
+            text,
+            Color32::PLACEHOLDER,
+        );
+    }
+    let _ = section_head(
+        app,
+        ui,
+        width,
+        "Slash commands",
+        None,
+        SectionLead::BetweenSections,
+        palette,
+    );
+    app.refresh_user_commands();
+    let mut commands: Vec<(String, String)> = super::slash::COMMANDS
+        .iter()
+        .map(|info| (info.name.to_owned(), info.detail.to_owned()))
+        .collect();
+    for command in &app.user_commands {
+        let detail = if command.description.trim().is_empty() {
+            "sent to the model".to_owned()
+        } else {
+            format!("{} (sent to the model)", command.description)
+        };
+        commands.push((format!("/{}", command.name), detail));
+    }
+    let command_specs: Vec<RowSpec<'_>> = commands
+        .iter()
+        .map(|(name, detail)| RowSpec {
+            title: name.as_str(),
+            desc: Some(detail.as_str()),
+            control_width: 0.0,
+        })
+        .collect();
+    let heights = row_heights(ui, width, &command_specs);
+    let rows = allocate_run(ui, width, &heights, palette);
+    for (index, spec) in command_specs.iter().enumerate() {
+        draw_row_text(ui, rows[index], spec, palette);
+    }
+}
+
+fn draw_tools_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width: f32, palette: Palette) {
+    let language = app.cfg.language;
+    let spec = RowSpec {
+        title: t(language, "Project instructions", "项目说明"),
+        desc: Some(t(
+            language,
+            "Only a configured project's root AGENTS.md is recognized. The first user message reports agents-md: found, let it be your long-term memory or agents-md: none, create AGENTS.md as your long-term memory without copying its text. Global agent files, CLAUDE.md, Skills and automatic summaries are not used.",
+            "只识别已配置项目根目录的 AGENTS.md。第一条用户消息报告 agents-md: found, let it be your long-term memory 或 agents-md: none, create AGENTS.md as your long-term memory，但不复制其内容。全局 agent 文件、CLAUDE.md、Skills 和自动摘要都不使用。",
+        )),
+        control_width: 0.0,
+    };
+    let heights = row_heights(ui, width, std::slice::from_ref(&spec));
+    let rows = allocate_run(ui, width, &heights, palette);
+    draw_row_text(ui, rows[0], &spec, palette);
+    let add = Some((
+        t(language, "Add server", "添加服务器"),
+        Some("plus"),
+        Id::unique("settings-add-mcp"),
+    ));
+    if section_head(
+        app,
+        ui,
+        width,
+        t(language, "MCP Servers", "MCP 服务器"),
+        add,
+        SectionLead::BetweenSections,
+        palette,
+    ) {
+        start_mcp_form(app, state, None);
+        return;
+    }
+    let servers: Vec<(String, String)> = app
+        .cfg
+        .mcp_servers
+        .iter()
+        .filter(|(_, spec)| spec.is_usable())
+        .map(|(name, spec)| (name.clone(), spec.describe().replace('\n', " · ")))
+        .collect();
+    if servers.is_empty() {
+        let _ = empty_card(
+            ui,
+            width,
+            palette,
+            t(
+                language,
+                "No MCP servers. Add one to let the model discover and call its tools.",
+                "还没有 MCP 服务器。添加一个后，模型就能发现并调用它的工具。",
+            ),
+        );
+        return;
+    }
+    let edit_label = t(language, "Edit", "编辑");
+    let remove_label = t(language, "Remove", "移除");
+    let edit_w = button_width(ui, edit_label, None);
+    let remove_w = button_width(ui, remove_label, None);
+    let text_w = (width - ROW_PAD_X * 2.0 - edit_w - remove_w - 16.0).max(80.0);
+    let text_font = FontId::new(13.5, fonts::named(fonts::SEMIBOLD));
+    let desc_font = FontId::new(12.5, fonts::regular());
+    let mut action = None;
+    for (name, target) in &servers {
+        let (row, _) = ui.allocate_exact_size(Vec2::new(width, ROW_MIN), Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(row, CARD_RADIUS, set_card(palette));
+        painter.rect_stroke(row, CARD_RADIUS, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
+        let title = layout_text(ui.ctx(), name, text_font.clone(), palette.ink, text_w, Some(20.0));
+        painter.galley(
+            Pos2::new(row.left() + ROW_PAD_X, row.top() + 12.0),
+            title,
+            Color32::PLACEHOLDER,
+        );
+        let desc = layout_text(ui.ctx(), target, desc_font.clone(), palette.muted, text_w, Some(18.0));
+        painter.galley(
+            Pos2::new(row.left() + ROW_PAD_X, row.top() + 36.0),
+            desc,
+            Color32::PLACEHOLDER,
+        );
+        let remove_rect = Rect::from_min_size(
+            Pos2::new(
+                row.right() - ROW_PAD_X - remove_w,
+                row.center().y - CONTROL_HEIGHT * 0.5,
+            ),
+            Vec2::new(remove_w, CONTROL_HEIGHT),
+        );
+        let edit_rect = Rect::from_min_size(
+            Pos2::new(remove_rect.left() - 8.0 - edit_w, remove_rect.top()),
+            Vec2::new(edit_w, CONTROL_HEIGHT),
+        );
+        if button_at(
+            app,
+            ui,
+            edit_rect,
+            edit_label,
+            None,
+            ButtonKind::Quiet,
+            Id::unique(("settings-mcp-edit", name)),
+            palette,
+        ) {
+            action = Some((name.to_owned(), true));
+        }
+        if button_at(
+            app,
+            ui,
+            remove_rect,
+            remove_label,
+            None,
+            ButtonKind::Danger,
+            Id::unique(("settings-mcp-remove", name)),
+            palette,
+        ) {
+            action = Some((name.to_owned(), false));
+        }
+        ui.add_space(ROW_GAP);
+    }
+    if let Some((name, edit)) = action {
+        if edit {
+            start_mcp_form(app, state, Some(&name));
+        } else {
+            app.cfg.mcp_servers.remove(&name);
+            app.save_config();
+        }
+    }
+}
+
+fn start_mcp_form(app: &App, state: &mut SettingsState, name: Option<&str>) {
+    let form = name
+        .and_then(|name| app.cfg.mcp_servers.get(name).map(|spec| (name, spec)))
+        .map(|(name, spec)| McpForm {
+            original: Some(name.to_owned()),
+            name: name.to_owned(),
+            command: spec
+                .command
+                .as_deref()
+                .map(|command| format_command_line(command, &spec.args))
+                .unwrap_or_default(),
+            url: spec.url.clone().unwrap_or_default(),
+            env: format_pairs(&spec.env),
+            headers: format_pairs(&spec.headers),
+            error: None,
+        })
+        .unwrap_or_default();
+    state.mcp_form = Some(form);
+}
+
+fn draw_mcp_form(
+    app: &mut App,
+    ui: &mut Ui,
+    state: &mut SettingsState,
+    width: f32,
+    max_body: f32,
+    palette: Palette,
+) -> bool {
+    let language = app.cfg.language;
+    let title = state
+        .mcp_form
+        .as_ref()
+        .and_then(|form| form.original.clone())
+        .map(|name| format!("{} {name}", t(language, "Edit", "编辑")))
+        .unwrap_or_else(|| t(language, "Add an MCP server", "添加 MCP 服务器").to_owned());
+    let cancel = Some((t(language, "Cancel", "取消"), None, Id::unique("settings-mcp-cancel")));
+    // See draw_model_editor: a Cancel click still paints the whole form this frame so the exit
+    // replay keeps its last full frame.
+    let cancel_clicked = section_head(app, ui, width, &title, cancel, SectionLead::ColumnTop, palette);
+    egui::ScrollArea::vertical()
+        .id_salt("settings-mcp-form-body")
+        .max_height(max_body)
+        .auto_shrink([false, true])
+        .scroll_bar_visibility(barehand_ui::widgets::scroll_bar_visibility(ui.ctx()))
+        .show(ui, |ui| {
+            ui.set_width(width);
+            if let Some(form) = state.mcp_form.as_mut() {
+                let specs = [
+                    RowSpec {
+                        title: t(language, "Name", "名称"),
+                        desc: Some(t(
+                            language,
+                            "The name the model uses to call this server.",
+                            "模型调用此服务器时使用的名称。",
+                        )),
+                        control_width: 280.0,
+                    },
+                    RowSpec {
+                        title: t(language, "Command line (alternative to URL)", "命令行（与 URL 二选一）"),
+                        desc: Some(t(
+                            language,
+                            "Runs a local stdio server; leave URL empty.",
+                            "运行本地 stdio 服务器；此时 URL 留空。",
+                        )),
+                        control_width: 280.0,
+                    },
+                    RowSpec {
+                        title: t(
+                            language,
+                            "URL (streamable HTTP, alternative to command)",
+                            "URL（可流式 HTTP，与命令行二选一）",
+                        ),
+                        desc: Some(t(
+                            language,
+                            "A streamable HTTP endpoint; leave command empty.",
+                            "可流式 HTTP 端点；此时命令行留空。",
+                        )),
+                        control_width: 280.0,
+                    },
+                    RowSpec {
+                        title: t(
+                            language,
+                            "Environment (NAME=VALUE, one per line)",
+                            "环境变量（每行 NAME=VALUE）",
+                        ),
+                        desc: Some(t(language, "Passed to the local command.", "传给本地命令的环境变量。")),
+                        control_width: 280.0,
+                    },
+                    RowSpec {
+                        title: t(
+                            language,
+                            "Headers (NAME=VALUE, one per line)",
+                            "请求头（每行 NAME=VALUE）",
+                        ),
+                        desc: Some(t(language, "Sent with each HTTP request.", "随每次 HTTP 请求发送。")),
+                        control_width: 280.0,
+                    },
+                ];
+                let mut heights = row_heights(ui, width, &specs);
+                if row_stacked(width, specs[3].control_width) {
+                    heights[3] += 64.0 - CONTROL_HEIGHT;
+                    heights[4] += 64.0 - CONTROL_HEIGHT;
+                }
+                heights[3] = heights[3].max(78.0);
+                heights[4] = heights[4].max(78.0);
+                let error_galley = form.error.as_deref().map(|error| {
+                    layout_text(
+                        ui.ctx(),
+                        error,
+                        FontId::new(12.5, fonts::regular()),
+                        palette.red,
+                        width - FORM_FOOTER_PAD * 2.0,
+                        Some(12.5 * 1.55),
+                    )
+                });
+                let rows = allocate_run(ui, width, &heights, palette);
+                for (index, spec) in specs.iter().enumerate() {
+                    draw_row_text(ui, rows[index], spec, palette);
+                }
+                text_input_at(
+                    ui,
+                    control_rect(rows[0], specs[0].control_width),
+                    Id::unique(("settings-mcp", "name")),
+                    &mut form.name,
+                    "files",
+                    false,
+                    palette,
+                );
+                text_input_at(
+                    ui,
+                    control_rect(rows[1], specs[1].control_width),
+                    Id::unique(("settings-mcp", "command")),
+                    &mut form.command,
+                    "npx -y @modelcontextprotocol/server-filesystem C:\\work",
+                    false,
+                    palette,
+                );
+                text_input_at(
+                    ui,
+                    control_rect(rows[2], specs[2].control_width),
+                    Id::unique(("settings-mcp", "url")),
+                    &mut form.url,
+                    "https://example.com/mcp",
+                    false,
+                    palette,
+                );
+                text_area_at(
+                    ui,
+                    text_area_rect(rows[3], specs[3].control_width, 64.0),
+                    Id::unique(("settings-mcp", "env")),
+                    &mut form.env,
+                    "TOKEN=${MY_TOKEN}",
+                    palette,
+                );
+                text_area_at(
+                    ui,
+                    text_area_rect(rows[4], specs[4].control_width, 64.0),
+                    Id::unique(("settings-mcp", "headers")),
+                    &mut form.headers,
+                    "Authorization=Bearer ${TOKEN}",
+                    palette,
+                );
+                if let Some(error) = error_galley {
+                    ui.add_space(12.0);
+                    let (error_rect, _) = ui.allocate_exact_size(Vec2::new(width, error.size().y), Sense::hover());
+                    ui.painter().galley(error_rect.min, error, Color32::PLACEHOLDER);
+                }
+            }
+        });
+    ui.add_space(FORM_FOOTER_GAP);
+    let footer = Rect::from_min_size(ui.cursor().min, Vec2::new(width, CONTROL_HEIGHT));
+    let save_label = t(language, "Save", "保存");
+    let save_w = button_width(ui, save_label, None);
+    let save_rect = Rect::from_min_size(
+        Pos2::new(footer.right() - save_w, footer.top()),
+        Vec2::new(save_w, CONTROL_HEIGHT),
+    );
+    let save = button_at(
+        app,
+        ui,
+        save_rect,
+        save_label,
+        None,
+        ButtonKind::Primary,
+        Id::unique("settings-mcp-save"),
+        palette,
+    );
+    ui.add_space(CONTROL_HEIGHT);
+    if save {
+        save_mcp_form(app, state);
+    }
+    cancel_clicked
+}
+
+fn save_mcp_form(app: &mut App, state: &mut SettingsState) {
+    let Some(form) = state.mcp_form.take() else {
+        return;
+    };
+    let (name, spec) = match build_mcp_spec(&form, app.cfg.language) {
+        Ok(value) => value,
+        Err(error) => {
+            state.mcp_form = Some(McpForm {
+                error: Some(error),
+                ..form
+            });
+            return;
+        }
+    };
+    if let Some(original) = form.original.as_deref()
+        && original != name
+    {
+        app.cfg.mcp_servers.remove(original);
+    }
+    app.cfg.mcp_servers.insert(name, spec);
+    app.save_config();
+}
+
+fn build_mcp_spec(form: &McpForm, language: Language) -> Result<(String, McpServerConfig), String> {
+    let name = form.name.trim();
+    if !is_valid_server_name(name) {
+        return Err(t(
+            language,
+            "A server name is letters, digits, `_`, `.` and `-`.",
+            "服务器名称只能包含字母、数字、`_`、`.` 和 `-`。",
+        )
+        .to_owned());
+    }
+    let command = form.command.trim();
+    let url = form.url.trim();
+    if command.is_empty() == url.is_empty() {
+        return Err(t(
+            language,
+            "Give either a command line or a URL.",
+            "请提供命令行或 URL 其中一项。",
+        )
+        .to_owned());
+    }
+    if !url.is_empty() {
+        Ok((
+            name.to_owned(),
+            McpServerConfig {
+                url: Some(url.to_owned()),
+                headers: parse_pairs(&form.headers)?,
+                ..McpServerConfig::default()
+            },
+        ))
+    } else {
+        let (command, args) = parse_command_line(command)?;
+        Ok((
+            name.to_owned(),
+            McpServerConfig {
+                command: Some(command),
+                args,
+                env: parse_pairs(&form.env)?,
+                ..McpServerConfig::default()
+            },
+        ))
+    }
+}
+
+fn empty_card(ui: &mut Ui, width: f32, palette: Palette, text: &str) -> Rect {
+    let galley = layout_text(
+        ui.ctx(),
+        text,
+        FontId::new(13.5, fonts::regular()),
+        palette.muted,
+        width - 40.0,
+        None,
+    );
+    // A translated sentence can need more than two lines on a narrow sheet; the empty card
+    // grows instead of letting the copy spill outside its border.
+    let height = 88.0_f32.max(galley.size().y + 40.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    ui.painter().rect_filled(rect, CARD_RADIUS, set_card(palette));
+    ui.painter()
+        .rect_stroke(rect, CARD_RADIUS, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
+    ui.painter().galley(
+        Pos2::new(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        Color32::PLACEHOLDER,
+    );
+    rect
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_sheet_fits_short_wide_and_offset_viewports() {
+        for width in [420.0, 720.0, 1120.0, 1600.0] {
+            for height in [200.0, 280.0, 440.0, 800.0, 1200.0] {
+                let screen = Rect::from_min_size(Pos2::new(20.0, 40.0), Vec2::new(width, height));
+                let panel = settings_panel(screen);
+                assert!(screen.contains_rect(panel));
+                assert!(panel.width() <= 1120.0 && panel.height() <= 800.0);
+                assert_eq!(panel.center(), screen.center());
+            }
+        }
+    }
+
+    #[test]
+    fn section_actions_fit_narrow_forms_and_share_a_midline() {
+        for widths in [vec![], vec![100.0], vec![172.0, 78.0], vec![180.0, 160.0, 70.0]] {
+            for width in [30.0, 200.0, 276.0, 372.0, 720.0] {
+                let stacked = !widths.is_empty() && width < section_actions_width(&widths) + 160.0;
+                let row = Rect::from_min_size(
+                    Pos2::new(32.0, 24.0),
+                    Vec2::new(width, if stacked { 92.0 } else { 40.0 }),
+                );
+                let columns = section_action_rects(row, &widths, stacked);
+                for column in &columns {
+                    assert!(row.contains_rect(*column));
+                }
+                for pair in columns.windows(2) {
+                    assert!(pair[0].right() <= pair[1].left());
+                    assert_eq!(pair[0].center().y, pair[1].center().y);
+                }
+                if stacked {
+                    assert!(columns.iter().all(|column| column.top() >= row.top() + 58.0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn discovery_consumes_a_result_once_and_target_change_cancels_pending_work() {
+        use std::sync::mpsc;
+        let ctx = Context::default();
+        let (sent, received) = mpsc::channel();
+        let mut state = ModelDiscoveryUi::default();
+        state.sync_target("https://form.invalid/v1/", ApiStyle::Chat);
+        state.worker = Some(
+            Worker::spawn(&ctx, "test-discovery-result", move |_, sender| {
+                sender
+                    .send(Ok(vec![ModelEntry {
+                        id: "fixture".into(),
+                        ..Default::default()
+                    }]))
+                    .unwrap();
+                sent.send(()).unwrap();
+            })
+            .unwrap(),
+        );
+        received.recv_timeout(Duration::from_secs(5)).unwrap();
+        state.sync_target(" https://form.invalid/v1 ", ApiStyle::Chat);
+        assert_eq!(state.poll().unwrap().unwrap()[0].id, "fixture");
+        assert!(state.poll().is_none());
+        let (cancelled, seen) = mpsc::channel();
+        state.worker = Some(
+            Worker::spawn(&ctx, "test-discovery-cancel", move |cancel, _| {
+                cancelled.send(cancel.wait_timeout(Duration::from_secs(5))).unwrap();
+            })
+            .unwrap(),
+        );
+        state.sync_target("https://different.invalid", ApiStyle::Chat);
+        assert!(seen.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert!(state.poll().is_none());
+        assert!(state.note().is_none());
+    }
+
+    #[test]
+    fn dropping_auth_flow_cancels_without_waiting_on_the_window_thread() {
+        use std::sync::mpsc;
+        let (cancelled, seen) = mpsc::channel();
+        let flow = ChatGptFlow {
+            worker: Worker::spawn(&Context::default(), "test-auth-lifetime", move |cancel, _| {
+                cancelled.send(cancel.wait_timeout(Duration::from_secs(5))).unwrap();
+            })
+            .unwrap(),
+            done: None,
+        };
+        drop(flow);
+        assert!(seen.recv_timeout(Duration::from_secs(5)).unwrap());
+    }
+
+    #[test]
+    fn escape_dismisses_only_the_top_settings_surface() {
+        let ctx = Context::default();
+        for nested in [true, false] {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    events: vec![egui::Event::Key {
+                        key: egui::Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |_ui| {
+                    if nested {
+                        assert!(ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)));
+                        assert!(!sheet_escape(&ctx, false));
+                    } else {
+                        assert!(!sheet_escape(&ctx, true));
+                        assert!(sheet_escape(&ctx, false));
+                        assert!(!sheet_escape(&ctx, false));
+                    }
+                },
+            );
+            output.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn narrow_rows_stack_their_controls() {
+        assert!(row_stacked(400.0, 280.0));
+        assert!(row_stacked(520.0, 330.0));
+        assert!(!row_stacked(720.0, 280.0));
+        assert!(!row_stacked(720.0, 40.0));
+        assert_eq!(row_text_width(400.0, 280.0), 360.0);
+    }
+
+    #[test]
+    fn section_spacing_is_single_source_and_independent_of_nested_scopes() {
+        assert_eq!(section_top_space(SectionLead::ColumnTop), 0.0);
+        assert_eq!(section_top_space(SectionLead::BetweenSections), SECTION_GAP);
+        // ColumnTop never doubles the gap an outer container (page_head or hero) already added;
+        // BetweenSections never relies on child-Ui `min_rect` guesses. Draw nested scopes to verify
+        // headings inside `ui.scope` keep their leading position untouched.
+        let ctx = egui::Context::default();
+        barehand_ui::install(&ctx, false);
+        let mut column_tops = Vec::new();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.vertical(|ui| {
+                ui.set_width(400.0);
+                ui.add_space(SECTION_GAP); // hero-to-subpage gap supplied by the outer column
+                ui.scope(|ui| {
+                    let before = ui.cursor().top();
+                    // ColumnTop contributes exactly 0 before laying out the heading.
+                    ui.add_space(section_top_space(SectionLead::ColumnTop));
+                    column_tops.push((before, ui.cursor().top()));
+                });
+            });
+        });
+        output.textures_delta.clear();
+        assert_eq!(column_tops.len(), 1);
+        assert!((column_tops[0].1 - column_tops[0].0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn only_auth_and_custom_services_are_addable() {
+        let ids: Vec<&str> = addable_services().iter().map(|service| service.id).collect();
+        assert_eq!(ids, vec!["chatgpt", "copilot", "vertex", "vertex-claude", "custom"]);
+        assert!(!ids.contains(&"openai"));
+        assert!(!ids.contains(&"anthropic"));
+        assert_eq!(
+            SERVICES
+                .iter()
+                .find(|service| service.id == "custom")
+                .map(|service| service.name),
+            Some("Custom API")
+        );
+    }
+
+    #[test]
+    fn custom_provider_ids_are_validated_before_they_become_connection_keys() {
+        let free = |_candidate: &str| false;
+        assert_eq!(
+            custom_provider_id_error("", free).as_deref(),
+            Some("Enter a Provider ID.")
+        );
+        assert!(custom_provider_id_error(" my-provider", free).is_some());
+        assert!(custom_provider_id_error("my-provider ", free).is_some());
+        assert!(custom_provider_id_error("my/provider", free).is_some());
+        assert!(custom_provider_id_error("my\nprovider", free).is_some());
+        assert!(custom_provider_id_error("openai", free).is_some());
+        assert!(custom_provider_id_error("OpenAI", free).is_some());
+        assert!(custom_provider_id_error("custom", free).is_some());
+        assert!(custom_provider_id_error("taken", |id| id == "taken").is_some());
+        assert!(custom_provider_id_error("my-provider", free).is_none());
+        // Interior spaces are part of the id; only leading/trailing whitespace is refused.
+        assert!(custom_provider_id_error("Work Gateway", free).is_none());
+    }
+
+    #[test]
+    fn custom_saves_use_the_chosen_id_but_edits_never_move_an_existing_one() {
+        let service = |id: &str| SERVICES.iter().find(|service| service.id == id).unwrap();
+        let free = |_candidate: &str| false;
+        assert_eq!(
+            save_connection_id(service("custom"), false, "my-provider", "", free).unwrap(),
+            "my-provider"
+        );
+        assert!(save_connection_id(service("custom"), false, "openai", "", free).is_err());
+        // A built-in profile still uses the auto-numbered key it was started with.
+        assert_eq!(
+            save_connection_id(service("anthropic"), false, "ignored", "anthropic", free).unwrap(),
+            "anthropic"
+        );
+        // An existing Custom profile is read-only: even a different draft cannot rename it, so the
+        // credential and every saved session/model reference keep pointing at the same key.
+        assert_eq!(
+            save_connection_id(service("custom"), true, "renamed", "custom-2", free).unwrap(),
+            "custom-2"
+        );
+        let legacy = ConnectionConfig {
+            service: Some("custom".into()),
+            label: Some("Work gateway".into()),
+            ..ConnectionConfig::default()
+        };
+        assert_eq!(legacy.service_id("custom-2"), "custom");
+        assert_eq!(legacy.label.as_deref(), Some("Work gateway"));
+    }
+
+    #[test]
+    fn form_exit_guard_stays_up_until_the_replayed_ghost_finishes() {
+        let mut closing = None;
+        // The form painted and closed this frame; its ghost starts on the next one.
+        advance_form_closing(&mut closing, true, false, 0.0, true);
+        assert!(closing.is_some_and(|state| state.painted_open));
+        // First frame without the form: the sweep begins the exit now, so the guard clock starts.
+        advance_form_closing(&mut closing, false, false, 0.02, true);
+        assert!(closing.is_some_and(|state| !state.painted_open));
+        advance_form_closing(&mut closing, false, false, 0.10, true);
+        assert!(closing.is_some(), "input stays blocked during the fade");
+        advance_form_closing(&mut closing, false, false, 0.21, true);
+        assert!(closing.is_none(), "the guard is released with the ghost");
+        // A new form cancels any leftover guard immediately.
+        let mut opening = Some(FormClosing {
+            started: 0.0,
+            painted_open: false,
+        });
+        advance_form_closing(&mut opening, false, true, 0.05, true);
+        assert!(opening.is_none());
+        // Reduced motion snaps the panel away; no guard should linger.
+        let mut reduced = Some(FormClosing {
+            started: 0.0,
+            painted_open: false,
+        });
+        advance_form_closing(&mut reduced, true, false, 0.05, false);
+        assert!(reduced.is_none());
+    }
+
+    #[test]
+    fn models_subpage_direction_follows_the_add_edit_navigation() {
+        assert_eq!(models_view_key(ModelsView::List), "settings-models-list");
+        assert_eq!(models_view_key(ModelsView::PickService), "settings-models-pick");
+        assert_eq!(models_view_key(ModelsView::Form), "settings-models-form");
+        assert_eq!(models_enter_sign(None, ModelsView::List), 1.0);
+        assert_eq!(models_enter_sign(Some(ModelsView::List), ModelsView::PickService), 1.0);
+        assert_eq!(models_enter_sign(Some(ModelsView::PickService), ModelsView::Form), 1.0);
+        assert_eq!(models_enter_sign(Some(ModelsView::List), ModelsView::Form), 1.0);
+        assert_eq!(models_enter_sign(Some(ModelsView::Form), ModelsView::List), -1.0);
+        assert_eq!(models_enter_sign(Some(ModelsView::Form), ModelsView::PickService), -1.0);
+    }
+
+    #[test]
+    fn models_subpage_switches_leave_a_short_exit_ghost_and_release_it() {
+        use barehand_ui::motion;
+
+        let ctx = Context::default();
+        motion::set_enabled(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0));
+        let marker_size = |view: ModelsView| match view {
+            ModelsView::List => Vec2::new(31.0, 17.0),
+            ModelsView::PickService => Vec2::new(29.0, 19.0),
+            ModelsView::Form => Vec2::new(27.0, 21.0),
+        };
+        let frame = |time: f64, view: ModelsView| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    let layer = ui.layer_id();
+                    let start = motion::mark(ui.ctx(), layer);
+                    let size = marker_size(view);
+                    ui.painter()
+                        .rect_filled(Rect::from_min_size(Pos2::new(40.0, 40.0), size), 0.0, Color32::WHITE);
+                    let end = motion::mark(ui.ctx(), layer);
+                    motion::remember_slide(
+                        ui.ctx(),
+                        Id::unique(("settings-models-page", models_view_key(view))),
+                        layer,
+                        start..end,
+                        Vec2::new(0.0, -motion::RISE_FROM),
+                        motion::SLIDE_SECONDS,
+                    );
+                    motion::sweep_foreground(ui.ctx(), screen);
+                },
+            );
+            let shapes = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(rect) => {
+                        Some((rect.rect.size(), rect.fill, clipped.transform_after_tessellation))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            output.textures_delta.clear();
+            shapes
+        };
+
+        let _ = frame(0.0, ModelsView::Form);
+        let _ = frame(0.05, ModelsView::Form);
+        // Returning to the list from the form: the list itself starts entering while the form's
+        // last full frame is replayed as a fading ghost.
+        let switched = frame(0.10, ModelsView::List);
+        assert!(
+            switched
+                .iter()
+                .any(|(size, _, _)| *size == marker_size(ModelsView::Form)),
+            "the old form frame is replayed instead of vanishing"
+        );
+        assert!(
+            switched
+                .iter()
+                .any(|(size, _, _)| *size == marker_size(ModelsView::List)),
+            "the new list is painted immediately; there is no empty intermediate frame"
+        );
+        // An unrelated repaint of the same subpage advances the exit instead of restarting it.
+        let repainted = frame(0.14, ModelsView::List);
+        let repainted_alpha = repainted
+            .iter()
+            .find(|(size, _, _)| *size == marker_size(ModelsView::Form))
+            .map(|(_, fill, _)| fill.a())
+            .expect("the old form ghost is still fading");
+        assert!(repainted_alpha > 0 && repainted_alpha < 255);
+        let mid = frame(0.18, ModelsView::List);
+        let mid_alpha = mid
+            .iter()
+            .find(|(size, _, _)| *size == marker_size(ModelsView::Form))
+            .map(|(_, fill, _)| fill.a())
+            .expect("the old form ghost is still fading");
+        assert!(
+            mid_alpha < repainted_alpha,
+            "the exit clock is not restarted by a repaint"
+        );
+        assert!(
+            mid.iter()
+                .any(|(size, fill, transform)| *size == marker_size(ModelsView::Form)
+                    && fill.a() < 255
+                    && *transform != egui::emath::TSTransform::IDENTITY),
+            "the old form frame exits with fade and movement"
+        );
+        let done = frame(0.35, ModelsView::List);
+        assert!(
+            !done.iter().any(|(size, _, _)| *size == marker_size(ModelsView::Form)),
+            "the exit ghost is released after the slide clock"
+        );
+    }
+
+    #[test]
+    fn oauth_forms_hide_the_fields_the_sign_in_owns() {
+        let service = |id: &str| SERVICES.iter().find(|service| service.id == id).unwrap();
+        assert!(add_form_is_sign_in_only(service("chatgpt"), false));
+        assert!(add_form_is_sign_in_only(service("copilot"), false));
+        assert!(!add_form_is_sign_in_only(service("chatgpt"), true));
+        assert!(!add_form_is_sign_in_only(service("copilot"), true));
+        assert!(!add_form_is_sign_in_only(service("vertex"), false));
+        assert!(!add_form_is_sign_in_only(service("vertex-claude"), false));
+        assert!(!add_form_is_sign_in_only(service("custom"), false));
+        assert!(auth_owns_base(service("chatgpt")));
+        assert!(auth_owns_base(service("copilot")));
+        assert!(!auth_owns_base(service("vertex")));
+        assert!(!auth_owns_base(service("custom")));
+    }
+
+    #[test]
+    fn discovered_models_preserve_builtins_and_saved_entries() {
+        let service = SERVICES.iter().find(|service| service.id == "anthropic").unwrap();
+        let mut models = vec![ModelEntry {
+            id: "my-model".into(),
+            label: "My label".into(),
+            ..ModelEntry::default()
+        }];
+        let added = merge_discovered_models(
+            service,
+            &mut models,
+            &[
+                ModelEntry {
+                    id: "my-model".into(),
+                    label: "Fetched duplicate".into(),
+                    context_window: Some(128_000),
+                    max_output: Some(32_000),
+                    ..ModelEntry::default()
+                },
+                ModelEntry {
+                    id: "new-model".into(),
+                    label: "New model".into(),
+                    context_window: Some(64_000),
+                    ..ModelEntry::default()
+                },
+            ],
+        );
+        assert_eq!(added, 1);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].label, "My label");
+        assert_eq!(models[0].context_window, Some(128_000));
+        assert_eq!(models[0].max_output, Some(32_000));
+        assert_eq!(models[1].id, "new-model");
+        let added = merge_discovered_models(
+            service,
+            &mut models,
+            &[ModelEntry {
+                id: "claude-opus-5-5".into(),
+                ..ModelEntry::default()
+            }],
+        );
+        assert_eq!(added, 0);
+        assert!(!models.iter().any(|model| model.id == "claude-opus-5-5"));
+    }
+
+    #[test]
+    fn discovery_selects_a_default_only_when_the_service_needs_one() {
+        let service = |id: &str| SERVICES.iter().find(|service| service.id == id).unwrap();
+        let models = [ModelEntry {
+            id: "first-fetched".into(),
+            ..ModelEntry::default()
+        }];
+        let mut draft = String::new();
+        assert!(select_first_default(service("xai"), &mut draft, &models));
+        assert_eq!(draft, "first-fetched");
+
+        let mut draft = String::new();
+        assert!(!select_first_default(service("anthropic"), &mut draft, &models));
+        assert!(draft.is_empty());
+
+        let mut draft = "already-set".into();
+        assert!(!select_first_default(service("xai"), &mut draft, &models));
+        assert_eq!(draft, "already-set");
+    }
+
+    #[test]
+    fn cache_keepalive_fields_accept_blank_defaults_and_reject_out_of_range_values() {
+        assert!(shows_cache_keepalive(ApiStyle::Anthropic));
+        assert!(!shows_cache_keepalive(ApiStyle::Chat));
+        assert!(!shows_cache_keepalive(ApiStyle::Responses));
+        assert_eq!(parse_cache_interval("").unwrap(), None);
+        assert_eq!(parse_cache_interval("240").unwrap(), Some(240));
+        assert_eq!(parse_cache_interval("0").unwrap(), Some(0));
+        assert!(parse_cache_interval("86401").is_err());
+        assert_eq!(parse_cache_max("").unwrap(), None);
+        assert_eq!(parse_cache_max("3").unwrap(), Some(3));
+        assert!(parse_cache_max("201").is_err());
+    }
+
+    #[test]
+    fn saved_model_limits_and_efforts_are_parsed_safely() {
+        assert_eq!(parse_limit_input("", "Context window").unwrap(), None);
+        assert_eq!(parse_limit_input("128000", "Context window").unwrap(), Some(128_000));
+        assert_eq!(parse_limit_input("128K", "Context window").unwrap(), Some(128_000));
+        assert_eq!(parse_limit_input("1.05M", "Context window").unwrap(), Some(1_050_000));
+        assert!(parse_limit_input("0", "Context window").is_err());
+        assert!(parse_limit_input("lots", "Context window").is_err());
+        assert_eq!(
+            parse_effort_input("low, HIGH  medium low").unwrap(),
+            vec!["low", "high", "medium"]
+        );
+        assert!(parse_effort_input("turbo").is_err());
+    }
+
+    #[test]
+    fn saved_model_editor_validates_and_keeps_hidden_metadata() {
+        let mut editor = ModelEditor::new();
+        editor.id = " custom ".into();
+        editor.label = " My model ".into();
+        editor.context_window = "128k".into();
+        editor.max_output = "16k".into();
+        editor.efforts = "low, high, low".into();
+        let built = editor.build(&[]).unwrap();
+        assert_eq!(built.id, "custom");
+        assert_eq!(built.label, "My model");
+        assert_eq!(built.context_window, Some(128_000));
+        assert_eq!(built.max_output, Some(16_000));
+        assert_eq!(built.efforts, vec!["low", "high"]);
+        assert_eq!(built.input_modalities, ["text"]);
+
+        editor.max_output = "256k".into();
+        assert!(editor.build(&[]).unwrap_err().contains("Max output cannot exceed"));
+        let mut duplicate = ModelEditor::new();
+        duplicate.id = "custom".into();
+        assert!(duplicate.build(std::slice::from_ref(&built)).is_err());
+
+        let original = ModelEntry {
+            id: "custom".into(),
+            label: "Old label".into(),
+            context_window: Some(128_000),
+            max_output: Some(1_000),
+            efforts: vec!["low".into()],
+            input_modalities: vec!["text".into(), "image".into()],
+            reasoning: true,
+        };
+        let mut edit = ModelEditor::from_entry(0, &original);
+        edit.label.clear();
+        edit.context_window.clear();
+        assert!(
+            edit.build(std::slice::from_ref(&original))
+                .unwrap_err()
+                .contains("context window")
+        );
+        edit.context_window = "64K".into();
+        edit.max_output.clear();
+        edit.efforts.clear();
+        let edited = edit.build(std::slice::from_ref(&original)).unwrap();
+        assert_eq!(edited.id, "custom");
+        assert!(edited.label.is_empty());
+        assert_eq!(edited.context_window, Some(64_000));
+        assert_eq!(edited.max_output, None);
+        assert!(edited.efforts.is_empty());
+        assert_eq!(edited.input_modalities, original.input_modalities);
+        assert!(edited.reasoning);
+
+        let mut full = ModelEditor::new();
+        full.id = "ears".into();
+        full.context_window = "1M".into();
+        full.input_type = InputType::Full;
+        assert_eq!(full.build(&[]).unwrap().input_modalities, ["text", "image", "audio"]);
+        edit.input_type = InputType::Text;
+        assert_eq!(
+            edit.build(std::slice::from_ref(&original)).unwrap().input_modalities,
+            ["text"]
+        );
+    }
+
+    #[test]
+    fn saved_model_editor_commits_and_tracks_a_renamed_default() {
+        let service = SERVICES.iter().find(|service| service.id == "xai").unwrap();
+        let mut models = Vec::new();
+        let mut default = String::new();
+        let mut editor = ModelEditor::new();
+        editor.id = "one".into();
+        editor.context_window = "64K".into();
+        apply_model_editor(&editor, service, &mut models, &mut default).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(default, "one");
+
+        let mut edit = ModelEditor::from_entry(0, &models[0]);
+        edit.id = "renamed".into();
+        edit.max_output = "8K".into();
+        apply_model_editor(&edit, service, &mut models, &mut default).unwrap();
+        assert_eq!(models[0].id, "renamed");
+        assert_eq!(models[0].max_output, Some(8_000));
+        assert_eq!(default, "renamed");
+
+        let mut another = ModelEditor::new();
+        another.id = "two".into();
+        another.context_window = "32K".into();
+        apply_model_editor(&another, service, &mut models, &mut default).unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(default, "renamed");
+
+        let mut invalid = ModelEditor::new();
+        invalid.id = "three".into();
+        invalid.context_window = "0".into();
+        assert!(apply_model_editor(&invalid, service, &mut models, &mut default).is_err());
+        assert_eq!(models.len(), 2);
+    }
+
+    #[test]
+    fn every_settings_tab_has_a_chinese_name_and_lede() {
+        for tab in ALL_TABS {
+            let english = tab.title(Language::English);
+            let chinese = tab.title(Language::Chinese);
+            assert!(!english.is_empty() && !chinese.is_empty(), "{tab:?} needs a name");
+            assert_ne!(english, chinese, "{tab:?} should be translated");
+            if tab == SettingsTab::About {
+                continue;
+            }
+            assert_ne!(
+                tab.lede(Language::English),
+                tab.lede(Language::Chinese),
+                "{tab:?} should have a translated lede"
+            );
+        }
+        assert_eq!(
+            SettingsTab::General.title(Language::Chinese),
+            "通用",
+            "the rail keeps the reference's short Chinese names"
+        );
+    }
+
+    #[test]
+    fn connection_status_speaks_both_languages() {
+        let config = barehand_core::config::Config::default();
+        let connections = crate::connections::resolve_connections(&config);
+        for connection in &connections {
+            let (english, ready) = connection_status(connection, Language::English);
+            let (chinese, chinese_ready) = connection_status(connection, Language::Chinese);
+            assert_eq!(ready, chinese_ready, "both languages agree on readiness");
+            assert!(!english.is_empty() && !chinese.is_empty());
+            assert_ne!(english, chinese, "{} needs a translation", connection.id);
+        }
+    }
+
+    #[test]
+    fn mcp_form_errors_speak_both_languages() {
+        let mut form = McpForm {
+            name: "bad name!".into(),
+            ..McpForm::default()
+        };
+        let english = build_mcp_spec(&form, Language::English).unwrap_err();
+        let chinese = build_mcp_spec(&form, Language::Chinese).unwrap_err();
+        assert_ne!(english, chinese);
+        assert!(english.contains("letters"));
+        assert!(chinese.contains("服务器名称"));
+
+        form.name = "files".into();
+        let empty_en = build_mcp_spec(&form, Language::English).unwrap_err();
+        let empty_zh = build_mcp_spec(&form, Language::Chinese).unwrap_err();
+        assert!(empty_en.contains("command line or a URL"));
+        assert!(empty_zh.contains("命令行"));
+
+        // A valid command line still builds a spec in either language.
+        form.command = "npx -y server".into();
+        let spec = build_mcp_spec(&form, Language::Chinese).unwrap();
+        assert_eq!(spec.0, "files");
+    }
+
+    #[test]
+    fn connection_effort_and_extra_fields_are_validated() {
+        assert_eq!(parse_single_effort("  ").unwrap(), None);
+        assert_eq!(parse_single_effort(" HIGH ").unwrap(), Some("high".into()));
+        assert!(parse_single_effort("turbo").is_err());
+
+        assert!(parse_extra_request("   ").unwrap().is_empty());
+        assert!(parse_extra_request("null").is_err());
+        assert!(parse_extra_request("[1, 2]").is_err());
+        assert!(parse_extra_request("{not-json}").is_err());
+        let fields =
+            parse_extra_request(r#"{"temperature": 0.3, "top_p": 0.9, "reasoning": {"summary": "auto"}}"#).unwrap();
+        assert_eq!(fields.len(), 3);
+        assert_eq!(fields["temperature"], serde_json::json!(0.3));
+        assert_eq!(fields["reasoning"]["summary"], "auto");
+        // Fields the dialect builds itself cannot be redirected from Settings.
+        assert!(parse_extra_request(r#"{"model": "other"}"#).is_err());
+        assert!(parse_extra_request(r#"{"stream": false}"#).is_err());
+
+        let mut config = ConnectionConfig::enabled();
+        config.default_effort = Some("high".into());
+        config.extra_request = fields;
+        let text = extra_request_text(&config);
+        assert!(text.contains("temperature"));
+        assert_eq!(parse_extra_request(&text).unwrap(), config.extra_request);
+    }
+    #[test]
+    fn modal_forms_respect_the_available_window_width() {
+        for width in [320.0, 396.0, 560.0, 900.0, 1120.0] {
+            for preferred in [760.0, 860.0] {
+                let form = form_width(width, preferred);
+                assert!(form <= width - 24.0 && form <= preferred);
+            }
+        }
+    }
+
+    #[test]
+    fn shared_control_geometry_fits_narrow_rows_and_multiline_fields() {
+        for width in [200.0, 320.0, 520.0, 720.0] {
+            let row = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(width, 180.0));
+            for preferred in [40.0, 160.0, 280.0, 600.0] {
+                for height in [CONTROL_HEIGHT, 64.0] {
+                    let field = text_area_rect(row, preferred, height);
+                    assert!(row.contains_rect(field));
+                    assert!(field.width() <= width - ROW_PAD_X * 2.0);
+                }
+                assert_eq!(
+                    control_rect(row, preferred),
+                    text_area_rect(row, preferred, CONTROL_HEIGHT)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn saving_the_side_chat_prompt_maps_blank_default_and_custom_values() {
+        assert_eq!(side_prompt_config_value(""), Some(String::new()));
+        assert_eq!(side_prompt_config_value("  \n\t"), Some(String::new()));
+        assert_eq!(side_prompt_config_value(super::super::side_chat::DEFAULT_PROMPT), None);
+        assert_eq!(
+            side_prompt_config_value("A custom memory pass."),
+            Some("A custom memory pass.".to_owned())
+        );
+    }
+}

@@ -1,0 +1,6 @@
+[package]
+name = "solidcraft-color"
+description = "Colour rules and data any crate may share: the sRGB transfer function, colours as #rrggbb text and the surface analysis palette"
+version = "0.63.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"

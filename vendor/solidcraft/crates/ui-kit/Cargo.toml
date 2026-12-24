@@ -1,0 +1,50 @@
+[package]
+name = "solidcraft-ui-kit"
+description = "The UI kit and its components: tokenised egui controls, panels, menus and the ribbon, app bar, history bar, navigation bar, view compass, window chrome and theme files, drawn from plain data"
+version = "0.63.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[features]
+# The kit's test fixtures (its test context and catalog, headless frames, the CPU rasteriser, the
+# gallery and theme-file fixtures) for a host's own tests of the kit with its data.
+test-support = ["dep:image"]
+
+[dependencies]
+# The same palette-role SVG parser used by plugin validation.
+solidcraft-icon-svg = { version = "0.63", path = "../icon-svg" }
+# The token contract every control draws with.
+solidcraft-theme = { version = "0.63", path = "../theme" }
+solidcraft-panel-layout = { version = "0.63", path = "../panel-layout" }
+solidcraft-ui-intent = { version = "0.63", path = "../ui-intent" }
+# The widget registry (handles, rects, counts) every control publishes into.
+solidcraft-ui-registry = { version = "0.63", path = "../ui-registry" }
+solidcraft-ui-text = { version = "0.63", path = "../ui-text" }
+solidcraft-color = { version = "0.63", path = "../color" }
+# 3D mouse descriptors, reports and calibration, re-exported as `space_mouse` so other hosts
+# (FieldCraft) read devices the way SolidCraft does (#23205). It has no dependencies of its own.
+solidcraft-space-mouse = { version = "0.63", path = "../space-mouse", features = ["serde"] }
+egui = { version = "0.37", features = [] }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+log = "0.4"
+web-time = "1"
+# Rasterises the host's icon SVGs at the size they are drawn.
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+image = { version = "0.25", default-features = false, features = ["png", "hdr"] , optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The kit reads clipboard text only. Barehand handles image paste in its Windows layer.
+arboard = { version = "3.6", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The macOS menu bar (window_chrome::native_menu; MIT OR Apache-2.0, already in the tree through
+# the desktop app).
+muda = { version = "0.21.2", default-features = false }
+
+[dev-dependencies]
+# Tests report a context locked inside its own lock (#21091).
+egui = { version = "0.37", features = ["lock_nesting_report"] }
+image = { version = "0.25", default-features = false, features = ["png", "hdr"] }
+# The gallery's coverage test reads the kit's sources; the Preferences ids test walks their string literals.
+syn = { version = "2", features = ["full", "visit"] }

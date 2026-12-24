@@ -1,0 +1,46 @@
+[package]
+name = "barehand-app"
+description = "Barehand's window host, native menus, delegate CLI and the barehand executable"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+barehand-core.workspace = true
+barehand-http.workspace = true
+barehand-provider.workspace = true
+barehand-shell.workspace = true
+barehand-terminal.workspace = true
+barehand-agent.workspace = true
+barehand-mcp.workspace = true
+barehand-snapshot.workspace = true
+barehand-ui.workspace = true
+barehand-platform.workspace = true
+
+egui.workspace = true
+egui-winit = { workspace = true, features = ["clipboard"] }
+egui-wgpu.workspace = true
+winit.workspace = true
+wgpu.workspace = true
+raw-window-handle.workspace = true
+pollster.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+windows.workspace = true
+image.workspace = true
+latex-rust.workspace = true
+log.workspace = true
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+
+[[bin]]
+name = "barehand"
+path = "src/main.rs"
+
+[lib]
+name = "barehand_app"
+path = "src/lib.rs"

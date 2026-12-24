@@ -1,0 +1,39 @@
+# Rust build output, including nested vendored crates built standalone.
+target/
+/dist/
+/build/
+
+# README videos are hosted as GitHub attachments.
+/docs/assets/promo.*.mp4
+/docs/assets/demo.*.mp4
+
+# Local signing identities and temporary certificate files.
+/signing/
+/barehand-leaf.*
+/barehand-signing.*
+*.crt
+*.cer
+*.csr
+*.srl
+*.pass
+*.pfx
+*.p12
+*.key
+*.pem
+
+# Local session data, scratch work and logs.
+/.barehand/
+.env
+.env.*
+!.env.example
+/.scratch/
+/_bh-handoff/
+/test-output/
+*.log
+
+# Editor and OS noise.
+.vs/
+.idea/
+.vscode/
+Thumbs.db
+Desktop.ini

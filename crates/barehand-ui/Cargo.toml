@@ -1,0 +1,24 @@
+[package]
+name = "barehand-ui"
+description = "FreeHand-faithful, SolidCraft-kit-based UI rendering for Barehand"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+egui.workspace = true
+barehand-platform.workspace = true
+solidcraft-ui-kit = { version = "0.63", path = "../../vendor/solidcraft/crates/ui-kit" }
+solidcraft-theme = { version = "0.63", path = "../../vendor/solidcraft/crates/theme" }
+solidcraft-ui-registry = { version = "0.63", path = "../../vendor/solidcraft/crates/ui-registry" }
+solidcraft-ui-text = { version = "0.63", path = "../../vendor/solidcraft/crates/ui-text" }
+solidcraft-icon-svg = { version = "0.63", path = "../../vendor/solidcraft/crates/icon-svg" }
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+serde.workspace = true
+serde_json.workspace = true
+image.workspace = true

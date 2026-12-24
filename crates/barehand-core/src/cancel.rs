@@ -1,0 +1,161 @@
+//! Cooperative cancellation shared by a UI stop button, the delegate's Ctrl+C handler and the
+//! network/shell workers.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+#[derive(Default)]
+struct Inner {
+    cancelled: AtomicBool,
+    lock: Mutex<()>,
+    wake: Condvar,
+    parent: Option<Arc<Inner>>,
+}
+
+/// A cheap clone that signals the same cancellation flag.
+#[derive(Clone, Default)]
+pub struct CancelToken {
+    inner: Arc<Inner>,
+}
+
+impl CancelToken {
+    /// A fresh, not-cancelled token.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A separately stoppable operation which also observes this token's cancellation.
+    /// No subscriber list is retained on the parent, so repeated operations do not grow it.
+    pub fn child_token(&self) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                parent: Some(Arc::clone(&self.inner)),
+                ..Inner::default()
+            }),
+        }
+    }
+
+    /// Signal every holder. Idempotent and callable from any thread.
+    pub fn cancel(&self) {
+        self.inner.cancelled.store(true, Ordering::SeqCst);
+        let _guard = self.inner.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.inner.wake.notify_all();
+    }
+
+    /// True once [`CancelToken::cancel`] was called.
+    pub fn is_cancelled(&self) -> bool {
+        let mut inner = self.inner.as_ref();
+        loop {
+            if inner.cancelled.load(Ordering::SeqCst) {
+                return true;
+            }
+            match inner.parent.as_deref() {
+                Some(parent) => inner = parent,
+                None => return false,
+            }
+        }
+    }
+
+    /// Wait up to `timeout` for a cancellation. Returns true when cancelled.
+    pub fn wait_timeout(&self, timeout: Duration) -> bool {
+        if self.is_cancelled() {
+            return true;
+        }
+        let started = std::time::Instant::now();
+        let mut guard = self.inner.lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if self.is_cancelled() {
+                return true;
+            }
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return false;
+            }
+            // A child has its own condvar (so it can be stopped independently). Poll its parent
+            // at a bounded interval instead of registering callbacks/children that need pruning.
+            let wait = if self.inner.parent.is_some() {
+                remaining.min(Duration::from_millis(50))
+            } else {
+                remaining
+            };
+            let (next, _) = self
+                .inner
+                .wake
+                .wait_timeout_while(guard, wait, |_| !self.is_cancelled())
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next;
+        }
+    }
+}
+
+impl std::fmt::Debug for CancelToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CancelToken")
+            .field("cancelled", &self.is_cancelled())
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn child_cancellation_is_one_way_and_observes_parent_during_wait() {
+        let parent = CancelToken::new();
+        let child = parent.child_token();
+        child.cancel();
+        assert!(child.is_cancelled());
+        assert!(!parent.is_cancelled());
+        let child = parent.child_token();
+        let grandchild = child.child_token();
+        let waiter = std::thread::spawn(move || {
+            let started = Instant::now();
+            assert!(grandchild.wait_timeout(Duration::from_secs(10)));
+            started.elapsed()
+        });
+        parent.cancel();
+        assert!(child.is_cancelled());
+        assert!(waiter.join().unwrap() < Duration::from_secs(1));
+        assert!(parent.child_token().is_cancelled());
+    }
+
+    #[test]
+    fn repeated_child_operations_do_not_accumulate_parent_state() {
+        let parent = CancelToken::new();
+        for _ in 0..20_000 {
+            let child = parent.child_token();
+            child.cancel();
+            assert!(!parent.is_cancelled());
+        }
+        assert_eq!(Arc::strong_count(&parent.inner), 1);
+        let child = parent.child_token();
+        parent.cancel();
+        assert!(child.is_cancelled());
+    }
+
+    #[test]
+    fn cancellation_wakes_a_waiter() {
+        let token = CancelToken::new();
+        let other = token.clone();
+        let handle = std::thread::spawn(move || {
+            let start = Instant::now();
+            let cancelled = other.wait_timeout(Duration::from_secs(5));
+            (cancelled, start.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(40));
+        token.cancel();
+        let (cancelled, elapsed) = handle.join().unwrap();
+        assert!(cancelled);
+        assert!(elapsed < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_plain_wait_times_out() {
+        let token = CancelToken::new();
+        assert!(!token.wait_timeout(Duration::from_millis(10)));
+        assert!(!token.is_cancelled());
+    }
+}

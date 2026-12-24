@@ -1,0 +1,18 @@
+[package]
+name = "barehand-http"
+description = "Barehand's WinHTTP transport, SSE decoder, retry policy and cancellation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+barehand-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+windows.workspace = true
+

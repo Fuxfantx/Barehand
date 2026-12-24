@@ -1,0 +1,24 @@
+[package]
+name = "barehand-agent"
+description = "The agent turn loop, editable transcript merge, meter, journal and delegate runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+barehand-core.workspace = true
+barehand-http.workspace = true
+barehand-provider.workspace = true
+barehand-shell.workspace = true
+barehand-snapshot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+# File identity for the transcript stamp; only this one query is used.
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

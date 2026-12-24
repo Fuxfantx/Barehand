@@ -1,0 +1,20 @@
+[package]
+name = "barehand-platform"
+description = "Windows-native integrations: fonts, dialogs, clipboard, taskbar, credentials, WebView2, VRR, console"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+barehand-core.workspace = true
+windows.workspace = true
+windows-core.workspace = true
+webview2-com.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true

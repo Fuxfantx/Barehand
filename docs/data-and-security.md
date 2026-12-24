@@ -1,0 +1,159 @@
+# Data, Backup and Security
+
+Barehand stores its state locally and keeps API secrets in Windows Credential Manager. This document
+describes where data lives, how to back up and restore it safely, and what Barehand does — and does not —
+protect you from.
+
+## Data home and layout
+
+The data root is `%USERPROFILE%\.barehand` by default (falling back to `HOME`, then `.`), or the directory
+named by the environment variable `BAREHAND_HOME` when set to a non-empty value.
+
+Set `BAREHAND_HOME` **before** launching Barehand to use a different data folder. This does not isolate the Windows account, environment, filesystem or credentials:
+
+```powershell
+$env:BAREHAND_HOME = Join-Path $env:TEMP ('barehand-test-' + [guid]::NewGuid())
+.\barehand.exe
+```
+
+Note: the GUI single-instance mutex (`Local\Barehand.Gui.SingleInstance.v1`) is **not** keyed by `BAREHAND_HOME`. If a Barehand window is already open in your login session, a second launch focuses that existing window rather than opening a second profile window. Close the first window first, or use a separate Windows session for a parallel profile.
+
+Directory layout (paths relative to `<Barehand home>`):
+
+| Path | Purpose |
+|---|---|
+| `config.json` | Preferences, model connections, shortcuts, MCP servers, hooks and shell environment policy. Provider keys use Credential Manager or environment variables. Literal MCP headers, custom fields and commands can still contain secrets. |
+| `config.backup.json` | Last known-readable `config.json`, refreshed after a readable load and after successful saves. |
+| `config.invalid-<timestamp>.json` | Unreadable `config.json` preserved at startup before recovery is attempted. |
+| `ui.json` | Last open conversation / project UI state. |
+| `drafts.json` | Per-conversation composer text and file attachments. Image drafts are memory-only and do not survive restarts. |
+| `models.cache.json` | Cached model lists fetched from providers. |
+| `sessions\<id>\session.json` | Session metadata: title, model/effort, working folder, project label, timestamps and the connection snapshot (base URL, wire API, extra request fields — not secrets). |
+| `sessions\<id>\transcript.json` | **The model's context**: a JSON array, or an object containing an `items` array, that the model and external editors can rewrite. |
+| `sessions\<id>\log\journal.jsonl` | **The human-visible history**: append-only event log (`user`, `step`, `assistant`, `tool_call`, `tool_result`, `turn_end`, `Changes`, etc.). |
+| `sessions\<id>\log\outputs\` | Captured shell outputs referenced by tool results. |
+| `sessions\<id>\.state\` | Run state (`meta.json` counters) and `transcript.last_good.json` (a restore checkpoint hard-linked to the last transcript Barehand itself saved). |
+| `sessions\<id>\images\`, `audio\` | Stored attachments by content-safe names. |
+| `sessions\<id>\snapshots.json` | This session's list of before/end checkpoint commits (the commit objects themselves are in `snapshots\`). |
+| `conversations\<id>\` | Managed working folders for non-project conversations. Project conversations work directly inside your project folders instead. |
+| `snapshots\<name>-<key>\` | Barehand's private Git checkpoint repository shared by all sessions with the same normalized working folder. |
+| `trash\<id>\` | Conversations deleted from the sidebar (moved here intact, restorable in **Settings → Trash**). |
+| `side-chat\` | Temporary folders for Side Chat messages, deleted when their worker ends and cleared at startup/shutdown. |
+| `commands\` | Your personal Markdown slash commands (`~/.barehand/commands`). |
+| `themes\` | Imported theme files. |
+| `logs\` | Application logs. |
+| `delegate.instances.json` | Live registry of running `-d` delegate instances for the headless instance cap and Activity view. |
+
+### The three session files — do not mix them up
+
+- **`session.json` is the index.** Sidebar listings read it.
+- **`journal.jsonl` is the display history.** The GUI renders the journal; exports (Markdown / self-contained HTML) read it. It is opened once per turn **without write sharing** on Windows so a model shell command running inside the session cannot overwrite the open journal file.
+- **`transcript.json` is model context.** It is meant to change (model compaction, model self-editing, orchestrator edits). Truncating or summarizing `transcript.json` does not erase `journal.jsonl` or the visible chat.
+
+Session and transcript IDs are validated as safe Windows path components (no separators, reserved names, wildcards, trailing dots/spaces, or over-128-char names), preventing a crafted session ID from escaping `sessions\`.
+
+### Project `AGENTS.md` and trusted folders
+
+Barehand distinguishes a **configured project folder** from a loose working folder:
+
+- If a conversation's working folder is equal to or inside a configured project, the first-message `<context>` block reports whether the **project root's `AGENTS.md`** is readable and nonempty, alongside the folder, available journal and Git paths, OS, architecture and date.
+- `AGENTS.md` contents are **not** injected into the prompt; the model is expected to read it with its shell or tools if instructed.
+- Global agent files, `CLAUDE.md` and Skills directories are not read. Project-level MCP configs are not read.
+
+## Config recovery and restoring from Trash
+
+- **Unreadable `config.json` at startup:** Barehand renames it to `config.invalid-<timestamp>.json`, restores `config.backup.json` if it parses, and otherwise starts with defaults while keeping the broken file for inspection. **Settings → About** reports what happened and offers a copyable plain-text diagnostic report.
+- **Recovering a corrupt transcript:**
+  1. Stop Barehand (or the `-d` process) so no writer is active.
+  2. Check `sessions\<id>\.state\transcript.last_good.json`. Note: Barehand maintains this as a **hard link** to `transcript.json` on its own saves. Atomic saves (temp file + rename) break the old link so the checkpoint keeps the previous saved version, whereas an *in-place* write to `transcript.json` (e.g. `Set-Content transcript.json ...` or `>>` inside the same file) overwrites both names together. Always copy the file bytes somewhere safe before editing.
+  3. Restore or fix `transcript.json` as **UTF-8 without a BOM**. In Windows PowerShell 5.1, `-Encoding utf8` adds a BOM. Write to a new file using `[IO.File]::WriteAllText($path, $text)`, validate its contents, then replace the original rather than editing the hard link in place.
+- **Trash:** Deleting a session moves it to `trash\<id>`. An existing entry with the same ID is not overwritten. Removing a project from the sidebar does not delete the project folder. Permanent deletion in **Settings → Trash** requires the session ID and can remove a managed working folder if no other conversation uses it.
+
+## Backing up and restoring your data
+
+### Full backup (recommended)
+
+1. **Exit Barehand completely.** If any turn, Side Chat or `-d` delegate is running, wait for it to finish or close it and confirm; also make sure no other Barehand processes are writing to the same `BAREHAND_HOME`.
+2. Copy these items to your backup destination:
+   - `%USERPROFILE%\.barehand\` (or your `BAREHAND_HOME` folder), **including** `config.json`, `sessions\`, `trash\`, `conversations\` (if you want non-project working files), `commands\` and `snapshots\` (if you want file-undo history to remain usable).
+   - **Credentials separately:** copying this directory does not migrate Windows Credential Manager or environment variables. On a new machine, re-enter API keys or sign in again in **Settings → Models**. Treat the backup as sensitive even if it does not contain your provider key.
+
+### Partial / portable backup
+
+- **Just settings:** copy `config.json` (keep `config.backup.json` alongside or rename it to `config.json` on restore). Do not copy secrets into `config.json` expecting Barehand to read them from there unless the connection specifies an environment variable name.
+- **Just conversations (not workspace files):** copy `sessions\` and `trash\`. Keep each session's folder ID unchanged. If `session.json` references a `cwd` that does not exist on the new machine, update the project path in Barehand or recreate the folder before running shell commands there.
+- **Note on project folders:** Barehand never copies your project repositories into `<Barehand home>`. Back up your real project folders (and their `.git`) separately with your normal source-control or backup workflow.
+
+### Restoring
+
+1. Quit Barehand on the target machine.
+2. Place `config.json`, `sessions\`, `trash\` (and optionally `conversations\`, `snapshots\`, `commands\`) under the target `BAREHAND_HOME`.
+3. Launch Barehand and re-enter credentials in **Settings → Models** if Credential Manager is empty. Verify the model connection and working folder of one restored session before starting a turn.
+
+## Security model and safety boundaries
+
+Barehand is a developer agent harness. It deliberately keeps the model's toolset small (one PowerShell
+shell tool), but **PowerShell is not a sandbox**. Understanding the boundaries below matters.
+
+### Credentials and network
+
+- **Credentials:** model credentials use Windows Credential Manager or a configured environment variable. A non-empty API-key environment variable takes precedence over the stored key. ChatGPT token rotation is serialized per profile within the running process.
+- **What can leave the computer:** the selected provider receives the model context and supported attachments. Tool output can include file contents or credentials. Configured MCP servers, Git remotes, sign-in services and browser tabs can also use the network. Treat transcripts, journals, exports, custom configuration and backups as sensitive. Inspect them before sharing.
+- **Transport and certificates:** `barehand-http` uses Windows **WinHTTP** (the OS TLS stack and Windows certificate store, with system proxy settings). Barehand ships no OpenSSL/rustls TLS stack. Standard Windows CA trust applies — Barehand **never** asks you to install a root certificate to connect to model APIs, and you should not install any certificate to use Barehand itself.
+- **Redirects are not followed:** Model calls, model-list fetches, OAuth sign-in/token exchanges and MCP HTTP requests do **not** follow HTTP redirects. A redirect is reported with a message asking you to configure the final API URL, preventing a compromised endpoint from redirecting your `Authorization` header to another host.
+- **Links:** HTTP(S) links offer Preview or a browser. File links can point to local or shared paths; image references can trigger reads. Review the target before opening a file in its associated Windows application.
+
+### Shell execution — what is and is not protected
+
+- **No per-command approval in GUI / `-d`:** In the desktop window and `barehand -d`, model shell commands execute directly (tracked in a Windows Job Object so Stop/close kills the whole process tree). Only the **ACP** mode asks the editor user via `session/request_permission` before each shell command.
+- **No elapsed-time limit on shell commands:** A hung command keeps running until you press Stop, close the window, or it exits on its own. Output entering the transcript is bounded; larger outputs are also written under `log/outputs\`.
+- **Working directory and trust:** Model shell commands start in the session's working folder, but a PowerShell process can access anything your Windows user account can access (other drives, network shares, user files). Only open projects and loose folders you trust. Writable-roots path restrictions are intentionally not enforced.
+- **`shell_environment_policy` (global `config.json` only):** You can filter which environment variables model shell commands inherit:
+
+  ```json
+  {
+    "shell_environment_policy": {
+      "inherit": "core",
+      "ignore_default_excludes": false,
+      "exclude": ["*_API_KEY", "AWS_*"],
+      "include_only": [],
+      "set": { "MY_FLAG": "1" }
+    }
+  }
+  ```
+
+  - `inherit`: `"all"` (default), `"core"` (Windows/system variables PowerShell needs, plus `BAREHAND_HOME`, `BAREHAND_SESSION`, `BAREHAND_SHELL`), or `"none"`.
+  - Default secret-looking patterns `*KEY*`, `*SECRET*`, `*TOKEN*` are excluded **only** when `ignore_default_excludes` is `false` (default is `true`, i.e. keep them — note that `set` entries and `BAREHAND_*` overrides are applied afterwards).
+  - Patterns match case-insensitively with `*`, `?` and `[...]`. `shell_environment_policy` is read at startup (restart required to pick up edits).
+  - When set, model shell commands run in **separate filtered PowerShell processes** rather than the shared Workbench Terminal, and the Terminal keeps its unfiltered environment. This is an environment-variable filter, **not** filesystem or process isolation.
+
+### Lifecycle hooks (global `config.json` only)
+
+`hooks` in global `config.json` run arbitrary shell commands on lifecycle events. Project files can never configure hooks. Hooks are read at startup (restart to reload) and run through **`cmd.exe /C`**, not PowerShell:
+
+```json
+{
+  "hooks": {
+    "pre_bash": [{ "command": "exit /b 0", "timeout_s": 10 }],
+    "post_bash": "echo done",
+    "on_session_start": [],
+    "post_turn": []
+  }
+}
+```
+
+| Event | Timing | Blocking? |
+|---|---|---|
+| `on_session_start` | When a conversation is first opened in a GUI run (background thread), or synchronously at the start of `-d`. | No (observational). |
+| `pre_bash` (name kept from upstream; guards the PowerShell shell tool) | Before each shell-tool command. | **Yes:** non-zero exit or timeout blocks that command and returns stderr/stdout (up to 1000 chars) or the failure reason as the refusal reason. |
+| `post_bash` | After each shell-tool command attempt (payload includes `exit_code`, `duration_s`). | No. |
+| `post_turn` | After a turn finishes (payload includes `status`, `elapsed_s`). | No. |
+
+Each hook receives a JSON line on stdin, for example `{"event":"pre_bash","session":"s_12","cwd":"C:\\work","command":"git status"}`.
+`timeout_s` defaults to `15` and is limited to 1–120 seconds. Do not write credentials to hook output: an error or refusal can be shown to the user or model.
+
+### Workbench Git, Terminal and WebView2
+
+- **Git:** Uses system `git` on `PATH` with your normal Git configuration. Commit/pull/push actions prompt for confirmation in the Git panel; repository hooks and GPG/SSH signing are **not** disabled. Background pushes disable interactive credential prompts (`credential.interactive=false`) and use an explicit single refspec for the current branch.
+- **Shared terminal:** Without `shell_environment_policy`, the shell tool runs inside the visible ConPTY PowerShell terminal. You can see and type into the same console — useful for watching the model, but also a place where keystrokes affect running commands.
+- **WebView2 browser tabs:** Barehand uses a separate, persistent browser profile. Cookies and cache remain on disk. Only two pages stay live; other tabs reload when selected. Only user-initiated HTTP(S) popups are allowed. Local HTML and PDF files open in external applications. Treat pages in browser tabs as web content, not trusted application controls.

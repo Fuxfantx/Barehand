@@ -1,0 +1,91 @@
+Barehand
+Copyright (c) 2026 Barehand Contributors
+
+Barehand is licensed under the MIT License (LICENSE-MIT).
+
+Barehand is an independent, native Windows reimplementation of the FreeHand desktop experience.
+It is not affiliated with, sponsored by, or endorsed by Microsoft Corporation or the FreeHand
+project. FreeHand is a trademark of Microsoft Corporation.
+
+--------------------------------------------------------------------------------
+Derived artwork
+--------------------------------------------------------------------------------
+
+Application icon, sidebar mark and splash film
+  Derived from FreeHand's `src/freehand/web/favicon.svg`, `logo-on-{light,dark}.svg` and `splash.svg`
+  (MIT, Copyright (c) Microsoft Corporation). The still mark is the bowl of the wordmark's `b`, mirrored
+  vertically in its own bounding box so the counters sit lower right; the splash film mark is FreeHand's
+  one-contour splash outline and pen trace. The nine bloom centres, paint order, stop ramps and the
+  rounded plate geometry are FreeHand's; the nine bloom inks and the widened b2 and b7 radii are
+  Barehand's. The icon generator and splash read the same tables as the running application, so the
+  window icon and the sidebar mark cannot drift apart.
+
+Wordmark
+  The word "Barehand". The contours of `a r e h n d` come from FreeHand's wordmark path; the `B` is
+  authored for Barehand. The lettering is re-laid out in the same lockup box and keeps the upstream
+  fill + 4-unit round-joined stroke and logo ink. Details: docs/packaging-and-brand.md.
+
+Welcome tagline
+  FreeHand's "Give the model a freehand!" art lettering (`src/freehand/web/welcome-tagline.svg`, MIT).
+  The adapted lettering reads "Give the model a barehand!". The six gradient stop positions are the
+  reference's; the colours are Barehand's bloom inks and base. The README headers use the same art.
+
+Opening film
+  The pen trace, phase table, easing and flight maths come from FreeHand's `splash.svg`, `pen.js` and
+  `splash.js` (MIT). The wordmark and bloom colours are Barehand's. The phrase and artwork are FreeHand's
+  MIT-licensed lettering; Barehand claims no FreeHand name or trademark right.
+
+Interface icons
+  46 line icons converted from FreeHand's interface icon table (`src/freehand/web/app.js`, MIT) to our
+  own path data. One provenance question stays open: FreeHand's own third-party notices do not list the
+  table, and the idiom resembles Lucide's. The conversion and this note are kept with the licence rather
+  than quietly dropped.
+
+Provider marks
+  The provider marks and colour PNG renders are derived from FreeHand's `model-icons.json`, generated
+  from `@lobehub/icons-static-svg` and the `models.dev` catalogue (both MIT). They are the trademarks of
+  their owners and appear only to identify whose model a name belongs to. Their use implies no
+  affiliation with or endorsement by those owners. See LICENSES/LobeHub-MIT.txt.
+
+Design measurements
+  Barehand's colour tokens, type sizes, spacing, sidebar width, reading column and component geometry
+  are measured from FreeHand's CSS and design rules (MIT) and re-expressed in our own palette and theme
+  files. The native implementation of those measurements is Barehand's.
+
+--------------------------------------------------------------------------------
+Included third-party code
+--------------------------------------------------------------------------------
+
+  * FreeHand (https://github.com/microsoft/FreeHand), Copyright (c) Microsoft Corporation, MIT.
+    Barehand ports the harness contract — the single shell tool, the system prompt's behaviour, the
+    editable transcript, the per-turn meter and the sessions-on-disk layout — and derives the mark,
+    wordmark contours, interface icons, provider catalogue and design measurements described above.
+    The Rust implementation is ours. See ATTRIBUTION.md and LICENSES/FreeHand-MIT.txt.
+  * SolidCraft (https://github.com/tangency-labs/solidcraft), Copyright (c) Tangency Labs, MIT OR
+    Apache-2.0. Barehand vendors the UI kit and its closure. The SolidCraft name, logo and icon artwork
+    are not used. See LICENSES/SolidCraft-*.txt and LICENSES/SolidCraft-NOTICE.txt.
+  * egui, epaint, emath, ecolor, egui-winit and egui-wgpu, from SolidCraft's egui 0.37 fork, MIT OR
+    Apache-2.0; and winit, Apache-2.0. See LICENSES/egui-*.txt and LICENSES/winit-LICENSE.txt.
+  * WebView2 Rust bindings (MIT, Copyright (c) 2021 Bill Avery). See LICENSES/webview2-rs-MIT.txt.
+  * Microsoft WebView2 loader libraries carried by `webview2-com-sys`. The loader is linked only for
+    the target architecture; no `WebView2Loader.dll` is redistributed. WebView2 displays HTTP(S)
+    pages in Workbench browser tabs.
+  * latex-rust 2.1.1 (MIT OR Apache-2.0, Copyright 2026 Jeffrey S Carr) parses and lays out reply
+    math and embeds STIX Two Math 2.13 under the SIL Open Font License 1.1. Its notice also covers
+    the LPPL-1.3c-or-later colour table it carries. See LICENSES/latex-rust-*.txt and
+    LICENSES/StixTwoMath-OFL.txt.
+  * The remaining crates.io dependencies are recorded in Cargo.lock and carry the licences shown in
+    their package metadata. `deny.toml` lists the licences permitted by the workspace.
+  * Fonts are loaded from the running Windows installation (Segoe UI, Consolas, Microsoft YaHei) and
+    are not copied or shipped. The bundled STIX Two Math font is covered above and in
+    LICENSES/StixTwoMath-OFL.txt.
+
+--------------------------------------------------------------------------------
+Not taken
+--------------------------------------------------------------------------------
+
+  * SolidCraft's name, logo, application icon and its `LICENSE-BRAND` artwork.
+  * FreeHand's original README header and trend charts.
+  * FreeHand's Electron shell, local HTTP server and browser-side state machinery.
+  * The trademarks of Microsoft, OpenAI, Anthropic, Google or any other model owner. Barehand is
+    independent.

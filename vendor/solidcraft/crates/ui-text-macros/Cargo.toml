@@ -1,0 +1,15 @@
+[package]
+name = "solidcraft-ui-text-macros"
+description = "SolidCraft's message ids checked when a crate compiles: `msg!` refuses an id the English catalog does not have"
+version = "0.63.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+[lib]
+proc-macro = true
+
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }

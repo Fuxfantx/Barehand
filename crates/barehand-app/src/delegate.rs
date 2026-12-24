@@ -1,0 +1,683 @@
+//! `barehand -d`: validate, inject the prompt, resolve a local model, and run the same agent loop
+//! the window uses.
+
+use std::fs::OpenOptions;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use barehand_agent::{AgentEvent, Start, TurnConfig, TurnStatus, prompt_cache_key, run_turn, shell_tool};
+use barehand_core::CancelToken;
+use barehand_core::config::{Config, Language};
+use barehand_core::models::{ModelRef, ServiceAuth};
+use barehand_core::paths::Paths;
+use barehand_core::transcript;
+use barehand_http::{RetryPolicy, Transport, WinHttpTransport};
+use barehand_platform::console::Console;
+use barehand_platform::instance_cap::{self, DelegateLease, DelegatePhase, DelegateProgress, LeaseError};
+
+use crate::connections::{
+    ModelChoice, ModelResolveError, ResolvedConnection, connection_default_effort, extra_body_for, first_available_model, resolve_connections,
+    resolve_model,
+};
+use crate::gui::i18n::t;
+use crate::shells;
+
+/// Exit codes of the delegate command. 1 is deliberately unused.
+pub const EXIT_OK: i32 = 0;
+/// The arguments are wrong.
+pub const EXIT_USAGE: i32 = 2;
+/// The transcript is missing, unreadable, malformed or unwritable.
+pub const EXIT_TRANSCRIPT: i32 = 3;
+/// Config, credential, model or interpreter is missing or unusable.
+pub const EXIT_CONFIG: i32 = 4;
+/// The provider, transport or run failed.
+pub const EXIT_RUN: i32 = 5;
+/// The headless instance cap is reached or could not be applied.
+pub const EXIT_LIMIT: i32 = 6;
+/// A person stopped the run.
+pub const EXIT_INTERRUPTED: i32 = 130;
+
+/// The delegate command's inputs.
+#[derive(Debug, Clone)]
+pub struct DelegateArgs {
+    /// Transcript path as typed.
+    pub transcript: String,
+    /// Explicit model, when given.
+    pub model: Option<String>,
+    /// Explicit effort, when given.
+    pub effort: Option<String>,
+}
+
+fn fail(console: &mut Console, code: i32, message: impl AsRef<str>) -> i32 {
+    let _ = console.write_stderr(&format!("barehand: {}\n", message.as_ref()));
+    code
+}
+
+/// Print help plus the locally available models. Never takes an instance slot.
+pub fn help(console: &mut Console, config: &Config, paths: &Paths) -> i32 {
+    let connections = resolve_connections(config);
+    console.ensure_output();
+    if console.write_stdout(&crate::cli::help_text(
+        &connections,
+        &paths.config_file(),
+        config.language,
+    )) {
+        EXIT_OK
+    } else {
+        EXIT_CONFIG
+    }
+}
+
+/// Run one headless delegation, returning the process exit code. The caller exits with it.
+///
+/// On success nothing is written to stdout; the final model reply is in the transcript. Failures
+/// put one diagnostic line on stderr and the exit code says which class of failure it was.
+pub fn run(args: &DelegateArgs, config: &Config, paths: &Paths, console: &mut Console, cancel: &CancelToken) -> i32 {
+    let language = config.language;
+
+    // The cap is taken before the transcript is read or written so a refused instance touches no
+    // files. Non-headless windows never register here.
+    let limit = config.headless_max_instances;
+    let lease = match instance_cap::acquire(paths, limit) {
+        Ok(lease) => lease,
+        Err(LeaseError::CapReached { limit, active }) => {
+            return fail(
+                console,
+                EXIT_LIMIT,
+                match language {
+                    Language::English => format!(
+                        "the headless instance limit is reached ({active} of {limit} running); raise \"Headless maximum instances\" in Settings"
+                    ),
+                    Language::Chinese => {
+                        format!("已达到无界面实例上限（{active}/{limit} 正在运行）；请在设置中提高“无界面实例上限”")
+                    }
+                },
+            );
+        }
+        Err(error) => {
+            return fail(
+                console,
+                EXIT_LIMIT,
+                format!(
+                    "{} {error}",
+                    t(
+                        language,
+                        "the headless instance limit could not be applied:",
+                        "无法应用无界面实例上限：",
+                    )
+                ),
+            );
+        }
+    };
+
+    let transcript_path = match resolve_transcript(&args.transcript, language) {
+        Ok(path) => path,
+        Err(message) => return fail(console, EXIT_TRANSCRIPT, message),
+    };
+    if let Err((code, message)) = prepare_transcript(&transcript_path, language) {
+        return fail(console, code, message);
+    }
+
+    let connections = resolve_connections(config);
+    let choice = match resolve_choice(config, &connections, args.model.as_deref(), language) {
+        Ok(choice) => choice,
+        Err((code, message)) => return fail(console, code, message),
+    };
+    let initial = DelegateProgress {
+        transcript: transcript_path.to_string_lossy().into_owned(),
+        session_id: managed_session_id(paths, &transcript_path),
+        model: format!("{}/{}", choice.reference.provider, choice.reference.model),
+        ..DelegateProgress::default()
+    };
+    let progress = match ProgressReporter::new(lease, initial) {
+        Ok(progress) => progress,
+        Err(error) => return fail(console, EXIT_LIMIT, format!("delegate activity worker: {error}")),
+    };
+    let effort = args
+        .effort
+        .clone()
+        .or_else(|| connection_default_effort(&connections[choice.connection_index], &choice.reference.model))
+        .or_else(|| config.default_effort.clone())
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let engine = shells::default_engine();
+    let Some(engine) = engine else {
+        return fail(
+            console,
+            EXIT_CONFIG,
+            t(
+                language,
+                "PowerShell 7 or Windows PowerShell 5.1 was not found",
+                "未找到 PowerShell 7 或 Windows PowerShell 5.1",
+            ),
+        );
+    };
+    let connection = &connections[choice.connection_index];
+    let (cache_keepalive_s, cache_keepalive_max) = connection.cache_keepalive(config);
+    let api_key = match (connection.service.auth, connection.api_key.clone()) {
+        (ServiceAuth::ApiKey, Some(key)) => Some(key),
+        (ServiceAuth::ApiKey, None) => {
+            return fail(
+                console,
+                EXIT_CONFIG,
+                format!(
+                    "{} `{}` {}",
+                    t(language, "connection", "连接"),
+                    connection.id,
+                    t(
+                        language,
+                        "needs an API key (or an environment variable named by its settings)",
+                        "需要 API 密钥（或由其设置指定的环境变量）",
+                    )
+                ),
+            );
+        }
+        (_, key) => key,
+    };
+    if connection.base_url.trim().is_empty() {
+        return fail(
+            console,
+            EXIT_CONFIG,
+            format!(
+                "{} `{}` {}",
+                t(language, "connection", "连接"),
+                connection.id,
+                t(language, "has no API base URL", "没有 API 地址")
+            ),
+        );
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| {
+        transcript_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    });
+    let session_id = session_id_for(&transcript_path);
+    let context_journal = session_journal_for_transcript(&transcript_path);
+    let context_project = config
+        .projects
+        .iter()
+        .find(|project| crate::folder_is_inside_or_equal(Path::new(&project.path), &cwd))
+        .map(|project| PathBuf::from(&project.path));
+    let context_cwd = cwd.clone();
+    let first_message_context = Arc::new(move || -> String {
+        let host = barehand_agent::context::Host::default();
+        let mut env = barehand_agent::context::EnvInfo::collect(&context_cwd, &host);
+        env.date = barehand_platform::system::local_today();
+        env.journal = context_journal.clone();
+        let project_instructions = context_project
+            .clone()
+            .and_then(|root| barehand_agent::context::load_project_instructions(&root));
+        barehand_agent::context::render_context(&env, project_instructions.as_ref())
+    });
+    let transport: Arc<dyn Transport> = Arc::new(WinHttpTransport::default());
+    let mut turn = TurnConfig::base(
+        transcript_path.clone(),
+        cwd.clone(),
+        session_id.clone(),
+        connection.style,
+        connection.base_url.clone(),
+        choice.reference.model.clone(),
+        transport,
+    );
+    turn.service_id = connection.service.id.to_owned();
+    turn.context_window = choice.model.context_window;
+    turn.input_type = choice.model.input_type();
+    turn.first_message_context = Some(first_message_context);
+    turn.api_key = api_key;
+    turn.effort = effort;
+    turn.extra_body = extra_body_for(connection);
+    turn.prompt_cache_key = Some(prompt_cache_key(&session_id));
+    progress.phase(DelegatePhase::Connecting);
+    if let Err(error) = connection.authenticate(&mut turn, cancel) {
+        return fail(
+            console,
+            EXIT_CONFIG,
+            format!("{} {} {error}", connection.sign_in_name(), t(language, "sign-in:", "登录：")),
+        );
+    }
+    turn.tools = vec![shell_tool(&cwd)];
+    turn.engine = Some(engine);
+    turn.retry = RetryPolicy::default();
+    turn.set_network_limits(
+        config.request_max_retries,
+        config.stream_max_retries,
+        config.stream_idle_timeout_ms,
+        config.retry_budget_s,
+        config.unbounded_connection_retries,
+    );
+    turn.cache_keepalive_s = cache_keepalive_s;
+    turn.cache_keepalive_max = cache_keepalive_max;
+    turn.shell_env_policy = config.shell_environment_policy.clone();
+    let hook_runner = turn.attach_hooks(config.hooks.clone());
+    hook_runner.on_session_start();
+
+    progress.phase(DelegatePhase::Working);
+    let mut emit = |event: AgentEvent| progress.event(&event);
+    let started = std::time::Instant::now();
+    let outcome = run_turn(&turn, Start::Existing, cancel, &mut emit);
+    hook_runner.post_turn(outcome.status.as_str(), started.elapsed().as_secs_f64());
+    match outcome.status {
+        TurnStatus::Replied => EXIT_OK,
+        TurnStatus::Interrupted => EXIT_INTERRUPTED,
+        TurnStatus::Error | TurnStatus::ContextFull | TurnStatus::Refused => {
+            let message = if outcome.summary.trim().is_empty() {
+                format!(
+                    "{} {}",
+                    t(language, "the delegate run ended with", "委托运行以"),
+                    status_text(outcome.status, language)
+                )
+            } else {
+                outcome.summary.clone()
+            };
+            fail(console, EXIT_RUN, message)
+        }
+    }
+}
+
+/// A latest-value mailbox, not an event log: deltas never allocate a queued status or cause disk
+/// I/O. A separate worker publishes even if the last transition precedes a long network/tool wait.
+struct ProgressReporter {
+    state: Arc<(Mutex<(DelegateProgress, bool)>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ProgressReporter {
+    fn new(mut lease: DelegateLease, initial: DelegateProgress) -> std::io::Result<Self> {
+        let state = Arc::new((Mutex::new((initial, false)), Condvar::new()));
+        let shared = Arc::clone(&state);
+        let thread = thread::Builder::new()
+            .name("barehand-delegate-status".into())
+            .spawn(move || {
+                loop {
+                    let progress = {
+                        let Ok(guard) = shared.0.lock() else { break };
+                        if guard.1 {
+                            break;
+                        }
+                        guard.0.clone()
+                    };
+                    let _ = lease.update_progress(progress);
+                    let Ok(guard) = shared.0.lock() else { break };
+                    if guard.1 {
+                        break;
+                    }
+                    let Ok((guard, _)) = shared.1.wait_timeout(guard, Duration::from_millis(500)) else {
+                        break;
+                    };
+                    if guard.1 {
+                        break;
+                    }
+                }
+                // lease Drop removes this row on normal success, failure, cancellation or unwind.
+            })?;
+        Ok(Self {
+            state,
+            thread: Some(thread),
+        })
+    }
+
+    fn phase(&self, phase: DelegatePhase) {
+        if let Ok(mut state) = self.state.0.lock() {
+            state.0.phase = phase;
+            state.0.tool_description.clear();
+            state.0.retry = 0;
+            state.0.retry_delay_ms = 0;
+        }
+    }
+
+    fn event(&self, event: &AgentEvent) {
+        if let Ok(mut state) = self.state.0.lock() {
+            update_progress_event(&mut state.0, event);
+        }
+    }
+}
+
+impl Drop for ProgressReporter {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.state.0.lock() {
+            state.1 = true;
+        }
+        self.state.1.notify_all();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn update_progress_event(progress: &mut DelegateProgress, event: &AgentEvent) {
+    let phase = match event {
+        AgentEvent::TurnStarted { .. } => DelegatePhase::Working,
+        AgentEvent::Retrying { retry, delay_ms, .. } => {
+            progress.retry = *retry;
+            progress.retry_delay_ms = *delay_ms;
+            DelegatePhase::Retrying
+        }
+        AgentEvent::ReasoningDelta { .. } | AgentEvent::ReasoningSummaryDelta { .. } => DelegatePhase::Thinking,
+        AgentEvent::TextDelta { .. } => DelegatePhase::Replying,
+        AgentEvent::ToolCall { args, .. } => {
+            progress.tool_description = args
+                .get("description")
+                .and_then(|value| value.as_str())
+                .unwrap_or("Shell tool")
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .take(240)
+                .collect();
+            DelegatePhase::Tool
+        }
+        AgentEvent::ToolEnd { .. } => DelegatePhase::Working,
+        AgentEvent::TurnEnd { .. } => DelegatePhase::Finishing,
+        _ => return,
+    };
+    if phase != DelegatePhase::Retrying {
+        progress.retry = 0;
+        progress.retry_delay_ms = 0;
+    }
+    if phase != DelegatePhase::Tool {
+        progress.tool_description.clear();
+    }
+    progress.phase = phase;
+}
+
+/// Only a real session transcript under this Barehand home links into the GUI conversation.
+/// An arbitrary external transcript's synthetic runtime id is not a session-store identity.
+fn managed_session_id(paths: &Paths, transcript: &Path) -> Option<String> {
+    if transcript.file_name()? != "transcript.json" {
+        return None;
+    }
+    let parent = transcript.parent()?;
+    if !crate::same_file_path(parent.parent()?, &paths.sessions_dir()) {
+        return None;
+    }
+    let id = parent.file_name()?.to_str()?;
+    barehand_core::paths::is_safe_component(id).then(|| id.to_owned())
+}
+
+fn resolve_transcript(input: &str, language: Language) -> Result<PathBuf, String> {
+    if input.trim().is_empty() {
+        return Err(t(language, "the transcript path is empty", "transcript 路径为空").into());
+    }
+    let absolute = std::path::absolute(input).map_err(|error| format!("{input}: {error}"))?;
+    let metadata = std::fs::metadata(&absolute).map_err(|error| format!("{}: {error}", absolute.display()))?;
+    if !metadata.is_file() {
+        return Err(match language {
+            Language::English => {
+                format!("{}: the transcript is not a regular file", absolute.display())
+            }
+            Language::Chinese => {
+                format!("{}：transcript 不是普通文件", absolute.display())
+            }
+        });
+    }
+    Ok(absolute)
+}
+
+/// Read the transcript, refuse a BOM/parse error, and prove the file can be written. The system
+/// prompt is injected by the runtime once the resolved model's context window is known.
+fn prepare_transcript(path: &Path, language: Language) -> Result<(), (i32, String)> {
+    let _doc = transcript::load(path).map_err(|error| (EXIT_TRANSCRIPT, format!("{error}")))?;
+    match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(_) => {}
+        Err(error) => {
+            return Err((
+                EXIT_TRANSCRIPT,
+                match language {
+                    Language::English => format!("{}: {error} (the transcript must be writable)", path.display()),
+                    Language::Chinese => {
+                        format!("{}：{error}（transcript 必须可写）", path.display())
+                    }
+                },
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn resolve_choice(
+    config: &Config,
+    connections: &[ResolvedConnection],
+    explicit: Option<&str>,
+    language: Language,
+) -> Result<ModelChoice, (i32, String)> {
+    if let Some(explicit) = explicit {
+        let Some(reference) = ModelRef::parse(explicit) else {
+            return Err((
+                EXIT_USAGE,
+                match language {
+                    Language::English => {
+                        format!("--model must be <CONNECTION>/<MODEL>, got `{explicit}`")
+                    }
+                    Language::Chinese => {
+                        format!("--model 必须是 <CONNECTION>/<MODEL>，收到 `{explicit}`")
+                    }
+                },
+            ));
+        };
+        return resolve_model(connections, &reference)
+            .map_err(|error| (exit_for_model_error(&error), model_error_text(&error, language)));
+    }
+    if let Some(configured) = config.default_model.clone() {
+        let Some(reference) = ModelRef::parse(&configured) else {
+            return Err((
+                EXIT_CONFIG,
+                match language {
+                    Language::English => {
+                        format!("config.json default_model `{configured}` is not <CONNECTION>/<MODEL>")
+                    }
+                    Language::Chinese => {
+                        format!("config.json 的 default_model `{configured}` 不是 <CONNECTION>/<MODEL>")
+                    }
+                },
+            ));
+        };
+        return resolve_model(connections, &reference).map_err(|error| {
+            (
+                EXIT_CONFIG,
+                format!(
+                    "{} {}",
+                    t(language, "config.json default_model:", "config.json default_model：",),
+                    model_error_text(&error, language)
+                ),
+            )
+        });
+    }
+    first_available_model(connections).ok_or_else(|| {
+        (
+            EXIT_CONFIG,
+            t(
+                language,
+                "no local model is connected; add an API key in Settings or pass an API-key environment variable, then run `barehand -h` to see the list",
+                "没有可用的本地模型；请在设置中添加 API 密钥或设置 API 密钥环境变量，然后运行 `barehand -h` 查看列表",
+            )
+            .into(),
+        )
+    })
+}
+
+fn model_error_text(error: &ModelResolveError, language: Language) -> String {
+    match error {
+        ModelResolveError::UnknownConnection(connection) => match language {
+            Language::English => {
+                format!("unknown connection `{connection}`; run `barehand -h` for the local model list")
+            }
+            Language::Chinese => format!("未知连接 `{connection}`；运行 `barehand -h` 查看本地模型列表"),
+        },
+        ModelResolveError::NotConnected { connection, reason } => {
+            let reason = match (language, reason.as_str()) {
+                (Language::Chinese, "this sign-in is not available in this build") => "此版本不提供该登录方式",
+                (Language::Chinese, "this connection is disabled") => "此连接已停用",
+                (Language::Chinese, "this connection has no API base URL") => "此连接没有 API 地址",
+                (Language::Chinese, "this connection needs an API key") => "此连接需要 API 密钥",
+                (Language::Chinese, "this connection is not ready") => "此连接尚未就绪",
+                (_, other) => other,
+            };
+            match language {
+                Language::English => format!("connection `{connection}` is not ready: {reason}"),
+                Language::Chinese => format!("连接 `{connection}` 未就绪：{reason}"),
+            }
+        }
+        ModelResolveError::Empty => match language {
+            Language::English => "no model was named".to_owned(),
+            Language::Chinese => "未指定模型".to_owned(),
+        },
+    }
+}
+
+fn status_text(status: TurnStatus, language: Language) -> &'static str {
+    match (status, language) {
+        (TurnStatus::Replied, Language::English) => "replied",
+        (TurnStatus::Replied, Language::Chinese) => "成功回复",
+        (TurnStatus::Error, Language::English) => "error",
+        (TurnStatus::Error, Language::Chinese) => "错误",
+        (TurnStatus::Interrupted, Language::English) => "interrupted",
+        (TurnStatus::Interrupted, Language::Chinese) => "已中断",
+        (TurnStatus::ContextFull, Language::English) => "context full",
+        (TurnStatus::ContextFull, Language::Chinese) => "上下文已满",
+        (TurnStatus::Refused, Language::English) => "refused",
+        (TurnStatus::Refused, Language::Chinese) => "被拒绝",
+    }
+}
+
+fn exit_for_model_error(error: &ModelResolveError) -> i32 {
+    match error {
+        ModelResolveError::Empty => EXIT_USAGE,
+        ModelResolveError::UnknownConnection(_) | ModelResolveError::NotConnected { .. } => EXIT_CONFIG,
+    }
+}
+
+fn session_id_for(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("delegate");
+    let parent = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("delegate");
+    format!("{parent}-{stem}")
+}
+
+/// The journal the runtime writes beside a transcript is `log/journal.jsonl` in the transcript's
+/// folder. Delegate always runs in that layout, whether the transcript belongs to a managed session
+/// or is an external file.
+fn session_journal_for_transcript(transcript: &Path) -> Option<PathBuf> {
+    transcript
+        .parent()
+        .map(|dir| barehand_core::session::SessionFiles::new(dir).journal())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn activity_reporter_releases_lease_on_drop() {
+        let paths = Paths::rooted(std::env::temp_dir().join(format!("barehand-progress-{}", std::process::id())));
+        let lease = instance_cap::acquire(&paths, 8).unwrap();
+        let reporter = ProgressReporter::new(lease, DelegateProgress::default()).unwrap();
+        reporter.phase(DelegatePhase::Connecting);
+        thread::sleep(Duration::from_millis(650));
+        assert_eq!(
+            instance_cap::active_delegates(&paths).unwrap()[0].progress.phase,
+            DelegatePhase::Connecting
+        );
+        drop(reporter);
+        assert!(instance_cap::active_delegates(&paths).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(paths.root());
+    }
+
+    #[test]
+    fn activity_events_omit_payloads_and_retry_error_bodies() {
+        let mut progress = DelegateProgress::default();
+        update_progress_event(
+            &mut progress,
+            &AgentEvent::ToolCall {
+                id: "call".into(),
+                name: "shell".into(),
+                arguments: "SECRET args".into(),
+                args: serde_json::json!({"command": "SECRET command", "description": "Run checks"}),
+            },
+        );
+        assert_eq!(progress.phase, DelegatePhase::Tool);
+        assert_eq!(progress.tool_description, "Run checks");
+        update_progress_event(
+            &mut progress,
+            &AgentEvent::ToolOutput {
+                id: "call".into(),
+                text: "SECRET output".into(),
+            },
+        );
+        assert_eq!(progress.tool_description, "Run checks");
+        update_progress_event(
+            &mut progress,
+            &AgentEvent::Retrying {
+                retry: 4,
+                delay_ms: 5000,
+                message: "SECRET error".into(),
+            },
+        );
+        assert_eq!(progress.phase, DelegatePhase::Retrying);
+        assert_eq!(progress.retry, 4);
+        assert_eq!(progress.retry_delay_ms, 5000);
+        update_progress_event(
+            &mut progress,
+            &AgentEvent::TextDelta {
+                text: "SECRET reply".into(),
+            },
+        );
+        assert_eq!(progress.phase, DelegatePhase::Replying);
+        assert_eq!(progress.retry, 0);
+        assert!(!serde_json::to_string(&progress).unwrap().contains("SECRET"));
+    }
+
+    #[test]
+    fn activity_links_only_managed_session_transcripts() {
+        let paths = Paths::rooted(std::env::temp_dir().join("barehand-activity-links"));
+        assert_eq!(
+            managed_session_id(&paths, &paths.sessions_dir().join("managed").join("transcript.json")),
+            Some("managed".into())
+        );
+        assert_eq!(
+            managed_session_id(&paths, &paths.root().join("outside").join("transcript.json")),
+            None
+        );
+        assert_eq!(
+            managed_session_id(&paths, &paths.sessions_dir().join("managed").join("other.json")),
+            None
+        );
+    }
+
+    #[test]
+    fn delegate_diagnostics_follow_the_language() {
+        let english = model_error_text(&ModelResolveError::UnknownConnection("nope".into()), Language::English);
+        assert!(english.contains("unknown connection"), "{english}");
+        let chinese = model_error_text(&ModelResolveError::UnknownConnection("nope".into()), Language::Chinese);
+        assert!(chinese.contains("未知连接"), "{chinese}");
+        let not_ready = model_error_text(
+            &ModelResolveError::NotConnected {
+                connection: "copilot".into(),
+                reason: "this connection needs an API key".into(),
+            },
+            Language::Chinese,
+        );
+        assert!(not_ready.contains("连接 `copilot` 未就绪"), "{not_ready}");
+        assert!(not_ready.contains("此连接需要 API 密钥"), "{not_ready}");
+        assert_eq!(status_text(TurnStatus::Replied, Language::Chinese), "成功回复");
+        assert_eq!(status_text(TurnStatus::Refused, Language::English), "refused");
+    }
+
+    #[test]
+    fn the_context_journal_follows_the_transcript_files_layout() {
+        let root = PathBuf::from(r"C:\barehand\sessions\s-1");
+        assert_eq!(
+            session_journal_for_transcript(&root.join("transcript.json")),
+            Some(root.join("log").join("journal.jsonl"))
+        );
+    }
+}

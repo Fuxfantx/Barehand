@@ -1,0 +1,16 @@
+[package]
+name = "barehand-shell"
+description = "Shell interpreter discovery and Windows process-tree execution for the one shell tool"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+barehand-core.workspace = true
+serde_json.workspace = true
+windows.workspace = true

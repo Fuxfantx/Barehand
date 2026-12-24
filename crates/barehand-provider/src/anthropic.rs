@@ -1,0 +1,439 @@
+//! Anthropic Messages streaming and non-streaming responses.
+
+use std::collections::BTreeMap;
+
+use barehand_core::time::now_secs;
+use barehand_http::SseEvent;
+use serde_json::Value;
+
+use crate::usage;
+use crate::{Completion, FinishReason, ProviderError, ProviderErrorKind, StreamSink, ToolCall, Usage};
+
+#[derive(Debug, Default)]
+struct ToolBuilder {
+    id: String,
+    name: String,
+    partial_json: String,
+    initial_input: Option<Value>,
+    announced: bool,
+}
+
+/// State for one Anthropic Messages call.
+#[derive(Debug, Default)]
+pub(crate) struct AnthropicState {
+    text: String,
+    reasoning: String,
+    tools: BTreeMap<u64, ToolBuilder>,
+    usage: Usage,
+    stop_reason: Option<String>,
+    saw_stop: bool,
+}
+
+impl AnthropicState {
+    /// Fresh accumulator.
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn is_done(&self) -> bool {
+        self.saw_stop
+    }
+
+    /// Handle one SSE event.
+    pub(crate) fn handle(&mut self, event: &SseEvent, sink: &mut dyn StreamSink) -> Result<(), ProviderError> {
+        let data = event.data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            return Ok(());
+        }
+        let value: Value = serde_json::from_str(data).map_err(|_| {
+            ProviderError::new(
+                ProviderErrorKind::MalformedResponse,
+                format!(
+                    "the Anthropic stream carried invalid JSON: {}",
+                    crate::error::sanitize(data, 200)
+                ),
+            )
+        })?;
+        let kind = value
+            .get("type")
+            .and_then(Value::as_str)
+            .or(event.event.as_deref())
+            .unwrap_or("");
+        match kind {
+            "message_start" => {
+                if let Some(message) = value.get("message")
+                    && let Some(usage_value) = message.get("usage")
+                {
+                    usage::apply_anthropic(&mut self.usage, usage_value);
+                }
+            }
+            "content_block_start" => {
+                let index = value.get("index").and_then(Value::as_u64).unwrap_or(0);
+                if let Some(block) = value.get("content_block") {
+                    match block.get("type").and_then(Value::as_str).unwrap_or("") {
+                        "text" => {
+                            if let Some(text) = block.get("text").and_then(Value::as_str)
+                                && !text.is_empty()
+                            {
+                                self.text.push_str(text);
+                                sink.on_text(text);
+                            }
+                        }
+                        "thinking" => {
+                            if let Some(text) = block.get("thinking").and_then(Value::as_str)
+                                && !text.is_empty()
+                            {
+                                self.reasoning.push_str(text);
+                                sink.on_reasoning(text);
+                            }
+                        }
+                        "tool_use" => {
+                            let entry = self.tools.entry(index).or_default();
+                            entry.id = block.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+                            entry.name = block.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
+                            if let Some(input) = block.get("input").filter(|v| v.is_object())
+                                && input.as_object().is_some_and(|o| !o.is_empty())
+                            {
+                                entry.initial_input = Some(input.clone());
+                            }
+                            announce(entry, sink);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "content_block_delta" => {
+                let index = value.get("index").and_then(Value::as_u64).unwrap_or(0);
+                let Some(delta) = value.get("delta") else {
+                    return Ok(());
+                };
+                match delta.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "text_delta" => {
+                        if let Some(text) = delta.get("text").and_then(Value::as_str)
+                            && !text.is_empty()
+                        {
+                            self.text.push_str(text);
+                            sink.on_text(text);
+                        }
+                    }
+                    "thinking_delta" => {
+                        if let Some(text) = delta.get("thinking").and_then(Value::as_str)
+                            && !text.is_empty()
+                        {
+                            self.reasoning.push_str(text);
+                            sink.on_reasoning(text);
+                        }
+                    }
+                    "input_json_delta" => {
+                        if let Some(partial) = delta.get("partial_json").and_then(Value::as_str) {
+                            self.tools.entry(index).or_default().partial_json.push_str(partial);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "message_delta" => {
+                if let Some(reason) = value
+                    .get("delta")
+                    .and_then(|d| d.get("stop_reason"))
+                    .and_then(Value::as_str)
+                {
+                    self.stop_reason = Some(reason.to_owned());
+                }
+                if let Some(usage_value) = value.get("usage") {
+                    usage::apply_anthropic(&mut self.usage, usage_value);
+                }
+            }
+            "message_stop" => {
+                self.saw_stop = true;
+            }
+            "error" => {
+                return Err(crate::stream_error(crate::ApiStyle::Anthropic, Some(kind), &value));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Finalize; a stream without `message_stop` is retryable truncation.
+    pub(crate) fn finish(self) -> Result<Completion, ProviderError> {
+        if !self.saw_stop {
+            return Err(ProviderError::new(
+                ProviderErrorKind::Truncated,
+                "the provider closed the Anthropic stream before message_stop",
+            )
+            .retryable());
+        }
+        let tools = finish_tools(self.tools);
+        let finish = finish_reason(self.stop_reason.as_deref(), !tools.is_empty());
+        Ok(Completion {
+            text: self.text,
+            reasoning: self.reasoning,
+            reasoning_summary: String::new(),
+            tool_calls: tools,
+            usage: self.usage,
+            finish,
+        })
+    }
+
+    /// A complete, non-streaming Messages body.
+    pub(crate) fn from_json(value: &Value, sink: &mut dyn StreamSink) -> Result<Completion, ProviderError> {
+        let object = value.as_object().ok_or_else(|| {
+            ProviderError::new(
+                ProviderErrorKind::MalformedResponse,
+                "the Anthropic body is not an object",
+            )
+        })?;
+        if let Some(kind) = object.get("type").and_then(Value::as_str)
+            && kind == "error"
+        {
+            return Err(crate::stream_error(crate::ApiStyle::Anthropic, None, value));
+        }
+        if let Some(error) = object.get("error").filter(|v| !v.is_null()) {
+            let wrapped = serde_json::json!({"error": error});
+            return Err(crate::stream_error(crate::ApiStyle::Anthropic, None, &wrapped));
+        }
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        let mut tools = Vec::new();
+        if let Some(blocks) = object.get("content").and_then(Value::as_array) {
+            for (position, block) in blocks.iter().enumerate() {
+                match block.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "text" => {
+                        if let Some(part) = block.get("text").and_then(Value::as_str) {
+                            text.push_str(part);
+                        }
+                    }
+                    "thinking" => {
+                        if let Some(part) = block.get("thinking").and_then(Value::as_str) {
+                            reasoning.push_str(part);
+                        }
+                    }
+                    "tool_use" => {
+                        let id = block
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("call_{}_{}", now_secs(), position));
+                        let name = block.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
+                        let arguments = match block.get("input") {
+                            Some(input) if input.is_object() => input.to_string(),
+                            _ => "{}".into(),
+                        };
+                        tools.push(ToolCall { id, name, arguments });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut usage = Usage::default();
+        if let Some(usage_value) = object.get("usage") {
+            usage::apply_anthropic(&mut usage, usage_value);
+        }
+        if !text.is_empty() {
+            sink.on_text(&text);
+        }
+        if !reasoning.is_empty() {
+            sink.on_reasoning(&reasoning);
+        }
+        for call in &tools {
+            sink.on_tool_call(&call.id, &call.name);
+        }
+        let finish = finish_reason(object.get("stop_reason").and_then(Value::as_str), !tools.is_empty());
+        Ok(Completion {
+            text,
+            reasoning,
+            reasoning_summary: String::new(),
+            tool_calls: tools,
+            usage,
+            finish,
+        })
+    }
+}
+
+fn finish_reason(reason: Option<&str>, has_tools: bool) -> FinishReason {
+    match reason {
+        Some("tool_use") => FinishReason::ToolCalls,
+        Some("max_tokens") => FinishReason::Length,
+        Some("refusal") => FinishReason::ContentFilter,
+        _ if has_tools => FinishReason::ToolCalls,
+        Some("end_turn" | "stop_sequence" | "pause_turn") | None => FinishReason::Stop,
+        Some(other) => FinishReason::Other(other.to_owned()),
+    }
+}
+
+fn announce(call: &mut ToolBuilder, sink: &mut dyn StreamSink) {
+    if !call.announced && !call.id.is_empty() && !call.name.is_empty() {
+        call.announced = true;
+        sink.on_tool_call(&call.id, &call.name);
+    }
+}
+
+fn finish_tools(tools: BTreeMap<u64, ToolBuilder>) -> Vec<ToolCall> {
+    let mut out = Vec::new();
+    for (index, call) in tools {
+        let mut arguments = call.partial_json.trim().to_owned();
+        if arguments.is_empty() {
+            arguments = match call.initial_input {
+                Some(input) => input.to_string(),
+                None => "{}".into(),
+            };
+        }
+        out.push(ToolCall {
+            id: if call.id.is_empty() {
+                format!("call_{}_{}", now_secs(), index)
+            } else {
+                call.id
+            },
+            name: call.name,
+            arguments,
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[derive(Default)]
+    struct Collect {
+        text: String,
+    }
+
+    impl StreamSink for Collect {
+        fn on_text(&mut self, delta: &str) {
+            self.text.push_str(delta);
+        }
+    }
+
+    fn event(value: Value) -> SseEvent {
+        SseEvent {
+            data: value.to_string(),
+            ..SseEvent::default()
+        }
+    }
+
+    #[test]
+    fn text_thinking_tool_and_usage_are_parsed() {
+        let mut state = AnthropicState::new();
+        let mut sink = Collect::default();
+        for value in [
+            json!({"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":90,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hi"}}),
+            json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"tu1","name":"shell","input":{}}}),
+            json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"pwd\"}"}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":20}}),
+            json!({"type":"message_stop"}),
+        ] {
+            state.handle(&event(value), &mut sink).unwrap();
+        }
+        let done = state.finish().unwrap();
+        assert_eq!(done.text, "Hi");
+        assert_eq!(sink.text, "Hi");
+        assert_eq!(done.tool_calls[0].arguments, "{\"command\":\"pwd\"}");
+        assert_eq!(done.usage.cached_tokens, 90);
+        assert_eq!(done.usage.output_tokens, 20);
+        assert_eq!(done.finish, FinishReason::ToolCalls);
+    }
+
+    #[test]
+    fn a_stream_without_message_stop_is_truncated() {
+        let mut state = AnthropicState::new();
+        let mut sink = Collect::default();
+        state
+            .handle(
+                &event(json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"half"}})),
+                &mut sink,
+            )
+            .unwrap();
+        assert_eq!(state.finish().unwrap_err().kind, ProviderErrorKind::Truncated);
+    }
+
+    #[test]
+    fn error_events_stop_the_call() {
+        let mut state = AnthropicState::new();
+        let mut sink = Collect::default();
+        let error = state
+            .handle(
+                &event(json!({"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}})),
+                &mut sink,
+            )
+            .unwrap_err();
+        assert_eq!(error.kind, ProviderErrorKind::Overloaded);
+    }
+
+    #[test]
+    fn non_streaming_messages_parse() {
+        let mut sink = Collect::default();
+        let value = json!({"content":[{"type":"text","text":"Done"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1}});
+        let done = AnthropicState::from_json(&value, &mut sink).unwrap();
+        assert_eq!(done.text, "Done");
+        assert_eq!(sink.text, "Done");
+        assert_eq!(done.finish, FinishReason::Stop);
+    }
+
+    #[test]
+    fn initial_and_non_streaming_thinking_is_not_lost() {
+        #[derive(Default)]
+        struct Thinking(String);
+        impl StreamSink for Thinking {
+            fn on_text(&mut self, _: &str) {}
+            fn on_reasoning(&mut self, text: &str) {
+                self.0.push_str(text);
+            }
+        }
+        let mut state = AnthropicState::new();
+        let mut sink = Thinking::default();
+        for value in [
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"first"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":" second"}}),
+            json!({"type":"message_stop"}),
+        ] {
+            state.handle(&event(value), &mut sink).unwrap();
+        }
+        let completion = state.finish().unwrap();
+        assert_eq!(completion.reasoning, "first second");
+        assert_eq!(sink.0, completion.reasoning);
+        let mut sink = Thinking::default();
+        let completion = AnthropicState::from_json(&json!({
+            "content":[{"type":"thinking","thinking":"first second"},{"type":"redacted_thinking","data":"opaque"},{"type":"text","text":"answer"}],
+            "stop_reason":"end_turn"
+        }), &mut sink).unwrap();
+        assert_eq!(completion.text, "answer");
+        assert_eq!(completion.reasoning, "first second");
+        assert_eq!(sink.0, completion.reasoning);
+    }
+    #[test]
+    fn finish_reasons_match_for_streams_and_json_including_refusal() {
+        for reason in [
+            "end_turn",
+            "stop_sequence",
+            "pause_turn",
+            "max_tokens",
+            "refusal",
+            "tool_use",
+            "unknown",
+        ] {
+            let mut state = AnthropicState::new();
+            let mut sink = Collect::default();
+            state
+                .handle(
+                    &event(json!({"type":"message_delta","delta":{"stop_reason":reason}})),
+                    &mut sink,
+                )
+                .unwrap();
+            state.handle(&event(json!({"type":"message_stop"})), &mut sink).unwrap();
+            let streamed = state.finish().unwrap();
+            let complete = AnthropicState::from_json(&json!({"content":[],"stop_reason":reason}), &mut sink).unwrap();
+            assert_eq!(streamed.finish, complete.finish, "{reason}");
+            if reason == "refusal" {
+                assert_eq!(complete.finish, FinishReason::ContentFilter);
+            }
+        }
+    }
+}
