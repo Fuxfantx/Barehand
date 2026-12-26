@@ -103,6 +103,36 @@ fn system_root() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from(r"C:\Windows"))
 }
 
+/// Is `pid` still running? `None` when the probe itself could not answer.
+///
+/// `tasklist` is the portable probe available without another crate. It is run **directly** — no
+/// `cmd.exe`, no pipe, no `find` — because every one of those is a way for "the probe broke" to look
+/// like "the process is gone", and a caller that reads a failure as absence passes for a live orphan.
+/// `None` is therefore a distinct answer, and callers must not treat it as absence.
+fn pid_alive(pid: u32) -> Option<bool> {
+    let tasklist = system_root().join("System32").join("tasklist.exe");
+    let exe = if tasklist.exists() {
+        tasklist
+    } else {
+        PathBuf::from("tasklist")
+    };
+    let filter = format!("PID eq {pid}");
+    let needle = pid.to_string();
+    let out = std::process::Command::new(exe)
+        .args(["/NH", "/FI", &filter])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        // The probe ran and failed: it says nothing about the pid either way.
+        return None;
+    }
+    // `/NH` drops the header, so a live process is one row whose fields include the bare pid. The
+    // "no tasks are running" message (localized) holds no bare number, which is why whole fields are
+    // compared rather than a substring of the whole output.
+    let text = String::from_utf8_lossy(&out.stdout);
+    Some(text.split_whitespace().any(|field| field == needle))
+}
+
 fn first_existing(paths: &[&str]) -> Option<PathBuf> {
     paths
         .iter()
@@ -452,4 +482,74 @@ fn output_waker_drains_budgeted_frames_and_eof_without_a_poll_timer() {
         .recv_timeout(Duration::from_secs(1))
         .expect("late EOF registration");
     pty.set_output_waker(None);
+}
+
+#[test]
+fn dropping_a_pty_with_a_full_input_pipe_does_not_stall_the_calling_thread() {
+    // #39: `ClosePseudoConsole` (and a full ConPTY input pipe) used to be able to block the thread
+    // that closed a tab — the UI thread. A child that stops reading stdin lets conhost's console
+    // input buffer fill up, so the input pipe backs up and the input thread sits in a blocking
+    // `WriteFile`. Closing the tab must still return promptly: the pending write is cancelled, our
+    // write end is closed, and `ClosePseudoConsole` runs on a helper thread (with a bounded wait)
+    // rather than inline.
+    let exe = system_root().join("System32").join("cmd.exe");
+    assert!(exe.exists(), "{} is not on this box", exe.display());
+    let env = EnvBlock::from_process();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| system_root());
+    // `ping` keeps cmd busy for minutes and it does not read the console while it waits, so the
+    // console input buffer fills and the pipe backs up.
+    let args = vec![
+        "/d".to_owned(),
+        "/c".to_owned(),
+        "ping -n 120 127.0.0.1 >nul".to_owned(),
+    ];
+    let mut opts = PtyOpts::new(&exe, &args, &cwd, &env);
+    opts.cols = 100;
+    opts.rows = 30;
+    let pty = Pty::spawn(&opts).expect("spawn cmd.exe under ConPTY");
+    let pid = pty.pid();
+    // Fill the queue with far more than the pipe buffer can hold. `write_bytes` only queues into
+    // the channel; the input thread is what blocks in `WriteFile` once the pipe backs up.
+    let chunk = vec![b'x'; 64 * 1024];
+    for _ in 0..256 {
+        pty.write_bytes(&chunk).expect("queue input");
+    }
+    // Give the input thread time to reach the blocking write.
+    std::thread::sleep(Duration::from_millis(500));
+    let began = Instant::now();
+    drop(pty);
+    let elapsed = began.elapsed();
+    println!("drop with a full input pipe took {elapsed:?} (child pid {pid})");
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "dropping the Pty stalled for {elapsed:?}"
+    );
+    // The kill-on-close job took the child with the tab: no orphan left behind.
+    //
+    // The probe must be able to say "alive", or this assertion proves nothing. It used to run
+    // `cmd /d /c tasklist /FI "PID eq N" | find "N" >nul` as one argument: `Command` escapes those inner
+    // quotes the MSVCRT way, which `cmd.exe` does not read back, so `tasklist` answered
+    // `ERROR: Invalid argument/option - 'eq'` and `find` (Git's, on `PATH`) looked for a file called
+    // `\"N\"`. The pipeline failed *whatever the child was doing*, a failed probe was read as "the
+    // child is gone", and the test passed on the first poll for a live orphan. Hence the self-check
+    // below — the probe has to see this very process before it is allowed to speak about another.
+    assert_eq!(
+        pid_alive(std::process::id()),
+        Some(true),
+        "the liveness probe cannot see this process, so it cannot prove that a child is gone"
+    );
+    let gone = Instant::now();
+    while Instant::now() - gone < Duration::from_secs(3) {
+        // Only a definite "gone" ends the wait: `Some(true)` is the orphan, and `None` is a probe that
+        // could not answer, which is not evidence of absence — keep polling rather than pass on it.
+        if let Some(false) = pid_alive(pid) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // A still-live pid here would be an orphan: kill it so a failing run does not leak a process.
+    let _ = std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .status();
+    panic!("child pid {pid} is still alive after the Pty was dropped");
 }

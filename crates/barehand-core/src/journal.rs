@@ -12,7 +12,7 @@
 //! file (see `crate::paths::create_append_log`) and in the reader, which skips an unreadable line
 //! rather than letting it hide its neighbours.
 
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
@@ -105,9 +105,14 @@ impl JournalReader {
     /// Visit every readable event from the beginning. Stops as soon as `visit` returns false.
     /// Returns how many events were visited.
     pub fn visit(&mut self, mut visit: impl FnMut(JournalEvent) -> bool) -> usize {
-        let Some(file) = &self.file else {
+        let Some(file) = self.file.as_mut() else {
             return 0;
         };
+        // One handle serves every call, so a later visit has to start over: this reads the whole
+        // file from the beginning, not what the previous visit left behind.
+        if file.seek(SeekFrom::Start(0)).is_err() {
+            return 0;
+        }
         let mut reader = BufReader::new(file);
         let mut visited = 0;
         loop {
@@ -131,6 +136,16 @@ impl JournalReader {
 
 /// Visit one single-event or batch line. False means the visitor requested a stop.
 pub fn visit_line(line: &[u8], visit: &mut dyn FnMut(JournalEvent) -> bool) -> bool {
+    visit_line_as(line, visit)
+}
+
+/// Visit one single-event or batch line as `T`. False means the visitor requested a stop.
+///
+/// The same line rules as [`visit_line`]: invalid UTF-8, a blank line and a line that does not parse
+/// as `T` are skipped rather than hiding their neighbours, and a line that is a JSON array is the
+/// same events in the same order. `T` may borrow from `line`, so a caller that needs only a few
+/// fields of an event can deserialize a small projection instead of a whole [`JournalEvent`].
+pub fn visit_line_as<'a, T: serde::Deserialize<'a>>(line: &'a [u8], mut visit: impl FnMut(T) -> bool) -> bool {
     let Ok(text) = std::str::from_utf8(line) else {
         return true;
     };
@@ -140,12 +155,12 @@ pub fn visit_line(line: &[u8], visit: &mut dyn FnMut(JournalEvent) -> bool) -> b
     }
     match text.as_bytes()[0] {
         b'[' => {
-            let Ok(events) = serde_json::from_str::<Vec<JournalEvent>>(text) else {
+            let Ok(events) = serde_json::from_str::<Vec<T>>(text) else {
                 return true;
             };
-            events.into_iter().all(visit)
+            events.into_iter().all(&mut visit)
         }
-        _ => serde_json::from_str::<JournalEvent>(text).map_or(true, visit),
+        _ => serde_json::from_str::<T>(text).map_or(true, &mut visit),
     }
 }
 
@@ -172,8 +187,15 @@ pub fn copy_reply_prefix(source: &Path, destination: &Path, assistant: usize, ex
         line.clear();
         if input.read_until(b'\n', &mut line).map_err(|e| Error::io(source, e))? == 0 { break; }
         let keep_going = visit_line(&line, &mut |event| {
-            if matched && matches!(event, JournalEvent::User { .. }) { return false; }
-            if let JournalEvent::Assistant { text, .. } = &event && !text.trim().is_empty() {
+            // The transcript's branch cut ends at the next user message, and a message steered into
+            // a running turn is one. The journal has to stop at the same place, or a branch would
+            // show a reply its own transcript does not carry.
+            if matched && matches!(event, JournalEvent::User { .. } | JournalEvent::Steer { .. }) {
+                return false;
+            }
+            if let JournalEvent::Assistant { text, .. } = &event
+                && !text.trim().is_empty()
+            {
                 seen += 1;
                 if seen == assistant {
                     if text != expected { return false; }
@@ -273,6 +295,68 @@ mod tests {
     }
 
     #[test]
+    fn a_branch_stops_at_a_steered_message_like_the_transcript_does() {
+        let dir = std::env::temp_dir().join(format!("barehand-journal-steer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("source");
+        let events = [
+            JournalEvent::User {
+                text: "a".into(),
+                images: vec![],
+                audio: vec![],
+                queued: false,
+                ts: 1.0,
+            },
+            JournalEvent::Assistant {
+                text: "b".into(),
+                ts: 2.0,
+            },
+            JournalEvent::Steer {
+                text: "look at this".into(),
+                images: vec![],
+                audio: vec![],
+                files: vec![],
+                ts: 3.0,
+            },
+            JournalEvent::Assistant {
+                text: "c".into(),
+                ts: 4.0,
+            },
+            JournalEvent::TurnEnd {
+                status: "replied".into(),
+                summary: String::new(),
+                ts: 5.0,
+            },
+        ];
+
+        // One event per line first, then the same history as a single batched line.
+        let mut lines = String::new();
+        for event in &events {
+            lines.push_str(&encode_batch(std::slice::from_ref(event)).unwrap());
+        }
+        std::fs::write(&path, &lines).unwrap();
+        let copy = dir.join("copy");
+        copy_reply_prefix(&path, &copy, 1, "b").unwrap();
+        assert_eq!(
+            read_all(&copy),
+            events[..2],
+            "a message steered into the turn ends the branch as a user message does"
+        );
+
+        std::fs::write(&path, encode_batch(&events).unwrap()).unwrap();
+        let batched = dir.join("batched");
+        copy_reply_prefix(&path, &batched, 1, "b").unwrap();
+        assert_eq!(read_all(&batched), events[..2], "and it stops inside a batched line");
+
+        // The reply that answers the steered message is still a branch point of its own.
+        let later = dir.join("later");
+        copy_reply_prefix(&path, &later, 2, "c").unwrap();
+        assert_eq!(read_all(&later), events);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn malformed_lines_do_not_hide_their_neighbours() {
         let dir = std::env::temp_dir().join(format!("barehand-journal-torn-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -291,6 +375,76 @@ mod tests {
         assert_eq!(read.len(), 2);
         assert!(matches!(read[1], JournalEvent::TurnEnd { .. }));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lightweight_projection_reads_single_and_batched_lines() {
+        // A projection may borrow from the line, so a reader that needs one field of an event does
+        // not pay for a whole `JournalEvent`.
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum Mention<'a> {
+            User { text: &'a str },
+            Assistant { text: &'a str },
+        }
+        let events = [
+            JournalEvent::User {
+                text: "first".into(),
+                images: vec![],
+                audio: vec![],
+                queued: false,
+                ts: 1.0,
+            },
+            JournalEvent::Assistant {
+                text: "second".into(),
+                ts: 2.0,
+            },
+            JournalEvent::Step {
+                model: None,
+                input_tokens: Some(4),
+                cached_tokens: None,
+                output_tokens: Some(9),
+            },
+        ];
+        let single = encode_batch(&events[..1]).unwrap();
+        let batch = encode_batch(&events[..2]).unwrap();
+
+        let mut found = Vec::new();
+        let mut record = |mention: Mention<'_>| {
+            found.push(match mention {
+                Mention::User { text } | Mention::Assistant { text } => text.to_owned(),
+            });
+            true
+        };
+        assert!(visit_line_as(single.as_bytes(), &mut record));
+        assert!(visit_line_as(batch.as_bytes(), &mut record));
+        assert_eq!(found, vec!["first".to_owned(), "first".to_owned(), "second".to_owned()]);
+
+        // A stop inside a batch is honoured, exactly as it is for whole events.
+        let mut seen = 0;
+        assert!(!visit_line_as(batch.as_bytes(), |_: Mention<'_>| {
+            seen += 1;
+            false
+        }));
+        assert_eq!(seen, 1);
+
+        // A kind the projection does not know leaves that line unread, the same rule a whole
+        // event that no longer parses follows.
+        let unknown = encode_batch(&events[2..]).unwrap();
+        let mut skipped = 0;
+        assert!(visit_line_as(unknown.as_bytes(), |_: Mention<'_>| {
+            skipped += 1;
+            true
+        }));
+        assert_eq!(skipped, 0);
+
+        // The full event type reads through the same entry point.
+        let mut whole = 0;
+        assert!(visit_line_as(batch.as_bytes(), |_: JournalEvent| {
+            whole += 1;
+            true
+        }));
+        assert_eq!(whole, 2);
     }
 
     #[test]
@@ -319,6 +473,40 @@ mod tests {
         journal.append(&events[1]).unwrap();
         drop(journal);
         assert_eq!(read_all(&path), events[..2]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reader_starts_from_the_beginning_on_every_visit() {
+        let dir = std::env::temp_dir().join(format!("barehand-journal-rewind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("journal.jsonl");
+        let events = events();
+        std::fs::write(&path, encode_batch(&events).unwrap()).unwrap();
+
+        let mut reader = JournalReader::open(&path);
+        let mut first = Vec::new();
+        assert_eq!(
+            reader.visit(|event| {
+                first.push(event);
+                true
+            }),
+            events.len()
+        );
+        assert_eq!(first, events);
+        // A visit that stops early must not move the start of the next one.
+        assert_eq!(reader.visit(|_| false), 1);
+        let mut again = Vec::new();
+        assert_eq!(
+            reader.visit(|event| {
+                again.push(event);
+                true
+            }),
+            events.len(),
+            "the second visit reads the same events as the first"
+        );
+        assert_eq!(again, events);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

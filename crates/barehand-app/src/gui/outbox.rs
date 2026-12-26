@@ -131,7 +131,7 @@ fn action_widths(ctx: &Context, language: Language) -> [f32; 2] {
 
 fn summary_layout(row: Rect, message: &WaitingMessage, widths: [f32; 2]) -> SummaryLayout {
     let can_take = message.mode == WaitingMode::Queue;
-    let can_send = can_take && message.attachments.is_empty();
+    let can_send = can_take;
     let actions_width = if can_take {
         widths[0] + if can_send { widths[1] + 6.0 } else { 0.0 }
     } else {

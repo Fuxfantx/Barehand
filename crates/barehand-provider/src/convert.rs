@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
 
+use barehand_core::models::InputType;
 use barehand_core::transcript;
 
 use crate::ToolSpec;
@@ -12,7 +13,10 @@ use crate::ToolSpec;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Part<'a> {
     Text(&'a str),
-    Image { url: &'a str, detail: &'a str },
+    Image {
+        url: &'a str,
+        detail: &'a str,
+    },
     Audio {
         url: &'a str,
         format: &'a str,
@@ -22,7 +26,16 @@ pub(crate) enum Part<'a> {
 }
 
 /// Read a message item's content parts. Unknown part kinds are skipped.
+#[cfg(test)]
 pub(crate) fn parts_of(item: &Value) -> Vec<Part<'_>> {
+    parts_of_with(item, InputType::Full)
+}
+
+/// Read a message item's content parts, omitting image parts when the target model is text-only
+/// and audio parts when it does not accept native audio. `Full` reads every part, which is what
+/// the historical `parts_of` callers expect. The transcript item is never modified: only the
+/// wire message built from it is narrower.
+pub(crate) fn parts_of_with(item: &Value, input_type: InputType) -> Vec<Part<'_>> {
     let Some(object) = item.as_object() else {
         return Vec::new();
     };
@@ -36,7 +49,7 @@ pub(crate) fn parts_of(item: &Value) -> Vec<Part<'_>> {
                     Some("text" | "input_text" | "output_text") => {
                         Some(Part::Text(object.get("text").and_then(Value::as_str).unwrap_or("")))
                     }
-                    Some("input_image" | "image_url" | "image") => {
+                    Some("input_image" | "image_url" | "image") if input_type.supports_image() => {
                         let raw_url = object.get("image_url");
                         let url = raw_url
                             .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(Value::as_str)))
@@ -48,7 +61,8 @@ pub(crate) fn parts_of(item: &Value) -> Vec<Part<'_>> {
                             .unwrap_or("auto");
                         Some(Part::Image { url, detail })
                     }
-                    Some("input_audio" | "audio") => {
+                    Some("input_image" | "image_url" | "image") => None,
+                    Some("input_audio" | "audio") if input_type.supports_audio() => {
                         let raw = object.get("audio_url").or_else(|| object.get("input_audio"));
                         let url = raw
                             .and_then(|value| {
@@ -63,10 +77,7 @@ pub(crate) fn parts_of(item: &Value) -> Vec<Part<'_>> {
                         let format = object
                             .get("format")
                             .and_then(Value::as_str)
-                            .or_else(|| {
-                                raw.and_then(|value| value.get("format"))
-                                    .and_then(Value::as_str)
-                            })
+                            .or_else(|| raw.and_then(|value| value.get("format")).and_then(Value::as_str))
                             .unwrap_or("");
                         let name = object.get("name").and_then(Value::as_str).unwrap_or("audio");
                         let path = object.get("path").and_then(Value::as_str);
@@ -77,6 +88,7 @@ pub(crate) fn parts_of(item: &Value) -> Vec<Part<'_>> {
                             path,
                         })
                     }
+                    Some("input_audio" | "audio") => None,
                     _ => None,
                 }
             })
@@ -145,9 +157,7 @@ fn tool_ids(items: &[Value]) -> Vec<Option<String>> {
         if item.get("type").and_then(Value::as_str) == Some("function_call")
             && let Some(call_id) = item.get("call_id").and_then(Value::as_str)
         {
-            short_ids
-                .entry(call_id)
-                .or_insert_with(|| short_call_id(&mut next));
+            short_ids.entry(call_id).or_insert_with(|| short_call_id(&mut next));
         }
     }
     for (index, item) in items.iter().enumerate() {
@@ -279,8 +289,7 @@ fn chat_audio_format<'a>(format: &'a str, url: &str) -> &'a str {
 }
 
 fn is_pcm_audio(format: &str, url: &str) -> bool {
-    format.eq_ignore_ascii_case("pcm")
-        || audio_data_uri(url).is_some_and(|(media_type, _)| media_type == "audio/pcm")
+    format.eq_ignore_ascii_case("pcm") || audio_data_uri(url).is_some_and(|(media_type, _)| media_type == "audio/pcm")
 }
 
 fn audio_fallback_text(name: &str, path: Option<&str>, format: &str) -> String {
@@ -317,12 +326,7 @@ fn anthropic_parts(parts: &[Part<'_>]) -> Vec<Value> {
                     }));
                 }
             }
-            Part::Audio {
-                format,
-                name,
-                path,
-                ..
-            } => {
+            Part::Audio { format, name, path, .. } => {
                 out.push(json!({
                     "type": "text",
                     "text": audio_fallback_text(name, *path, format)
@@ -338,7 +342,13 @@ fn anthropic_parts(parts: &[Part<'_>]) -> Vec<Value> {
 /// The mapping follows FreeHand's wire behaviour: a developer/harness note becomes user text,
 /// function calls are grouped into the preceding assistant message, and tool outputs are `tool`
 /// messages.
+#[cfg(test)]
 pub(crate) fn chat_messages(items: &[Value]) -> Vec<Value> {
+    chat_messages_with(items, InputType::Full)
+}
+
+/// Chat Completions messages for a model with the given input tier.
+pub(crate) fn chat_messages_with(items: &[Value], input_type: InputType) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     let ids = tool_ids(items);
     for (index, item) in items.iter().enumerate() {
@@ -352,7 +362,7 @@ pub(crate) fn chat_messages(items: &[Value]) -> Vec<Value> {
                         out.push(json!({"role": "user", "content": text_only(item)}));
                     }
                     "user" => {
-                        let parts = parts_of(item);
+                        let parts = parts_of_with(item, input_type);
                         let mut message = json!({"role": "user"});
                         message["content"] = chat_user_content(&parts);
                         out.push(message);
@@ -407,7 +417,13 @@ pub(crate) fn chat_messages(items: &[Value]) -> Vec<Value> {
 
 /// Responses API `input` items. The main system prompt is passed as `instructions` and system items
 /// here are skipped; developer notes keep their developer role.
+#[cfg(test)]
 pub(crate) fn responses_input(items: &[Value]) -> Vec<Value> {
+    responses_input_with(items, InputType::Full)
+}
+
+/// Responses API `input` items for a model with the given input tier.
+pub(crate) fn responses_input_with(items: &[Value], input_type: InputType) -> Vec<Value> {
     let mut out = Vec::new();
     let ids = tool_ids(items);
     for (index, item) in items.iter().enumerate() {
@@ -425,7 +441,7 @@ pub(crate) fn responses_input(items: &[Value]) -> Vec<Value> {
                         }));
                     }
                     "user" => {
-                        let parts = responses_parts(&parts_of(item));
+                        let parts = responses_parts(&parts_of_with(item, input_type));
                         if !parts.is_empty() {
                             let mut message = json!({"type": "message", "role": "user"});
                             message["content"] = Value::Array(parts);
@@ -455,12 +471,27 @@ pub(crate) fn responses_input(items: &[Value]) -> Vec<Value> {
                 }
             }
             "function_call" => {
-                out.push(json!({
+                let name = item.get("name").and_then(Value::as_str).unwrap_or("shell");
+                let mut call = json!({
                     "type": "function_call",
                     "call_id": ids[index].as_deref().unwrap_or(""),
-                    "name": item.get("name").and_then(Value::as_str).unwrap_or("shell"),
+                    "name": name,
                     "arguments": argument_string(item.get("arguments").unwrap_or(&Value::Null)),
-                }));
+                });
+                // The Responses API addresses a tool inside a namespace by `namespace` + bare
+                // `name`. Only the clock namespace uses dotted transcript names, so it is the one
+                // prefix split back into the wire shape; every other name stays exactly as stored.
+                if let Some(namespace) = item
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .filter(|namespace| !namespace.is_empty())
+                {
+                    call["namespace"] = json!(namespace);
+                } else if let Some(function) = clock_function(name) {
+                    call["namespace"] = json!("clock");
+                    call["name"] = json!(function);
+                }
+                out.push(call);
             }
             "function_call_output" => {
                 out.push(json!({
@@ -493,7 +524,13 @@ fn push_message(out: &mut Vec<Value>, role: &str, blocks: Vec<Value>) {
 
 /// Anthropic Messages messages. The main system prompt is passed separately. Consecutive turns of
 /// the same role are merged and tool calls/results become `tool_use`/`tool_result` blocks.
+#[cfg(test)]
 pub(crate) fn anthropic_messages(items: &[Value]) -> Vec<Value> {
+    anthropic_messages_with(items, InputType::Full)
+}
+
+/// Anthropic Messages messages for a model with the given input tier.
+pub(crate) fn anthropic_messages_with(items: &[Value], input_type: InputType) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     let ids = tool_ids(items);
     for (index, item) in items.iter().enumerate() {
@@ -506,7 +543,7 @@ pub(crate) fn anthropic_messages(items: &[Value]) -> Vec<Value> {
                     "developer" => {
                         push_message(&mut out, "user", vec![json!({"type": "text", "text": text_only(item)})])
                     }
-                    "user" => push_message(&mut out, "user", anthropic_parts(&parts_of(item))),
+                    "user" => push_message(&mut out, "user", anthropic_parts(&parts_of_with(item, input_type))),
                     "assistant" => {
                         let text = text_only(item);
                         if !text.is_empty() {
@@ -564,11 +601,88 @@ pub(crate) fn chat_tools(tools: &[ToolSpec]) -> Vec<Value> {
         .collect()
 }
 
+/// The namespace Codex offers to a persistent turn. Its two functions are supplied below as the
+/// official tool JSON, so the caller only has to pass one pseudo-tool with this name.
+pub(crate) const CLOCK_NAMESPACE: &str = "clock";
+
+/// The bare function name inside the clock namespace for a transcript tool name, or `None` when
+/// the name is not a clock call. Only names that carry the namespace prefix are split: a plain
+/// tool merely named `sleep` (or `curr_time`) is not a clock call and must never be rewritten
+/// into the `clock` namespace. The transcript stores namespaced calls dotted (`clock.curr_time`),
+/// and a few hand-edited/legacy spellings use `clock_`.
+pub(crate) fn clock_function(name: &str) -> Option<&'static str> {
+    const FUNCTIONS: [&str; 2] = ["curr_time", "sleep"];
+    let lower = name.trim().to_ascii_lowercase();
+    if let Some(function) = lower.strip_prefix("clock.") {
+        return FUNCTIONS.iter().copied().find(|known| *known == function);
+    }
+    if let Some(function) = lower.strip_prefix("clock_") {
+        return FUNCTIONS.iter().copied().find(|known| *known == function);
+    }
+    None
+}
+
+/// Join a `namespace` field and a function `name` into the dotted transcript name. A name that
+/// already carries a namespace (contains a `.`) is kept as it came from the provider.
+pub(crate) fn namespaced_name(namespace: Option<&str>, name: &str) -> String {
+    match namespace.map(str::trim).filter(|namespace| !namespace.is_empty()) {
+        Some(namespace) if !name.is_empty() && !name.contains('.') => format!("{namespace}.{name}"),
+        _ => name.to_owned(),
+    }
+}
+
+/// The clock namespace tool exactly as the official Codex client sends it. It is a single
+/// `namespace` tool with two functions; the function names are bare (`curr_time`, `sleep`) and
+/// the model addresses them as `clock.curr_time` / `clock.sleep`.
+pub(crate) fn clock_namespace_tool() -> Value {
+    json!({
+        "type": "namespace",
+        "name": CLOCK_NAMESPACE,
+        "description": "Tools for reading and waiting on time.",
+        "tools": [
+            {
+                "type": "function",
+                "name": "curr_time",
+                "description": "Return the current time in UTC.",
+                "strict": false,
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }
+            },
+            {
+                "type": "function",
+                "name": "sleep",
+                "description": "Pause execution for a specified duration. The sleep ends early when new input arrives for the active turn. Returns the elapsed wall-clock time.",
+                "strict": false,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "duration_ms": {
+                            "type": "number",
+                            "description": "How long to sleep in milliseconds. Must be between 1 and 43200000."
+                        }
+                    },
+                    "required": ["duration_ms"],
+                    "additionalProperties": false
+                }
+            }
+        ]
+    })
+}
+
 /// Responses tool wrappers.
 pub(crate) fn responses_tools(tools: &[ToolSpec]) -> Vec<Value> {
     tools
         .iter()
         .map(|tool| {
+            // `clock` is the one pseudo-tool whose wire shape is a namespace. It is serialized
+            // from the official tool JSON, not from `tool.parameters`, so the caller can offer it
+            // with any placeholder description/schema while ToolSpec keeps its three fields.
+            if tool.name.trim() == CLOCK_NAMESPACE {
+                return clock_namespace_tool();
+            }
             json!({
                 "type": "function",
                 "name": tool.name,
@@ -685,7 +799,12 @@ mod tests {
 
         let anthropic = anthropic_messages(&items);
         assert_eq!(anthropic[0]["content"][1]["type"], "text");
-        assert!(anthropic[0]["content"][1]["text"].as_str().unwrap().contains("clip.wav"));
+        assert!(
+            anthropic[0]["content"][1]["text"]
+                .as_str()
+                .unwrap()
+                .contains("clip.wav")
+        );
 
         // Chat Completions accepts only wav/mp3; m4a still travels natively on Responses.
         let m4a_url = "data:audio/mp4;base64,QUJD";
@@ -749,6 +868,85 @@ mod tests {
         assert_eq!(responses_tools(&tools)[0]["name"], "shell");
         assert_eq!(anthropic_tools(&tools)[0]["input_schema"]["type"], "object");
     }
+    #[test]
+    fn the_clock_pseudo_tool_serializes_as_the_official_namespace_tool() {
+        let tools = vec![
+            ToolSpec::shell("Run a command.".into()),
+            ToolSpec {
+                name: "clock".into(),
+                description: "placeholder".into(),
+                parameters: json!({"type":"object"}),
+            },
+        ];
+        let wire = responses_tools(&tools);
+        // The shell tool is unchanged.
+        assert_eq!(wire[0]["type"], "function");
+        assert_eq!(wire[0]["name"], "shell");
+        // `clock` becomes one namespace tool with the two official functions, regardless of the
+        // placeholder description/parameters on the ToolSpec.
+        let clock = &wire[1];
+        assert_eq!(clock["type"], "namespace");
+        assert_eq!(clock["name"], "clock");
+        assert_eq!(clock["description"], "Tools for reading and waiting on time.");
+        let functions = clock["tools"].as_array().unwrap();
+        assert_eq!(functions.len(), 2);
+        assert_eq!(functions[0]["type"], "function");
+        assert_eq!(functions[0]["name"], "curr_time");
+        assert_eq!(functions[0]["parameters"]["additionalProperties"], false);
+        assert_eq!(functions[1]["name"], "sleep");
+        assert_eq!(functions[1]["parameters"]["required"], json!(["duration_ms"]));
+        assert_eq!(
+            functions[1]["parameters"]["properties"]["duration_ms"]["type"],
+            "number"
+        );
+        // Other dialects do not have namespace tools; persistent is a Responses-only feature.
+        assert_eq!(chat_tools(&tools)[1]["function"]["name"], "clock");
+    }
+
+    #[test]
+    fn a_clock_function_call_replays_with_its_namespace_and_other_names_are_untouched() {
+        let items = vec![
+            function_call("call-ct", "clock.curr_time", "{}"),
+            function_call("call-sl", "clock.sleep", r#"{"duration_ms":1000}"#),
+            function_call("call-sh", "shell", r#"{"command":"Get-Date","description":"time"}"#),
+            function_call_output("call-ct", "time"),
+        ];
+        let responses = responses_input(&items);
+        assert_eq!(responses[0]["type"], "function_call");
+        assert_eq!(responses[0]["namespace"], "clock");
+        assert_eq!(responses[0]["name"], "curr_time");
+        assert_eq!(responses[0]["call_id"], "c1");
+        assert_eq!(responses[1]["namespace"], "clock");
+        assert_eq!(responses[1]["name"], "sleep");
+        // An ordinary tool keeps its exact name and gains no namespace.
+        assert_eq!(responses[2]["name"], "shell");
+        assert!(responses[2].get("namespace").is_none());
+        // The output still matches by call_id.
+        assert_eq!(responses[3]["type"], "function_call_output");
+        assert_eq!(responses[3]["call_id"], "c1");
+        // A name that merely contains a dot but is not the clock namespace is not split.
+        let other = vec![function_call("call-x", "mcp.vendor.tool", "{}")];
+        let responses = responses_input(&other);
+        assert_eq!(responses[0]["name"], "mcp.vendor.tool");
+        assert!(responses[0].get("namespace").is_none());
+        // A plain tool called `sleep` is not a clock call and is never rewritten.
+        let plain = vec![function_call("call-p", "sleep", "{}")];
+        let responses = responses_input(&plain);
+        assert_eq!(responses[0]["name"], "sleep");
+        assert!(responses[0].get("namespace").is_none());
+        // A transcript item that already carries a namespace keeps it on the wire.
+        let mut explicit = function_call("call-ns", "curr_time", "{}");
+        explicit["namespace"] = json!("clock");
+        let responses = responses_input(&[explicit]);
+        assert_eq!(responses[0]["namespace"], "clock");
+        assert_eq!(responses[0]["name"], "curr_time");
+        // `namespaced_name` joins when the function name is bare and leaves dotted names alone.
+        assert_eq!(namespaced_name(Some("clock"), "sleep"), "clock.sleep");
+        assert_eq!(namespaced_name(Some("clock"), "clock.sleep"), "clock.sleep");
+        assert_eq!(namespaced_name(None, "sleep"), "sleep");
+        assert_eq!(namespaced_name(Some("  "), "sleep"), "sleep");
+    }
+
     #[test]
     fn tool_output_arrays_keep_text_order_empty_parts_and_newlines() {
         let content = json!([

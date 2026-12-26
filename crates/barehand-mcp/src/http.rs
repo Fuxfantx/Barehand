@@ -12,16 +12,22 @@ use barehand_http::{
 };
 use serde_json::Value;
 
+use crate::auth;
 use crate::client::Transport;
-use crate::{McpError, spec::expand};
+use crate::{McpError, oauth, spec::expand};
 
 const MAX_BODY: usize = 32 * 1024 * 1024;
 const MAX_INBOX: usize = 64;
 
 /// An HTTP MCP connection.
 pub(crate) struct Http {
+    name: String,
+    spec: McpServerConfig,
     url: String,
     headers: Vec<(String, String)>,
+    /// The OAuth sign-in is used when the server has a name and no `Authorization` header of its
+    /// own: a header the person set in config.json always wins.
+    oauth: bool,
     session: Option<String>,
     version: Option<String>,
     timeout: Duration,
@@ -29,21 +35,58 @@ pub(crate) struct Http {
 }
 
 impl Http {
-    pub(crate) fn new(spec: &McpServerConfig, timeout: Duration) -> Self {
+    pub(crate) fn new(name: &str, spec: &McpServerConfig, timeout: Duration) -> Self {
         let url = spec.url.as_deref().unwrap_or_default().trim().to_owned();
-        let headers = spec
+        let headers: Vec<(String, String)> = spec
             .headers
             .iter()
             .map(|(name, value)| (name.clone(), expand(value)))
             .collect();
+        let oauth = !name.is_empty()
+            && !headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
         Self {
+            name: name.to_owned(),
+            spec: spec.clone(),
             url,
             headers,
+            oauth,
             session: None,
             version: None,
             timeout,
             active: None,
         }
+    }
+
+    /// The headers for one POST: the configured ones, the OAuth token when there is one, the
+    /// session and protocol version. `token` overrides the saved sign-in (a retry's new token).
+    fn post_headers(&self, token: Option<&str>) -> Vec<(String, String)> {
+        let mut headers: Vec<(String, String)> = vec![
+            ("Content-Type".into(), "application/json".into()),
+            ("Accept".into(), "application/json, text/event-stream".into()),
+        ];
+        headers.extend(self.headers.iter().cloned());
+        if let Some(token) = token {
+            headers.push(("Authorization".into(), format!("Bearer {token}")));
+        }
+        if let Some(session) = &self.session {
+            headers.push(("Mcp-Session-Id".into(), session.clone()));
+        }
+        if let Some(version) = &self.version {
+            headers.push(("MCP-Protocol-Version".into(), version.clone()));
+        }
+        headers
+    }
+
+    /// The bearer token to send this message with, if a sign-in is in use and one is saved.
+    fn current_token(&self) -> Option<String> {
+        if !self.oauth {
+            return None;
+        }
+        // A sign-in store that cannot be read is treated as "no sign-in": the server's answer
+        // decides whether a 401 needs handling.
+        oauth::access_token(&self.name, &self.url, &self.spec).ok().flatten()
     }
 }
 
@@ -61,36 +104,35 @@ impl Transport for Http {
         if wanted.is_some() {
             self.close();
         }
-        let mut headers: Vec<(String, String)> = vec![
-            ("Content-Type".into(), "application/json".into()),
-            ("Accept".into(), "application/json, text/event-stream".into()),
-        ];
-        headers.extend(self.headers.iter().cloned());
-        if let Some(session) = &self.session {
-            headers.push(("Mcp-Session-Id".into(), session.clone()));
-        }
-        if let Some(version) = &self.version {
-            headers.push(("MCP-Protocol-Version".into(), version.clone()));
-        }
+        let cancel = CancelToken::new();
+        let timeout = self.timeout;
         let body = serde_json::to_vec(message)
             .map_err(|error| McpError::new(format!("could not encode the request ({error})")))?;
+        // Each POST owns a deadline independent of the idle timer restarted by each SSE chunk.
+        // A login between attempts has its own deadline; closing the parent stops both attempts.
         let timeouts = HttpTimeouts {
-            idle_ms: u32::try_from(self.timeout.as_millis()).unwrap_or(u32::MAX).max(1000),
+            idle_ms: u32::try_from(self.timeout.as_millis())
+                .unwrap_or(u32::MAX)
+                .max(HttpTimeouts::default().idle_ms),
             ..HttpTimeouts::default()
         };
+        let token = self.current_token();
         let request = HttpRequest {
             method: "POST".into(),
             url: self.url.clone(),
-            headers,
+            headers: self.post_headers(token.as_deref()),
             body: Some(body.into()),
             timeouts,
             follow_redirects: false,
         };
+        let oauth = self.oauth.then(|| OAuthContext {
+            name: self.name.clone(),
+            spec: self.spec.clone(),
+            stale: token,
+        });
         if wanted.is_some() {
             let (tx, rx) = mpsc::sync_channel(MAX_INBOX + 2);
-            let cancel = CancelToken::new();
             let stop = cancel.clone();
-            let timeout = self.timeout;
             let expected = wanted.clone();
             let worker = std::thread::Builder::new()
                 .name("barehand-mcp-http".into())
@@ -98,7 +140,7 @@ impl Transport for Http {
                     let mut inbox = VecDeque::new();
                     let mut sink = McpSink::new(&mut inbox, wanted);
                     sink.forward = Some(tx.clone());
-                    let result = post(&request, &stop, timeout, &mut sink);
+                    let result = post_authenticated(request, oauth, &stop, timeout, &mut sink);
                     // Only publish the matching reply after HTTP/sink validation. Session and
                     // completion records have reserved slots beyond the 64-message budget.
                     if result.is_ok() {
@@ -120,8 +162,10 @@ impl Transport for Http {
         // Ping replies need their own POST while the original SSE transaction is open.
         let mut inbox = VecDeque::new();
         let mut sink = McpSink::new(&mut inbox, None);
-        let result = post(&request, &CancelToken::new(), self.timeout, &mut sink);
-        if let Some(session) = sink.session.take() {
+        let result = post_authenticated(request, oauth, &cancel, timeout, &mut sink);
+        if result.is_ok()
+            && let Some(session) = sink.session.take()
+        {
             self.session = Some(session);
         }
         if result.is_err() {
@@ -175,17 +219,22 @@ impl Transport for Http {
     }
 }
 
-fn post(
+/// The sign-in state one message is sent with; `stale` is the token the first attempt used.
+struct OAuthContext {
+    name: String,
+    spec: McpServerConfig,
+    stale: Option<String>,
+}
+
+/// One attempt's result: whether the transport ended cleanly and what the server said.
+fn post_once(
     request: &HttpRequest,
     cancel: &CancelToken,
-    timeout: Duration,
     sink: &mut McpSink<'_>,
-) -> Result<(), McpError> {
-    let timer = Deadline::start(cancel.clone(), timeout)?;
+) -> Result<(), (McpError, Option<u16>, String)> {
     let result = WinHttpTransport::default().send(request, cancel, sink);
-    drop(timer);
     if let Some(error) = sink.error.take() {
-        return Err(McpError::new(error));
+        return Err((McpError::new(error), sink.status, String::new()));
     }
     if sink.found && sink.status.is_some_and(|status| (200..300).contains(&status)) {
         return Ok(());
@@ -194,19 +243,60 @@ fn post(
         && !(200..300).contains(&status)
     {
         let detail = String::from_utf8_lossy(&sink.body).trim().to_owned();
-        return Err(McpError::new(format!(
+        let message = format!(
             "the server answered HTTP {status}{}",
             if detail.is_empty() {
                 String::new()
             } else {
                 format!(": {}", detail.chars().take(500).collect::<String>())
             }
-        )));
+        );
+        let challenge = oauth::bearer_challenge(sink.www_authenticate.iter().map(String::as_str));
+        return Err((McpError::new(message), Some(status), challenge));
     }
     if let Err(error) = result {
-        return Err(McpError::new(format!("could not reach {} ({error})", request.url)));
+        return Err((
+            McpError::new(format!("could not reach {} ({error})", request.url)),
+            None,
+            String::new(),
+        ));
     }
     Ok(())
+}
+
+/// Send one message, and when a server that uses OAuth answers 401, try again once with a token
+/// another call saved, a renewed token, or a sign-in the person finishes in the browser.
+fn post_authenticated(
+    request: HttpRequest,
+    oauth: Option<OAuthContext>,
+    cancel: &CancelToken,
+    timeout: Duration,
+    sink: &mut McpSink<'_>,
+) -> Result<(), McpError> {
+    match post_once(&request, &cancel.child_with_timeout(timeout), sink) {
+        Ok(()) => Ok(()),
+        Err((error, Some(401), challenge)) if !cancel.is_cancelled() => {
+            let Some(oauth) = oauth else {
+                return Err(error);
+            };
+            let options = oauth::LoginOptions::default();
+            let renewed = auth::renewed_token(&oauth.name, &oauth.spec, oauth.stale.as_deref(), &challenge, &options);
+            match renewed {
+                Err(oauth_error) => Err(McpError::new(format!("{error}\nSigning in failed: {oauth_error}"))),
+                Ok(Some(token)) => {
+                    // Keep the original body, protocol version and session; only the token changes.
+                    let request = request.header("Authorization", format!("Bearer {token}"));
+                    sink.reset_for_retry();
+                    post_once(&request, &cancel.child_with_timeout(timeout), sink).map_err(|(error, _, _)| error)
+                }
+                Ok(None) => Err(McpError::new(format!(
+                    "{error}\nThe server asks for a sign-in; run `barehand -u {} bu-login`; the sign-in is kept and renewed.",
+                    oauth.name
+                ))),
+            }
+        }
+        Err((error, _, _)) => Err(error),
+    }
 }
 
 // One transaction owns its stream until matching reply, failure, replacement or Drop.
@@ -232,45 +322,14 @@ enum Incoming {
     Finished(Result<(), McpError>),
 }
 
-struct Deadline {
-    finished: CancelToken,
-    worker: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Deadline {
-    fn start(cancel: CancelToken, timeout: Duration) -> Result<Self, McpError> {
-        let finished = CancelToken::new();
-        let done = finished.clone();
-        let worker = std::thread::Builder::new()
-            .name("barehand-mcp-deadline".into())
-            .spawn(move || {
-                if !done.wait_timeout(timeout) {
-                    cancel.cancel();
-                }
-            })
-            .map_err(|error| McpError::new(format!("could not start the MCP deadline ({error})")))?;
-        Ok(Self {
-            finished,
-            worker: Some(worker),
-        })
-    }
-}
-
-impl Drop for Deadline {
-    fn drop(&mut self) {
-        self.finished.cancel();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-    }
-}
-
 struct McpSink<'a> {
     inbox: &'a mut VecDeque<Value>,
     forward: Option<SyncSender<Incoming>>,
     messages: usize,
     wanted: Option<Value>,
     status: Option<u16>,
+    /// The server's `WWW-Authenticate` headers, kept for a 401's OAuth challenge.
+    www_authenticate: Vec<String>,
     session: Option<String>,
     content_type: String,
     body: Vec<u8>,
@@ -288,6 +347,7 @@ impl<'a> McpSink<'a> {
             messages: 0,
             wanted,
             status: None,
+            www_authenticate: Vec::new(),
             session: None,
             content_type: String::new(),
             body: Vec::new(),
@@ -296,6 +356,21 @@ impl<'a> McpSink<'a> {
             found: false,
             error: None,
         }
+    }
+
+    /// Forget everything one HTTP transaction recorded, for the retry a sign-in makes possible.
+    /// The session and protocol version belong to the connection, not the transaction; the
+    /// forwards already sent to the reader are left alone.
+    fn reset_for_retry(&mut self) {
+        self.status = None;
+        self.www_authenticate.clear();
+        self.session = None;
+        self.content_type.clear();
+        self.body.clear();
+        self.decoder = SseDecoder::new();
+        self.received = 0;
+        self.found = false;
+        self.error = None;
     }
 
     fn take_text(&mut self, text: &str) {
@@ -348,11 +423,14 @@ impl<'a> McpSink<'a> {
 impl ResponseSink for McpSink<'_> {
     fn on_head(&mut self, status: u16, headers: &[(String, String)]) -> Result<(), HttpError> {
         self.status = Some(status);
+        self.www_authenticate.clear();
         for (name, value) in headers {
             if name.eq_ignore_ascii_case("content-type") {
                 self.content_type = value.split(';').next().unwrap_or(value).trim().to_ascii_lowercase();
-            } else if name.eq_ignore_ascii_case("mcp-session-id") {
+            } else if (200..300).contains(&status) && name.eq_ignore_ascii_case("mcp-session-id") {
                 self.session = Some(value.trim().to_owned());
+            } else if name.eq_ignore_ascii_case("www-authenticate") {
+                self.www_authenticate.push(value.clone());
             }
         }
         if let (Some(tx), Some(session)) = (&self.forward, &self.session) {
@@ -519,16 +597,18 @@ mod tests {
     }
 
     #[test]
-    fn deadline_cancels_but_completion_wakes_and_joins_its_timer() {
-        let cancel = CancelToken::new();
-        let deadline = Deadline::start(cancel.clone(), Duration::from_millis(20)).unwrap();
-        assert!(cancel.wait_timeout(Duration::from_secs(2)));
-        drop(deadline);
-        let cancel = CancelToken::new();
-        let started = std::time::Instant::now();
-        drop(Deadline::start(cancel.clone(), Duration::from_secs(60)).unwrap());
-        assert!(started.elapsed() < Duration::from_secs(1));
-        assert!(!cancel.is_cancelled());
+    fn an_error_response_cannot_replace_the_session_before_retry() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut inbox = inbox();
+        let mut sink = McpSink::new(&mut inbox, Some(json!(7)));
+        sink.forward = Some(tx);
+        sink.on_head(401, &[("Mcp-Session-Id".into(), "invalid".into())])
+            .unwrap();
+        assert!(sink.session.is_none());
+        assert!(rx.try_recv().is_err());
+        sink.reset_for_retry();
+        sink.on_head(200, &[("Mcp-Session-Id".into(), "valid".into())]).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Session(id)) if id == "valid"));
     }
 
     #[test]
@@ -608,7 +688,7 @@ mod tests {
             true
         });
         let mut client = crate::client::Client::with_transport(
-            Box::new(Http::new(&spec, Duration::from_secs(2))),
+            Box::new(Http::new("", &spec, Duration::from_secs(2))),
             Duration::from_secs(2),
         );
         let result = client.request("tools/list", None);
@@ -669,7 +749,7 @@ mod tests {
                 other => panic!("transaction did not close: {other:?}"),
             }
         });
-        (Http::new(&spec, timeout), ready, worker)
+        (Http::new("", &spec, timeout), ready, worker)
     }
 
     #[test]
@@ -731,7 +811,7 @@ mod tests {
             read_post(&mut stream);
             stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 10000\r\nConnection: close\r\n\r\n{\"id\":1,\"result\":{\"ok\":true}}").unwrap();
         });
-        let mut http = Http::new(&spec, Duration::from_secs(3));
+        let mut http = Http::new("", &spec, Duration::from_secs(3));
         http.send(&json!({"id":1,"method":"tools/list"})).unwrap();
         assert!(http.receive(Duration::from_secs(3)).is_err());
         assert!(http.active.is_none());

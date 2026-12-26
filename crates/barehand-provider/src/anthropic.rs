@@ -193,6 +193,18 @@ impl AnthropicState {
             let wrapped = serde_json::json!({"error": error});
             return Err(crate::stream_error(crate::ApiStyle::Anthropic, None, &wrapped));
         }
+        if object
+            .get("stop_reason")
+            .and_then(Value::as_str)
+            .filter(|reason| !reason.is_empty())
+            .is_none()
+        {
+            return Err(ProviderError::new(
+                ProviderErrorKind::Truncated,
+                "the provider returned an Anthropic message without a stop_reason",
+            )
+            .retryable());
+        }
         let mut text = String::new();
         let mut reasoning = String::new();
         let mut tools = Vec::new();
@@ -300,11 +312,15 @@ mod tests {
     #[derive(Default)]
     struct Collect {
         text: String,
+        tools: usize,
     }
 
     impl StreamSink for Collect {
         fn on_text(&mut self, delta: &str) {
             self.text.push_str(delta);
+        }
+        fn on_tool_call(&mut self, _: &str, _: &str) {
+            self.tools += 1;
         }
     }
 
@@ -435,5 +451,28 @@ mod tests {
                 assert_eq!(complete.finish, FinishReason::ContentFilter);
             }
         }
+    }
+
+    #[test]
+    fn an_unfinished_json_message_is_rejected_before_any_output_is_emitted() {
+        let mut sink = Collect::default();
+        for value in [
+            json!({"content": [{"type": "text", "text": "partial"}]}),
+            json!({"content": [{"type": "text", "text": "partial"}], "stop_reason": null}),
+            json!({"content": [{"type": "tool_use", "id": "c1", "name": "shell", "input": {}}], "stop_reason": ""}),
+        ] {
+            let error = AnthropicState::from_json(&value, &mut sink).unwrap_err();
+            assert_eq!(error.kind, ProviderErrorKind::Truncated);
+            assert!(error.is_retryable());
+            assert!(sink.text.is_empty());
+            assert_eq!(sink.tools, 0);
+        }
+        let done = AnthropicState::from_json(
+            &json!({"content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn"}),
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(done.text, "done");
+        assert_eq!(sink.text, "done");
     }
 }

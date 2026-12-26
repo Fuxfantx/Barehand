@@ -42,6 +42,8 @@ pub(crate) struct ResponsesState {
     summary: Summary,
     refusal: String,
     tools: BTreeMap<CallKey, PartialCall>,
+    /// Message item id to its output index, learned only from events that carry both.
+    message_indices: BTreeMap<String, u64>,
     usage: Usage,
     final_response: Option<Value>,
     terminal: Option<String>,
@@ -79,6 +81,7 @@ impl ResponsesState {
             .unwrap_or("");
         match kind {
             "response.output_text.delta" => {
+                self.remember_message_event(&value);
                 if let Some(delta) = value.get("delta").and_then(Value::as_str)
                     && !delta.is_empty()
                 {
@@ -87,6 +90,7 @@ impl ResponsesState {
                 }
             }
             "response.output_text.done" => {
+                self.remember_message_event(&value);
                 if let Some(text) = value.get("text").and_then(Value::as_str) {
                     let suffix = {
                         let suffix = text.strip_prefix(self.part(&value)).unwrap_or("");
@@ -126,18 +130,22 @@ impl ResponsesState {
                 }
             }
             "response.output_item.added" => {
-                if let Some(item) = value.get("item")
-                    && item.get("type").and_then(Value::as_str) == Some("function_call")
-                {
-                    let key = value
-                        .get("output_index")
-                        .and_then(Value::as_u64)
-                        .map(CallKey::Indexed)
-                        .or_else(|| self.key_for_item(item.get("id").and_then(Value::as_str)))
-                        .unwrap_or(CallKey::Unindexed(self.tools.len() as u64));
-                    let call = self.call_mut(key);
-                    apply_call_item(call, item);
-                    announce(call, sink);
+                if let Some(item) = value.get("item") {
+                    match item.get("type").and_then(Value::as_str) {
+                        Some("message") => self.remember_message_item(&value, item),
+                        Some("function_call") => {
+                            let key = value
+                                .get("output_index")
+                                .and_then(Value::as_u64)
+                                .map(CallKey::Indexed)
+                                .or_else(|| self.key_for_item(item.get("id").and_then(Value::as_str)))
+                                .unwrap_or(CallKey::Unindexed(self.tools.len() as u64));
+                            let call = self.call_mut(key);
+                            apply_call_item(call, item);
+                            announce(call, sink);
+                        }
+                        _ => {}
+                    }
                 }
             }
             "response.function_call_arguments.delta" => {
@@ -165,18 +173,22 @@ impl ResponsesState {
                 }
             }
             "response.output_item.done" => {
-                if let Some(item) = value.get("item")
-                    && item.get("type").and_then(Value::as_str) == Some("function_call")
-                {
-                    let key = value
-                        .get("output_index")
-                        .and_then(Value::as_u64)
-                        .map(CallKey::Indexed)
-                        .or_else(|| self.key_for_item(item.get("id").and_then(Value::as_str)))
-                        .unwrap_or(CallKey::Unindexed(self.tools.len() as u64));
-                    let call = self.call_mut(key);
-                    apply_call_item(call, item);
-                    announce(call, sink);
+                if let Some(item) = value.get("item") {
+                    match item.get("type").and_then(Value::as_str) {
+                        Some("message") => self.absorb_message_item(&value, item, sink),
+                        Some("function_call") => {
+                            let key = value
+                                .get("output_index")
+                                .and_then(Value::as_u64)
+                                .map(CallKey::Indexed)
+                                .or_else(|| self.key_for_item(item.get("id").and_then(Value::as_str)))
+                                .unwrap_or(CallKey::Unindexed(self.tools.len() as u64));
+                            let call = self.call_mut(key);
+                            apply_call_item(call, item);
+                            announce(call, sink);
+                        }
+                        _ => {}
+                    }
                 }
             }
             "response.completed" | "response.incomplete" | "response.done" => {
@@ -218,6 +230,203 @@ impl ResponsesState {
         }
     }
 
+    /// Assemble the streamed text parts in index order; the single-part text slots into its
+    /// own place.
+    fn take_streamed_text(&mut self) -> String {
+        let mut parts = std::mem::take(&mut self.text);
+        parts.insert(self.single, std::mem::take(&mut self.single_text));
+        parts
+            .into_values()
+            .reduce(|mut text, part| {
+                text.push_str(&part);
+                text
+            })
+            .unwrap_or_default()
+    }
+
+    /// A completed message item carries the full text of every content part, including a suffix
+    /// a gateway did not stream as deltas. Compare the whole item with the whole displayed output
+    /// for its index: some gateways stream several parts without `content_index`, and per-part
+    /// comparison would then append the later parts twice.
+    fn absorb_message_item(&mut self, event: &Value, item: &Value, sink: &mut dyn StreamSink) {
+        let mut text = String::new();
+        let mut refusal = String::new();
+        if let Some(content) = item.get("content") {
+            match content {
+                Value::Array(parts) => {
+                    for part in parts {
+                        match part.get("type").and_then(Value::as_str) {
+                            Some("output_text" | "text") => {
+                                if let Some(part_text) = part.get("text").and_then(Value::as_str) {
+                                    text.push_str(part_text);
+                                }
+                            }
+                            Some("refusal") => {
+                                if let Some(part_text) = part.get("refusal").and_then(Value::as_str) {
+                                    refusal.push_str(part_text);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Value::String(part_text) => text.push_str(part_text),
+                _ => {}
+            }
+        }
+        if let Some(part_text) = item.get("text").and_then(Value::as_str) {
+            text.push_str(part_text);
+        }
+        if !text.is_empty()
+            && let Some(output_index) = self.resolve_message_output_index(event, item, &text)
+        {
+            self.append_message_done_text(output_index, &text, sink);
+        }
+        if !refusal.is_empty() {
+            self.append_refusal_done(&refusal);
+        }
+    }
+
+    fn remember_message_item(&mut self, event: &Value, item: &Value) {
+        let item_id = item.get("id").and_then(Value::as_str).filter(|id| !id.is_empty());
+        self.remember_message_index(item_id, event.get("output_index").and_then(Value::as_u64));
+    }
+
+    fn remember_message_event(&mut self, event: &Value) {
+        let item_id = event.get("item_id").and_then(Value::as_str).filter(|id| !id.is_empty());
+        self.remember_message_index(item_id, event.get("output_index").and_then(Value::as_u64));
+    }
+
+    fn remember_message_index(&mut self, item_id: Option<&str>, index: Option<u64>) {
+        if let (Some(index), Some(item_id)) = (index, item_id)
+            && self.message_indices.get(item_id) != Some(&index)
+        {
+            self.message_indices.insert(item_id.to_owned(), index);
+        }
+    }
+
+    /// Resolve a completed message's output index. A missing index is never turned into 0 when
+    /// that could repeat text already shown for another output: prefer the item's identity, then
+    /// only accept a unique displayed-prefix match. With nothing displayed yet, 0 is safe.
+    fn resolve_message_output_index(&mut self, event: &Value, item: &Value, text: &str) -> Option<u64> {
+        let explicit = event.get("output_index").and_then(Value::as_u64);
+        let item_id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .or_else(|| event.get("item_id").and_then(Value::as_str))
+            .filter(|id| !id.is_empty());
+        self.remember_message_index(item_id, explicit);
+        if let Some(index) = explicit {
+            return Some(index);
+        }
+        if let Some(item_id) = item_id
+            && let Some(index) = self.message_indices.get(item_id)
+        {
+            return Some(*index);
+        }
+        // One pass groups the displayed parts by output index (the map is ordered by it).
+        let mut parts: Vec<(u64, &str)> = Vec::new();
+        if !self.single_text.is_empty() {
+            parts.push((self.single.0, self.single_text.as_str()));
+        }
+        for ((index, _), part) in &self.text {
+            if !part.is_empty() {
+                parts.push((*index, part.as_str()));
+            }
+        }
+        let mut i = 0;
+        let mut groups = 0usize;
+        let mut matches = 0usize;
+        let mut matched = None;
+        while i < parts.len() {
+            let index = parts[i].0;
+            let mut consumed = 0usize;
+            let mut prefix = true;
+            while i < parts.len() && parts[i].0 == index {
+                let part = parts[i].1;
+                if text[consumed..].strip_prefix(part).is_some() {
+                    consumed += part.len();
+                } else {
+                    prefix = false;
+                }
+                i += 1;
+            }
+            groups += 1;
+            if prefix {
+                matches += 1;
+                matched = Some(index);
+            }
+        }
+        if groups == 0 {
+            Some(0)
+        } else if matches == 1 {
+            matched
+        } else {
+            None
+        }
+    }
+
+    fn append_message_done_text(&mut self, output_index: u64, text: &str, sink: &mut dyn StreamSink) {
+        let suffix = self.streamed_text_suffix(output_index, text);
+        if suffix.is_empty() {
+            return;
+        }
+        if let Some(key) = self
+            .text
+            .range((output_index, 0)..=(output_index, u64::MAX))
+            .next_back()
+            .map(|(key, _)| *key)
+        {
+            self.text.entry(key).or_default().push_str(suffix);
+        } else if output_index == self.single.0 {
+            self.single_text.push_str(suffix);
+        } else {
+            self.text.entry((output_index, 0)).or_default().push_str(suffix);
+        }
+        sink.on_text(suffix);
+    }
+
+    /// The part of `text` beyond the displayed text for `output_index`, or "" when `text` does
+    /// not extend that prefix. No aggregate string is materialized.
+    fn streamed_text_suffix<'a>(&self, output_index: u64, text: &'a str) -> &'a str {
+        let mut rest = text;
+        if output_index == self.single.0 && !self.single_text.is_empty() {
+            let Some(next) = rest.strip_prefix(self.single_text.as_str()) else {
+                return "";
+            };
+            rest = next;
+        }
+        for part in self
+            .text
+            .range((output_index, 0)..=(output_index, u64::MAX))
+            .map(|(_, part)| part)
+        {
+            if part.is_empty() {
+                continue;
+            }
+            let Some(next) = rest.strip_prefix(part.as_str()) else {
+                return "";
+            };
+            rest = next;
+        }
+        rest
+    }
+
+    fn append_refusal_done(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if self.refusal.is_empty() {
+            self.refusal.push_str(text);
+            return;
+        }
+        if let Some(suffix) = text.strip_prefix(&self.refusal)
+            && !suffix.is_empty()
+        {
+            self.refusal.push_str(suffix);
+        }
+    }
+
     fn key_for_item(&self, item_id: Option<&str>) -> Option<CallKey> {
         let item_id = item_id?;
         self.tools
@@ -240,8 +449,8 @@ impl ResponsesState {
     }
 
     /// Finalize; without a terminal event this is a retryable truncation.
-    pub(crate) fn finish(self) -> Result<Completion, ProviderError> {
-        let Some(terminal) = self.terminal else {
+    pub(crate) fn finish(mut self) -> Result<Completion, ProviderError> {
+        let Some(terminal) = self.terminal.take() else {
             return Err(ProviderError::new(
                 ProviderErrorKind::Truncated,
                 "the provider closed the Responses stream before response.completed",
@@ -259,27 +468,30 @@ impl ResponsesState {
                     "the provider marked the response as failed",
                 ));
             }
-            // Avoid materializing streamed text/tool arguments that the final output replaces.
-            let (text, tools) = if parsed.has_output {
-                (parsed.text, parsed.tools)
+            // Streaming gateways commonly send the text/tool deltas and item.done events, then
+            // a terminal response with an empty `output` list or an empty message. Only final
+            // text/tools that actually carry content may replace what was streamed; a final
+            // refusal still overrides both below.
+            let (text, tools) = if !parsed.text.is_empty() || !parsed.tools.is_empty() {
+                let text = if !parsed.text.is_empty() {
+                    parsed.text
+                } else {
+                    self.take_streamed_text()
+                };
+                let tools = if parsed.tools.is_empty() {
+                    finish_tools(std::mem::take(&mut self.tools))
+                } else {
+                    parsed.tools
+                };
+                (text, tools)
             } else {
-                // Parts are ordered by index; the single-part text slots into its own place.
-                let mut parts = self.text;
-                parts.insert(self.single, self.single_text);
-                let text = parts
-                    .into_values()
-                    .reduce(|mut text, part| {
-                        text.push_str(&part);
-                        text
-                    })
-                    .unwrap_or_default();
-                (text, finish_tools(self.tools))
+                (self.take_streamed_text(), finish_tools(std::mem::take(&mut self.tools)))
             };
             let mut usage = self.usage;
             if parsed.usage.input_tokens > 0 || parsed.usage.cached_tokens > 0 || parsed.usage.output_tokens > 0 {
                 usage = parsed.usage;
             }
-            let refusal = if parsed.has_output && !parsed.refusal.is_empty() {
+            let refusal = if !parsed.refusal.is_empty() {
                 parsed.refusal
             } else {
                 self.refusal
@@ -291,11 +503,7 @@ impl ResponsesState {
                 ));
             }
             let finish = if terminal == "response.incomplete" || parsed.status.as_deref() == Some("incomplete") {
-                match parsed.incomplete_reason.as_deref() {
-                    Some("content_filter") => FinishReason::ContentFilter,
-                    Some("max_output_tokens") | None => FinishReason::Length,
-                    Some(other) => FinishReason::Other(other.to_owned()),
-                }
+                incomplete_finish(parsed.incomplete_reason.as_deref())
             } else if tools.is_empty() {
                 FinishReason::Stop
             } else {
@@ -339,6 +547,36 @@ impl ResponsesState {
                 "the provider marked the response as failed",
             ));
         }
+        match parsed.status.as_deref() {
+            Some("completed" | "incomplete") => {}
+            Some("cancelled" | "canceled") => {
+                return Err(ProviderError::new(
+                    ProviderErrorKind::Server,
+                    "the provider cancelled the response",
+                ));
+            }
+            Some("in_progress" | "queued") | None => {
+                return Err(ProviderError::new(
+                    ProviderErrorKind::Truncated,
+                    match parsed.status.as_deref() {
+                        Some(status) => {
+                            format!("the provider returned an unfinished Responses body (status: {status})")
+                        }
+                        None => "the provider returned a Responses body without a completion status".to_owned(),
+                    },
+                )
+                .retryable());
+            }
+            Some(other) => {
+                return Err(ProviderError::new(
+                    ProviderErrorKind::MalformedResponse,
+                    format!(
+                        "the provider returned an unknown Responses status: {}",
+                        crate::error::sanitize(other, 40)
+                    ),
+                ));
+            }
+        }
         if !parsed.refusal.trim().is_empty() {
             return Err(ProviderError::new(
                 ProviderErrorKind::Refusal,
@@ -361,11 +599,7 @@ impl ResponsesState {
             sink.on_tool_call(&call.id, &call.name);
         }
         let finish = if parsed.status.as_deref() == Some("incomplete") {
-            match parsed.incomplete_reason.as_deref() {
-                Some("content_filter") => FinishReason::ContentFilter,
-                Some("max_output_tokens") | None => FinishReason::Length,
-                Some(other) => FinishReason::Other(other.to_owned()),
-            }
+            incomplete_finish(parsed.incomplete_reason.as_deref())
         } else if parsed.tools.is_empty() {
             FinishReason::Stop
         } else {
@@ -443,10 +677,14 @@ fn apply_call_item(call: &mut PartialCall, item: &Value) {
     {
         call.id = id.to_owned();
     }
+    // A namespaced tool call (for example `namespace: "clock"`, `name: "curr_time"`) is stored
+    // in the transcript under its dotted name (`clock.curr_time`). A model that already wrote
+    // the dotted name is kept as is; the `namespace` field is joined only when it is present
+    // and the name is bare.
     if let Some(name) = item.get("name").and_then(Value::as_str)
         && !name.is_empty()
     {
-        call.name = name.to_owned();
+        call.name = crate::convert::namespaced_name(item.get("namespace").and_then(Value::as_str), name);
     }
     if let Some(arguments) = item.get("arguments").and_then(Value::as_str)
         && !arguments.is_empty()
@@ -459,6 +697,18 @@ fn announce(call: &mut PartialCall, sink: &mut dyn StreamSink) {
     if !call.announced && !call.id.is_empty() && !call.name.is_empty() {
         call.announced = true;
         sink.on_tool_call(&call.id, &call.name);
+    }
+}
+
+/// How a `response.incomplete` terminal is reported. `reasoning_deadline_exceeded` is the
+/// persistent-mode deadline reached mid-turn; it is kept as `Other("reasoning_deadline_exceeded")`
+/// so the runtime ends the turn instead of treating it as an empty reply, while the token limit
+/// and safety filter keep their own meanings.
+fn incomplete_finish(reason: Option<&str>) -> FinishReason {
+    match reason {
+        Some("content_filter") => FinishReason::ContentFilter,
+        Some("max_output_tokens") | None => FinishReason::Length,
+        Some(other) => FinishReason::Other(other.to_owned()),
     }
 }
 
@@ -568,7 +818,10 @@ fn parse_response_object(value: &Value) -> Option<ParsedResponse> {
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
                     .unwrap_or_else(|| format!("call_{}_{}", now_secs(), position));
-                let name = item.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
+                let name = crate::convert::namespaced_name(
+                    item.get("namespace").and_then(Value::as_str),
+                    item.get("name").and_then(Value::as_str).unwrap_or(""),
+                );
                 let arguments = match item.get("arguments") {
                     Some(Value::String(text)) => text.clone(),
                     Some(Value::Null) | None => "{}".into(),
@@ -733,6 +986,127 @@ mod tests {
     }
 
     #[test]
+    fn a_namespaced_clock_call_is_kept_under_its_dotted_name_in_every_shape() {
+        // The official namespace shape: `namespace: "clock"`, `name: "curr_time"`.
+        let mut state = ResponsesState::new();
+        let mut sink = Collect::default();
+        state
+            .handle(
+                &event(json!({
+                    "type":"response.output_item.done",
+                    "output_index":0,
+                    "item":{"type":"function_call","id":"fc_clock","call_id":"call_clock",
+                        "namespace":"clock","name":"curr_time","arguments":"{}"}
+                })),
+                &mut sink,
+            )
+            .unwrap();
+        state
+            .handle(
+                &event(json!({"type":"response.completed","response":{"status":"completed"}})),
+                &mut sink,
+            )
+            .unwrap();
+        let done = state.finish().unwrap();
+        assert_eq!(done.tool_calls[0].name, "clock.curr_time");
+        assert_eq!(done.tool_calls[0].id, "call_clock");
+        assert_eq!(
+            sink.announced,
+            [("call_clock".to_owned(), "clock.curr_time".to_owned())]
+        );
+
+        // A flat dotted name from the model is kept as is.
+        let mut state = ResponsesState::new();
+        let mut sink = Collect::default();
+        state
+            .handle(
+                &event(json!({
+                    "type":"response.completed",
+                    "response":{"status":"completed","output":[
+                        {"type":"function_call","call_id":"call_sleep","name":"clock.sleep",
+                         "arguments":"{\"duration_ms\":5000}"}
+                    ]}
+                })),
+                &mut sink,
+            )
+            .unwrap();
+        let done = state.finish().unwrap();
+        assert_eq!(done.tool_calls[0].name, "clock.sleep");
+        assert_eq!(done.tool_calls[0].arguments, "{\"duration_ms\":5000}");
+        // A call that only arrives inside the terminal `output` is announced by the completed
+        // response path (non-streaming `from_json`), not by the streamed item events.
+        assert!(sink.announced.is_empty());
+
+        // A namespaced item inside the terminal response object is joined the same way.
+        let mut sink = Collect::default();
+        let completion = ResponsesState::from_json(
+            &json!({"status":"completed","output":[
+                {"type":"function_call","call_id":"c1","namespace":"clock","name":"sleep","arguments":"{}"}
+            ]}),
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(completion.tool_calls[0].name, "clock.sleep");
+        assert_eq!(completion.finish, FinishReason::ToolCalls);
+
+        // A non-clock tool is untouched even if the provider adds a namespace it does not use.
+        let mut sink = Collect::default();
+        let completion = ResponsesState::from_json(
+            &json!({"status":"completed","output":[
+                {"type":"function_call","call_id":"c2","name":"shell","arguments":"{}"}
+            ]}),
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(completion.tool_calls[0].name, "shell");
+    }
+
+    #[test]
+    fn a_reasoning_deadline_incomplete_is_reported_as_its_own_finish_reason() {
+        // The persistent-mode deadline is `incomplete_details.reason = reasoning_deadline_exceeded`
+        // with an incomplete status; it must not look like a token-length stop.
+        let mut sink = Collect::default();
+        let completion = ResponsesState::from_json(
+            &json!({"status":"incomplete",
+                "incomplete_details":{"reason":"reasoning_deadline_exceeded"},
+                "output":[]}),
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(
+            completion.finish,
+            FinishReason::Other("reasoning_deadline_exceeded".into())
+        );
+
+        let mut state = ResponsesState::new();
+        let mut sink = Collect::default();
+        state
+            .handle(
+                &event(json!({"type":"response.incomplete",
+                    "response":{"status":"incomplete",
+                        "incomplete_details":{"reason":"reasoning_deadline_exceeded"},
+                        "output":[]}})),
+                &mut sink,
+            )
+            .unwrap();
+        let done = state.finish().unwrap();
+        assert_eq!(done.finish, FinishReason::Other("reasoning_deadline_exceeded".into()));
+
+        // The existing token-limit and content-filter meanings are unchanged.
+        for (reason, expected) in [
+            ("max_output_tokens", FinishReason::Length),
+            ("content_filter", FinishReason::ContentFilter),
+        ] {
+            let completion = ResponsesState::from_json(
+                &json!({"status":"incomplete","incomplete_details":{"reason":reason},"output":[]}),
+                &mut sink,
+            )
+            .unwrap();
+            assert_eq!(completion.finish, expected, "{reason}");
+        }
+    }
+
+    #[test]
     fn a_failed_event_is_an_error() {
         let mut state = ResponsesState::new();
         let mut sink = Collect::default();
@@ -894,5 +1268,243 @@ mod tests {
         }
         assert_eq!(sink.text, "BAetalpha", "do not replay a changed final prefix");
         assert_eq!(state.finish().unwrap().text, "AlphaBeta");
+    }
+
+    #[test]
+    fn an_empty_terminal_output_keeps_the_streamed_text_and_tools() {
+        // The synthetic streaming shape: item.done carries complete items, then the terminal
+        // response deliberately carries usage and an empty output list.
+        let mut state = ResponsesState::new();
+        let mut sink = Collect::default();
+        let message = |text: &str| {
+            json!({
+                "type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+                "content": [{"type": "output_text", "text": text}]
+            })
+        };
+        let tool = json!({
+            "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "shell",
+            "arguments": "{\"command\":\"pwd\"}"
+        });
+        for value in [
+            json!({"type": "response.created", "response": {"id": "resp_1", "status": "in_progress", "output": []}}),
+            json!({"type": "response.output_item.added", "output_index": 0, "item": message("Hello")}),
+            json!({"type": "response.output_text.delta", "output_index": 0, "delta": "Hello"}),
+            json!({"type": "response.output_item.done", "output_index": 0, "item": message("Hello")}),
+            json!({"type": "response.output_item.added", "output_index": 1, "item": tool.clone()}),
+            json!({"type": "response.output_item.done", "output_index": 1, "item": tool}),
+            json!({"type": "response.completed", "response": {"status": "completed", "output": [],
+                "usage": {"input_tokens": 5, "output_tokens": 1}}}),
+        ] {
+            state.handle(&event(value), &mut sink).unwrap();
+        }
+        let done = state.finish().unwrap();
+        assert_eq!(sink.text, "Hello");
+        assert_eq!(done.text, "Hello");
+        assert_eq!(done.tool_calls.len(), 1);
+        assert_eq!(done.tool_calls[0].id, "call_1");
+        assert_eq!(done.tool_calls[0].name, "shell");
+        assert_eq!(done.tool_calls[0].arguments, "{\"command\":\"pwd\"}");
+        assert_eq!(done.usage.input_tokens, 5);
+        assert_eq!(done.usage.output_tokens, 1);
+        assert_eq!(sink.announced, [("call_1".to_owned(), "shell".to_owned())]);
+    }
+
+    #[test]
+    fn a_completed_message_item_supplies_text_missing_from_the_deltas() {
+        let mut state = ResponsesState::new();
+        let mut sink = Collect::default();
+        for value in [
+            json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": "Hel"}),
+            json!({"type": "response.output_item.done", "output_index": 0,
+                "item": {"type": "message", "content": [{"type": "output_text", "text": "Hello"}]}}),
+            json!({"type": "response.completed", "response": {"status": "completed", "output": []}}),
+        ] {
+            state.handle(&event(value), &mut sink).unwrap();
+        }
+        let done = state.finish().unwrap();
+        assert_eq!(sink.text, "Hello");
+        assert_eq!(done.text, "Hello");
+    }
+
+    #[test]
+    fn an_item_done_without_output_index_uses_its_item_id_instead_of_index_zero() {
+        let mut state = ResponsesState::new();
+        let mut sink = Collect::default();
+        let message = |text: &str| {
+            json!({"type": "message", "id": "msg_1",
+                "content": [{"type": "output_text", "text": text}]})
+        };
+        for value in [
+            json!({"type": "response.output_item.added", "output_index": 1, "item": message("Hello")}),
+            json!({"type": "response.output_text.delta", "output_index": 1, "delta": "Hello"}),
+            json!({"type": "response.output_item.done", "item": message("Hello")}),
+            json!({"type": "response.completed", "response": {"status": "completed", "output": []}}),
+        ] {
+            state.handle(&event(value), &mut sink).unwrap();
+        }
+        let done = state.finish().unwrap();
+        assert_eq!(sink.text, "Hello");
+        assert_eq!(done.text, "Hello");
+    }
+
+    #[test]
+    fn an_item_id_seen_on_a_delta_resolves_an_ambiguous_missing_output_index() {
+        let mut state = ResponsesState::new();
+        let mut sink = Collect::default();
+        for value in [
+            json!({"type": "response.output_text.delta", "output_index": 1, "item_id": "msg_1", "delta": "A"}),
+            json!({"type": "response.output_text.delta", "output_index": 2, "item_id": "msg_2", "delta": "AB"}),
+            json!({"type": "response.output_item.done", "item": {"type": "message", "id": "msg_1",
+                "content": [{"type": "output_text", "text": "AB"}]}}),
+            json!({"type": "response.completed", "response": {"status": "completed", "output": []}}),
+        ] {
+            state.handle(&event(value), &mut sink).unwrap();
+        }
+        let done = state.finish().unwrap();
+        assert_eq!(sink.text, "AABB");
+        assert_eq!(done.text, "ABAB");
+    }
+
+    #[test]
+    fn a_missing_output_index_uses_a_unique_displayed_prefix() {
+        let mut state = ResponsesState::new();
+        let mut sink = Collect::default();
+        for value in [
+            json!({"type": "response.output_text.delta", "output_index": 1, "delta": "Hello"}),
+            json!({"type": "response.output_item.done",
+                "item": {"type": "message", "content": [{"type": "output_text", "text": "Hello!"}]}}),
+            json!({"type": "response.completed", "response": {"status": "completed", "output": []}}),
+        ] {
+            state.handle(&event(value), &mut sink).unwrap();
+        }
+        let done = state.finish().unwrap();
+        assert_eq!(sink.text, "Hello!");
+        assert_eq!(done.text, "Hello!");
+    }
+
+    #[test]
+    fn a_missing_output_index_does_not_guess_between_two_matching_slots() {
+        let mut state = ResponsesState::new();
+        let mut sink = Collect::default();
+        for value in [
+            json!({"type": "response.output_text.delta", "output_index": 1, "delta": "A"}),
+            json!({"type": "response.output_text.delta", "output_index": 2, "delta": "AB"}),
+            json!({"type": "response.output_item.done",
+                "item": {"type": "message", "content": [{"type": "output_text", "text": "ABC"}]}}),
+            json!({"type": "response.completed", "response": {"status": "completed", "output": []}}),
+        ] {
+            state.handle(&event(value), &mut sink).unwrap();
+        }
+        let done = state.finish().unwrap();
+        assert_eq!(sink.text, "AAB", "do not append a guessed suffix to either slot");
+        assert_eq!(done.text, "AAB");
+    }
+
+    #[test]
+    fn an_empty_final_message_does_not_erase_streamed_text() {
+        for content in [json!([]), json!([{"type": "output_text", "text": ""}])] {
+            let mut state = ResponsesState::new();
+            let mut sink = Collect::default();
+            for value in [
+                json!({"type": "response.output_text.delta", "delta": "streamed"}),
+                json!({"type": "response.completed", "response": {"status": "completed",
+                    "output": [{"type": "message", "content": content}]}}),
+            ] {
+                state.handle(&event(value), &mut sink).unwrap();
+            }
+            let done = state.finish().unwrap();
+            assert_eq!(sink.text, "streamed");
+            assert_eq!(done.text, "streamed");
+        }
+    }
+
+    #[test]
+    fn a_final_refusal_overrides_streamed_text_and_an_empty_message_keeps_streamed_refusal() {
+        let mut state = ResponsesState::new();
+        let mut sink = Collect::default();
+        for value in [
+            json!({"type": "response.output_text.delta", "delta": "shown"}),
+            json!({"type": "response.completed", "response": {"status": "completed",
+                "output": [{"type": "message", "content": [{"type": "refusal", "refusal": "no"}]}]}}),
+        ] {
+            state.handle(&event(value), &mut sink).unwrap();
+        }
+        assert_eq!(state.finish().unwrap_err().kind, ProviderErrorKind::Refusal);
+        assert_eq!(sink.text, "shown");
+
+        let mut state = ResponsesState::new();
+        let mut sink = Collect::default();
+        for value in [
+            json!({"type": "response.refusal.delta", "delta": "no"}),
+            json!({"type": "response.completed", "response": {"status": "completed",
+                "output": [{"type": "message", "content": []}]}}),
+        ] {
+            state.handle(&event(value), &mut sink).unwrap();
+        }
+        assert_eq!(state.finish().unwrap_err().kind, ProviderErrorKind::Refusal);
+        assert!(sink.text.is_empty());
+    }
+
+    #[test]
+    fn a_multi_part_message_item_does_not_repeat_deltas_without_content_index() {
+        // Synthetic gateways stream each content part without `content_index`, so both parts
+        // accumulate in part 0; the completed item must not make part 1 look unstreamed.
+        let mut state = ResponsesState::new();
+        let mut sink = Collect::default();
+        for value in [
+            json!({"type": "response.output_text.delta", "output_index": 0, "delta": "A"}),
+            json!({"type": "response.output_text.delta", "output_index": 0, "delta": "B"}),
+            json!({"type": "response.output_item.done", "output_index": 0,
+            "item": {"type": "message", "content": [
+                {"type": "output_text", "text": "A"},
+                {"type": "output_text", "text": "B"}
+            ]}}),
+            json!({"type": "response.completed", "response": {"status": "completed", "output": []}}),
+        ] {
+            state.handle(&event(value), &mut sink).unwrap();
+        }
+        let done = state.finish().unwrap();
+        assert_eq!(sink.text, "AB");
+        assert_eq!(done.text, "AB");
+    }
+
+    #[test]
+    fn unfinished_json_bodies_are_rejected_before_they_reach_the_sink() {
+        let mut sink = Collect::default();
+        for status in [None, Some("in_progress"), Some("queued")] {
+            let mut body = json!({
+                "output": [{"type": "message", "content": [{"type": "output_text", "text": "partial"}]}]
+            });
+            if let Some(status) = status {
+                body["status"] = json!(status);
+            }
+            let error = ResponsesState::from_json(&body, &mut sink).unwrap_err();
+            assert_eq!(error.kind, ProviderErrorKind::Truncated, "{status:?}");
+            assert!(error.is_retryable(), "{status:?}");
+            assert!(sink.text.is_empty(), "{status:?}");
+        }
+        // A finished body still succeeds and supplies its text.
+        let complete = json!({
+            "status": "completed",
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "done"}]}]
+        });
+        assert_eq!(ResponsesState::from_json(&complete, &mut sink).unwrap().text, "done");
+    }
+
+    #[test]
+    fn cancelled_and_unknown_provider_statuses_are_not_retried_like_unfinished_ones() {
+        let mut sink = Collect::default();
+        for status in ["cancelled", "canceled"] {
+            let body = json!({"status": status,
+                "output": [{"type": "message", "content": [{"type": "output_text", "text": "partial"}]}]});
+            let error = ResponsesState::from_json(&body, &mut sink).unwrap_err();
+            assert_eq!(error.kind, ProviderErrorKind::Server, "{status}");
+            assert!(!error.is_retryable(), "{status}");
+            assert!(sink.text.is_empty(), "{status}");
+        }
+        let error = ResponsesState::from_json(&json!({"status": "mystery", "output": []}), &mut sink).unwrap_err();
+        assert_eq!(error.kind, ProviderErrorKind::MalformedResponse);
+        assert!(!error.is_retryable());
     }
 }

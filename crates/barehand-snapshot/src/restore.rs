@@ -32,6 +32,12 @@
 //!   [`Blocked::DirectoryInWay`] instead: a rewind that quietly deletes a folder the user made is data loss,
 //!   and no merge is worth that. Upstream's own refusal to restore through a nested repository
 //!   (`_check_restore`, `snapshots.py:522-533`) is kept and generalised to every ancestor of a target.
+//! - **Never overwrite a file the backup does not hold.** A path the restore would write is checked on
+//!   disk before the plan is accepted. A link (symbolic link or Windows junction) at that path, or a
+//!   file that exists on disk but is absent from the `now` tree — excluded by ignore rules, over
+//!   [`crate::store::MAX_FILE_BYTES`], or otherwise never committed — is not in the recovery commit
+//!   either, so overwriting it would lose its bytes. It is reported as [`Blocked::UnbackedFileInWay`]
+//!   under every policy; [`restore_paths`] refuses the same way, before any file changes.
 //! - **Nothing is written until the whole plan is checked**, so "half the files came back" cannot happen.
 //! - **The folder is committed before anything moves** (upstream's `before safe restore`, `snapshots.py:325`)
 //!   and that id is returned as [`Restore::backup()`] — under [`Policy::Force`] it is where the replaced
@@ -148,6 +154,12 @@ pub enum Blocked {
         /// The path.
         path: String,
     },
+    /// A file or link the snapshot repository does not hold (and so cannot back up) is at a path the
+    /// restore would write. Overwriting it would lose bytes the recovery commit does not have.
+    UnbackedFileInWay {
+        /// The path.
+        path: String,
+    },
     /// The checkpoint has no recorded turn end, so the turn's edits cannot be told from later ones
     /// (upstream's `require_end`, `snapshots.py:437-439`).
     NoTurnEnd {
@@ -177,6 +189,10 @@ impl Blocked {
             Self::DirectoryInWay { path } => format!(
                 "cannot restore {path}: a directory is in the way, and this crate does not remove \
                  directories. Nothing was restored."
+            ),
+            Self::UnbackedFileInWay { path } => format!(
+                "{path} holds a file excluded from snapshots, or a link; it cannot be backed up. \
+                 Move it somewhere else, then try again. Nothing was restored."
             ),
             Self::NoTurnEnd { turn } => format!(
                 "the checkpoint before turn {turn} has no recorded end, so its authorship cannot be \
@@ -400,37 +416,45 @@ pub fn restore_paths(
                 "Cannot restore {path}: not a regular file."
             )));
         }
-        // A missing snapshot entry can mean an ignored file. Never replace
-        // something for which the recovery commit has no bytes. Check parents
-        // before looking through them, including Windows directory junctions.
+        // Check parents before looking through them, including Windows directory junctions.
+        // The target itself is classified by [`unbacked_file_in_way`] below.
         let mut target = work.to_path_buf();
         let mut exists = true;
         let mut parts = path.split('/').peekable();
+        let mut meta = None;
         while let Some(part) = parts.next() {
             target.push(part);
-            let meta = match target.symlink_metadata() {
-                Ok(meta) => meta,
+            let found = match target.symlink_metadata() {
+                Ok(found) => found,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     exists = false;
                     break;
                 }
                 Err(e) => return Err(Error::io(format!("inspect {path}"), &e)),
             };
+            if parts.peek().is_none() {
+                meta = Some(found);
+                continue;
+            }
             #[cfg(windows)]
-            let linked = std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0;
+            let linked = std::os::windows::fs::MetadataExt::file_attributes(&found) & 0x400 != 0;
             #[cfg(not(windows))]
-            let linked = meta.is_symlink();
-            if linked
-                || (if parts.peek().is_some() {
-                    !meta.is_dir()
-                } else {
-                    !meta.is_file()
-                })
-            {
+            let linked = found.is_symlink();
+            if linked || !found.is_dir() {
                 return Err(Error::FileRestore(format!(
                     "Cannot restore {path}: a folder, link or other object is in the way."
                 )));
             }
+        }
+        let current = meta.as_ref();
+        #[cfg(windows)]
+        let linked = current.is_some_and(|m| std::os::windows::fs::MetadataExt::file_attributes(m) & 0x400 != 0);
+        #[cfg(not(windows))]
+        let linked = current.is_some_and(|m| m.is_symlink());
+        if current.is_some_and(|m| !m.is_file()) || linked {
+            return Err(Error::FileRestore(format!(
+                "Cannot restore {path}: a folder, link or other object is in the way."
+            )));
         }
         if let Some(dir) = nested_repo_on(work, &path) {
             return Err(Error::FileRestore(format!(
@@ -440,6 +464,14 @@ pub fn restore_paths(
         if exists != before.is_some() {
             return Err(Error::FileRestore(format!(
                 "Cannot restore {path}: the current file does not match the recovery snapshot."
+            )));
+        }
+        // A missing snapshot entry can mean an ignored or over-cap file. Never
+        // replace something for which the recovery commit has no bytes.
+        if exists && unbacked_file_in_way(work, &path, before).is_some() {
+            return Err(Error::FileRestore(format!(
+                "Cannot restore {path}: a file excluded from snapshots or a link is in the way, and the \
+                 recovery snapshot has no copy of it. No files were changed."
             )));
         }
         if same_blob(before, after) {
@@ -561,14 +593,21 @@ fn plan(
 
         if same_blob(n, e) {
             // Nobody has touched it since the turn ended: straight out of the snapshot, or removed if the
-            // turn created it.
+            // turn created it. Putting a file back at a path where something sits that the `now` commit
+            // does not hold (not in the backup either) would overwrite bytes nobody can recover.
             match b {
-                Some(_) => plan.steps.push(Step {
-                    path,
-                    how: How::Restored,
-                    from: Some(before.clone()),
-                    merged: None,
-                }),
+                Some(_) => {
+                    if unbacked_file_in_way(&work, &path, n).is_some() {
+                        plan.blocked(Blocked::UnbackedFileInWay { path });
+                        return Ok(plan);
+                    }
+                    plan.steps.push(Step {
+                        path,
+                        how: How::Restored,
+                        from: Some(before.clone()),
+                        merged: None,
+                    });
+                }
                 None => plan.steps.push(Step {
                     path,
                     how: How::Removed,
@@ -584,12 +623,20 @@ fn plan(
                 plan.blocked(Blocked::LocalEdits { paths: vec![path] });
                 return Ok(plan);
             }
-            Policy::Force => plan.steps.push(Step {
-                from: b.map(|_| before.clone()),
-                how: if b.is_some() { How::Restored } else { How::Removed },
-                path,
-                merged: None,
-            }),
+            Policy::Force => {
+                // The replaced bytes are supposed to be in the backup; a file the `now` commit does not
+                // hold is not, so even Force refuses rather than overwrite it.
+                if b.is_some() && unbacked_file_in_way(&work, &path, n).is_some() {
+                    plan.blocked(Blocked::UnbackedFileInWay { path });
+                    return Ok(plan);
+                }
+                plan.steps.push(Step {
+                    from: b.map(|_| before.clone()),
+                    how: if b.is_some() { How::Restored } else { How::Removed },
+                    path,
+                    merged: None,
+                });
+            }
             Policy::Merge => {
                 if b.is_none() {
                     // The turn added it and it has been edited: no `before` to merge towards.
@@ -679,6 +726,10 @@ fn plan_blunt(store: &mut Store, before: &SnapshotId, now: &SnapshotId, mut plan
             return Ok(plan);
         }
         if before_tree.contains(&path) {
+            if unbacked_file_in_way(&work, &path, None).is_some() {
+                plan.blocked(Blocked::UnbackedFileInWay { path });
+                return Ok(plan);
+            }
             plan.steps.push(Step {
                 path,
                 how: How::Restored,
@@ -930,6 +981,52 @@ fn same_blob(a: Option<&Blob>, b: Option<&Blob>) -> bool {
     }
 }
 
+/// What sits on disk at `path` when a restore would write a file there, if nothing the recovery commit
+/// holds is there to describe.
+///
+/// The second argument is the entry in the commit the restore backs up with and plans against: for a
+/// turn restore the backup commit [`restore`] took, for a preview the head, for the blunt Force plan
+/// the `now` commit, for [`restore_paths`] the recovery commit. A path that is **absent** from that
+/// tree while something exists on disk is a file git's snapshot left out: ignored by an ignore rule
+/// the user added, or over [`crate::store::MAX_FILE_BYTES`] and so written to `info/exclude`.
+/// `git checkout` from `before` would then replace bytes no commit in this repository holds. A link
+/// is refused on its own: it is never written through, and a link the tree does record holds the
+/// link target as its bytes, which is not the contents of the thing it points at.
+///
+/// Returns the kind of thing on disk (`"a link"`, `"a file excluded from snapshots"`, …) when writing
+/// there would not be recoverable, `None` when it is safe (nothing on disk, or a plain file the
+/// backup holds).
+fn unbacked_file_in_way(work: &Path, path: &str, backed: Option<&Blob>) -> Option<&'static str> {
+    let full = work.join(path);
+    let meta = match full.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            log::warn!(
+                "could not inspect {}: {e}; refusing to treat it as absent",
+                full.display()
+            );
+            return Some("a path that could not be inspected");
+        }
+    };
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0;
+    #[cfg(not(windows))]
+    let linked = meta.is_symlink();
+    if linked {
+        return Some("a link");
+    }
+    if !meta.is_file() {
+        // A directory is reported earlier as `DirectoryInWay`; anything else (a device, a stray
+        // reparse the attribute test missed) cannot be backed up as a file.
+        return Some("an object that is not a regular file");
+    }
+    if backed.is_none() {
+        return Some("a file excluded from snapshots");
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1010,6 +1107,7 @@ mod tests {
                 path: "vendor/x".into(),
             },
             Blocked::DirectoryInWay { path: "src".into() },
+            Blocked::UnbackedFileInWay { path: "foo".into() },
             Blocked::NoTurnEnd { turn: 7 },
         ] {
             let text = reason.message();
@@ -1152,6 +1250,179 @@ mod tests {
         let error = restore_paths(&mut store, &recovery, &["notes".into()], None).unwrap_err();
         assert!(error.to_string().contains("folder"), "{error}");
         assert_eq!(std::fs::read(work.join("notes/mine.txt")).unwrap(), b"keep");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A folder with one tracked file `foo` that turn 0 deletes and finishes: restoring turn 0 puts `foo`
+    /// back from its `before` checkpoint.
+    fn deleted_in_turn(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, Store) {
+        let root = std::env::temp_dir().join(format!(
+            "bh-snap-{tag}-{}-{}",
+            std::process::id(),
+            crate::git::next_seq()
+        ));
+        let work = root.join("work");
+        let session = root.join("session");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("foo"), b"original\n").unwrap();
+        let git = crate::git::Git::discover().expect("system git");
+        let mut store = Store::with_layout(crate::Layout::for_session(&session, &work), &work, git);
+        store.prepare().unwrap();
+        store.commit_workdir(0, "edit foo").unwrap();
+        std::fs::remove_file(work.join("foo")).unwrap();
+        store.finish_turn(0).unwrap();
+        assert!(!work.join("foo").exists());
+        (root, work, store)
+    }
+
+    #[test]
+    fn blocked_message_names_the_path_for_an_unbacked_file() {
+        let text = Blocked::UnbackedFileInWay { path: "foo".into() }.message();
+        assert!(text.contains("foo"), "{text}");
+        assert!(text.contains("excluded from snapshots"), "{text}");
+        assert!(text.contains("Nothing was restored"), "{text}");
+    }
+
+    #[test]
+    fn a_newly_ignored_file_at_the_deleted_path_blocks_every_policy_and_survives() {
+        for policy in [Policy::Merge, Policy::Force] {
+            let (root, work, mut store) = deleted_in_turn("ignored");
+            // The user adds an ignore rule and then drops their own file at the old path: `git add -A`
+            // leaves it out, so neither the `now` tree nor the backup commit holds it.
+            std::fs::write(work.join(".gitignore"), b"foo\n").unwrap();
+            std::fs::write(work.join("foo"), b"mine\n").unwrap();
+
+            let outcome = restore(&mut store, 0, policy).unwrap();
+            let Restore::Blocked { reason } = outcome else {
+                panic!("{policy:?}: the ignored file was not protected: {outcome:?}");
+            };
+            assert!(
+                matches!(&reason, Blocked::UnbackedFileInWay { path } if path == "foo"),
+                "{policy:?}: {reason:?}"
+            );
+            assert!(
+                reason.message().contains("Nothing was restored"),
+                "{policy:?}: {}",
+                reason.message()
+            );
+            assert_eq!(std::fs::read(work.join("foo")).unwrap(), b"mine\n", "{policy:?}");
+            assert_eq!(std::fs::read(work.join(".gitignore")).unwrap(), b"foo\n", "{policy:?}");
+
+            // Once the user moves their file aside (to a name nothing ignores), the restore goes ahead
+            // and the file itself is left alone.
+            std::fs::rename(work.join("foo"), work.join("aside.txt")).unwrap();
+            let outcome = restore(&mut store, 0, policy).unwrap();
+            assert!(!matches!(outcome, Restore::Blocked { .. }), "{policy:?}: {outcome:?}");
+            assert_eq!(std::fs::read(work.join("foo")).unwrap(), b"original\n", "{policy:?}");
+            assert_eq!(std::fs::read(work.join("aside.txt")).unwrap(), b"mine\n", "{policy:?}");
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_over_cap_file_at_the_deleted_path_blocks_even_force() {
+        let (root, work, mut store) = deleted_in_turn("over-cap");
+        // Sparse, so writing a 1 MiB + 1 file costs no disk: `set_len` gives the length git measures.
+        let big = std::fs::File::create(work.join("foo")).unwrap();
+        big.set_len(MAX_FILE_BYTES + 1).unwrap();
+
+        let outcome = restore(&mut store, 0, Policy::Force).unwrap();
+        let Restore::Blocked { reason } = outcome else {
+            panic!("the over-cap file was not protected: {outcome:?}");
+        };
+        assert!(
+            matches!(&reason, Blocked::UnbackedFileInWay { path } if path == "foo"),
+            "{reason:?}"
+        );
+        assert!(
+            reason.message().contains("Nothing was restored"),
+            "{}",
+            reason.message()
+        );
+        assert_eq!(std::fs::metadata(work.join("foo")).unwrap().len(), MAX_FILE_BYTES + 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_plain_untracked_file_at_the_deleted_path_is_still_kept_under_merge() {
+        // The ordinary case the guard must not change: not ignored, not over the cap, so the backup
+        // commit holds it and Merge leaves the user's recreation alone as `DeletedThenEdited`.
+        let (root, work, mut store) = deleted_in_turn("deleted-then-edited");
+        std::fs::write(work.join("foo"), b"mine\n").unwrap();
+
+        let outcome = restore(&mut store, 0, Policy::Merge).unwrap();
+        assert!(outcome.applied(), "{outcome:?}");
+        assert_eq!(std::fs::read(work.join("foo")).unwrap(), b"mine\n");
+        assert!(
+            outcome
+                .conflicts()
+                .iter()
+                .any(|c| { c.path == "foo" && c.kind == ConflictKind::DeletedThenEdited }),
+            "{outcome:?}"
+        );
+        assert!(outcome.kept().iter().any(|p| p == "foo"), "{outcome:?}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_at_the_deleted_path_blocks_every_policy() {
+        let (root, work, mut store) = deleted_in_turn("junction");
+        let target = root.join("elsewhere");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("precious.txt"), b"precious\n").unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(work.join("foo"))
+            .arg(&target)
+            .output();
+        let Ok(out) = made else { return };
+        if !out.status.success() {
+            // No junction rights on this host: nothing to test.
+            std::fs::remove_dir_all(root).unwrap();
+            return;
+        }
+        // `is_dir()` follows a junction, so the earlier `DirectoryInWay` guard may be the one that
+        // answers; either block is a refusal, and nothing pointed at is touched either way.
+        for policy in [Policy::Merge, Policy::Force, Policy::Safe] {
+            let outcome = restore(&mut store, 0, policy).unwrap();
+            assert!(matches!(outcome, Restore::Blocked { .. }), "{policy:?}: {outcome:?}");
+            assert_eq!(
+                std::fs::read(target.join("precious.txt")).unwrap(),
+                b"precious\n",
+                "{policy:?}"
+            );
+        }
+        assert_eq!(std::fs::read(target.join("precious.txt")).unwrap(), b"precious\n");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn selected_restore_replaces_tracked_bytes_that_git_still_adds_despite_an_ignore_rule() {
+        // Measured on this box: an ignore rule (`info/exclude`) does NOT stop `git add -A` from
+        // staging new bytes of a *tracked* path with an unmerged worktree change. So the recovery
+        // commit the selected restore takes still holds the user's latest bytes, and restoring over
+        // them is recoverable (the recovery id is returned). The guard only refuses what the
+        // recovery commit does not hold — see `restore_paths` and `unbacked_file_in_way`.
+        let (root, work, mut store) = deleted_in_turn("file-tracked");
+        let before = store.manifest().entry(0).unwrap().commit.clone();
+        let (_, changes) = restore_paths(&mut store, &before, &["foo".into()], None).unwrap();
+        assert_eq!(changes.len(), 1);
+        std::fs::write(work.join(".gitignore"), b"foo\n").unwrap();
+        std::fs::write(work.join("foo"), b"mine, now ignored\n").unwrap();
+        let (recovery, restored) = restore_paths(&mut store, &before, &["foo".into()], None).unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(std::fs::read(work.join("foo")).unwrap(), b"original\n");
+        // The recovery commit is where the user's previous bytes live.
+        let tree = store.tree(&recovery).unwrap();
+        let blob = tree
+            .files
+            .get("foo")
+            .expect("the recovery commit holds the user's bytes");
+        assert_eq!(store.blob(&blob.oid).unwrap().unwrap(), b"mine, now ignored\n");
+        // Restoring back from that recovery commit is a plain file restore of its bytes.
+        restore_paths(&mut store, &recovery, &["foo".into()], None).unwrap();
+        assert_eq!(std::fs::read(work.join("foo")).unwrap(), b"mine, now ignored\n");
         std::fs::remove_dir_all(root).unwrap();
     }
 }

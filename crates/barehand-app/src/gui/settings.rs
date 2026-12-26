@@ -9,9 +9,9 @@ use std::sync::Arc;
 use std::sync::mpsc::TryRecvError;
 
 use crate::gui::background::Worker;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use barehand_core::config::{Density, FontChoice, Language, McpServerConfig, ThemeMode};
+use barehand_core::config::{Density, FontChoice, Language, LeaveMode, McpServerConfig, ThemeMode};
 use barehand_core::models::{
     ApiStyle, ConnectionConfig, InputType, ModelEntry, SERVICES, ServiceAuth, ServiceDef, format_context_window,
 };
@@ -192,7 +192,30 @@ struct RowSpec<'a> {
     title: &'a str,
     desc: Option<&'a str>,
     control_width: f32,
+    /// Height the row adds under its control for a side panel, reserved in every state so the
+    /// rows below stay in place while the panel changes.
+    extra_height: f32,
 }
+
+/// The Copilot sign-in width and the extra row height its panel needs. The constants match the
+/// panel's drawn offsets exactly (see `draw_copilot_device_code`), so the row reserves its room
+/// in every state and the rows below never jump when the panel changes between waiting, code and
+/// error.
+const COPILOT_CONTROL_WIDTH: f32 = 320.0;
+const COPILOT_PANEL_GAP: f32 = 10.0;
+const COPILOT_CODE_WIDTH: f32 = 240.0;
+const COPILOT_CODE_HEIGHT: f32 = 44.0;
+const COPILOT_BUTTON_GAP: f32 = 8.0;
+const COPILOT_ERROR_GAP: f32 = 4.0;
+const COPILOT_ERROR_LINE: f32 = 1.55 * 13.0;
+/// The panel's maximum height: its code, both buttons and the failure line. It is reserved in
+/// every state of the sign-in, so the layout is stable even while the code has not arrived yet.
+const COPILOT_PANEL_EXTRA: f32 = COPILOT_PANEL_GAP
+    + COPILOT_CODE_HEIGHT
+    + COPILOT_BUTTON_GAP
+    + CONTROL_HEIGHT
+    + COPILOT_ERROR_GAP
+    + COPILOT_ERROR_LINE;
 
 /// The Models page's three subpages. Only the list and the add/edit form swap with a transition.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -269,10 +292,7 @@ fn advance_form_closing(closing: &mut Option<FormClosing>, was_open: bool, is_op
     }
 }
 
-struct SegOption<'a> {
-    label: &'a str,
-    glyph: Option<&'a str>,
-}
+pub(super) use barehand_ui::widgets::{SegMetrics, SegOption};
 
 /// One segmented control: its options, the selected index, its metrics and its id salt.
 struct SegControl<'a> {
@@ -280,40 +300,6 @@ struct SegControl<'a> {
     selected: usize,
     metrics: SegMetrics,
     id: &'static str,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct SegMetrics {
-    font_size: f32,
-    padding_x: f32,
-    gap: f32,
-    outer_padding: f32,
-    border: f32,
-}
-
-impl SegMetrics {
-    fn settings() -> Self {
-        Self {
-            font_size: 13.5,
-            // Padding is optically balanced against the shared cap-top axis: the pill keeps a
-            // clear edge, while neighbouring labels sit close enough to read as one control
-            // rather than three separate buttons.
-            padding_x: 9.0,
-            gap: 1.0,
-            outer_padding: 3.0,
-            border: 1.0,
-        }
-    }
-
-    fn usage() -> Self {
-        Self {
-            font_size: 12.5,
-            padding_x: 9.0,
-            gap: 1.0,
-            outer_padding: 2.0,
-            border: 1.0,
-        }
-    }
 }
 
 /// A settings page's rectangle and the insets its scrolling content keeps from it.
@@ -363,12 +349,6 @@ pub(super) struct SettingsState {
     saved_models: Vec<ModelEntry>,
     model_editor: Option<ModelEditor>,
     confirm_remove: bool,
-    /// Enabling next-question suggestions asks for a second, explicit confirmation.
-    confirm_suggestions_enable: bool,
-    /// Whether the next-question toggle applies to the open conversation and new ones.
-    suggestions_current: bool,
-    /// The scope captured when the enable confirmation opened.
-    confirm_suggestions_current: bool,
     /// The trashed conversation waiting for a typed-ID deletion confirmation.
     trash_confirm: Option<String>,
     /// What the person has typed into that confirmation.
@@ -396,15 +376,20 @@ pub(super) struct SettingsState {
     /// A page asked the settings sheet to close (for example Workspaces → Open).
     close_requested: bool,
     mcp_form: Option<McpForm>,
+    /// A remote MCP server's browser sign-in in progress, plus its last result/error.
+    mcp_sign_in: Option<McpOAuthFlow>,
+    mcp_sign_in_error: Option<(String, String)>,
     /// A GitHub Copilot sign-in waiting for the device code or its result.
     copilot: Option<CopilotFlow>,
+    /// The last device code the Copilot sign-in showed, kept after the flow ends so the code stays
+    /// readable until the sign-in is finished or dismissed.
+    copilot_code: Option<copilot::DeviceCode>,
+    /// Why the last Copilot sign-in failed, shown beside the button instead of a fading toast.
+    copilot_error: Option<String>,
     /// A ChatGPT sign-in waiting for the browser callback or its result.
     chatgpt: Option<ChatGptFlow>,
     /// A Google Cloud credential check waiting for its result.
     vertex: Option<VertexFlow>,
-    /// The service labels the Usage filter lists, and the conversations they were grouped from.
-    usage_sessions: Vec<String>,
-    usage_sessions_key: (usize, Option<String>, bool, u64),
     /// Per-conversation token totals kept between frames while their metadata is unchanged.
     usage_reads: pages::UsageReads,
     /// The Side Chat default prompt's edit overlay, when it is open. It draws over the sheet like
@@ -436,6 +421,57 @@ struct McpForm {
     error: Option<String>,
 }
 
+enum McpOAuthMessage {
+    Done(Result<barehand_mcp::oauth::LoginOutcome, String>),
+}
+
+struct McpOAuthFlow {
+    server: String,
+    worker: Worker<McpOAuthMessage>,
+    notice: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl McpOAuthFlow {
+    fn start(ctx: &Context, server: String, spec: McpServerConfig) -> Option<Self> {
+        let notice = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let worker_notice = std::sync::Arc::clone(&notice);
+        let worker_ctx = ctx.clone();
+        let task_server = server.clone();
+        let worker = Worker::spawn(ctx, "barehand-mcp-oauth", move |cancel, sender| {
+            let result = barehand_mcp::oauth::login_with_options(
+                &task_server,
+                &spec,
+                barehand_mcp::oauth::LoginOptions {
+                    open_browser: true,
+                    port: 0,
+                    timeout: Duration::from_secs(300),
+                    header: None,
+                    cancel: Some(cancel.clone()),
+                },
+                &mut |text: &str| {
+                    if let Ok(mut slot) = worker_notice.lock() {
+                        *slot = Some(text.to_owned());
+                    }
+                    worker_ctx.request_repaint();
+                },
+            )
+            .map_err(|error| error.to_string());
+            let _ = sender.send(McpOAuthMessage::Done(result));
+        })
+        .ok()?;
+        Some(Self { server, worker, notice })
+    }
+
+    /// Poll the worker once per frame, returning `Some(result)` when it has finished.
+    fn poll(&mut self) -> Option<Result<barehand_mcp::oauth::LoginOutcome, String>> {
+        match self.worker.try_recv() {
+            Ok(McpOAuthMessage::Done(result)) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err("The sign-in stopped unexpectedly.".to_owned())),
+        }
+    }
+}
+
 /// How often the Usage page may ask the Codex CLI for the plan again after it failed. A
 /// successful answer is reused until "Check again" asks for a fresh one.
 const PLAN_LIMIT_RETRY: Duration = Duration::from_secs(60);
@@ -454,8 +490,13 @@ impl UsageLimitsUi {
             return;
         }
         if self.result.is_some() {
-            if let Some(at) = self.failed_at {
-                ctx.request_repaint_after(PLAN_LIMIT_RETRY.saturating_sub(at.elapsed()));
+            if let Some(wait) = self.failed_at.and_then(|at| plan_limit_retry_wait(Instant::now(), at)) {
+                ctx.request_repaint_after(wait);
+            } else if self.failed_at.is_some() {
+                // The failed check has waited its full retry delay. Start a fresh read so the
+                // page can recover when Codex becomes installed or signed in; waiting forever
+                // while asking egui to repaint at a zero delay was a busy loop.
+                self.start(ctx, false);
             }
             return;
         }
@@ -474,6 +515,7 @@ impl UsageLimitsUi {
         }) {
             Ok(worker) => self.worker = Some(worker),
             Err(error) => {
+                self.failed_at = Some(Instant::now());
                 self.result = Some(plan_limits::unavailable(format!(
                     "The Codex CLI check could not start: {error}"
                 )))
@@ -501,6 +543,13 @@ impl UsageLimitsUi {
         self.result = Some(result);
         self.worker = None;
     }
+}
+
+/// How long a failed plan-limit check should wait before it is started again.
+fn plan_limit_retry_wait(now: Instant, failed_at: Instant) -> Option<Duration> {
+    PLAN_LIMIT_RETRY
+        .checked_sub(now.saturating_duration_since(failed_at))
+        .filter(|wait| !wait.is_zero())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -599,7 +648,17 @@ fn normalized_base(base: &str) -> &str {
     base.trim().trim_end_matches('/')
 }
 
-const REASONING_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+const REASONING_EFFORTS: &[&str] = &[
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+];
 
 struct ModelEditor {
     index: Option<usize>,
@@ -723,9 +782,7 @@ fn parse_effort_input(text: &str) -> Result<Vec<String>, String> {
             continue;
         }
         if !REASONING_EFFORTS.contains(&token.as_str()) {
-            return Err(format!(
-                "Unknown reasoning effort `{token}`. Use none, minimal, low, medium, high, xhigh, max or ultra."
-            ));
+            return Err(unknown_effort_error(&token));
         }
         if !efforts.contains(&token) {
             efforts.push(token);
@@ -773,11 +830,20 @@ fn parse_single_effort(text: &str) -> Result<Option<String>, String> {
         return Ok(None);
     }
     if !REASONING_EFFORTS.contains(&token.as_str()) {
-        return Err(format!(
-            "Unknown reasoning effort `{token}`. Use none, minimal, low, medium, high, xhigh, max or ultra."
-        ));
+        return Err(unknown_effort_error(&token));
     }
     Ok(Some(token))
+}
+
+/// One sentence naming every level the effort fields accept, so the list and the message cannot
+/// drift apart when a level is added.
+fn unknown_effort_error(token: &str) -> String {
+    let names = REASONING_EFFORTS.join(", ");
+    let names = match names.rsplit_once(", ") {
+        Some((head, last)) => format!("{head} or {last}"),
+        None => names,
+    };
+    format!("Unknown reasoning effort `{token}`. Use {names}.")
 }
 
 /// Keys a connection may not override, because the dialect builds them from the transcript and
@@ -1058,9 +1124,6 @@ impl SettingsState {
             saved_models: Vec::new(),
             model_editor: None,
             confirm_remove: false,
-            confirm_suggestions_enable: false,
-            suggestions_current: app.view_session.is_some(),
-            confirm_suggestions_current: false,
             trash_confirm: None,
             trash_id_draft: String::new(),
             trash_id_error: false,
@@ -1075,11 +1138,13 @@ impl SettingsState {
             workspace_promote_focus: false,
             close_requested: false,
             mcp_form: None,
+            mcp_sign_in: None,
+            mcp_sign_in_error: None,
             copilot: None,
+            copilot_code: None,
+            copilot_error: None,
             chatgpt: None,
             vertex: None,
-            usage_sessions: Vec::new(),
-            usage_sessions_key: (0, None, false, 0),
             usage_reads: pages::UsageReads::default(),
             side_prompt_editor: None,
             models_view_last: None,
@@ -1091,8 +1156,11 @@ impl SettingsState {
     fn stop_connection_work(&mut self) {
         self.model_discovery.reset();
         self.copilot = None;
+        self.copilot_code = None;
+        self.copilot_error = None;
         self.chatgpt = None;
         self.vertex = None;
+        self.mcp_sign_in = None;
     }
 
     fn remember_unsaved_sign_in(&mut self, app: &App, connection_id: &str) {
@@ -1641,7 +1709,7 @@ pub(super) fn draw(app: &mut App, ctx: &Context, screen: Rect) {
     if state.tab != SettingsTab::Workspaces {
         app.storage.workspaces.clear();
     }
-    if state.tab != SettingsTab::Trash {
+    if !matches!(state.tab, SettingsTab::Trash | SettingsTab::About) {
         app.storage.trash.clear();
     }
     // The Models subpage's exit snapshot belongs to that tab. Cancel it when the page leaves, so
@@ -1742,7 +1810,7 @@ fn draw_nav(app: &mut App, ui: &Ui, panel: Rect, state: &SettingsState, palette:
     let caption_line = 12.5 * 1.55;
     let caption = layout_text(
         &ctx,
-        "Settings",
+        t(language, "Settings", "设置"),
         FontId::new(12.5, fonts::named(fonts::SEMIBOLD)),
         palette.muted,
         row_w,
@@ -1887,30 +1955,18 @@ fn draw_compact_tab_bar(
         Vec2::new(width, 34.0),
     );
 
-    let mut selected = None;
-    let mut child = ui.new_child(
-        UiBuilder::new()
-            .max_rect(rect)
-            .layout(Layout::left_to_right(Align::Center)),
-    );
-    egui::ComboBox::from_id_salt("settings-compact-tab")
-        .selected_text(state.tab.title(app.cfg.language))
-        .width(width)
-        // The default combo height clips the last tabs on a short sheet. Give the menu the
-        // room between the strip and the sheet's bottom edge instead.
-        .height((panel.bottom() - rect.bottom() - 12.0).max(160.0))
-        .show_ui(&mut child, |ui| {
-            for tab in ALL_TABS {
-                if ui
-                    .selectable_label(state.tab == tab, tab.title(app.cfg.language))
-                    .clicked()
-                {
-                    selected = Some(tab);
-                    ui.close();
-                }
-            }
-        });
-    selected
+    let titles: Vec<String> = ALL_TABS.iter().map(|tab| tab.title(app.cfg.language).to_owned()).collect();
+    crate::gui::dropdown::select(
+        ui,
+        rect,
+        "settings-compact-tab",
+        state.tab.title(app.cfg.language),
+        &titles,
+        app.palette,
+        false,
+        (panel.bottom() - rect.bottom() - 12.0).max(160.0),
+    )
+    .and_then(|index| ALL_TABS.get(index).copied())
 }
 
 fn draw_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, frame: PageFrame, palette: Palette) {
@@ -2019,14 +2075,6 @@ fn set_card(palette: Palette) -> Color32 {
     mix(palette.bg, palette.ink, 0.016)
 }
 
-fn thumb_color(palette: Palette) -> Color32 {
-    if palette.dark {
-        Color32::from_rgb(0x3b, 0x3b, 0x42)
-    } else {
-        Color32::WHITE
-    }
-}
-
 fn row_text_width(width: f32, control_width: f32) -> f32 {
     if row_stacked(width, control_width) {
         (width - ROW_PAD_X * 2.0).max(0.0)
@@ -2068,9 +2116,9 @@ fn measure_row(ui: &Ui, width: f32, spec: &RowSpec) -> f32 {
         h += 3.0 + desc.size().y;
     }
     if row_stacked(width, spec.control_width) {
-        (h + 10.0 + CONTROL_HEIGHT + ROW_PAD_Y * 2.0).max(ROW_MIN)
+        (h + 10.0 + CONTROL_HEIGHT + ROW_PAD_Y * 2.0 + spec.extra_height).max(ROW_MIN)
     } else {
-        (h + ROW_PAD_Y * 2.0).max(ROW_MIN)
+        (h + ROW_PAD_Y * 2.0 + spec.extra_height).max(ROW_MIN + spec.extra_height)
     }
 }
 
@@ -2380,30 +2428,8 @@ fn toggle_at(ui: &Ui, rect: Rect, on: bool, id: Id, palette: Palette) -> bool {
     response.clicked()
 }
 
-fn segment_width(ui: &Ui, option: &SegOption, metrics: SegMetrics) -> f32 {
-    if option.glyph.is_some() {
-        38.0
-    } else {
-        layout_text(
-            ui.ctx(),
-            option.label,
-            FontId::new(metrics.font_size, fonts::named(fonts::SEMIBOLD)),
-            Color32::WHITE,
-            f32::INFINITY,
-            None,
-        )
-        .size()
-        .x + metrics.padding_x * 2.0
-    }
-}
-
 fn seg_width(ui: &Ui, options: &[SegOption], metrics: SegMetrics) -> f32 {
-    options
-        .iter()
-        .map(|option| segment_width(ui, option, metrics))
-        .sum::<f32>()
-        + options.len().saturating_sub(1) as f32 * metrics.gap
-        + (metrics.outer_padding + metrics.border) * 2.0
+    barehand_ui::widgets::seg_width(ui, options, metrics)
 }
 
 fn seg_at(app: &mut App, ui: &Ui, rect: Rect, control: SegControl, palette: Palette) -> Option<usize> {
@@ -2413,130 +2439,29 @@ fn seg_at(app: &mut App, ui: &Ui, rect: Rect, control: SegControl, palette: Pale
         metrics,
         id,
     } = control;
-    let painter = ui.painter().clone();
-    // A segmented control is exactly as wide as its segments. Stretching the segments to fill
-    // whatever row they were given was what made the gaps between labels read as separate
-    // buttons; the spacing between labels is now one number in `SegMetrics`, and the pill hugs
-    // the group instead of the row. Callers that right-align it simply get a narrower pill.
-    let natural = seg_width(ui, options, metrics);
-    let rect = if natural < rect.width() {
-        // Keep the caller's right alignment: rows put their control against the row's right edge.
-        Rect::from_min_size(
-            Pos2::new(rect.right() - natural.max(0.0), rect.top()),
-            Vec2::new(natural.max(0.0), rect.height()),
-        )
-    } else {
-        rect
-    };
-    let radius = rect.height() * 0.5;
-    painter.rect_filled(rect, radius, palette.fill);
-    painter.rect_stroke(
+    widgets::paint_segmented(
+        ui,
         rect,
-        radius,
-        Stroke::new(metrics.border, palette.hair),
-        StrokeKind::Inside,
-    );
-    let inner = rect.shrink(metrics.outer_padding + metrics.border);
-    let widths: Vec<_> = options
-        .iter()
-        .map(|option| segment_width(ui, option, metrics))
-        .collect();
-    let columns = widgets::natural_columns(inner, &widths, metrics.gap);
-    if let Some(target) = columns.get(selected) {
-        let plate = motion::selection_rect(ui.ctx(), Id::unique(("seg-plate", id)), *target);
-        painter.rect_filled(plate.intersect(inner), inner.height() * 0.5, thumb_color(palette));
-    }
-    let mut clicked = None;
-    for (index, (option, button)) in options.iter().zip(columns).enumerate() {
-        let response = ui
-            .interact(button, Id::unique(("seg", id, index)), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        if response.has_focus() {
-            painter.rect_stroke(
-                button,
-                button.height() * 0.5,
-                Stroke::new(1.0, palette.accent),
-                StrokeKind::Inside,
-            );
-        }
-        let color = if index == selected || response.hovered() {
-            palette.ink
-        } else {
-            palette.muted
-        };
-        if let Some(glyph) = option.glyph {
-            app.icons.paint(
-                ui.ctx(),
-                &painter,
-                glyph,
-                Rect::from_center_size(button.center(), Vec2::new(17.0, 17.0)),
-                color,
-            );
-        } else {
-            let family = if index == selected {
-                fonts::named(fonts::SEMIBOLD)
-            } else {
-                fonts::regular()
-            };
-            let text = widgets::truncated_line(
-                ui.ctx(),
-                option.label,
-                FontId::new(metrics.font_size, family),
-                color,
-                (button.width() - 12.0).max(0.0),
-            );
-            widgets::paint_galley_text_band_centered(
-                &painter.with_clip_rect(button.intersect(ui.clip_rect())),
-                button.center().x - text.size().x * 0.5,
-                button.center().y,
-                text,
-            );
-        }
-        if response.clicked() {
-            clicked = Some(index);
-        }
-    }
-    clicked
+        options,
+        selected,
+        metrics,
+        palette,
+        Id::unique(id),
+        Some(&mut app.icons),
+        widgets::SegFit::Natural,
+    )
 }
 
 fn select_at(
-    app: &mut App,
+    _app: &mut App,
     ui: &mut Ui,
     rect: Rect,
     id: &'static str,
     selected: &str,
     options: &[String],
-    _palette: Palette,
+    palette: Palette,
 ) -> Option<usize> {
-    let mut picked = None;
-    // Picker controls share INPUT_RADIUS with text fields, not the action-button radius.
-    // `new_child` does not advance the parent cursor: these controls paint inside `rows[k]`.
-    let mut child = ui.new_child(
-        UiBuilder::new()
-            .max_rect(rect)
-            .layout(Layout::left_to_right(Align::Center)),
-    );
-    let r = barehand_ui::theme::INPUT_RADIUS.into();
-    child.style_mut().visuals.widgets.inactive.corner_radius = r;
-    child.style_mut().visuals.widgets.hovered.corner_radius = r;
-    child.style_mut().visuals.widgets.active.corner_radius = r;
-    child.style_mut().visuals.widgets.open.corner_radius = r;
-    child.style_mut().visuals.widgets.noninteractive.corner_radius = r;
-    child.spacing_mut().interact_size.y = rect.height();
-    egui::ComboBox::from_id_salt(id)
-        .selected_text(selected)
-        .width(rect.width())
-        .height(280.0)
-        .show_ui(&mut child, |ui| {
-            for (index, option) in options.iter().enumerate() {
-                if ui.selectable_label(selected == option.as_str(), option).clicked() {
-                    picked = Some(index);
-                    ui.close();
-                }
-            }
-        });
-    let _ = app;
-    picked
+    crate::gui::dropdown::select(ui, rect, id, selected, options, palette, true, 280.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2622,16 +2547,7 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
         .iter()
         .position(|value| *value == app.cfg.editor)
         .unwrap_or(0);
-    let current_session = app
-        .view_session
-        .clone()
-        .filter(|id| app.sessions.iter().any(|meta| &meta.id == id));
-    let scope_current = state.suggestions_current && current_session.is_some();
-    let suggestions_on = current_session
-        .as_deref()
-        .filter(|_| scope_current)
-        .map_or(app.cfg.suggestions, |id| app.suggestion_enabled(id));
-    let mut conversation = vec![
+    let specs = [
         RowSpec {
             title: t(language, "Progress updates", "进度提示"),
             desc: Some(t(
@@ -2640,30 +2556,8 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
                 "在调用工具前、有关键发现时以及长时间无输出时给出简短提示。默认开启。",
             )),
             control_width: 40.0,
+            extra_height: 0.0,
         },
-        RowSpec {
-            title: t(language, "Next question", "下一个问题"),
-            desc: Some(t(
-                language,
-                "A suggested next message after a reply, using one separate request to this conversation's model. Tab or → accepts; nothing is sent. Off by default.",
-                "回复后给出一条可选的下一句，会单独请求本对话的模型。按 Tab 或 → 采纳，不会自动发送。默认关闭。",
-            )),
-            control_width: 40.0,
-        },
-    ];
-    let has_scope = current_session.is_some();
-    if has_scope {
-        conversation.push(RowSpec {
-            title: t(language, "Next-question scope", "下一句适用范围"),
-            desc: Some(t(
-                language,
-                "Apply a change to this conversation and new ones, or to new conversations only.",
-                "把改动应用到本对话和新对话，或只应用到新对话。",
-            )),
-            control_width: 240.0,
-        });
-    }
-    conversation.extend([
         RowSpec {
             title: t(language, "Open files in", "用哪个编辑器打开"),
             desc: Some(t(
@@ -2672,6 +2566,7 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
                 "“在编辑器中打开”使用的编辑器",
             )),
             control_width: 163.0,
+            extra_height: 0.0,
         },
         RowSpec {
             title: t(language, "Name conversations automatically", "自动命名对话"),
@@ -2681,11 +2576,13 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
                 "新对话首次回复后，用一个很小的请求生成简短名称。手动改名会保留。默认开启。",
             )),
             control_width: 40.0,
+            extra_height: 0.0,
         },
-    ]);
-    let open_row = if has_scope { 3 } else { 2 };
-    let name_row = open_row + 1;
-    let heights = row_heights(ui, width, &conversation);
+    ];
+    let open_row = 1;
+    let name_row = 2;
+    let conversation = specs.as_slice();
+    let heights = row_heights(ui, width, conversation);
     let rows = allocate_run(ui, width, &heights, palette);
     for (index, spec) in conversation.iter().enumerate() {
         draw_row_text(ui, rows[index], spec, palette);
@@ -2700,23 +2597,6 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
     ) {
         app.cfg.progress_updates = !app.cfg.progress_updates;
         app.save_config();
-    }
-    let control = control_rect(rows[1], conversation[1].control_width);
-    if toggle_at(ui, control, suggestions_on, Id::unique("settings-suggestions"), palette) {
-        if state.confirm_suggestions_enable {
-            let session = state
-                .confirm_suggestions_current
-                .then(|| current_session.clone())
-                .flatten();
-            app.apply_suggestions(true, session.as_deref());
-            state.confirm_suggestions_enable = false;
-        } else if suggestions_on {
-            let session = scope_current.then(|| current_session.clone()).flatten();
-            app.apply_suggestions(false, session.as_deref());
-        } else {
-            state.confirm_suggestions_enable = true;
-            state.confirm_suggestions_current = scope_current;
-        }
     }
     let editor_options: Vec<String> = editors.iter().map(|label| (*label).to_owned()).collect();
     if let Some(index) = select_at(
@@ -2742,125 +2622,6 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
         app.cfg.auto_titles = !app.cfg.auto_titles;
         app.save_config();
     }
-    if has_scope {
-        let options = vec![
-            t(language, "This conversation and new ones", "本对话和新对话").to_owned(),
-            t(language, "New conversations", "新对话").to_owned(),
-        ];
-        let selected = if scope_current {
-            options[0].as_str()
-        } else {
-            options[1].as_str()
-        };
-        if let Some(index) = select_at(
-            app,
-            ui,
-            control_rect(rows[2], conversation[2].control_width),
-            "settings-suggestions-scope",
-            selected,
-            &options,
-            palette,
-        ) {
-            state.suggestions_current = index == 0;
-        }
-    }
-
-    if state.confirm_suggestions_enable {
-        ui.add_space(10.0);
-        let title_text = if state.confirm_suggestions_current {
-            t(
-                language,
-                "Enable next-question suggestions for this conversation and new ones?",
-                "为本对话和新对话启用下一句建议？",
-            )
-        } else {
-            t(
-                language,
-                "Enable next-question suggestions for new conversations?",
-                "为新对话启用下一句建议？",
-            )
-        };
-        let title = layout_text(
-            ui.ctx(),
-            title_text,
-            FontId::new(14.0, fonts::named(fonts::SEMIBOLD)),
-            palette.ink,
-            (width - 40.0).max(120.0),
-            Some(19.6),
-        );
-        let warning = layout_text(
-            ui.ctx(),
-            t(
-                language,
-                "Each suggestion sends recent conversation text to this conversation's model in a separate request, and its tokens are counted separately from the reply. Cancelling cannot undo requests already sent. Suggestions never send themselves.",
-                "每条建议都会单独请求本对话的模型，发送最近的对话文本，其 Token 单独计数。取消无法撤销已经发出的请求。建议不会自动发送。",
-            ),
-            FontId::new(13.0, fonts::regular()),
-            palette.muted,
-            (width - 40.0).max(120.0),
-            Some(19.5),
-        );
-        let cancel_label = t(language, "Cancel", "取消");
-        let enable_label = t(language, "Enable suggestions", "启用建议");
-        let cancel_w = button_width(ui, cancel_label, None);
-        let enable_w = button_width(ui, enable_label, None);
-        let warning_height = warning.size().y;
-        let panel_h = 16.0 + title.size().y + 5.0 + warning_height + 14.0 + 32.0 + 16.0;
-        let (panel, _) = ui.allocate_exact_size(Vec2::new(width, panel_h), Sense::hover());
-        let painter = ui.painter().clone();
-        painter.rect_filled(panel, 12.0, palette.raised);
-        painter.rect_stroke(panel, 12.0, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
-        let title_top = panel.top() + 16.0;
-        let warning_top = title_top + title.size().y + 5.0;
-        painter.galley(Pos2::new(panel.left() + 20.0, title_top), title, Color32::PLACEHOLDER);
-        painter.galley(
-            Pos2::new(panel.left() + 20.0, warning_top),
-            warning,
-            Color32::PLACEHOLDER,
-        );
-        let buttons_top = warning_top + warning_height + 14.0;
-        let enable_rect = Rect::from_min_size(
-            Pos2::new(panel.right() - 20.0 - enable_w, buttons_top),
-            Vec2::new(enable_w, 32.0),
-        );
-        let cancel_rect = Rect::from_min_size(
-            Pos2::new(enable_rect.left() - 8.0 - cancel_w, buttons_top),
-            Vec2::new(cancel_w, 32.0),
-        );
-        if button_at(
-            app,
-            ui,
-            cancel_rect,
-            cancel_label,
-            None,
-            ButtonKind::Quiet,
-            Id::unique("settings-suggestions-confirm-cancel"),
-            palette,
-        ) {
-            state.confirm_suggestions_enable = false;
-            state.confirm_suggestions_current = false;
-        }
-        if button_at(
-            app,
-            ui,
-            enable_rect,
-            enable_label,
-            None,
-            ButtonKind::Primary,
-            Id::unique("settings-suggestions-confirm-enable"),
-            palette,
-        ) {
-            let session = state
-                .confirm_suggestions_current
-                .then(|| current_session.clone())
-                .flatten();
-            app.apply_suggestions(true, session.as_deref());
-            state.confirm_suggestions_enable = false;
-            state.confirm_suggestions_current = false;
-        }
-        ui.add_space(12.0);
-    }
-
     draw_side_chat_prompt(app, ui, state, width, palette);
 
     section_head(
@@ -2881,6 +2642,7 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
                 "回合结束时你不在窗口前，就在应用内显示一条提示。",
             )),
             control_width: 40.0,
+            extra_height: 0.0,
         },
         RowSpec {
             title: t(language, "Play a sound when a reply is ready", "回复就绪时播放提示音"),
@@ -2890,6 +2652,7 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
                 "回合结束时你不在窗口前，就播放一段短系统提示音。",
             )),
             control_width: 40.0,
+            extra_height: 0.0,
         },
         RowSpec {
             title: t(language, "Flash the taskbar", "闪烁任务栏"),
@@ -2899,6 +2662,7 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
                 "窗口未获得焦点时回合结束，就请求注意。",
             )),
             control_width: 40.0,
+            extra_height: 0.0,
         },
     ];
     let heights = row_heights(ui, width, &specs);
@@ -2949,7 +2713,37 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
         SectionLead::BetweenSections,
         palette,
     );
+    let leave_options = [
+        SegOption {
+            label: t(language, "Off", "关闭"),
+            glyph: None,
+        },
+        SegOption {
+            label: t(language, "Prevent sleep", "仅阻止睡眠"),
+            glyph: None,
+        },
+        SegOption {
+            label: t(language, "Keep awake", "屏幕常亮"),
+            glyph: None,
+        },
+    ];
+    let leave_selected = match app.cfg.leave_mode {
+        LeaveMode::Off => 0,
+        LeaveMode::PreventSleep => 1,
+        LeaveMode::KeepAwake => 2,
+    };
+    let leave_width = seg_width(ui, &leave_options, SegMetrics::settings());
     let specs = [
+        RowSpec {
+            title: t(language, "Leave mode", "离开模式"),
+            desc: Some(t(
+                language,
+                "Keep Windows awake while tasks are running.",
+                "任务运行时保持 Windows 唤醒。",
+            )),
+            control_width: leave_width,
+            extra_height: 0.0,
+        },
         RowSpec {
             title: t(language, "Headless instance cap", "无界面实例上限"),
             desc: Some(t(
@@ -2958,6 +2752,7 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
                 "允许同时运行的委派任务数量。",
             )),
             control_width: 128.0,
+            extra_height: 0.0,
         },
         RowSpec {
             title: t(language, "Request retries", "请求重试"),
@@ -2967,6 +2762,7 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
                 "请求在返回任何回复文本前失败时的 HTTP 重试次数。",
             )),
             control_width: 128.0,
+            extra_height: 0.0,
         },
         RowSpec {
             title: t(language, "Empty-stream retries", "空响应流重试"),
@@ -2976,6 +2772,7 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
                 "仅在没有任何输出时重试中断的响应流；已有部分回复时不会重放请求。",
             )),
             control_width: 128.0,
+            extra_height: 0.0,
         },
         RowSpec {
             title: t(language, "Stream silence timeout", "响应流静默超时"),
@@ -2985,6 +2782,7 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
                 "多少毫秒收不到响应数据后，将流视为中断。",
             )),
             control_width: 128.0,
+            extra_height: 0.0,
         },
         RowSpec {
             title: t(language, "Retry wait budget", "重试等待预算"),
@@ -2994,6 +2792,7 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
                 "单次模型调用累计重试等待的上限，单位为秒。留空表示不限制。",
             )),
             control_width: 128.0,
+            extra_height: 0.0,
         },
         RowSpec {
             title: t(language, "Wait for the network", "等待网络"),
@@ -3003,6 +2802,7 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
                 "输出开始前等待远程连接恢复；本地服务仍保留各自的重试上限。",
             )),
             control_width: 40.0,
+            extra_height: 0.0,
         },
     ];
     let heights = row_heights(ui, width, &specs);
@@ -3011,7 +2811,25 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
         draw_row_text(ui, rows[index], spec, palette);
     }
 
-    let headless_rect = control_rect(rows[0], specs[0].control_width);
+    if let Some(index) = seg_at(
+        app,
+        ui,
+        control_rect(rows[0], specs[0].control_width),
+        SegControl {
+            options: &leave_options,
+            selected: leave_selected,
+            metrics: SegMetrics::settings(),
+            id: "settings-leave-mode",
+        },
+        palette,
+    ) {
+        let mode = [LeaveMode::Off, LeaveMode::PreventSleep, LeaveMode::KeepAwake][index];
+        if mode != app.cfg.leave_mode {
+            app.cfg.leave_mode = mode;
+            app.save_config();
+        }
+    }
+    let headless_rect = control_rect(rows[1], specs[1].control_width);
     let changed = text_input_at(
         ui,
         headless_rect,
@@ -3026,7 +2844,7 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
         app.cfg.headless_max_instances = value;
         app.save_config();
     }
-    let request_rect = control_rect(rows[1], specs[1].control_width);
+    let request_rect = control_rect(rows[2], specs[2].control_width);
     let changed = text_input_at(
         ui,
         request_rect,
@@ -3041,7 +2859,7 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
         app.cfg.request_max_retries = value;
         app.save_config();
     }
-    let stream_rect = control_rect(rows[2], specs[2].control_width);
+    let stream_rect = control_rect(rows[3], specs[3].control_width);
     let changed = text_input_at(
         ui,
         stream_rect,
@@ -3056,7 +2874,7 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
         app.cfg.stream_max_retries = value;
         app.save_config();
     }
-    let idle_rect = control_rect(rows[3], specs[3].control_width);
+    let idle_rect = control_rect(rows[4], specs[4].control_width);
     let changed = text_input_at(
         ui,
         idle_rect,
@@ -3074,7 +2892,7 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
         app.cfg.stream_idle_timeout_ms = value;
         app.save_config();
     }
-    let budget_rect = control_rect(rows[4], specs[4].control_width);
+    let budget_rect = control_rect(rows[5], specs[5].control_width);
     let changed = text_input_at(
         ui,
         budget_rect,
@@ -3103,7 +2921,7 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
             app.save_config();
         }
     }
-    let network_rect = control_rect(rows[5], specs[5].control_width);
+    let network_rect = control_rect(rows[6], specs[6].control_width);
     if toggle_at(
         ui,
         network_rect,
@@ -3139,6 +2957,7 @@ fn draw_side_chat_prompt(app: &mut App, ui: &mut Ui, state: &mut SettingsState, 
             "输入框为空且过问空闲时，按 Ctrl+Enter 发送的提示词。",
         )),
         control_width,
+        extra_height: 0.0,
     };
     let height = measure_row(ui, width, &spec);
     let rows = allocate_run(ui, width, &[height], palette);
@@ -3310,6 +3129,9 @@ fn draw_side_prompt_editor(app: &mut App, ctx: &Context, state: &mut SettingsSta
 
 // ---- Appearance -------------------------------------------------------------------------------
 
+/// The first category heading on the page stays "Interface" while the rail/tab is "Appearance".
+const APPEARANCE_SECTION: (&str, &str) = ("Interface", "界面");
+
 fn draw_appearance_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width: f32, palette: Palette) {
     let _ = state;
     let language = app.cfg.language;
@@ -3317,7 +3139,7 @@ fn draw_appearance_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, w
         app,
         ui,
         width,
-        t(language, "Appearance", "外观"),
+        t(language, APPEARANCE_SECTION.0, APPEARANCE_SECTION.1),
         None,
         SectionLead::ColumnTop,
         palette,
@@ -3390,15 +3212,17 @@ fn draw_appearance_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, w
                 "跟随系统时按电脑的浅色或深色设置",
             )),
             control_width: theme_width,
+            extra_height: 0.0,
         },
         RowSpec {
-            title: t(language, "Interface language", "界面语言"),
+            title: t(language, "Language", "语言"),
             desc: Some(t(
                 language,
                 "The language Settings uses. Other parts of the interface follow page by page.",
                 "设置界面使用的语言，其余界面会逐页跟进。",
             )),
             control_width: language_width,
+            extra_height: 0.0,
         },
         RowSpec {
             title: t(language, "Density", "密度"),
@@ -3408,6 +3232,7 @@ fn draw_appearance_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, w
                 "列表与消息行之间的留白",
             )),
             control_width: density_width,
+            extra_height: 0.0,
         },
     ];
     let heights = row_heights(ui, width, &specs);
@@ -3493,11 +3318,13 @@ fn draw_appearance_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, w
                 "用于对话与消息输入框",
             )),
             control_width: 163.0,
+            extra_height: 0.0,
         },
         RowSpec {
             title: t(language, "Font size", "字号"),
             desc: None,
             control_width: 163.0,
+            extra_height: 0.0,
         },
     ];
     let heights = row_heights(ui, width, &specs);
@@ -3839,14 +3666,85 @@ fn connection_status(connection: &crate::connections::ResolvedConnection, langua
     (status.to_owned(), false)
 }
 
+const HERO_MIN_HEIGHT: f32 = 115.875;
+const HERO_PAD_Y: f32 = 20.0;
+
+/// The hero's three wrapped lines and the height their ink needs. A long model label or a narrow
+/// sheet can wrap any of them, so the card measures this instead of assuming one line each.
+struct HeroText {
+    eyebrow: Arc<egui::Galley>,
+    label: Arc<egui::Galley>,
+    status: Arc<egui::Galley>,
+    content_height: f32,
+}
+
+fn hero_text(
+    ctx: &Context,
+    width: f32,
+    language: Language,
+    model_label: &str,
+    status_text: &str,
+    palette: Palette,
+) -> HeroText {
+    let eyebrow = layout_text(
+        ctx,
+        t(language, "New conversations use", "新对话使用"),
+        FontId::new(12.0, fonts::regular()),
+        palette.muted,
+        width,
+        Some(12.0 * 1.55),
+    );
+    let label = layout_text_tracking(
+        ctx,
+        model_label,
+        FontId::new(18.0, fonts::named(fonts::SEMIBOLD)),
+        palette.ink,
+        width,
+        Some(18.0 * 1.55),
+        -0.18,
+    );
+    let status = layout_text(
+        ctx,
+        status_text,
+        FontId::new(12.5, fonts::regular()),
+        palette.muted,
+        width,
+        Some(12.5 * 1.55),
+    );
+    let content_height = eyebrow.size().y + 3.0 + label.size().y + 5.0 + status.size().y;
+    HeroText {
+        eyebrow,
+        label,
+        status,
+        content_height,
+    }
+}
+
+fn hero_card_height(text: &HeroText) -> f32 {
+    (HERO_PAD_Y * 2.0 + 1.0 + text.content_height).max(HERO_MIN_HEIGHT)
+}
+
 fn draw_hero(app: &mut App, ui: &mut Ui, width: f32, hero: Option<&HeroInfo>, palette: Palette) {
-    let card_h = 115.875;
+    let text = hero.map(|hero| {
+        let text_x = 22.0 + 40.0 + 16.0;
+        let text_width = (width - 22.0 - text_x).max(0.0);
+        let status_text = format!("{} · {}", hero.service_name, hero.status);
+        hero_text(
+            ui.ctx(),
+            text_width,
+            app.cfg.language,
+            &hero.model_label,
+            &status_text,
+            palette,
+        )
+    });
+    let card_h = text.as_ref().map_or(HERO_MIN_HEIGHT, hero_card_height);
     let (card, _) = ui.allocate_exact_size(Vec2::new(width, card_h), Sense::hover());
     ui.painter().rect_filled(card, CARD_RADIUS, set_card(palette));
     ui.painter()
         .rect_stroke(card, CARD_RADIUS, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
     let painter = ui.painter().clone();
-    if let Some(hero) = hero {
+    if let (Some(hero), Some(text)) = (hero, text) {
         let mark_box = Rect::from_center_size(
             Pos2::new(card.left() + 22.0 + 20.0, card.center().y),
             Vec2::new(40.0, 40.0),
@@ -3861,41 +3759,16 @@ fn draw_hero(app: &mut App, ui: &mut Ui, width: f32, hero: Option<&HeroInfo>, pa
             palette,
         );
         let text_x = card.left() + 22.0 + 40.0 + 16.0;
-        let text_width = card.right() - 22.0 - text_x;
-        let eyebrow = layout_text(
-            ui.ctx(),
-            t(app.cfg.language, "New conversations use", "新对话使用"),
-            FontId::new(12.0, fonts::regular()),
-            palette.muted,
-            text_width,
-            Some(12.0 * 1.55),
-        );
-        let label = layout_text_tracking(
-            ui.ctx(),
-            &hero.model_label,
-            FontId::new(18.0, fonts::named(fonts::SEMIBOLD)),
-            palette.ink,
-            text_width,
-            Some(18.0 * 1.55),
-            -0.18,
-        );
-        let status_text = format!("{} · {}", hero.service_name, hero.status);
-        let status = layout_text(
-            ui.ctx(),
-            &status_text,
-            FontId::new(12.5, fonts::regular()),
-            palette.muted,
-            text_width,
-            Some(12.5 * 1.55),
-        );
-        let mut y = card.top() + 20.0 + 1.0;
-        painter.galley(Pos2::new(text_x, y), eyebrow.clone(), Color32::PLACEHOLDER);
-        y += eyebrow.size().y + 3.0;
-        painter.galley(Pos2::new(text_x, y), label.clone(), Color32::PLACEHOLDER);
-        y += label.size().y + 5.0;
-        let dot = Pos2::new(text_x + 3.5, y + status.size().y * 0.5);
+        let mut y = card.top() + HERO_PAD_Y + 1.0;
+        let eyebrow_height = text.eyebrow.size().y;
+        painter.galley(Pos2::new(text_x, y), text.eyebrow, Color32::PLACEHOLDER);
+        y += eyebrow_height + 3.0;
+        let label_height = text.label.size().y;
+        painter.galley(Pos2::new(text_x, y), text.label, Color32::PLACEHOLDER);
+        y += label_height + 5.0;
+        let dot = Pos2::new(text_x + 3.5, y + text.status.size().y * 0.5);
         painter.circle_filled(dot, 3.5, if hero.ready { palette.ok } else { palette.amber });
-        painter.galley(Pos2::new(text_x + 14.0, y), status, Color32::PLACEHOLDER);
+        painter.galley(Pos2::new(text_x + 14.0, y), text.status, Color32::PLACEHOLDER);
     } else {
         let text = layout_text(
             ui.ctx(),
@@ -3971,16 +3844,13 @@ fn draw_service_mark(
 
 /// Services offered when adding a connection. Only real sign-ins and the one custom entry remain;
 /// manual API-address/key presets are configured through `Custom API`.
-fn addable_services() -> Vec<&'static ServiceDef> {
-    SERVICES
-        .iter()
-        .filter(|service| {
-            matches!(
-                service.id,
-                "copilot" | "chatgpt" | "vertex" | "vertex-claude" | "custom"
-            )
-        })
-        .collect()
+fn addable_services() -> [&'static ServiceDef; 5] {
+    ["chatgpt", "copilot", "vertex", "vertex-claude", "custom"].map(|id| {
+        SERVICES
+            .iter()
+            .find(|service| service.id == id)
+            .expect("registered built-in service")
+    })
 }
 
 fn draw_service_grid(app: &mut App, ui: &mut Ui, width: f32, palette: Palette) -> Option<String> {
@@ -3988,39 +3858,49 @@ fn draw_service_grid(app: &mut App, ui: &mut Ui, width: f32, palette: Palette) -
     let columns = (((width + gap) / (196.0 + gap)).floor() as usize).max(1);
     let tile_w = (width - gap * (columns.saturating_sub(1)) as f32) / columns as f32;
     let mut clicked = None;
-    let services = addable_services();
-    let mut start = 0;
-    while start < services.len() {
-        let end = (start + columns).min(services.len());
-        let row = &services[start..end];
-        let mut galleys: Vec<(String, String, Arc<egui::Galley>, Arc<egui::Galley>)> = Vec::new();
-        let mut max_content = 0.0f32;
-        for service in row {
-            let is_copilot = service.id == "copilot";
-            let name = if is_copilot { "GitHub Copilot" } else { service.name };
-            let text_w = (tile_w - 2.0 - 28.0 - 28.0 - 12.0).max(40.0);
-            let title = layout_text(
-                ui.ctx(),
-                name,
-                FontId::new(13.5, fonts::named(fonts::SEMIBOLD)),
-                palette.ink,
-                text_w,
-                Some(13.5 * 1.55),
-            );
-            let subtitle = layout_text(
-                ui.ctx(),
+    let services = addable_services().map(|service| {
+        let is_copilot = service.id == "copilot";
+        let name = if is_copilot { "GitHub Copilot" } else { service.name };
+        let text_w = (tile_w - 2.0 - 28.0 - 28.0 - 12.0).max(40.0);
+        let title = layout_text(
+            ui.ctx(),
+            name,
+            FontId::new(13.5, fonts::named(fonts::SEMIBOLD)),
+            palette.ink,
+            text_w,
+            Some(13.5 * 1.55),
+        );
+        let subtitle = layout_text(
+            ui.ctx(),
+            t(
+                app.cfg.language,
                 service.subtitle,
-                FontId::new(12.0, fonts::regular()),
-                palette.muted,
-                text_w,
-                Some(12.0 * 1.55),
-            );
-            max_content = max_content.max(title.size().y + 2.0 + subtitle.size().y);
-            galleys.push((service.id.to_owned(), name.to_owned(), title, subtitle));
+                match service.id {
+                    "chatgpt" => "使用你的 ChatGPT 套餐",
+                    "copilot" => "使用你的 Copilot 订阅",
+                    "vertex" | "vertex-claude" => "通过 Google Cloud 登录",
+                    "custom" => "连接兼容的 API 地址",
+                    _ => service.subtitle,
+                },
+            ),
+            FontId::new(12.0, fonts::regular()),
+            palette.muted,
+            text_w,
+            Some(12.0 * 1.55),
+        );
+        (service, title, subtitle)
+    });
+    for (index, row) in services.chunks(columns).enumerate() {
+        if index > 0 {
+            ui.add_space(gap);
         }
+        let max_content = row
+            .iter()
+            .map(|(_, title, subtitle)| title.size().y + 2.0 + subtitle.size().y)
+            .fold(0.0, f32::max);
         let row_h = max_content + 28.0 + 2.0;
         let (row_rect, _) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::hover());
-        for (column, service) in row.iter().enumerate() {
+        for (column, (service, title, subtitle)) in row.iter().enumerate() {
             let tile = Rect::from_min_size(
                 Pos2::new(row_rect.left() + column as f32 * (tile_w + gap), row_rect.top()),
                 Vec2::new(tile_w, row_h),
@@ -4044,7 +3924,6 @@ fn draw_service_grid(app: &mut App, ui: &mut Ui, width: f32, palette: Palette) -
                 Vec2::new(28.0, 28.0),
             );
             draw_service_mark(app, ui, service.id, None, mark_box, false, palette);
-            let (_, _, title, subtitle) = &galleys[column];
             // Centre every tile's copy against the tallest copy in the row, so titles and
             // subtitles share a baseline even when one service needs fewer lines.
             let top = tile.center().y - max_content * 0.5;
@@ -4058,10 +3937,6 @@ fn draw_service_grid(app: &mut App, ui: &mut Ui, width: f32, palette: Palette) -
             if response.clicked() {
                 clicked = Some(service.id.to_owned());
             }
-        }
-        start = end;
-        if start < services.len() {
-            ui.add_space(gap);
         }
     }
     clicked
@@ -4133,7 +4008,83 @@ fn draw_connection_rows(
     palette: Palette,
 ) -> Option<String> {
     let language = app.cfg.language;
-    let heights: Vec<f32> = std::iter::repeat_n(70.0, rows.len()).collect();
+    let default_text = t(language, "Default", "默认");
+    let default_text_galley = layout_text(
+        ui.ctx(),
+        default_text,
+        FontId::new(12.0, fonts::named(fonts::SEMIBOLD)),
+        palette.soft,
+        f32::INFINITY,
+        None,
+    );
+    let badge_w = 8.0 + 13.0 + 5.0 + default_text_galley.size().x + 10.0;
+    let dot_galley = layout_text(
+        ui.ctx(),
+        "·",
+        FontId::new(13.0, fonts::regular()),
+        palette.faint,
+        f32::INFINITY,
+        Some(19.5),
+    );
+    let dot_w = dot_galley.size().x;
+    let text_widths: Vec<f32> = rows
+        .iter()
+        .map(|row| connection_text_width(width, row.is_default, badge_w))
+        .collect();
+    let title_galleys: Vec<Arc<egui::Galley>> = rows
+        .iter()
+        .zip(&text_widths)
+        .map(|(row, text_width)| {
+            layout_text(
+                ui.ctx(),
+                &row.name,
+                FontId::new(14.0, fonts::named(fonts::SEMIBOLD)),
+                palette.ink,
+                *text_width,
+                Some(19.6),
+            )
+        })
+        .collect();
+    let status_galleys: Vec<Arc<egui::Galley>> = rows
+        .iter()
+        .map(|row| {
+            layout_text(
+                ui.ctx(),
+                &row.status,
+                FontId::new(12.0, fonts::regular()),
+                if row.ready { palette.ok } else { palette.amber },
+                f32::INFINITY,
+                Some(18.0),
+            )
+        })
+        .collect();
+    let model_galleys: Vec<Option<Arc<egui::Galley>>> = rows
+        .iter()
+        .zip(&text_widths)
+        .zip(&status_galleys)
+        .map(|((row, text_width), status)| {
+            (!row.model_label.trim().is_empty()).then(|| {
+                let available = (text_width - status.size().x - dot_w - 16.0).max(20.0);
+                layout_text(
+                    ui.ctx(),
+                    &row.model_label,
+                    FontId::new(13.0, fonts::regular()),
+                    palette.muted,
+                    available,
+                    Some(19.5),
+                )
+            })
+        })
+        .collect();
+    let heights: Vec<f32> = (0..rows.len())
+        .map(|index| {
+            let status_h = status_galleys[index].size().y;
+            let detail_h = model_galleys[index]
+                .as_ref()
+                .map_or(status_h, |model| model.size().y.max(status_h));
+            connection_row_height(title_galleys[index].size().y, detail_h)
+        })
+        .collect();
     let row_rects = allocate_run(ui, width, &heights, palette);
     let mut clicked = None;
     for (index, row) in rows.iter().enumerate() {
@@ -4160,16 +4111,6 @@ fn draw_connection_rows(
             palette,
         );
         let chevron_left = rect.right() - 20.0 - 15.0;
-        let default_text = t(language, "Default", "默认");
-        let default_text_galley = layout_text(
-            ui.ctx(),
-            default_text,
-            FontId::new(12.0, fonts::named(fonts::SEMIBOLD)),
-            palette.soft,
-            f32::INFINITY,
-            None,
-        );
-        let badge_w = 8.0 + 13.0 + 5.0 + default_text_galley.size().x + 10.0;
         let badge_rect = if row.is_default {
             Some(Rect::from_min_size(
                 Pos2::new(chevron_left - 14.0 - badge_w, rect.center().y - 13.0),
@@ -4178,67 +4119,28 @@ fn draw_connection_rows(
         } else {
             None
         };
-        let text_right = if let Some(badge) = badge_rect {
-            badge.left() - 14.0
-        } else {
-            chevron_left - 14.0
-        };
         let text_x = rect.left() + 20.0 + 28.0 + 14.0;
-        let text_width = (text_right - text_x).max(40.0);
-        let title = layout_text(
-            ui.ctx(),
-            &row.name,
-            FontId::new(14.0, fonts::named(fonts::SEMIBOLD)),
-            palette.ink,
-            text_width,
-            Some(19.6),
-        );
-        let mut content_h = title.size().y;
-        let status_galley = layout_text(
-            ui.ctx(),
-            &row.status,
-            FontId::new(12.0, fonts::regular()),
-            if row.ready { palette.ok } else { palette.amber },
-            f32::INFINITY,
-            Some(18.0),
-        );
-        content_h += 2.0 + 19.5;
-        let top = rect.center().y - content_h * 0.5;
-        painter.galley(Pos2::new(text_x, top), title, Color32::PLACEHOLDER);
-        let sub_y = top + 19.6 + 2.0;
-        let dot = "·";
-        let dot_galley = layout_text(
-            ui.ctx(),
-            dot,
-            FontId::new(13.0, fonts::regular()),
-            palette.faint,
-            f32::INFINITY,
-            Some(19.5),
-        );
-        let state_w = status_galley.size().x;
-        let dot_w = dot_galley.size().x;
-        let model_galley = (!row.model_label.trim().is_empty()).then(|| {
-            let available = (text_width - state_w - dot_w - 16.0).max(20.0);
-            layout_text(
-                ui.ctx(),
-                &row.model_label,
-                FontId::new(13.0, fonts::regular()),
-                palette.muted,
-                available,
-                Some(19.5),
-            )
+        let title = &title_galleys[index];
+        let status_galley = &status_galleys[index];
+        let model_galley = model_galleys[index].as_ref();
+        let subtitle_h = model_galley.map_or(status_galley.size().y, |model| {
+            model.size().y.max(status_galley.size().y)
         });
+        let content_h = title.size().y + 2.0 + subtitle_h;
+        let top = rect.center().y - content_h * 0.5;
+        painter.galley(Pos2::new(text_x, top), title.clone(), Color32::PLACEHOLDER);
+        let sub_y = top + title.size().y + 2.0;
         let mut x = text_x;
         if let Some(model_galley) = model_galley {
             let w = model_galley.size().x;
-            painter.galley(Pos2::new(x, sub_y), model_galley, Color32::PLACEHOLDER);
+            painter.galley(Pos2::new(x, sub_y), model_galley.clone(), Color32::PLACEHOLDER);
             x += w + 8.0;
-            painter.galley(Pos2::new(x, sub_y), dot_galley, Color32::PLACEHOLDER);
+            painter.galley(Pos2::new(x, sub_y), dot_galley.clone(), Color32::PLACEHOLDER);
             x += dot_w + 8.0;
         }
         painter.galley(
             Pos2::new(x, sub_y + (19.5 - 18.0) * 0.5),
-            status_galley,
+            status_galley.clone(),
             Color32::PLACEHOLDER,
         );
         if let Some(badge) = badge_rect {
@@ -4258,7 +4160,7 @@ fn draw_connection_rows(
                     badge.left() + 8.0 + 13.0 + 5.0,
                     barehand_ui::widgets::text_band_centered_top(&default_text_galley, 0.0, badge.center().y).y,
                 ),
-                default_text_galley,
+                default_text_galley.clone(),
                 Color32::PLACEHOLDER,
             );
         }
@@ -4274,6 +4176,24 @@ fn draw_connection_rows(
         }
     }
     clicked
+}
+
+/// The text column left of a connection row's chevron and optional Default badge. It is zero when
+/// the row is too narrow; clamping it to a minimum made the title and badge overlap.
+fn connection_text_width(row_width: f32, is_default: bool, badge_w: f32) -> f32 {
+    let chevron_left = row_width - 20.0 - 15.0;
+    let text_right = if is_default {
+        chevron_left - 14.0 - badge_w - 14.0
+    } else {
+        chevron_left - 14.0
+    };
+    (text_right - (20.0 + 28.0 + 14.0)).max(0.0)
+}
+
+/// A connection row can wrap its name and its model label. The 70 px baseline stays while wrapped
+/// rows grow to keep both text blocks and the Default badge inside their own row.
+fn connection_row_height(title_h: f32, detail_h: f32) -> f32 {
+    (title_h + 2.0 + detail_h + ROW_PAD_Y * 2.0).max(70.0)
 }
 
 fn draw_connection_form(
@@ -4568,6 +4488,7 @@ fn draw_connection_form(
                 )
             }),
             control_width: 280.0,
+            extra_height: 0.0,
         });
         specs.len() - 1
     });
@@ -4580,6 +4501,7 @@ fn draw_connection_form(
                 "此连接在选择器中显示的名字；可选。",
             )),
             control_width: 280.0,
+            extra_height: 0.0,
         });
         specs.len() - 1
     });
@@ -4587,19 +4509,28 @@ fn draw_connection_form(
         title: key_title,
         desc: Some(key_desc),
         control_width: if service.auth == ServiceAuth::ApiKey
-            || matches!(service.id, "copilot" | "chatgpt" | "vertex" | "vertex-claude")
+            || (matches!(service.id, "chatgpt" | "vertex" | "vertex-claude") && service.supported)
         {
             280.0
+        } else if service.id == "copilot" && service.supported {
+            COPILOT_CONTROL_WIDTH
         } else {
             0.0
         },
+        extra_height: 0.0,
     });
     let key_row = specs.len() - 1;
+    if service.id == "copilot" && service.supported {
+        // The device code panel sits under the sign-in button and grows to an error line; the
+        // full panel height is reserved in every state so the rows below never move.
+        specs[key_row].extra_height = COPILOT_PANEL_EXTRA;
+    }
     let address_row = (!oauth).then(|| {
         specs.push(RowSpec {
             title: t(language, "Address", "地址"),
             desc: Some(base_desc),
             control_width: 280.0,
+            extra_height: 0.0,
         });
         specs.len() - 1
     });
@@ -4608,6 +4539,7 @@ fn draw_connection_form(
             title: model_title,
             desc: Some(model_desc),
             control_width: 280.0,
+            extra_height: 0.0,
         });
         specs.len() - 1
     });
@@ -4622,6 +4554,7 @@ fn draw_connection_form(
                 "此端点期望的请求格式。",
             )),
             control_width: style_width,
+            extra_height: 0.0,
         });
     }
     if !minimal {
@@ -4633,6 +4566,7 @@ fn draw_connection_form(
                 "此连接上的新对话默认使用该档位；可选。",
             )),
             control_width: 280.0,
+            extra_height: 0.0,
         });
         specs.push(RowSpec {
             title: t(language, "Extra request fields", "额外请求字段"),
@@ -4642,6 +4576,7 @@ fn draw_connection_form(
                 "一个 JSON 对象，会合并进每个请求；可选。",
             )),
             control_width: 280.0,
+            extra_height: 0.0,
         });
     }
     let effort_row = (!minimal).then(|| specs.len().saturating_sub(2));
@@ -4656,6 +4591,7 @@ fn draw_connection_form(
                 "请求开始多少秒后为运行中的命令刷新提示缓存；0 关闭，留空使用全局值。",
             )),
             control_width: 128.0,
+            extra_height: 0.0,
         });
         specs.len() - 1
     });
@@ -4668,6 +4604,7 @@ fn draw_connection_form(
                 "单条命令最多刷新次数；留空时使用默认上限。",
             )),
             control_width: 128.0,
+            extra_height: 0.0,
         });
         specs.len() - 1
     });
@@ -4722,11 +4659,17 @@ fn draw_connection_form(
             state.model_discovery.reset();
         }
     } else if service.id == "copilot" {
+        // The sign-in keeps its device code panel under the button, so this row gives the
+        // control a slot that also holds the panel; the slot is centered in the row.
         draw_copilot_sign_in(
             app,
             ui,
             state,
-            control_rect(rows[key_row], specs[key_row].control_width),
+            text_area_rect(
+                rows[key_row],
+                specs[key_row].control_width,
+                CONTROL_HEIGHT + COPILOT_PANEL_EXTRA,
+            ),
             connection_id,
             language,
             palette,
@@ -4803,7 +4746,7 @@ fn draw_connection_form(
             control_rect(rows[effort_row], specs[effort_row].control_width),
             Id::unique("settings-connection-effort"),
             &mut state.effort_draft,
-            "none, minimal, low, medium, high, xhigh, max or ultra",
+            "none, minimal, low, medium, high, xhigh, max, ultra or persistent",
             false,
             palette,
         );
@@ -4989,7 +4932,9 @@ fn draw_connection_form(
     }
 }
 
-/// The Copilot row's control: start the GitHub sign-in, cancel it, or sign out.
+/// The Copilot row's control: start the GitHub sign-in, cancel it, or sign out. While the device
+/// flow is pending, or when it failed, the code and its actions stay visible under the button
+/// instead of living only in a fading toast.
 #[allow(clippy::too_many_arguments)]
 fn draw_copilot_sign_in(
     app: &mut App,
@@ -5007,29 +4952,27 @@ fn draw_copilot_sign_in(
         .and_then(|connection| connection.api_key.as_ref())
         .is_some()
         || state.signed_in_unsaved.as_deref() == Some(connection_id);
+    // The slot holds the control and its device code panel; the control sits at its top so the
+    // panel has the rest of the row.
+    let control = Rect::from_min_size(rect.min, Vec2::new(rect.width(), CONTROL_HEIGHT));
     if let Some(mut flow) = state.copilot.take() {
         let finished = flow.poll();
-        if !finished {
-            if !flow.announced
-                && let Some(code) = &flow.code
-            {
-                // The code arrived; announce it once and open the verification page.
+        if let Some(code) = &flow.code {
+            if !flow.announced {
+                // The code arrived; open the verification page once, then keep the code in the
+                // card. The confirmation is transient; the code itself stays until dismissed.
                 let _ = barehand_platform::system::open_url(&code.verification_uri);
-                app.notify(
-                    format!(
-                        "{} {}",
-                        t(language, "Enter this code on GitHub:", "请在 GitHub 上输入此代码：",),
-                        code.user_code
-                    ),
-                    6.0,
-                    Some("check"),
-                );
                 flow.announced = true;
             }
+            if state.copilot_code.is_none() {
+                state.copilot_code = Some(code.clone());
+            }
+        }
+        if !finished {
             if button_at(
                 app,
                 ui,
-                rect,
+                control,
                 t(language, "Cancel sign-in", "取消登录"),
                 None,
                 ButtonKind::Quiet,
@@ -5037,9 +4980,11 @@ fn draw_copilot_sign_in(
                 palette,
             ) {
                 flow.worker.cancel();
+                state.copilot_code = None;
             } else {
                 state.copilot = Some(flow);
             }
+            draw_copilot_device_code(app, ui, state, control, language, palette);
             return;
         }
         ui.ctx().request_repaint();
@@ -5058,6 +5003,8 @@ fn draw_copilot_sign_in(
                 {
                     state.model_discovery.start(ui.ctx(), request);
                 }
+                state.copilot_code = None;
+                state.copilot_error = None;
                 state.status =
                     Some(t(language, "Signed in with GitHub Copilot.", "已登录 GitHub Copilot。").to_owned());
                 app.notify(
@@ -5067,21 +5014,24 @@ fn draw_copilot_sign_in(
                 );
             }
             Some(Err(error)) => {
-                state.status = Some(format!(
+                state.copilot_error = Some(format!(
                     "{} {error}",
                     t(language, "Copilot sign-in failed:", "Copilot 登录失败："),
                 ));
             }
             None => {}
         }
+        draw_copilot_device_code(app, ui, state, control, language, palette);
         return;
     }
     if signed_in {
+        state.copilot_error = None;
+        state.copilot_code = None;
         let label = t(language, "Sign out", "退出登录");
         if button_at(
             app,
             ui,
-            rect,
+            control,
             label,
             None,
             ButtonKind::Quiet,
@@ -5098,12 +5048,13 @@ fn draw_copilot_sign_in(
                 Err(error) => state.status = Some(error),
             }
         }
+        draw_copilot_device_code(app, ui, state, control, language, palette);
         return;
     }
     if button_at(
         app,
         ui,
-        rect,
+        control,
         t(language, "Sign in with GitHub", "使用 GitHub 登录"),
         None,
         ButtonKind::Normal,
@@ -5113,6 +5064,8 @@ fn draw_copilot_sign_in(
         match CopilotFlow::start(ui.ctx(), connection_id.to_owned()) {
             Some(flow) => {
                 state.copilot = Some(flow);
+                state.copilot_code = None;
+                state.copilot_error = None;
                 state.status = Some(
                     t(
                         language,
@@ -5123,10 +5076,105 @@ fn draw_copilot_sign_in(
                 );
             }
             None => {
-                state.status = Some(t(language, "The sign-in could not start.", "无法启动登录。").to_owned());
+                state.copilot_error = Some(t(language, "The sign-in could not start.", "无法启动登录。").to_owned());
             }
         }
     }
+    draw_copilot_device_code(app, ui, state, control, language, palette);
+}
+
+/// The device code panel under the Copilot sign-in: the code in a quiet field with Copy and
+/// Open GitHub buttons, and the failure message in the danger colour. The code stays visible
+/// after the flow ends until the sign-in is cancelled or restarted. It rides `appear` on an id
+/// that carries the code itself, so a fresh code fades in on the shared swift curve.
+#[allow(clippy::too_many_arguments)]
+fn draw_copilot_device_code(
+    app: &mut App,
+    ui: &mut Ui,
+    state: &mut SettingsState,
+    rect: Rect,
+    language: Language,
+    palette: Palette,
+) {
+    let has_code = state.copilot_code.is_some();
+    if !has_code && state.copilot_error.is_none() {
+        return;
+    }
+    let appear = motion::appear(
+        ui.ctx(),
+        ui.scope_id().with((
+            "settings-copilot-code",
+            state.copilot_code.as_ref().map(|code| code.user_code.as_str()),
+        )),
+    );
+    if motion::enabled(ui.ctx()) && appear < 1.0 {
+        ui.ctx().request_repaint();
+    }
+    ui.scope(|ui| {
+        ui.multiply_opacity(appear);
+        let x = rect.left();
+        let mut y = rect.bottom() + COPILOT_PANEL_GAP;
+        if let Some(code) = state.copilot_code.clone() {
+            let code_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(COPILOT_CODE_WIDTH, COPILOT_CODE_HEIGHT));
+            let painter = ui.painter().clone();
+            painter.rect_filled(code_rect, 9.0, palette.fill);
+            painter.rect_stroke(code_rect, 9.0, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
+            let font = FontId::new(22.0, fonts::named(fonts::MONO));
+            let _ = crate::gui::selectable::galley(
+                ui,
+                code_rect.shrink2(Vec2::new(10.0, 6.0)),
+                widgets::truncated_line(
+                    ui.ctx(),
+                    &code.user_code,
+                    font,
+                    palette.ink,
+                    (COPILOT_CODE_WIDTH - 20.0).max(20.0),
+                ),
+            );
+            y += COPILOT_CODE_HEIGHT + COPILOT_BUTTON_GAP;
+            let copy_label = t(language, "Copy", "复制");
+            let open_label = t(language, "Open GitHub", "打开 GitHub");
+            let copy_w = button_width(ui, copy_label, Some("copy"));
+            let open_w = button_width(ui, open_label, Some("external"));
+            if button_at(
+                app,
+                ui,
+                Rect::from_min_size(Pos2::new(x, y), Vec2::new(copy_w, CONTROL_HEIGHT)),
+                copy_label,
+                Some("copy"),
+                ButtonKind::Normal,
+                Id::unique("settings-copilot-copy"),
+                palette,
+            ) {
+                ui.ctx().copy_text(code.user_code.clone());
+                app.notify(t(language, "Code copied", "代码已复制"), 2.0, None);
+            }
+            if button_at(
+                app,
+                ui,
+                Rect::from_min_size(Pos2::new(x + copy_w + 8.0, y), Vec2::new(open_w, CONTROL_HEIGHT)),
+                open_label,
+                Some("external"),
+                ButtonKind::Normal,
+                Id::unique("settings-copilot-open-github"),
+                palette,
+            ) {
+                let _ = barehand_platform::system::open_url(&code.verification_uri);
+            }
+            y += CONTROL_HEIGHT + COPILOT_ERROR_GAP;
+        }
+        if let Some(error) = state.copilot_error.clone() {
+            let galley = layout_text(
+                ui.ctx(),
+                &error,
+                FontId::new(13.0, fonts::regular()),
+                palette.red,
+                (COPILOT_CONTROL_WIDTH - 4.0).max(20.0),
+                Some(COPILOT_ERROR_LINE),
+            );
+            ui.painter().galley(Pos2::new(x, y), galley, Color32::PLACEHOLDER);
+        }
+    });
 }
 
 /// The ChatGPT row's control: open the browser sign-in, cancel it, or sign out.
@@ -5505,7 +5553,65 @@ fn draw_saved_models_section(
     }
     let title_font = FontId::new(14.0, fonts::named(fonts::SEMIBOLD));
     let subtitle_font = FontId::new(12.0, fonts::regular());
-    let heights: Vec<f32> = std::iter::repeat_n(64.0, count).collect();
+    let text_width = (width - 44.0 - 62.0).max(0.0);
+    let language = app.cfg.language;
+    let layouts: Vec<(Arc<egui::Galley>, Arc<egui::Galley>)> = state
+        .saved_models
+        .iter()
+        .map(|entry| {
+            let title = layout_text(
+                ui.ctx(),
+                &entry.id,
+                title_font.clone(),
+                palette.ink,
+                text_width,
+                Some(19.0),
+            );
+            let mut details = Vec::new();
+            if !entry.label.trim().is_empty() && entry.label.trim() != entry.id {
+                details.push(entry.label.trim().to_owned());
+            }
+            if let Some(context) = entry.context_window {
+                details.push(format!(
+                    "{} {}",
+                    format_context_window(Some(context)),
+                    t(language, "context", "上下文")
+                ));
+            }
+            if let Some(output) = entry.max_output {
+                details.push(format!(
+                    "{} {}",
+                    format_context_window(Some(output)),
+                    t(language, "output", "输出")
+                ));
+            }
+            if !entry.efforts.is_empty() {
+                details.push(format!(
+                    "{} {}",
+                    t(language, "efforts", "推理档位"),
+                    entry.efforts.join("/")
+                ));
+            }
+            let details = if details.is_empty() {
+                t(language, "No extra limits", "无额外限制").to_owned()
+            } else {
+                details.join(" · ")
+            };
+            let subtitle = layout_text(
+                ui.ctx(),
+                &details,
+                subtitle_font.clone(),
+                palette.muted,
+                text_width,
+                Some(16.5),
+            );
+            (title, subtitle)
+        })
+        .collect();
+    let heights: Vec<f32> = layouts
+        .iter()
+        .map(|(title, subtitle)| saved_model_row_height(title.size().y, subtitle.size().y))
+        .collect();
     let row_rects = allocate_run(ui, width, &heights, palette);
     let mut edit = None;
     for (index, entry) in state.saved_models.iter().enumerate() {
@@ -5521,61 +5627,14 @@ fn draw_saved_models_section(
             palette,
         );
         let text_x = row.left() + 62.0;
-        let text_width = (row.right() - 44.0 - text_x).max(40.0);
-        let title = layout_text(
-            ui.ctx(),
-            &entry.id,
-            title_font.clone(),
-            palette.ink,
-            text_width,
-            Some(19.0),
-        );
-        let mut details = Vec::new();
-        let language = app.cfg.language;
-        if !entry.label.trim().is_empty() && entry.label.trim() != entry.id {
-            details.push(entry.label.trim().to_owned());
-        }
-        if let Some(context) = entry.context_window {
-            details.push(format!(
-                "{} {}",
-                format_context_window(Some(context)),
-                t(language, "context", "上下文")
-            ));
-        }
-        if let Some(output) = entry.max_output {
-            details.push(format!(
-                "{} {}",
-                format_context_window(Some(output)),
-                t(language, "output", "输出")
-            ));
-        }
-        if !entry.efforts.is_empty() {
-            details.push(format!(
-                "{} {}",
-                t(language, "efforts", "推理档位"),
-                entry.efforts.join("/")
-            ));
-        }
-        let details = if details.is_empty() {
-            t(language, "No extra limits", "无额外限制").to_owned()
-        } else {
-            details.join(" · ")
-        };
-        let subtitle = layout_text(
-            ui.ctx(),
-            &details,
-            subtitle_font.clone(),
-            palette.muted,
-            text_width,
-            Some(16.5),
-        );
+        let (title, subtitle) = &layouts[index];
         let title_height = title.size().y;
         let content_h = title_height + 2.0 + subtitle.size().y;
         let top = row.center().y - content_h * 0.5;
-        painter.galley(Pos2::new(text_x, top), title, Color32::PLACEHOLDER);
+        painter.galley(Pos2::new(text_x, top), title.clone(), Color32::PLACEHOLDER);
         painter.galley(
             Pos2::new(text_x, top + title_height + 2.0),
-            subtitle,
+            subtitle.clone(),
             Color32::PLACEHOLDER,
         );
         let edit_rect = Rect::from_min_size(
@@ -5599,6 +5658,12 @@ fn draw_saved_models_section(
     {
         state.model_editor = Some(ModelEditor::from_entry(index, entry));
     }
+}
+
+/// Saved-model rows keep the 64 px baseline for one-line ids and details, and grow with both
+/// wrapped blocks so a long id or a narrow sheet cannot paint into the next row.
+fn saved_model_row_height(title_h: f32, subtitle_h: f32) -> f32 {
+    (title_h + 2.0 + subtitle_h + 26.0).max(64.0)
 }
 
 fn draw_model_editor(
@@ -5648,6 +5713,7 @@ fn draw_model_editor(
                     title: t(language, "Model ID", "模型 ID"),
                     desc: Some(t(language, "The id sent to this service.", "发送给此服务的模型 ID。")),
                     control_width: 280.0,
+                    extra_height: 0.0,
                 },
                 RowSpec {
                     title: t(language, "Label", "显示名称"),
@@ -5657,6 +5723,7 @@ fn draw_model_editor(
                         "选择器中显示的名字；可选。",
                     )),
                     control_width: 280.0,
+                    extra_height: 0.0,
                 },
                 RowSpec {
                     title: t(language, "Context window", "上下文窗口"),
@@ -5666,6 +5733,7 @@ fn draw_model_editor(
                         "模型可容纳的 Token 数；必填，例如 128000 或 128K。",
                     )),
                     control_width: 280.0,
+                    extra_height: 0.0,
                 },
                 RowSpec {
                     title: t(language, "Max output", "最大输出"),
@@ -5675,15 +5743,17 @@ fn draw_model_editor(
                         "模型最多可写出的 Token 数；可选。",
                     )),
                     control_width: 280.0,
+                    extra_height: 0.0,
                 },
                 RowSpec {
                     title: t(language, "Reasoning efforts", "推理档位"),
                     desc: Some(t(
                         language,
-                        "Comma-separated: none, minimal, low, medium, high, xhigh, max, ultra.",
-                        "逗号分隔：none、minimal、low、medium、high、xhigh、max、ultra。",
+                        "Comma-separated: none, minimal, low, medium, high, xhigh, max, ultra, persistent.",
+                        "逗号分隔：none、minimal、low、medium、high、xhigh、max、ultra、persistent。",
                     )),
                     control_width: 280.0,
+                    extra_height: 0.0,
                 },
                 RowSpec {
                     title: t(language, "Input type", "输入类型"),
@@ -5693,6 +5763,7 @@ fn draw_model_editor(
                         "模型可接受的输入。全模态会原生发送音频。",
                     )),
                     control_width: 320.0,
+                    extra_height: 0.0,
                 },
             ];
             let heights = row_heights(ui, width, &specs);
@@ -6272,6 +6343,7 @@ fn draw_shortcuts_page(app: &mut App, ui: &mut Ui, width: f32, palette: Palette)
             title: action.label(language),
             desc: None,
             control_width: (key_w + 24.0).max(96.0),
+            extra_height: 0.0,
         });
     }
     let heights = row_heights(ui, width, &specs);
@@ -6379,6 +6451,7 @@ fn draw_shortcuts_page(app: &mut App, ui: &mut Ui, width: f32, palette: Palette)
             title,
             desc: None,
             control_width: control_w,
+            extra_height: 0.0,
         });
     }
     let heights = row_heights(ui, width, &specs);
@@ -6410,17 +6483,16 @@ fn draw_shortcuts_page(app: &mut App, ui: &mut Ui, width: f32, palette: Palette)
         app,
         ui,
         width,
-        "Slash commands",
+        t(app.cfg.language, "Slash commands", "斜杠命令"),
         None,
         SectionLead::BetweenSections,
         palette,
     );
-    app.refresh_user_commands();
     let mut commands: Vec<(String, String)> = super::slash::COMMANDS
         .iter()
         .map(|info| (info.name.to_owned(), info.detail.to_owned()))
         .collect();
-    for command in &app.user_commands {
+    for command in app.user_commands.value.as_deref().into_iter().flatten() {
         let detail = if command.description.trim().is_empty() {
             "sent to the model".to_owned()
         } else {
@@ -6434,6 +6506,7 @@ fn draw_shortcuts_page(app: &mut App, ui: &mut Ui, width: f32, palette: Palette)
             title: name.as_str(),
             desc: Some(detail.as_str()),
             control_width: 0.0,
+            extra_height: 0.0,
         })
         .collect();
     let heights = row_heights(ui, width, &command_specs);
@@ -6453,6 +6526,7 @@ fn draw_tools_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width:
             "只识别已配置项目根目录的 AGENTS.md。第一条用户消息报告 agents-md: found, let it be your long-term memory 或 agents-md: none, create AGENTS.md as your long-term memory，但不复制其内容。全局 agent 文件、CLAUDE.md、Skills 和自动摘要都不使用。",
         )),
         control_width: 0.0,
+        extra_height: 0.0,
     };
     let heights = row_heights(ui, width, std::slice::from_ref(&spec));
     let rows = allocate_run(ui, width, &heights, palette);
@@ -6474,12 +6548,19 @@ fn draw_tools_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width:
         start_mcp_form(app, state, None);
         return;
     }
-    let servers: Vec<(String, String)> = app
+    let servers: Vec<(String, String, bool, bool)> = app
         .cfg
         .mcp_servers
         .iter()
         .filter(|(_, spec)| spec.is_usable())
-        .map(|(name, spec)| (name.clone(), spec.describe().replace('\n', " · ")))
+        .map(|(name, spec)| {
+            let has_oauth = spec.url.as_deref().is_some_and(|url| {
+                !url.trim().is_empty() && !spec.headers.keys().any(|key| key.eq_ignore_ascii_case("authorization"))
+            });
+            let url = spec.url.clone().unwrap_or_default();
+            let signed_in = has_oauth && barehand_mcp::oauth::is_signed_in(name, &url);
+            (name.clone(), spec.describe().replace('\n', " · "), has_oauth, signed_in)
+        })
         .collect();
     if servers.is_empty() {
         let _ = empty_card(
@@ -6494,26 +6575,87 @@ fn draw_tools_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width:
         );
         return;
     }
+    if let Some(flow) = state.mcp_sign_in.as_mut()
+        && let Some(result) = flow.poll()
+    {
+        let server = flow.server.clone();
+        state.mcp_sign_in = None;
+        match result {
+            Ok(_) => state.mcp_sign_in_error = None,
+            Err(error) => state.mcp_sign_in_error = Some((server, error)),
+        }
+    }
     let edit_label = t(language, "Edit", "编辑");
     let remove_label = t(language, "Remove", "移除");
+    let sign_in_label = t(language, "Sign in", "登录");
+    let sign_out_label = t(language, "Sign out", "退出登录");
+    let cancel_label = t(language, "Cancel", "取消");
     let edit_w = button_width(ui, edit_label, None);
     let remove_w = button_width(ui, remove_label, None);
-    let text_w = (width - ROW_PAD_X * 2.0 - edit_w - remove_w - 16.0).max(80.0);
+    let sign_in_w = button_width(ui, sign_in_label, None)
+        .max(button_width(ui, sign_out_label, None))
+        .max(button_width(ui, cancel_label, None));
     let text_font = FontId::new(13.5, fonts::named(fonts::SEMIBOLD));
     let desc_font = FontId::new(12.5, fonts::regular());
-    let mut action = None;
-    for (name, target) in &servers {
-        let (row, _) = ui.allocate_exact_size(Vec2::new(width, ROW_MIN), Sense::hover());
+    let mut action: Option<(String, u8)> = None;
+    for (name, target, has_oauth, signed_in) in &servers {
+        let running_here = state.mcp_sign_in.as_ref().is_some_and(|flow| &flow.server == name);
+        let busy_elsewhere = state.mcp_sign_in.is_some() && !running_here;
+        let buttons_w = edit_w + remove_w + 16.0 + if *has_oauth { sign_in_w + 8.0 } else { 0.0 };
+        let text_w = (width - ROW_PAD_X * 2.0 - buttons_w).max(80.0);
+        let error_line = state
+            .mcp_sign_in_error
+            .as_ref()
+            .filter(|(server, _)| server == name)
+            .map(|(_, message)| message.clone());
+        let error_h = error_line.as_ref().map_or(0.0, |_| 34.0);
+        let hint = if running_here {
+            Some(
+                state
+                    .mcp_sign_in
+                    .as_ref()
+                    .and_then(|flow| flow.notice.lock().ok().and_then(|guard| guard.clone()))
+                    .unwrap_or_else(|| t(language, "Opening browser to sign in…", "正在打开浏览器登录…").to_owned()),
+            )
+        } else {
+            None
+        };
+        let hint_h = hint.as_ref().map_or(0.0, |text| {
+            layout_text(
+                ui.ctx(),
+                text,
+                FontId::new(12.0, fonts::regular()),
+                palette.muted,
+                text_w,
+                Some(17.0),
+            )
+            .size()
+            .y + 6.0
+        });
+        let (row, _) = ui.allocate_exact_size(Vec2::new(width, ROW_MIN + error_h + hint_h), Sense::hover());
         let painter = ui.painter();
         painter.rect_filled(row, CARD_RADIUS, set_card(palette));
         painter.rect_stroke(row, CARD_RADIUS, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
-        let title = layout_text(ui.ctx(), name, text_font.clone(), palette.ink, text_w, Some(20.0));
+        let title = if *signed_in {
+            format!("{name} · {}", t(language, "signed in", "已登录"))
+        } else {
+            name.clone()
+        };
+        let title = layout_text(ui.ctx(), &title, text_font.clone(), palette.ink, text_w, Some(20.0));
         painter.galley(
             Pos2::new(row.left() + ROW_PAD_X, row.top() + 12.0),
             title,
             Color32::PLACEHOLDER,
         );
-        let desc = layout_text(ui.ctx(), target, desc_font.clone(), palette.muted, text_w, Some(18.0));
+        let target_line = hint.as_deref().unwrap_or(target.as_str());
+        let desc = layout_text(
+            ui.ctx(),
+            target_line,
+            desc_font.clone(),
+            if hint.is_some() { palette.soft } else { palette.muted },
+            text_w,
+            Some(18.0),
+        );
         painter.galley(
             Pos2::new(row.left() + ROW_PAD_X, row.top() + 36.0),
             desc,
@@ -6522,7 +6664,7 @@ fn draw_tools_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width:
         let remove_rect = Rect::from_min_size(
             Pos2::new(
                 row.right() - ROW_PAD_X - remove_w,
-                row.center().y - CONTROL_HEIGHT * 0.5,
+                (row.top() + 32.0 - CONTROL_HEIGHT * 0.5).max(row.top() + 10.0),
             ),
             Vec2::new(remove_w, CONTROL_HEIGHT),
         );
@@ -6540,7 +6682,7 @@ fn draw_tools_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width:
             Id::unique(("settings-mcp-edit", name)),
             palette,
         ) {
-            action = Some((name.to_owned(), true));
+            action = Some((name.to_owned(), 1));
         }
         if button_at(
             app,
@@ -6552,16 +6694,90 @@ fn draw_tools_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width:
             Id::unique(("settings-mcp-remove", name)),
             palette,
         ) {
-            action = Some((name.to_owned(), false));
+            action = Some((name.to_owned(), 2));
+        }
+        if *has_oauth {
+            let sign_rect = Rect::from_min_size(
+                Pos2::new(edit_rect.left() - 8.0 - sign_in_w, remove_rect.top()),
+                Vec2::new(sign_in_w, CONTROL_HEIGHT),
+            );
+            let label = if running_here {
+                cancel_label
+            } else if *signed_in {
+                sign_out_label
+            } else {
+                sign_in_label
+            };
+            let response = ui.interact(
+                sign_rect,
+                Id::unique(("settings-mcp-auth", name)),
+                if busy_elsewhere { Sense::hover() } else { Sense::click() },
+            );
+            widgets::paint_button(ui, sign_rect, &response, widgets::ButtonKind::Quiet, palette);
+            let galley = widgets::truncated_line(
+                ui.ctx(),
+                label,
+                FontId::new(12.5, fonts::regular()),
+                palette.soft,
+                (sign_rect.width() - 12.0).max(0.0),
+            );
+            widgets::paint_galley_text_band_centered(
+                &ui.painter().clone(),
+                sign_rect.center().x - galley.size().x * 0.5,
+                sign_rect.center().y,
+                galley,
+            );
+            if response.clicked() && !busy_elsewhere {
+                action = Some((name.to_owned(), 3));
+            }
+        }
+        if let Some(error) = error_line {
+            let galley = layout_text(
+                ui.ctx(),
+                &error,
+                FontId::new(12.0, fonts::regular()),
+                palette.red,
+                text_w,
+                Some(17.0),
+            );
+            painter.galley(
+                Pos2::new(row.left() + ROW_PAD_X, row.bottom() - error_h + 2.0),
+                galley,
+                Color32::PLACEHOLDER,
+            );
         }
         ui.add_space(ROW_GAP);
     }
-    if let Some((name, edit)) = action {
-        if edit {
-            start_mcp_form(app, state, Some(&name));
-        } else {
-            app.cfg.mcp_servers.remove(&name);
-            app.save_config();
+    if let Some((name, kind)) = action {
+        match kind {
+            1 => start_mcp_form(app, state, Some(&name)),
+            2 => {
+                app.cfg.mcp_servers.remove(&name);
+                app.save_config();
+                let _ = barehand_mcp::oauth::forget(&name);
+                state.mcp_sign_in_error = None;
+            }
+            _ => {
+                if state.mcp_sign_in.as_ref().is_some_and(|flow| flow.server == name) {
+                    state.mcp_sign_in = None;
+                    return;
+                }
+                if let Some(spec) = app.cfg.mcp_servers.get(&name).cloned() {
+                    state.mcp_sign_in_error = None;
+                    if barehand_mcp::oauth::is_signed_in(&name, spec.url.as_deref().unwrap_or("")) {
+                        if let Err(error) = barehand_mcp::oauth::forget(&name) {
+                            state.mcp_sign_in_error = Some((name, error.to_string()));
+                        }
+                    } else if let Some(flow) = McpOAuthFlow::start(ui.ctx(), name.clone(), spec) {
+                        state.mcp_sign_in = Some(flow);
+                    } else {
+                        state.mcp_sign_in_error = Some((
+                            name,
+                            t(language, "The sign-in worker could not start.", "无法启动登录线程。").to_owned(),
+                        ));
+                    }
+                }
+            }
         }
     }
 }
@@ -6622,6 +6838,7 @@ fn draw_mcp_form(
                             "模型调用此服务器时使用的名称。",
                         )),
                         control_width: 280.0,
+                        extra_height: 0.0,
                     },
                     RowSpec {
                         title: t(language, "Command line (alternative to URL)", "命令行（与 URL 二选一）"),
@@ -6631,6 +6848,7 @@ fn draw_mcp_form(
                             "运行本地 stdio 服务器；此时 URL 留空。",
                         )),
                         control_width: 280.0,
+                        extra_height: 0.0,
                     },
                     RowSpec {
                         title: t(
@@ -6644,6 +6862,7 @@ fn draw_mcp_form(
                             "可流式 HTTP 端点；此时命令行留空。",
                         )),
                         control_width: 280.0,
+                        extra_height: 0.0,
                     },
                     RowSpec {
                         title: t(
@@ -6653,6 +6872,7 @@ fn draw_mcp_form(
                         ),
                         desc: Some(t(language, "Passed to the local command.", "传给本地命令的环境变量。")),
                         control_width: 280.0,
+                        extra_height: 0.0,
                     },
                     RowSpec {
                         title: t(
@@ -6662,6 +6882,7 @@ fn draw_mcp_form(
                         ),
                         desc: Some(t(language, "Sent with each HTTP request.", "随每次 HTTP 请求发送。")),
                         control_width: 280.0,
+                        extra_height: 0.0,
                     },
                 ];
                 let mut heights = row_heights(ui, width, &specs);
@@ -6773,6 +6994,14 @@ fn save_mcp_form(app: &mut App, state: &mut SettingsState) {
             });
             return;
         }
+    };
+    let spec = {
+        let mut spec = spec;
+        let source = form.original.as_deref().unwrap_or(&name);
+        if let Some(existing) = app.cfg.mcp_servers.get(source) {
+            spec.oauth = existing.oauth.clone();
+        }
+        spec
     };
     if let Some(original) = form.original.as_deref()
         && original != name
@@ -7218,6 +7447,17 @@ mod tests {
     }
 
     #[test]
+    fn appearance_tab_is_named_appearance_while_first_category_is_interface() {
+        assert_eq!(SettingsTab::Appearance.title(Language::English), "Appearance");
+        assert_eq!(SettingsTab::Appearance.title(Language::Chinese), "外观");
+        assert_eq!(APPEARANCE_SECTION, ("Interface", "界面"));
+        assert_ne!(
+            SettingsTab::Appearance.title(Language::English),
+            t(Language::English, APPEARANCE_SECTION.0, APPEARANCE_SECTION.1)
+        );
+    }
+
+    #[test]
     fn oauth_forms_hide_the_fields_the_sign_in_owns() {
         let service = |id: &str| SERVICES.iter().find(|service| service.id == id).unwrap();
         assert!(add_form_is_sign_in_only(service("chatgpt"), false));
@@ -7324,7 +7564,8 @@ mod tests {
             parse_effort_input("low, HIGH  medium low").unwrap(),
             vec!["low", "high", "medium"]
         );
-        assert!(parse_effort_input("turbo").is_err());
+        assert_eq!(parse_effort_input("persistent").unwrap(), vec!["persistent"]);
+        assert!(parse_effort_input("turbo").unwrap_err().contains("ultra or persistent"));
     }
 
     #[test]
@@ -7488,7 +7729,13 @@ mod tests {
     fn connection_effort_and_extra_fields_are_validated() {
         assert_eq!(parse_single_effort("  ").unwrap(), None);
         assert_eq!(parse_single_effort(" HIGH ").unwrap(), Some("high".into()));
+        assert_eq!(parse_single_effort("persistent").unwrap(), Some("persistent".into()));
         assert!(parse_single_effort("turbo").is_err());
+        assert!(
+            parse_single_effort("turbo")
+                .unwrap_err()
+                .contains("ultra or persistent")
+        );
 
         assert!(parse_extra_request("   ").unwrap().is_empty());
         assert!(parse_extra_request("null").is_err());
@@ -7546,6 +7793,131 @@ mod tests {
         assert_eq!(
             side_prompt_config_value("A custom memory pass."),
             Some("A custom memory pass.".to_owned())
+        );
+    }
+
+    #[test]
+    fn failed_plan_limit_checks_are_retried_when_due_instead_of_spinning() {
+        let start = Instant::now();
+        assert_eq!(
+            plan_limit_retry_wait(start + Duration::from_secs(10), start),
+            Some(PLAN_LIMIT_RETRY - Duration::from_secs(10))
+        );
+        assert_eq!(plan_limit_retry_wait(start + PLAN_LIMIT_RETRY, start), None);
+        assert_eq!(
+            plan_limit_retry_wait(start + PLAN_LIMIT_RETRY + Duration::from_secs(5), start),
+            None
+        );
+    }
+
+    #[test]
+    fn wrapped_model_names_grow_hero_connection_and_saved_model_rows() {
+        let ctx = Context::default();
+        barehand_ui::install(&ctx, false);
+        let mut first = ctx.run_ui(egui::RawInput::default(), |_| {});
+        first.textures_delta.clear();
+        let palette = Palette::light();
+        let long = "claude-opus-4-5-20251101-extended-thinking-preview";
+
+        let narrow = hero_text(&ctx, 140.0, Language::English, long, "OpenRouter · Ready", palette);
+        assert!(
+            hero_card_height(&narrow) > HERO_MIN_HEIGHT,
+            "a long model label must grow the hero instead of painting below the card"
+        );
+        let short = hero_text(&ctx, 300.0, Language::English, "GPT-5", "OpenAI · Ready", palette);
+        assert_eq!(
+            hero_card_height(&short),
+            HERO_MIN_HEIGHT,
+            "short one-line hero copy keeps the existing card height"
+        );
+
+        let text_width = connection_text_width(360.0, true, 76.0);
+        assert!(text_width > 0.0);
+        let title = layout_text(
+            &ctx,
+            long,
+            FontId::new(14.0, fonts::named(fonts::SEMIBOLD)),
+            palette.ink,
+            text_width,
+            Some(19.6),
+        );
+        let model = layout_text(
+            &ctx,
+            long,
+            FontId::new(13.0, fonts::regular()),
+            palette.muted,
+            80.0,
+            Some(19.5),
+        );
+        assert!(
+            connection_row_height(title.size().y, model.size().y) > 70.0,
+            "wrapped connection copy must not overlap the next row"
+        );
+        assert_eq!(
+            connection_text_width(180.0, true, 76.0),
+            0.0,
+            "no forced 40 px column may push the title under the badge"
+        );
+        let single_title = layout_text(
+            &ctx,
+            "OpenRouter",
+            FontId::new(14.0, fonts::named(fonts::SEMIBOLD)),
+            palette.ink,
+            text_width,
+            Some(19.6),
+        );
+        let single_model = layout_text(
+            &ctx,
+            "GPT-5",
+            FontId::new(13.0, fonts::regular()),
+            palette.muted,
+            80.0,
+            Some(19.5),
+        );
+        assert_eq!(
+            connection_row_height(single_title.size().y, single_model.size().y),
+            70.0
+        );
+
+        let saved_title = layout_text(
+            &ctx,
+            long,
+            FontId::new(14.0, fonts::named(fonts::SEMIBOLD)),
+            palette.ink,
+            180.0,
+            Some(19.0),
+        );
+        let saved_details = layout_text(
+            &ctx,
+            "Anthropic Claude Opus · 200K context · 64K output · efforts none/low/medium/high/xhigh/max",
+            FontId::new(12.0, fonts::regular()),
+            palette.muted,
+            180.0,
+            Some(16.5),
+        );
+        assert!(
+            saved_model_row_height(saved_title.size().y, saved_details.size().y) > 64.0,
+            "a long saved model id and its limits must grow the row"
+        );
+        let one_line_title = layout_text(
+            &ctx,
+            "gpt-5",
+            FontId::new(14.0, fonts::named(fonts::SEMIBOLD)),
+            palette.ink,
+            180.0,
+            Some(19.0),
+        );
+        let one_line_details = layout_text(
+            &ctx,
+            "No extra limits",
+            FontId::new(12.0, fonts::regular()),
+            palette.muted,
+            180.0,
+            Some(16.5),
+        );
+        assert_eq!(
+            saved_model_row_height(one_line_title.size().y, one_line_details.size().y),
+            64.0
         );
     }
 }

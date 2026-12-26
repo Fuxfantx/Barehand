@@ -6,9 +6,10 @@
 //! reuse `Label::new(text)`: passing the finished galley keeps the exact layout,
 //! syntax colours and math placeholders.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use egui::{CursorIcon, Galley, Label, Pos2, Rect, Response, Ui, UiBuilder};
+use egui::{Context, CursorIcon, Galley, Id, Label, LayerId, Pos2, Rect, Response, Ui, UiBuilder};
 
 /// The viewport and the selection can be thousands of pages apart. Never
 /// visit the intervening history just to keep a settled selection copyable.
@@ -64,7 +65,14 @@ pub(super) fn measure_lines(
 }
 
 fn visible_lines(rows: &[WrappedLine], origin: f32, clip: Rect) -> std::ops::Range<usize> {
-    if !clip.is_positive() { return 0..0; }
+    if !clip.is_positive() {
+        return 0..0;
+    }
+    // Every row starts at or below `origin`. A band entirely above the first row has no visible
+    // row; without this guard the "row crossing the bottom edge" would include row 0.
+    if clip.bottom() <= origin {
+        return 0..0;
+    }
     // Include wrapped lines crossing either edge even if their first glyph is offscreen.
     let first = rows.partition_point(|row| origin + row.bottom < clip.top());
     let last = rows.partition_point(|row| origin + row.bottom <= clip.bottom());
@@ -128,6 +136,75 @@ pub fn galley_at(ui: &mut Ui, pos: egui::Pos2, text: Arc<Galley>) -> Response {
     galley(ui, rect, text)
 }
 
+/// Text that is painted around the content (line numbers, timestamps, fold headers) is not part
+/// of what find searches. The find overlay otherwise reads every text shape of the target item
+/// and would count those matches, shifting the current occurrence and highlighting the wrong
+/// text. The conversation records the chrome shapes of each render here while find is open.
+#[derive(Clone, Default)]
+struct ChromeText {
+    active: bool,
+    shapes: HashSet<(LayerId, usize)>,
+}
+
+fn chrome_id() -> Id {
+    Id::unique("barehand-find-chrome-text")
+}
+
+/// Start a render's chrome-shape record. Clears the previous frame even when find is closed.
+pub(super) fn begin_chrome_frame(ctx: &Context, active: bool) {
+    ctx.data_mut(|data| {
+        let state = data.get_temp_mut_or_default::<ChromeText>(chrome_id());
+        state.active = active;
+        if active {
+            state.shapes.clear();
+        } else {
+            state.shapes = HashSet::new();
+        }
+    });
+}
+
+/// Shape index just before painting a piece of chrome text, or `None` when find is closed.
+pub(super) fn chrome_cursor(ui: &Ui) -> Option<usize> {
+    // get_temp clones the value, including the growing set of every preceding line number.
+    let active = ui
+        .ctx()
+        .data_mut(|data| data.get_temp_mut_or_default::<ChromeText>(chrome_id()).active);
+    if !active {
+        return None;
+    }
+    let layer = ui.layer_id();
+    Some(
+        ui.ctx()
+            .graphics_mut(|graphics| graphics.get(layer).map_or(0, |list| list.next_idx().0)),
+    )
+}
+
+/// Mark every shape added since `from` as chrome text.
+pub(super) fn mark_chrome(ui: &Ui, from: Option<usize>) {
+    let Some(from) = from else {
+        return;
+    };
+    let layer = ui.layer_id();
+    let to = ui
+        .ctx()
+        .graphics_mut(|graphics| graphics.get(layer).map_or(0, |list| list.next_idx().0));
+    ui.ctx().data_mut(|data| {
+        let state = data.get_temp_mut_or_default::<ChromeText>(chrome_id());
+        if state.active {
+            state.shapes.extend((from..to).map(|index| (layer, index)));
+        }
+    });
+}
+
+/// Snapshot of the chrome text shape indices (taken before reading the graphics list).
+pub(super) fn chrome_shapes(ctx: &Context) -> HashSet<(LayerId, usize)> {
+    ctx.data(|data| {
+        data.get_temp::<ChromeText>(chrome_id())
+            .filter(|state| state.active)
+            .map_or_else(HashSet::new, |state| state.shapes)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,6 +255,67 @@ mod tests {
                 "blank column remains available to start selection"
             );
         });
+    }
+
+    #[test]
+    fn a_band_above_the_first_row_does_not_include_it() {
+        let rows = [
+            WrappedLine { start: 0, bottom: 20.0 },
+            WrappedLine { start: 4, bottom: 40.0 },
+            WrappedLine { start: 8, bottom: 60.0 },
+        ];
+        let above = LayoutBands(
+            Rect::from_min_max(Pos2::new(0.0, -100.0), Pos2::new(100.0, -50.0)),
+            Rect::NOTHING,
+        );
+        assert_eq!(
+            above.lines(&rows, 100.0).count(),
+            0,
+            "no row intersects a band above the code"
+        );
+        let below = LayoutBands(
+            Rect::from_min_max(Pos2::new(0.0, 300.0), Pos2::new(100.0, 400.0)),
+            Rect::NOTHING,
+        );
+        assert_eq!(
+            below.lines(&rows, 100.0).count(),
+            0,
+            "no row intersects a band below the code"
+        );
+        let crossing = LayoutBands(
+            Rect::from_min_max(Pos2::new(0.0, 110.0), Pos2::new(100.0, 130.0)),
+            Rect::NOTHING,
+        );
+        assert_eq!(
+            crossing.lines(&rows, 100.0).collect::<Vec<_>>(),
+            vec![0, 1],
+            "both rows crossing the band edges are included"
+        );
+    }
+
+    #[test]
+    fn chrome_text_is_recorded_only_while_find_is_open() {
+        let ctx = egui::Context::default();
+        begin_chrome_frame(&ctx, false);
+        assert!(
+            chrome_shapes(&ctx).is_empty(),
+            "a closed find must not retain chrome text"
+        );
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            begin_chrome_frame(ui.ctx(), true);
+            let from = chrome_cursor(ui).expect("find is open");
+            let text = ui
+                .painter()
+                .layout_no_wrap("1".to_owned(), egui::FontId::monospace(14.0), egui::Color32::WHITE);
+            ui.painter().galley(ui.cursor().min, text, egui::Color32::WHITE);
+            mark_chrome(ui, Some(from));
+            let layer = ui.layer_id();
+            assert!(chrome_shapes(ui.ctx()).contains(&(layer, from)));
+            begin_chrome_frame(ui.ctx(), false);
+            assert!(chrome_cursor(ui).is_none());
+            assert!(chrome_shapes(ui.ctx()).is_empty(), "a closed find drops the record");
+        });
+        output.textures_delta.clear();
     }
 
     #[test]

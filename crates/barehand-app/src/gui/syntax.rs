@@ -261,12 +261,7 @@ impl Highlighter {
 
     /// Append the UTF-8 byte lengths of one line's spans. `state` carries
     /// an unterminated block comment or markup tag into the next line.
-    pub(crate) fn spans(
-        &self,
-        line: &str,
-        state: &mut LexState,
-        spans: &mut Vec<(u32, SyntaxKind)>,
-    ) {
+    pub(crate) fn spans(&self, line: &str, state: &mut LexState, spans: &mut Vec<(u32, SyntaxKind)>) {
         if self.0 == Language::Markup {
             lex_markup(line, state, spans)
         } else {
@@ -278,7 +273,6 @@ impl Highlighter {
 /// Longer blocks are not tokenised at all.
 const LONGEST_HIGHLIGHTED: usize = 60_000;
 
-#[cfg(test)]
 pub(crate) fn highlight_lines(code: &str, lang: &str) -> Vec<Vec<(String, SyntaxKind)>> {
     let mut state = LexState::default();
     match Highlighter::new(lang, code) {
@@ -294,7 +288,6 @@ pub(crate) fn highlight_lines(code: &str, lang: &str) -> Vec<Vec<(String, Syntax
     }
 }
 
-#[cfg(test)]
 fn plain_lines(code: &str) -> Vec<Vec<(String, SyntaxKind)>> {
     code.split('\n')
         .map(|line| {
@@ -309,13 +302,7 @@ fn plain_lines(code: &str) -> Vec<Vec<(String, SyntaxKind)>> {
 
 // Count bytes once, when the lexer already knows each disjoint span. This
 // needs neither a per-token String nor a repeated walk from the line start.
-fn push_range(
-    spans: &mut Vec<(u32, SyntaxKind)>,
-    kind: SyntaxKind,
-    chars: &[char],
-    start: usize,
-    end: usize,
-) {
+fn push_range(spans: &mut Vec<(u32, SyntaxKind)>, kind: SyntaxKind, chars: &[char], start: usize, end: usize) {
     if start >= end {
         return;
     }
@@ -325,7 +312,6 @@ fn push_range(
 
 // The owned tokens of one line, rebuilt from the spans and the text pieces in line order. Adjacent
 // spans of one kind merge across the separator they spanned, which is what the old lexer did.
-#[cfg(test)]
 fn text_lines(mut line: &str, spans: Vec<(u32, SyntaxKind)>) -> Vec<(String, SyntaxKind)> {
     let mut out: Vec<(String, SyntaxKind)> = Vec::with_capacity(spans.len());
     for (bytes, kind) in spans {
@@ -403,24 +389,14 @@ fn is_identifier_continue(ch: char, language: Language) -> bool {
         || (language.identifier_dash() && ch == '-')
 }
 
-fn flush_plain(
-    spans: &mut Vec<(u32, SyntaxKind)>,
-    chars: &[char],
-    start: &mut usize,
-    end: usize,
-) {
+fn flush_plain(spans: &mut Vec<(u32, SyntaxKind)>, chars: &[char], start: &mut usize, end: usize) {
     if *start < end {
         push_range(spans, SyntaxKind::Plain, chars, *start, end);
     }
     *start = end;
 }
 
-fn lex_line(
-    line: &str,
-    language: Language,
-    state: &mut LexState,
-    spans: &mut Vec<(u32, SyntaxKind)>,
-) {
+fn lex_line(line: &str, language: Language, state: &mut LexState, spans: &mut Vec<(u32, SyntaxKind)>) {
     let chars: Vec<char> = line.chars().collect();
     let mut i = 0;
     let mut plain_start = 0;
@@ -684,11 +660,7 @@ fn lex_line(
     flush_plain(spans, &chars, &mut plain_start, chars.len());
 }
 
-fn lex_markup(
-    line: &str,
-    state: &mut LexState,
-    spans: &mut Vec<(u32, SyntaxKind)>,
-) {
+fn lex_markup(line: &str, state: &mut LexState, spans: &mut Vec<(u32, SyntaxKind)>) {
     let chars: Vec<char> = line.chars().collect();
     let mut i = 0;
     while i < chars.len() {
@@ -1037,9 +1009,7 @@ mod tests {
                 continue;
             }
 
-            if (language == Language::Bash || language == Language::Php || language == Language::Make)
-                && ch == '$'
-            {
+            if (language == Language::Bash || language == Language::Php || language == Language::Make) && ch == '$' {
                 flush_plain(&mut spans, &chars, &mut plain_start, i);
                 let start = i;
                 i += 1;

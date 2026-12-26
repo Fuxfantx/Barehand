@@ -33,10 +33,18 @@ pub struct Client {
 }
 
 impl Client {
-    /// Open and initialize one server.
+    /// Open and initialize one server, without a name for its sign-in record. An HTTP server that
+    /// asks for OAuth is then refused with the command that signs in; use [`Client::open_named`]
+    /// to let the call sign in by itself.
     pub fn open(spec: &McpServerConfig, timeout: Duration) -> Result<Self, McpError> {
+        Self::open_named("", spec, timeout)
+    }
+
+    /// Open and initialize the server called `name`, whose OAuth sign-in is kept and renewed
+    /// under that name.
+    pub fn open_named(name: &str, spec: &McpServerConfig, timeout: Duration) -> Result<Self, McpError> {
         let transport: Box<dyn Transport> = if spec.url.as_deref().is_some_and(|url| !url.trim().is_empty()) {
-            Box::new(Http::new(spec, timeout))
+            Box::new(Http::new(name, spec, timeout))
         } else if spec
             .command
             .as_deref()

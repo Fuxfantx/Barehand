@@ -243,6 +243,54 @@ impl ChatState {
 
     /// Parse a complete, non-streaming Chat Completions response.
     pub(crate) fn from_json(value: &Value, sink: &mut dyn StreamSink) -> Result<Completion, ProviderError> {
+        let object = value.as_object().ok_or_else(|| {
+            ProviderError::new(
+                ProviderErrorKind::MalformedResponse,
+                "the Chat Completions body is not an object",
+            )
+        })?;
+        if let Some(error) = object.get("error")
+            && !error.is_null()
+        {
+            return Err(crate::stream_error(crate::ApiStyle::Chat, None, value));
+        }
+        let Some(choices) = object.get("choices").and_then(Value::as_array) else {
+            return Err(ProviderError::new(
+                ProviderErrorKind::MalformedResponse,
+                "the Chat Completions body has no choices array",
+            ));
+        };
+        let choice = choices.first().and_then(Value::as_object).ok_or_else(|| {
+            ProviderError::new(
+                ProviderErrorKind::MalformedResponse,
+                "the Chat Completions body has no choice object",
+            )
+        })?;
+        if !["message", "delta"]
+            .iter()
+            .any(|key| choice.get(*key).is_some_and(Value::is_object))
+        {
+            return Err(ProviderError::new(
+                ProviderErrorKind::MalformedResponse,
+                "the Chat Completions choice has no message or delta object",
+            ));
+        }
+        match choice.get("finish_reason") {
+            Some(Value::String(_)) => {}
+            Some(Value::Null) | None => {
+                return Err(ProviderError::new(
+                    ProviderErrorKind::Truncated,
+                    "the provider closed the Chat Completions response before its finish_reason",
+                )
+                .retryable());
+            }
+            Some(_) => {
+                return Err(ProviderError::new(
+                    ProviderErrorKind::MalformedResponse,
+                    "the Chat Completions finish_reason is not a string",
+                ));
+            }
+        }
         let mut state = Self::new();
         state.absorb(value, sink)?;
         state.finish()
@@ -428,5 +476,54 @@ mod tests {
         assert_eq!(completion.tool_calls[1].name, "other");
         assert_eq!(completion.tool_calls[1].arguments, "{}");
         assert_eq!(sink.announced, 2);
+    }
+
+    #[test]
+    fn an_unfinished_json_body_is_rejected_before_any_output_is_emitted() {
+        let mut sink = Collect::default();
+        for body in [
+            json!({"choices": [{"message": {"content": "partial"}}]}),
+            json!({"choices": [{"message": {"content": "partial", "tool_calls": [
+                {"id": "call_1", "function": {"name": "shell", "arguments": "{}"}}
+            ]}, "finish_reason": null}]}),
+        ] {
+            let error = ChatState::from_json(&body, &mut sink).unwrap_err();
+            assert_eq!(error.kind, ProviderErrorKind::Truncated);
+            assert!(error.is_retryable());
+            assert!(sink.text.is_empty());
+            assert_eq!(sink.announced, 0);
+        }
+        let error = ChatState::from_json(
+            &json!({"error": {"message": "slow down", "type": "rate_limit_exceeded"}}),
+            &mut sink,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ProviderErrorKind::RateLimit);
+        let complete = json!({"choices": [{"message": {"content": "done"}, "finish_reason": "stop"}]});
+        let done = ChatState::from_json(&complete, &mut sink).unwrap();
+        assert_eq!(done.text, "done");
+        assert_eq!(sink.text, "done");
+    }
+
+    #[test]
+    fn malformed_choice_structures_are_not_retried() {
+        let mut sink = Collect::default();
+        for body in [
+            json!({}),
+            json!([]),
+            json!({"choices": null}),
+            json!({"choices": {}}),
+            json!({"choices": []}),
+            json!({"choices": [null]}),
+            json!({"choices": ["not an object"]}),
+            json!({"choices": [{"message": {"content": "partial"}, "finish_reason": 7}]}),
+            json!({"choices": [{"finish_reason": "stop"}]}),
+            json!({"choices": [{}]}),
+        ] {
+            let error = ChatState::from_json(&body, &mut sink).unwrap_err();
+            assert_eq!(error.kind, ProviderErrorKind::MalformedResponse, "{body}");
+            assert!(!error.is_retryable(), "{body}");
+            assert!(sink.text.is_empty(), "{body}");
+        }
     }
 }

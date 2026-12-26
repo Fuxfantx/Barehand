@@ -23,7 +23,7 @@ mod responses;
 mod usage;
 
 use barehand_core::cancel::CancelToken;
-use barehand_core::models::ApiStyle;
+use barehand_core::models::{ApiStyle, InputType};
 use barehand_core::transcript;
 use barehand_http::{
     HttpError, HttpErrorKind, HttpRequest, HttpTimeouts, ResponseSink, SseDecoder, SseEvent, Transport,
@@ -98,6 +98,9 @@ pub struct CompletionRequest {
     pub prompt_cache_key: Option<String>,
     /// Per-phase network timeouts.
     pub timeouts: HttpTimeouts,
+    /// The model's input tier, used only for wire encoding: image/audio parts the model does not
+    /// accept are omitted from the request (and never removed from the transcript).
+    pub input_type: InputType,
 }
 
 impl CompletionRequest {
@@ -120,6 +123,7 @@ impl CompletionRequest {
             parallel_tool_calls: true,
             prompt_cache_key: None,
             timeouts: HttpTimeouts::default(),
+            input_type: InputType::TextImages,
         }
     }
 }
@@ -373,7 +377,10 @@ fn require_full_response(status: u16) -> Result<(), HttpError> {
     // Neither model calls nor cache refreshes are range reads. A partial
     // representation can still contain valid JSON or even a terminal marker.
     if status == 206 {
-        return Err(HttpError::new(HttpErrorKind::Sink, "unexpected HTTP 206 Partial Content from provider"));
+        return Err(HttpError::new(
+            HttpErrorKind::Sink,
+            "unexpected HTTP 206 Partial Content from provider",
+        ));
     }
     Ok(())
 }
@@ -638,6 +645,27 @@ fn effort_text(request: &CompletionRequest) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The local `persistent` level (displayed as `∞`) is a Codex-compatible setting on the Responses
+/// API. In a local config and transcript it stays `persistent`; on the Responses wire every
+/// endpoint (OpenAI's official API and third-party Responses gateways alike) gets
+/// `reasoning.effort = "disabled"`, while the client drives the long-running turn through
+/// developer notes, the deadline and the `clock` namespace tool.
+pub(crate) const PERSISTENT_EFFORT: &str = "persistent";
+
+/// The wire value of an effort on the Responses API: `off` is `none`, `persistent` is `disabled`,
+/// and the local `ultra` level is `max`.
+fn responses_wire_effort(effort: &str) -> &str {
+    if effort.eq_ignore_ascii_case("off") {
+        "none"
+    } else if effort.eq_ignore_ascii_case(PERSISTENT_EFFORT) {
+        "disabled"
+    } else if effort.eq_ignore_ascii_case("ultra") {
+        "max"
+    } else {
+        effort
+    }
+}
+
 fn build_chat_body(request: &CompletionRequest) -> Value {
     let mut body = serde_json::Map::new();
     body.insert("model".into(), json!(request.model));
@@ -645,7 +673,7 @@ fn build_chat_body(request: &CompletionRequest) -> Value {
     if let Some(system) = transcript::all_system_text(&request.items) {
         messages.push(json!({"role": "system", "content": system}));
     }
-    messages.extend(convert::chat_messages(&request.items));
+    messages.extend(convert::chat_messages_with(&request.items, request.input_type));
     body.insert("messages".into(), Value::Array(messages));
     body.insert("stream".into(), json!(true));
     if request.include_usage {
@@ -698,17 +726,19 @@ fn build_responses_body(request: &CompletionRequest) -> Value {
     if let Some(system) = transcript::all_system_text(&request.items) {
         body.insert("instructions".into(), Value::String(system));
     }
-    body.insert("input".into(), Value::Array(convert::responses_input(&request.items)));
+    body.insert(
+        "input".into(),
+        Value::Array(convert::responses_input_with(&request.items, request.input_type)),
+    );
     if !request.tools.is_empty() {
         body.insert("tools".into(), Value::Array(convert::responses_tools(&request.tools)));
     }
     body.insert("parallel_tool_calls".into(), json!(request.parallel_tool_calls));
     if let Some(effort) = effort_text(request) {
-        let normalized = if effort.eq_ignore_ascii_case("off") {
-            "none".to_owned()
-        } else {
-            effort
-        };
+        // `persistent` keeps its local meaning in the config and transcript; the Responses wire
+        // value is `disabled` (the official Codex mapping), never an `experimental.persistent`
+        // field. The summary request stays on so reasoning summaries still stream.
+        let normalized = responses_wire_effort(&effort);
         body.insert("reasoning".into(), json!({"effort": normalized, "summary": "auto"}));
     }
     body.insert("store".into(), json!(false));
@@ -754,7 +784,7 @@ fn build_anthropic_body(request: &CompletionRequest) -> Value {
     }
     body.insert(
         "messages".into(),
-        Value::Array(convert::anthropic_messages(&request.items)),
+        Value::Array(convert::anthropic_messages_with(&request.items, request.input_type)),
     );
     if !request.tools.is_empty() {
         body.insert("tools".into(), Value::Array(convert::anthropic_tools(&request.tools)));
@@ -941,9 +971,13 @@ impl CallState<'_> {
         // Deliver in order instead of collecting an entire packet first: a later framing
         // error must neither hide earlier output nor override a protocol completion marker.
         let stream = self.stream.as_mut().expect("SSE state initialized before decoding");
-        if stream.is_done() { return; }
+        if stream.is_done() {
+            return;
+        }
         let result = self.decoder.push_with(data, |event| {
-            if self.cancel.is_cancelled() { return false; }
+            if self.cancel.is_cancelled() {
+                return false;
+            }
             if let Err(error) = stream.handle(&event, self.sink) {
                 self.error = Some(error);
                 return false;
@@ -1257,6 +1291,83 @@ mod tests {
     }
 
     #[test]
+    fn persistent_maps_to_disabled_on_responses_for_official_and_third_party_hosts() {
+        // Every Responses endpoint — OpenAI's official API and third-party gateways — gets the
+        // official Codex mapping `disabled` plus client-driven clock/persistent instructions.
+        for base_url in ["https://chatgpt.com/backend-api/codex", "https://relay.example/v1"] {
+            let mut responses = CompletionRequest::new(
+                ApiStyle::Responses,
+                base_url,
+                "gpt-6.3-astra",
+                vec![transcript::user_message("hi", &[])],
+            );
+            responses.effort = Some("persistent".into());
+            let body: Value = serde_json::from_slice(&build_wire(&responses).unwrap().body).unwrap();
+            assert_eq!(body["reasoning"]["effort"], "disabled");
+            assert_eq!(body["reasoning"]["summary"], "auto");
+            assert!(body["reasoning"].get("experimental").is_none());
+            assert!(body.get("experimental").is_none());
+        }
+
+        // `ultra` is not a Responses wire level; Codex maps it to `max`.
+        let mut ultra = CompletionRequest::new(
+            ApiStyle::Responses,
+            "https://api.openai.com/v1",
+            "gpt-6.3-astra",
+            vec![transcript::user_message("hi", &[])],
+        );
+        ultra.effort = Some("ultra".into());
+        let body: Value = serde_json::from_slice(&build_wire(&ultra).unwrap().body).unwrap();
+        assert_eq!(body["reasoning"]["effort"], "max");
+        assert_eq!(body["reasoning"]["summary"], "auto");
+
+        // `off` stays the Responses spelling of `none`.
+        let mut off = CompletionRequest::new(
+            ApiStyle::Responses,
+            "https://api.openai.com/v1",
+            "gpt-6.3-astra",
+            vec![transcript::user_message("hi", &[])],
+        );
+        off.effort = Some("off".into());
+        let body: Value = serde_json::from_slice(&build_wire(&off).unwrap().body).unwrap();
+        assert_eq!(body["reasoning"]["effort"], "none");
+    }
+
+    #[test]
+    fn a_text_only_model_omits_image_and_audio_parts_from_the_wire_only() {
+        let url = "data:image/png;base64,AAAA";
+        let audio = transcript::audio_part("data:audio/wav;base64,QUJD", "wav", "clip.wav", None);
+        let items = vec![transcript::user_message_with_audio(
+            "look",
+            &[(url.into(), "high".into())],
+            &[audio],
+        )];
+        // Full keeps both native parts.
+        let mut full = CompletionRequest::new(ApiStyle::Chat, "https://api.openai.com/v1", "m", items.clone());
+        full.input_type = InputType::Full;
+        let body: Value = serde_json::from_slice(&build_wire(&full).unwrap().body).unwrap();
+        assert_eq!(body["messages"][0]["content"].as_array().unwrap().len(), 3);
+        // Text-only: only the text part is sent; the transcript items are untouched.
+        let mut text = CompletionRequest::new(ApiStyle::Chat, "https://api.openai.com/v1", "m", items.clone());
+        text.input_type = InputType::Text;
+        let body: Value = serde_json::from_slice(&build_wire(&text).unwrap().body).unwrap();
+        assert_eq!(body["messages"][0]["content"], "look");
+        assert_eq!(items[0]["content"].as_array().unwrap().len(), 3);
+        // TextImages keeps the image but drops audio on the wire.
+        let mut images = CompletionRequest::new(ApiStyle::Responses, "https://api.openai.com/v1", "m", items.clone());
+        images.input_type = InputType::TextImages;
+        let body: Value = serde_json::from_slice(&build_wire(&images).unwrap().body).unwrap();
+        let parts = body["input"][0]["content"].as_array().unwrap();
+        assert!(parts.iter().any(|part| part["type"] == "input_image"));
+        assert!(!parts.iter().any(|part| part["type"] == "input_audio"));
+        // The default request matches TurnConfig's default tier (TextImages: images yes,
+        // native audio no), so a connection that never sets `input_type` keeps sending images.
+        let request = CompletionRequest::new(ApiStyle::Chat, "https://api.openai.com/v1", "m", items);
+        assert!(request.input_type.supports_image());
+        assert!(!request.input_type.supports_audio());
+    }
+
+    #[test]
     fn system_prompt_becomes_instructions_for_responses() {
         let items = vec![
             transcript::system_message("be exact"),
@@ -1460,6 +1571,42 @@ mod tests {
         };
         assert!(keepalive.on_data(&vec![b'x'; 1024 * 1024 + 1]).is_err());
         assert_eq!(keepalive.body.len(), 1024 * 1024);
+    }
+
+    #[test]
+    fn unfinished_json_fallbacks_are_retryable_and_never_emit_partial_output() {
+        // A gateway that ignores `stream` must still answer with a finished object. An unfinished
+        // one is retried rather than kept, and nothing from it reaches the sink.
+        let cases = [
+            (
+                ApiStyle::Chat,
+                br#"{"choices":[{"message":{"content":"partial"}}]}"#.as_slice(),
+            ),
+            (
+                ApiStyle::Responses,
+                br#"{"status":"in_progress","output":[{"type":"message","content":[{"type":"output_text","text":"partial"}]}]}"#
+                    .as_slice(),
+            ),
+            (
+                ApiStyle::Anthropic,
+                br#"{"content":[{"type":"text","text":"partial"}],"stop_reason":null}"#.as_slice(),
+            ),
+        ];
+        for (style, body) in cases {
+            let transport = ChunkTransport {
+                content_type: "application/json",
+                chunks: vec![body],
+                failure: None,
+            };
+            let mut request = chat_request();
+            request.style = style;
+            let mut sink = RecordingSink::default();
+            let error = complete(&transport, &request, &CancelToken::new(), &mut sink).unwrap_err();
+            assert_eq!(error.kind, ProviderErrorKind::Truncated, "{style:?}");
+            assert!(error.is_retryable(), "{style:?}");
+            assert!(sink.text.is_empty(), "{style:?}");
+            assert_eq!(sink.tools, 0, "{style:?}");
+        }
     }
 
     #[test]

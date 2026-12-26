@@ -2,12 +2,11 @@
 //! native window host.
 
 mod acp;
-pub mod cli;
-pub mod connections;
-mod config_health;
 pub mod chatgpt;
+pub mod cli;
+mod config_health;
+pub mod connections;
 pub mod copilot;
-pub mod vertex;
 pub mod delegate;
 mod drafts;
 pub mod export;
@@ -17,11 +16,12 @@ pub mod mcp;
 mod model_discovery;
 mod plan_limits;
 pub mod rewind;
-pub mod shells;
 mod sent_files;
-mod ui_state;
+pub mod shells;
 #[cfg(test)]
 mod test_support;
+mod ui_state;
+pub mod vertex;
 
 use barehand_core::CancelToken;
 use barehand_core::config::Config;
@@ -48,6 +48,28 @@ pub(crate) fn same_file_path(a: &std::path::Path, b: &std::path::Path) -> bool {
         (Ok(a), Ok(b)) => a == b,
         _ => a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()),
     }
+}
+
+/// Read a regular file through one handle. Recheck the actual byte count in case the file
+/// grows between metadata and EOF. Used by both GUI attachments and headless exports.
+pub(crate) fn read_bounded(path: &std::path::Path, limit: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|_| "Could not read this file")?;
+    let metadata = file.metadata().map_err(|_| "Could not read this file")?;
+    if !metadata.is_file() {
+        return Err("That is not a file".into());
+    }
+    if metadata.len() > limit as u64 {
+        return Err("File exceeds the size limit".into());
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take((limit as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| "Could not read this file")?;
+    if bytes.len() > limit {
+        return Err("File exceeds the size limit".into());
+    }
+    Ok(bytes)
 }
 
 /// Process entry point.
@@ -92,7 +114,15 @@ pub fn run() {
         cli::CliAction::UsageError(message) => {
             let mut console = Console::attach();
             console.ensure_output();
-            let _ = console.write_stderr(&format!("barehand: {message}\n"));
+            let short: String = message
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(300)
+                .collect();
+            let _ = console.write_stderr(&format!("barehand: {short}\n"));
+            let _ = console.write_stdout(&format!("{short}\n"));
             std::process::exit(delegate::EXIT_USAGE);
         }
     }
@@ -104,10 +134,7 @@ mod path_tests {
 
     #[test]
     fn forward_and_backward_worktree_spellings_are_the_same_project_path() {
-        let dir = std::env::temp_dir().join(format!(
-            "barehand-same-path-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("barehand-same-path-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let forward = dir.to_string_lossy().replace('\\', "/");

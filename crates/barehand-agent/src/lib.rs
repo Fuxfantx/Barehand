@@ -23,7 +23,7 @@ use barehand_http::{HttpTimeouts, RetryPolicy, Transport};
 use barehand_provider::{ToolSpec, Usage};
 use serde_json::Value;
 
-pub use runtime::shell_tool;
+pub use runtime::{note_rewind_transcript, shell_tool};
 
 /// A picture attached to a user message.
 #[derive(Debug, Clone)]
@@ -53,12 +53,25 @@ pub struct UserAudio {
 
 /// A message typed while a turn is working. The runtime places it in the transcript before its
 /// next model call, or the host treats it as a follow-up when the turn ends first.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SteerMessage {
-    /// Host-assigned id, echoed when the message reaches the transcript.
+    /// Host-assigned id, echoed in `AgentEvent::UserSteer` so the host can drop the waiting row.
+    /// (`app.rs` uses the same `u64` id as `WaitingMessage.id`.)
     pub id: u64,
-    /// Message text.
+    /// The person's original message text, without any attachment block. This is what the journal
+    /// `steer` line and `AgentEvent::UserSteer` show; the model receives it followed by
+    /// `attachments_text`.
     pub text: String,
+    /// File blocks and fallback path notes for the model (attached file contents, or the paths of
+    /// images/audio the model cannot take natively). Already formatted by the host; appended to
+    /// `text` with a blank line before the message enters the transcript.
+    pub attachments_text: String,
+    /// Native image parts for the transcript (each already carries its stored file name).
+    pub images: Vec<UserImage>,
+    /// Native audio parts, when the model takes audio directly.
+    pub audio: Vec<UserAudio>,
+    /// Display names of the attached files, for the journal's steer line.
+    pub files: Vec<String>,
 }
 
 /// How a run starts.
@@ -115,6 +128,9 @@ impl TurnStatus {
 /// Events the host draws or records as they happen.
 #[derive(Debug, Clone)]
 pub enum AgentEvent {
+    /// A new input passed local preflight and entered this turn's history. Before this
+    /// acknowledgement the desktop still owns the original draft for failure recovery.
+    InputAccepted,
     /// One model call began.
     TurnStarted {
         /// Session-wide model-call number.
@@ -429,11 +445,9 @@ impl TurnConfig {
             let pre = Arc::clone(&runner);
             self.pre_bash_hook = Some(Arc::new(move |command: &str| pre.pre_bash(command)));
             let post = Arc::clone(&runner);
-            self.post_bash_hook = Some(Arc::new(
-                move |command: &str, exit_code: i32, duration_s: f64| {
-                    post.post_bash(command, exit_code, duration_s);
-                },
-            ));
+            self.post_bash_hook = Some(Arc::new(move |command: &str, exit_code: i32, duration_s: f64| {
+                post.post_bash(command, exit_code, duration_s);
+            }));
         }
         runner
     }

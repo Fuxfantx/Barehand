@@ -38,9 +38,24 @@ pub struct Token {
     pub query: String,
 }
 
-impl Token {
-    fn raw(&self) -> String {
-        format!("@{}", self.query)
+struct IndexedPath {
+    original: String,
+    folded: Option<Box<str>>,
+}
+
+impl IndexedPath {
+    fn new(original: String) -> Self {
+        let folded = if original.is_ascii() && !original.bytes().any(|b| b.is_ascii_uppercase()) {
+            None
+        } else {
+            let lower = original.to_lowercase();
+            (lower != original).then(|| lower.into_boxed_str())
+        };
+        Self { original, folded }
+    }
+
+    fn lower(&self) -> &str {
+        self.folded.as_deref().unwrap_or(&self.original)
     }
 }
 
@@ -52,9 +67,10 @@ pub struct State {
     selected: usize,
     dismissed: Option<(usize, String)>,
     cwd: String,
+    folder_key: String,
     references: Vec<String>,
-    pending: Option<Worker<Vec<String>>>,
-    files: Vec<String>,
+    pending: Option<Worker<Vec<IndexedPath>>>,
+    files: Vec<IndexedPath>,
     scroll_to_selected: Cell<bool>,
 }
 
@@ -64,14 +80,20 @@ impl State {
     }
 
     pub fn clear(&mut self) {
-        self.token = None;
-        self.candidates.clear();
-        self.selected = 0;
+        self.clear_active();
         self.dismissed = None;
     }
 
+    pub fn invalidate_files(&mut self) {
+        self.clear();
+        self.pending = None;
+        self.files = Vec::new();
+        self.cwd.clear();
+        self.folder_key.clear();
+    }
+
     pub fn dismiss(&mut self) {
-        self.dismissed = self.token.as_ref().map(|token| (token.start, token.raw()));
+        self.dismissed = self.token.take().map(|token| (token.start, token.query));
         self.clear_active();
     }
 
@@ -100,29 +122,27 @@ impl State {
         cwd: Option<&str>,
         folders: &BTreeMap<String, Vec<String>>,
     ) {
-        if !focused {
-            self.clear_active();
-            self.dismissed = None;
+        if !focused || !text.contains('@') {
+            self.clear();
             return;
         }
-        let Some(token) = caret.and_then(|caret| token_at(text, caret)) else {
-            self.clear_active();
-            self.dismissed = None;
+        let Some((start, end, query)) = caret.and_then(|caret| token_slice(text, caret)) else {
+            self.clear();
             return;
         };
         if self
             .dismissed
             .as_ref()
-            .is_some_and(|(start, raw)| *start == token.start && *raw == token.raw())
+            .is_some_and(|(offset, previous)| *offset == start && previous == query)
         {
-            self.token = Some(token);
-            self.candidates.clear();
-            self.selected = 0;
             return;
         }
         self.dismissed = None;
         let cwd_text = cwd.unwrap_or("");
-        let references = folders.get(&folder_key(cwd_text)).map_or(&[][..], Vec::as_slice);
+        if cwd_text != self.cwd {
+            self.folder_key = folder_key(cwd_text);
+        }
+        let references = folders.get(&self.folder_key).map_or(&[][..], Vec::as_slice);
         let cwd_changed = cwd_text != self.cwd || references != self.references;
         if cwd_changed {
             self.cwd = cwd_text.to_owned();
@@ -135,7 +155,10 @@ impl State {
                 let root = self.cwd.clone();
                 let extra = self.references.clone();
                 self.pending = Worker::spawn(ctx, "file-completion", move |cancel, send| {
-                    let files = project_files(&root, &extra, cancel);
+                    let files = project_files(&root, &extra, cancel)
+                        .into_iter()
+                        .map(IndexedPath::new)
+                        .collect();
                     let _ = send.send(files);
                 })
                 .ok();
@@ -151,13 +174,25 @@ impl State {
             self.files = files;
             self.pending = None;
         }
-        let query_changed = self.token.as_ref().is_none_or(|old| old.query != token.query);
+        let query_changed = self.token.as_ref().is_none_or(|old| old.query != query);
         if query_changed || cwd_changed || loaded {
             self.scroll_to_selected.set(true);
-            self.candidates = filter_files(&self.files, &token.query, MAX_CANDIDATES);
+            self.candidates = filter_files(&self.files, query, MAX_CANDIDATES);
             self.selected = 0;
         }
-        self.token = Some(token);
+        if let Some(token) = &mut self.token {
+            token.start = start;
+            token.end = end;
+            if query_changed {
+                query.clone_into(&mut token.query);
+            }
+        } else {
+            self.token = Some(Token {
+                start,
+                end,
+                query: query.to_owned(),
+            });
+        }
     }
 
     pub fn accept_selected(&mut self, text: &mut String) -> Option<usize> {
@@ -165,25 +200,23 @@ impl State {
     }
 
     pub fn accept(&mut self, text: &mut String, index: usize) -> Option<usize> {
-        let token = self.token.clone()?;
-        let candidate = self.candidates.get(index)?.clone();
-        if token.start > token.end || token.end > text.len() {
+        let token = self.token.as_ref()?;
+        let candidate = self.candidates.get(index)?;
+        if text.get(token.start..token.end).and_then(|s| s.strip_prefix('@')) != Some(token.query.as_str()) {
+            self.clear();
             return None;
         }
-        let prefix_chars = text[..token.start].chars().count();
-        let mut replaced = String::with_capacity(text.len() + candidate.len() - (token.end - token.start) + 1);
-        replaced.push_str(&text[..token.start]);
-        replaced.push_str(&candidate);
-        replaced.push(' ');
-        replaced.push_str(&text[token.end..]);
-        *text = replaced;
+        let caret = text[..token.start].chars().count() + candidate.chars().count() + 1;
+        let mut replacement = std::mem::take(&mut self.candidates[index]);
+        replacement.push(' ');
+        text.replace_range(token.start..token.end, &replacement);
         self.clear();
-        Some(prefix_chars + candidate.chars().count() + 1)
+        Some(caret)
     }
 }
 
 /// The `@query` token immediately before the caret, if there is one.
-pub fn token_at(text: &str, caret_char: usize) -> Option<Token> {
+fn token_slice(text: &str, caret_char: usize) -> Option<(usize, usize, &str)> {
     let caret = char_to_byte(text, caret_char);
     let before = &text[..caret];
     let mut start = before.len();
@@ -198,9 +231,14 @@ pub fn token_at(text: &str, caret_char: usize) -> Option<Token> {
     if query.contains('@') {
         return None;
     }
-    Some(Token {
+    Some((start, caret, query))
+}
+
+#[cfg(test)]
+fn token_at(text: &str, caret_char: usize) -> Option<Token> {
+    token_slice(text, caret_char).map(|(start, end, query)| Token {
         start,
-        end: caret,
+        end,
         query: query.to_owned(),
     })
 }
@@ -305,16 +343,16 @@ fn relative_path(root: &Path, path: &Path) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-fn filter_files(files: &[String], query: &str, limit: usize) -> Vec<String> {
+fn filter_files(files: &[IndexedPath], query: &str, limit: usize) -> Vec<String> {
     let query = query.trim().to_lowercase();
     if query.is_empty() {
-        return files.iter().take(limit).cloned().collect();
+        return files.iter().take(limit).map(|file| file.original.clone()).collect();
     }
-    let mut scored: Vec<(u8, String, &String)> = files
+    let mut scored: Vec<_> = files
         .iter()
         .filter_map(|file| {
-            let lower = file.to_lowercase();
-            let base = lower.rsplit('/').next().unwrap_or(&lower);
+            let lower = file.lower();
+            let base = lower.rsplit('/').next().unwrap_or(lower);
             let score = if base.starts_with(&query) {
                 0
             } else if base.contains(&query) {
@@ -326,7 +364,7 @@ fn filter_files(files: &[String], query: &str, limit: usize) -> Vec<String> {
             } else {
                 return None;
             };
-            Some((score, lower, file))
+            Some((score, lower, &file.original))
         })
         .collect();
     if scored.len() > limit {
@@ -701,8 +739,9 @@ mod tests {
         assert!(files.contains(&"README.md".to_owned()));
         assert!(files.contains(&"src/main.rs".to_owned()));
         assert!(!files.iter().any(|file| file.starts_with("node_modules/")));
-        assert_eq!(filter_files(&files, "main", MAX_CANDIDATES), vec!["src/main.rs"]);
-        assert_eq!(filter_files(&files, "read", MAX_CANDIDATES), vec!["README.md"]);
+        let indexed: Vec<_> = files.into_iter().map(IndexedPath::new).collect();
+        assert_eq!(filter_files(&indexed, "main", MAX_CANDIDATES), vec!["src/main.rs"]);
+        assert_eq!(filter_files(&indexed, "read", MAX_CANDIDATES), vec!["README.md"]);
         let extra = root.join("src").to_string_lossy().into_owned();
         let indexed = project_files(&root.to_string_lossy(), std::slice::from_ref(&extra), &cancel);
         assert!(indexed.contains(&format!("{}/main.rs", extra.replace('\\', "/"))));
@@ -727,7 +766,10 @@ mod tests {
         std::fs::write(root.join("main.rs"), "fn main() {}").unwrap();
         let mut state = State {
             cwd: root.to_string_lossy().into_owned(),
-            files: collect_files(&root, MAX_FILES, &CancelToken::new()),
+            files: collect_files(&root, MAX_FILES, &CancelToken::new())
+                .into_iter()
+                .map(IndexedPath::new)
+                .collect(),
             ..State::default()
         };
         let mut text = "look @ma".to_owned();
@@ -745,6 +787,10 @@ mod tests {
         refresh(&mut state);
         assert!(state.is_active());
         assert_eq!(state.candidates.as_slice(), ["main.rs"]);
+        let mut changed = "这个文本已经变了".to_owned();
+        assert!(state.accept_selected(&mut changed).is_none());
+        assert_eq!(changed, "这个文本已经变了");
+        refresh(&mut state);
         let caret = state.accept_selected(&mut text).unwrap();
         assert_eq!(text, "look main.rs ");
         assert_eq!(caret, "look main.rs ".chars().count());

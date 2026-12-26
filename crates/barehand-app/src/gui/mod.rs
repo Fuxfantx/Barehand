@@ -9,6 +9,7 @@ mod changes_panel;
 pub(crate) mod context_menu;
 mod context_view;
 mod conversation;
+mod dropdown;
 mod find;
 mod git_panel;
 pub(crate) mod i18n;
@@ -19,8 +20,9 @@ mod search;
 mod selectable;
 mod shell_shared;
 mod sidebar_history;
+pub(crate) mod status_card;
 mod storage;
-mod syntax;
+pub(crate) mod syntax;
 mod timeline;
 mod workbench_header;
 
@@ -33,6 +35,7 @@ use winit::dpi::PhysicalSize;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Theme, Window, WindowId};
 
 use barehand_core::config::{Config, ThemeMode};
@@ -119,6 +122,7 @@ struct Shell {
     preview_failed_activation: Option<(u64, u64)>,
     /// Nominal presentation period, independent of idle time and redraw bursts.
     display_clock: Option<(winit::monitor::MonitorHandle, f32)>,
+    modifiers: ModifiersState,
 }
 
 impl Shell {
@@ -172,6 +176,7 @@ impl Shell {
             preview_activation: None,
             preview_failed_activation: None,
             display_clock: None,
+            modifiers: ModifiersState::empty(),
         }
     }
 
@@ -249,20 +254,20 @@ impl Shell {
         self.shutting_down = true;
         self.set_boost(false);
         if let Some(app) = self.app.as_mut() {
-            let maximized = window.is_maximized();
-            let inner = window.inner_size();
-            let scale = window.scale_factor();
-            let logical = inner.to_logical::<f32>(scale);
-            let position = window.outer_position().ok();
-            app.persist_window(
-                if maximized {
-                    None
-                } else {
-                    Some((logical.width, logical.height))
-                },
-                position.map(|p| (p.x, p.y)),
-                maximized,
-            );
+            // Windows moves minimized windows to sentinel coordinates. Neither those nor
+            // the maximized monitor's origin describe the normal restore rectangle.
+            if !window.is_minimized().unwrap_or(false) {
+                let maximized = window.is_maximized();
+                let logical = window
+                    .inner_size()
+                    .to_logical::<f32>(if qa_1x() { 1.0 } else { window.scale_factor() });
+                let position = window.outer_position().ok().filter(|_| !maximized);
+                app.persist_window(
+                    (!maximized).then_some((logical.width, logical.height)),
+                    position.map(|p| (p.x, p.y)),
+                    maximized,
+                );
+            }
             app.shutdown();
         }
         event_loop.exit();
@@ -289,30 +294,44 @@ impl Shell {
         // winit's initial `LogicalSize` conversion can use a stale scale factor when the
         // process first attaches to a monitor. Convert explicitly with the monitor the window
         // will appear on, so the saved logical size stays logical at every DPI.
-        let qa_1x = cfg!(debug_assertions) && std::env::var("BAREHAND_QA_DPR").is_ok_and(|value| value == "1");
+        let qa_1x = qa_1x();
+        let position = window_state.x.zip(window_state.y);
+        let monitor = position.and_then(|pos| {
+            event_loop.available_monitors().find(|m| {
+                let width = (window_state.width as f64 * if qa_1x { 1.0 } else { m.scale_factor() }) as u32;
+                titlebar_visible(pos, width.min(m.size().width), m.position(), m.size())
+            })
+        });
+        let position = position.filter(|_| monitor.is_some());
+        let monitor = monitor.or_else(|| event_loop.primary_monitor());
         let scale = if qa_1x {
             1.0
         } else {
-            initial_scale(event_loop, window_state.x.zip(window_state.y))
+            monitor.as_ref().map_or(1.0, |m| m.scale_factor())
         };
-        let inner = PhysicalSize::new(
+        let mut inner = PhysicalSize::new(
             (window_state.width as f64 * scale).round().max(1.0) as u32,
             (window_state.height as f64 * scale).round().max(1.0) as u32,
         );
+        if let Some(monitor) = monitor {
+            let size = monitor.size();
+            inner.width = inner.width.min(size.width);
+            inner.height = inner.height.min(size.height);
+        }
         let minimum = PhysicalSize::new((420.0 * scale).round() as u32, (480.0 * scale).round() as u32);
         let mut attributes = Window::default_attributes()
             .with_title("Barehand")
             .with_decorations(false)
             .with_inner_size(inner)
             .with_min_inner_size(minimum)
-            .with_visible(false)
-            .with_theme(Some(if self.dark { Theme::Dark } else { Theme::Light }));
+            .with_maximized(window_state.maximized)
+            .with_visible(false);
         if let Some((width, height, rgba)) = barehand_ui::brand::icon_rgba(256)
             && let Ok(icon) = winit::window::Icon::from_rgba(rgba, width, height)
         {
             attributes = attributes.with_window_icon(Some(icon));
         }
-        if let (Some(x), Some(y)) = (window_state.x, window_state.y) {
+        if let Some((x, y)) = position {
             attributes = attributes.with_position(PhysicalPosition::new(x, y));
         }
         let window = Arc::new(
@@ -323,6 +342,11 @@ impl Shell {
         if let Some(hwnd) = window_hwnd(&window) {
             let _ = barehand_platform::window::prepare_frameless(hwnd);
             let _ = barehand_platform::window::install_custom_titlebar(hwnd);
+        }
+        // Passing a fixed theme at creation suppresses winit's WM_SETTINGCHANGE listener,
+        // including after a later switch back to System. Keep that listener subscribed.
+        if app.config().theme != ThemeMode::System {
+            window.set_theme(Some(if self.dark { Theme::Dark } else { Theme::Light }));
         }
         let state = egui_winit::State::new(
             self.ctx.clone(),
@@ -385,11 +409,11 @@ impl Shell {
         }
         let mut earliest = worker_pending.then_some(Duration::from_millis(16));
         let full_output = self.ctx.run_ui(raw_input, |ui| app.ui(ui));
-        for output in full_output.viewport_output.values() {
+        for output in full_output.viewport_output.into_values() {
             if output.repaint_delay < Duration::MAX {
                 earliest = Some(earliest.map_or(output.repaint_delay, |old| old.min(output.repaint_delay)));
             }
-            for command in output.commands.clone() {
+            for command in output.commands {
                 match command {
                     egui::ViewportCommand::Close => {
                         // Our own title-bar actions request the same native close as every
@@ -465,7 +489,7 @@ impl Shell {
         #[cfg(debug_assertions)]
         maybe_write_tex_report(&self.ctx, painter);
 
-        self.next_frame = earliest.map(|delay| Instant::now() + delay);
+        self.next_frame = earliest.and_then(|delay| Instant::now().checked_add(delay));
         update_preview(
             &mut self.preview_host,
             &mut self.preview_activation,
@@ -783,6 +807,28 @@ impl ApplicationHandler<UserEvent> for Shell {
             return;
         }
 
+        if let WindowEvent::ModifiersChanged(mods) = &event {
+            self.modifiers = mods.state();
+        }
+        // Intercept *only* paste. Disabling egui-winit's clipboard shortcuts for the entire
+        // composer also suppresses Copy and Cut, including Ctrl+Insert and Shift+Delete.
+        if let WindowEvent::KeyboardInput {
+            event: key,
+            is_synthetic: false,
+            ..
+        } = &event
+            && key.state == ElementState::Pressed
+            && let Some(plain) = composer_paste_mode(self.modifiers, key.physical_key)
+            && let Some(app) = self.app.as_mut()
+            && app.composer_wants_clipboard_paste(&self.ctx)
+        {
+            if !key.repeat {
+                app.composer_paste_from_host(&self.ctx, plain);
+                window.request_redraw();
+            }
+            return;
+        }
+
         let response = self.state.as_mut().map(|state| state.on_window_event(&window, &event));
         if needs_event_redraw(&event, response.is_some_and(|response| response.repaint)) {
             window.request_redraw();
@@ -838,10 +884,28 @@ impl ApplicationHandler<UserEvent> for Shell {
                 }
                 window.request_redraw();
             }
-            WindowEvent::ScaleFactorChanged { .. } => {
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                let scale = if qa_1x() { 1.0 } else { *scale_factor };
+                window.set_min_inner_size(Some(LogicalSize::new(420.0, 480.0).to_physical::<u32>(scale)));
+                self.update_display_clock(&window);
+                window.request_redraw();
+            }
+            WindowEvent::ThemeChanged(_) => {
+                if let Some(app) = self.app.as_mut() {
+                    if app.config().theme == ThemeMode::System {
+                        app.apply_theme(&self.ctx);
+                    } else {
+                        window.set_theme(Some(if app.dark() { Theme::Dark } else { Theme::Light }));
+                    }
+                }
                 window.request_redraw();
             }
             WindowEvent::Focused(focused) => {
+                if !focused {
+                    self.modifiers = ModifiersState::empty();
+                    self.pointer_held = false;
+                    self.set_boost(false);
+                }
                 if let Some(app) = self.app.as_mut() {
                     app.set_focused(*focused);
                     if !*focused {
@@ -851,7 +915,7 @@ impl ApplicationHandler<UserEvent> for Shell {
                 }
                 if *focused {
                     window.request_user_attention(None);
-                    self.set_boost(false);
+                    configure_motion(&self.ctx);
                 }
             }
             WindowEvent::MouseInput {
@@ -934,7 +998,9 @@ impl ApplicationHandler<UserEvent> for Shell {
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.set_boost(false);
-        if let Some(app) = self.app.as_mut() {
+        if !self.shutting_down
+            && let Some(app) = self.app.as_mut()
+        {
             app.shutdown();
         }
     }
@@ -978,21 +1044,27 @@ fn wheel_line_scroll_speed(lines: Option<u32>) -> f32 {
     PIXELS_PER_LINE * lines as f32
 }
 
-/// The scale factor of the monitor a window at this saved position belongs to.
-fn initial_scale(event_loop: &ActiveEventLoop, position: Option<(i32, i32)>) -> f64 {
-    if let Some((x, y)) = position {
-        for monitor in event_loop.available_monitors() {
-            let origin = monitor.position();
-            let size = monitor.size();
-            if x >= origin.x && y >= origin.y && x < origin.x + size.width as i32 && y < origin.y + size.height as i32 {
-                return monitor.scale_factor();
-            }
-        }
+fn qa_1x() -> bool {
+    cfg!(debug_assertions) && std::env::var("BAREHAND_QA_DPR").is_ok_and(|value| value == "1")
+}
+
+/// Permit negative monitor coordinates and partially offscreen windows, but keep a draggable
+/// piece of the title bar reachable after a display is disconnected or rearranged.
+fn titlebar_visible((x, y): (i32, i32), width: u32, origin: PhysicalPosition<i32>, size: PhysicalSize<u32>) -> bool {
+    let x = i64::from(x) - i64::from(origin.x);
+    let y = i64::from(y) - i64::from(origin.y);
+    y >= 0 && y + 32 <= i64::from(size.height) && (x + i64::from(width)).min(i64::from(size.width)) - x.max(0) >= 128
+}
+
+fn composer_paste_mode(modifiers: ModifiersState, key: PhysicalKey) -> Option<bool> {
+    if modifiers.alt_key() || modifiers.super_key() {
+        return None;
     }
-    event_loop
-        .primary_monitor()
-        .map(|monitor| monitor.scale_factor())
-        .unwrap_or(1.0)
+    match key {
+        PhysicalKey::Code(KeyCode::KeyV) if modifiers.control_key() => Some(modifiers.shift_key()),
+        PhysicalKey::Code(KeyCode::Insert) if modifiers.shift_key() && !modifiers.control_key() => Some(false),
+        _ => None,
+    }
 }
 
 /// egui-winit marks RedrawRequested itself as needing repaint. We service that event below;
@@ -1038,6 +1110,31 @@ fn configure_motion(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_positions_need_a_reachable_titlebar() {
+        let visible = |pos| titlebar_visible(pos, 800, PhysicalPosition::new(-1920, 0), PhysicalSize::new(1920, 1080));
+        assert!(visible((-1920, 0)));
+        assert!(visible((-2000, 400)));
+        assert!(!visible((-32000, -32000)));
+        assert!(!visible((100, 100)));
+        assert!(!visible((-1800, 1079)));
+        assert!(!visible((i32::MAX, i32::MIN)));
+    }
+
+    #[test]
+    fn composer_intercepts_only_paste_chords_and_respects_plain_text() {
+        let ctrl = ModifiersState::CONTROL;
+        let shift = ModifiersState::SHIFT;
+        let v = PhysicalKey::Code(KeyCode::KeyV);
+        assert_eq!(composer_paste_mode(ctrl, v), Some(false));
+        assert_eq!(composer_paste_mode(ctrl | shift, v), Some(true));
+        assert_eq!(composer_paste_mode(ctrl | ModifiersState::ALT, v), None);
+        assert_eq!(composer_paste_mode(shift, KeyCode::Insert.into()), Some(false));
+        for key in [KeyCode::Insert, KeyCode::KeyC, KeyCode::KeyX] {
+            assert_eq!(composer_paste_mode(ctrl, key.into()), None);
+        }
+    }
 
     #[test]
     fn due_frame_with_active_boost_sleeps_until_boost_not_expired_frame() {

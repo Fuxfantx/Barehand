@@ -56,18 +56,38 @@ impl MathCache {
         if bytes > limit {
             return false;
         }
-        while self.entries.len() >= CACHE_ENTRIES || self.bytes + bytes > CACHE_BYTES {
+        let mut entries_to_evict = self.entries.len().saturating_sub(CACHE_ENTRIES - 1);
+        let mut bytes_to_evict = (self.bytes + bytes).saturating_sub(CACHE_BYTES);
+        if entries_to_evict == 0 && bytes_to_evict == 0 {
+            return true;
+        }
+        // Check that the request can fit before removing anything. Handles already submitted to
+        // this frame's painter cannot be freed yet, and a request that then fails must not leave
+        // the cache partly evicted for a formula the caller is going to reject.
+        let mut candidates = 0usize;
+        let mut candidate_bytes = 0usize;
+        for entry in self.entries.values().filter(|entry| entry.frame != frame) {
+            candidates += 1;
+            candidate_bytes += entry.bytes;
+        }
+        if candidates < entries_to_evict || candidate_bytes < bytes_to_evict {
+            return false;
+        }
+        while entries_to_evict > 0 || bytes_to_evict > 0 {
             let oldest = self
                 .entries
                 .iter()
-                // Handles already submitted to this frame's painter cannot be freed yet.
                 .filter(|(_, entry)| entry.frame != frame)
                 .min_by_key(|(_, entry)| entry.used)
                 .map(|(key, _)| key.clone());
             let Some(oldest) = oldest else {
                 return false;
             };
-            self.bytes -= self.entries.remove(&oldest).map(|entry| entry.bytes).unwrap_or(0);
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(removed.bytes);
+                bytes_to_evict = bytes_to_evict.saturating_sub(removed.bytes);
+            }
+            entries_to_evict = entries_to_evict.saturating_sub(1);
         }
         true
     }
@@ -236,6 +256,37 @@ mod tests {
             );
         }
         assert_eq!(cache.entries.len(), CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn failed_room_request_does_not_partly_evict_visible_entries() {
+        let mut cache = MathCache::default();
+        let quarter = ENTRY_BYTES;
+        for (source, used, frame) in [
+            ("pinned-a", 1, 1),
+            ("pinned-b", 2, 1),
+            ("pinned-c", 3, 1),
+            ("pinned-d", 4, 1),
+            ("evictable", 5, 0),
+        ] {
+            cache.entries.insert(
+                key(source.into()),
+                MathEntry {
+                    image: None,
+                    bytes: quarter,
+                    used,
+                    frame,
+                },
+            );
+            cache.bytes += quarter;
+        }
+        let before = cache.bytes;
+        // The new entry fits the per-entry limit, but it needs two quarters of room and only the
+        // single non-current-frame entry can be freed. The failed reservation must be a no-op.
+        assert!(!cache.make_room(quarter, ENTRY_BYTES, 1));
+        assert_eq!(cache.entries.len(), 5);
+        assert_eq!(cache.bytes, before);
+        assert!(cache.entries.contains_key(&key("evictable".into())));
     }
 
     #[test]

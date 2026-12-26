@@ -44,14 +44,13 @@ use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
-};
-use windows::Win32::System::Threading::WaitForMultipleObjects;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 use windows::Win32::System::Console::{COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole};
+use windows::Win32::System::IO::CancelIoEx;
 use windows::Win32::System::JobObjects::AssignProcessToJobObject;
 use windows::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
+use windows::Win32::System::Threading::WaitForMultipleObjects;
 use windows::Win32::System::Threading::{
     CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
     PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW,
@@ -76,9 +75,40 @@ const WAIT_POLL: Duration = Duration::from_millis(250);
 /// asynchronously, so the process's exit is not the pipe's end of file.
 const QUIET_DRAIN: Duration = Duration::from_millis(150);
 
+/// How long the teardown waits between `CancelIoEx` attempts for the first few tries: short enough that
+/// a parked write is released within a frame.
+const CANCEL_FAST: Duration = Duration::from_millis(2);
+
+/// How long it waits after those tries have not released the worker. A worker parked in
+/// `ResizePseudoConsole`, or in a wait of its own, is not in I/O at all — cancelling cannot help it,
+/// and 500 Hz of it would be a busy loop on a background thread.
+const CANCEL_SLOW: Duration = Duration::from_millis(100);
+
+/// How many fast attempts come before the backoff. A write that starts late is still released: the
+/// cancel never stops, only its rate changes.
+const CANCEL_FAST_TRIES: u32 = 8;
+
 /// A timeout in the milliseconds Win32's synchronous waits take (`u32::MAX` waits without a bound).
 fn millis(timeout: Duration) -> u32 {
     u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX)
+}
+
+/// The `COORD` a requested grid becomes: at least one cell per axis, and inside the `i16` a `COORD`
+/// holds.
+///
+/// One definition, because three call sites used to spell it out separately — and one of them
+/// (`Pty::resize`) stored the *unclamped* request as the pty's size while this clamp was applied only
+/// where the console is actually told, so `size()` could answer a grid the child never had.
+fn coord(cols: u16, rows: u16) -> COORD {
+    COORD {
+        X: i16::try_from(cols).unwrap_or(80).clamp(1, i16::MAX),
+        Y: i16::try_from(rows).unwrap_or(24).clamp(1, i16::MAX),
+    }
+}
+
+/// `(cols << 16) | rows`, the packed form [`Pty::size`] reads back without a lock.
+fn pack_size(size: COORD) -> u32 {
+    (u32::from(u16::try_from(size.X).unwrap_or(80)) << 16) | u32::from(u16::try_from(size.Y).unwrap_or(24))
 }
 
 /// `CreatePseudoConsole` flags. The `windows` crate exports only `PSEUDOCONSOLE_INHERIT_CURSOR`, so the
@@ -550,10 +580,7 @@ impl Pty {
             return Err(io_err(e, "CreatePipe"));
         }
 
-        let size = COORD {
-            X: i16::try_from(opts.cols).unwrap_or(80).clamp(1, i16::MAX),
-            Y: i16::try_from(opts.rows).unwrap_or(24).clamp(1, i16::MAX),
-        };
+        let size = coord(opts.cols, opts.rows);
         // The console is given the **console-side** ends: conhost reads the typed input from `in_read`
         // and writes the screen's output to `out_write`. Our ends are `in_write` (to type) and
         // `out_read` (to read). Swapping them does not raise an error — the console is created, the
@@ -773,9 +800,7 @@ impl Pty {
             in_write: RawHandle(in_write),
             out_read: RawHandle(out_read),
             pid: pi.dwProcessId,
-            size: AtomicU32::new(
-                (u32::from(u16::try_from(size.X).unwrap_or(80)) << 16) | u32::from(u16::try_from(size.Y).unwrap_or(24)),
-            ),
+            size: AtomicU32::new(pack_size(size)),
             ring,
             output_wake,
             subscribers,
@@ -879,8 +904,10 @@ impl Pty {
     /// Resize: queued onto the input thread, because `ResizePseudoConsole` must not race the I/O running
     /// against the same `HPCON`. The reported size updates at once so the layout does not lag.
     pub fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
-        self.size
-            .store((u32::from(cols) << 16) | u32::from(rows), Ordering::Relaxed);
+        // The size reported is the one the console will be given, not the raw request: the input thread
+        // clamps it to a legal `COORD`, and a `size()` that answered `0 × 0` for a console that is 1 × 1
+        // has the pane lay out a grid the child never had.
+        self.size.store(pack_size(coord(cols, rows)), Ordering::Relaxed);
         self.send(InMsg::Resize { cols, rows })
     }
 
@@ -1016,46 +1043,150 @@ impl Pty {
 
 impl Drop for Pty {
     fn drop(&mut self) {
+        // Nothing here may block the thread that is closing a tab (the UI thread): it sets the flags,
+        // kills the tree and hands everything else away.
         self.stop.store(true, Ordering::Relaxed);
         if self.kill_on_close {
             let _ = terminate_job(self.job.0);
         }
-        if let Ok(mut guard) = self.tx.lock() {
-            if let Some(tx) = guard.as_ref() {
-                let _ = tx.send(InMsg::Close);
-            }
-            *guard = None;
+        // A poisoned `tx` must still give up its sender: without the `Close` (or the disconnect that
+        // dropping the sender causes) the input thread is never told to stop.
+        if let Some(tx) = take_slot(&mut self.tx) {
+            let _ = tx.send(InMsg::Close);
         }
-        // Closing the console is what releases any I/O still in flight.
-        // SAFETY: `con` came from CreatePseudoConsole in this struct's constructor and is closed here
-        // exactly once, before the pipe handles it wraps are released below.
-        unsafe { ClosePseudoConsole(self.con) };
-        for slot in [&mut self.input, &mut self.output] {
-            // `Drop` holds `&mut self`, so the mutex is borrowed rather than locked. A poisoned slot
-            // still holds its handle, and joining it is still what we want.
-            let handle = slot.get_mut().ok().and_then(|g| g.take());
-            // Both loops check `stop` on every iteration and neither waits without a timeout, so this
-            // join cannot hang the tab it is closing.
-            if let Some(h) = handle {
-                let _ = h.join();
-            }
+        // The two threads, the console and the five handles go to a `Teardown`, which owns them and
+        // releases each one only after the thread that used it has been joined. That ownership is the
+        // fix for the write-after-close this used to have: closing the input pipe while the input
+        // thread could still write into it left a window where a write that had already passed its
+        // `stop` check landed on a closed — and possibly recycled — handle value. `Teardown` cannot
+        // open that window: the handle is not closed until the writer has been joined, and a write
+        // parked on a full pipe is released by cancelling until the writer itself says it is done.
+        let teardown = Teardown {
+            con: Some(self.con),
+            in_write: self.in_write,
+            out_read: self.out_read,
+            process: self.process,
+            thread: self.thread,
+            job: self.job,
+            // Poisoned or not: a `JoinHandle` that is dropped instead of joined leaves its thread
+            // running, and the teardown would then close the very handle that thread writes to.
+            input: take_slot(&mut self.input),
+            output: take_slot(&mut self.output),
+        };
+        // `Teardown::drop` runs the sequence, so even a spawn that fails — the closure is dropped
+        // unrun — still releases everything, on this thread. That is the resource-exhaustion path,
+        // not the normal one.
+        let _ = std::thread::Builder::new()
+            .name("bh-exec-pty-teardown".into())
+            .spawn(move || drop(teardown));
+    }
+}
+
+/// What a dropped [`Pty`] still owns: two threads, a console and five handles.
+///
+/// Everything here is released by [`Teardown::run`], and only after the thread that used it has been
+/// joined. [`Drop`] runs `run`, so the sequence happens exactly once however the struct is dropped —
+/// on the teardown thread normally, on the closing thread if that thread could not be started.
+struct Teardown {
+    con: Option<HPCON>,
+    in_write: RawHandle,
+    out_read: RawHandle,
+    process: RawHandle,
+    thread: RawHandle,
+    job: RawHandle,
+    input: Option<JoinHandle<()>>,
+    output: Option<JoinHandle<()>>,
+}
+
+impl Teardown {
+    fn run(&mut self) {
+        // 1. The input thread may be parked inside `WriteFile` on a pipe the child stopped reading.
+        //    Cancelling once is not enough — a write can start between the cancel and the thread
+        //    noticing `stop` — so cancel until the thread itself reports that it is finished. The
+        //    handle stays owned here, and is closed only after the join below, so every attempt and
+        //    every write the thread still makes lands on a live handle.
+        if let Some(worker) = self.input.take() {
+            cancel_until_finished(self.in_write, worker);
         }
-        for h in [
-            self.in_write.0,
-            self.out_read.0,
-            self.thread.0,
-            self.process.0,
-            self.job.0,
-        ] {
-            if is_open(&h) {
-                // SAFETY: handles owned by this struct, each closed once, after the threads that used
-                // them have been joined.
-                unsafe {
-                    let _ = CloseHandle(h);
-                }
-            }
+        close_handle(&mut self.in_write);
+        // 2. The output thread's waits are bounded and it checks `stop` on every pass, so joining it
+        //    cannot hang; its handle is closed after, not before.
+        if let Some(worker) = self.output.take() {
+            let _ = worker.join();
+        }
+        // 3. The handles nothing is using any more go now, *before* the console: `ClosePseudoConsole`
+        //    can block for a long time on a console host that will not let go, and the child, thread
+        //    and job handles are ours alone — nothing in the console's close path reads them, and both
+        //    threads that could have waited on them are already joined.
+        for h in [&mut self.thread, &mut self.process, &mut self.job] {
+            close_handle(h);
+        }
+        // 4. The console, which owns its own duplicates of the pipe ends. Blocking here costs nothing:
+        //    this is the teardown thread, never the one that closed the tab.
+        if let Some(con) = self.con.take() {
+            // SAFETY: the HPCON this struct was built from, closed exactly once because the `Option` is
+            // taken here.
+            unsafe { ClosePseudoConsole(con) };
+        }
+        // 5. Our read end last: the console host writes into that pipe, so closing it before the
+        //    console would break the host's own shutdown rather than speed it up.
+        close_handle(&mut self.out_read);
+    }
+}
+
+impl Drop for Teardown {
+    fn drop(&mut self) {
+        self.run();
+    }
+}
+
+/// Cancel `pipe`'s pending writes until `worker` reports that it has finished, then join it.
+///
+/// One `CancelIoEx` is not enough: a write can start between the cancel and the worker noticing
+/// `stop`, so the cancel is repeated until the worker itself says it is done. The caller keeps the
+/// handle open across the whole call, which is what makes every attempt — and every write the worker
+/// still makes — land on a live handle. The rate backs off after the first few tries: a worker parked
+/// in `ResizePseudoConsole` is not in I/O, so cancelling cannot release it and 500 Hz of it would be a
+/// busy loop.
+fn cancel_until_finished(pipe: RawHandle, worker: JoinHandle<()>) {
+    let mut tries = 0u32;
+    while !worker.is_finished() {
+        // SAFETY: the caller owns `pipe` and does not close it until this returns; a call with no
+        // pending I/O is a harmless error.
+        unsafe {
+            let _ = CancelIoEx(pipe.0, None);
+        }
+        std::thread::sleep(if tries < CANCEL_FAST_TRIES {
+            CANCEL_FAST
+        } else {
+            CANCEL_SLOW
+        });
+        tries = tries.saturating_add(1);
+    }
+    let _ = worker.join();
+}
+
+/// Take what a slot holds, poisoned or not.
+///
+/// `Drop` has to hand the input thread's `Sender` and both `JoinHandle`s to the teardown. A poisoned
+/// mutex must not silently give up neither: a `JoinHandle` that is dropped instead of joined leaves
+/// its thread running, and the teardown would then close the very handle that thread writes to.
+fn take_slot<T>(slot: &mut Mutex<Option<T>>) -> Option<T> {
+    match slot.get_mut() {
+        Ok(guard) => guard.take(),
+        Err(poisoned) => poisoned.into_inner().take(),
+    }
+}
+
+/// Close a handle this crate owns, and null it so a second pass cannot close it again.
+fn close_handle(h: &mut RawHandle) {
+    if is_open(&h.0) {
+        // SAFETY: a handle owned by the caller, closed once, after the thread that used it was joined.
+        unsafe {
+            let _ = CloseHandle(h.0);
         }
     }
+    *h = RawHandle(HANDLE::default());
 }
 
 /// The output thread. It waits on the two handles that can change its answer — the output pipe and the
@@ -1151,10 +1282,7 @@ fn input_loop(pipe: RawHandle, con: HPCON, rx: Receiver<InMsg>, stop: &Arc<Atomi
             InMsg::Close => break,
             InMsg::Bytes(input) => guard.write(pipe, &input.bytes, input.ends_line),
             InMsg::Resize { cols, rows } => {
-                let size = COORD {
-                    X: i16::try_from(cols).unwrap_or(80).clamp(1, i16::MAX),
-                    Y: i16::try_from(rows).unwrap_or(24).clamp(1, i16::MAX),
-                };
+                let size = coord(cols, rows);
                 // SAFETY: `con` is this pty's pseudoconsole, and this thread is the only one that calls a
                 // mutating ConPTY API — the documented requirement.
                 unsafe {
@@ -1163,33 +1291,56 @@ fn input_loop(pipe: RawHandle, con: HPCON, rx: Receiver<InMsg>, stop: &Arc<Atomi
             }
         }
     }
+    // Flush whatever the guard held back for the next write — a possible split paste-marker
+    // prefix or an answer a line was holding — so shutting down never strands typed input. This is
+    // safe to write: the handle is not closed until this thread has been joined (see `Teardown`), and
+    // a write that parks here is cancelled by the teardown's retry loop.
+    for out in guard.flush_pending() {
+        write_body(pipe, &out);
+    }
 }
 
-/// The body of an answer to `OSC 52`: data on the asking program's own stdin, which must never be what
-/// completes a queued line of commands.
-const CLIPBOARD_ANSWER: &[u8] = b"\x1b]52;";
+/// The leading byte of every answer body the terminal model queues: `OSC 52` clipboard data, cursor
+/// reports, device attributes, the `OSC 10`/`11` colour answers are all OSC or CSI sequences, so a
+/// body that starts with `ESC` is a reply and never typed text.
+const REPLY_PREFIX: &[u8] = b"\x1b";
+
+/// The bracketed-paste markers around a pasted body. Each is exactly six bytes, which is why a
+/// split can leave at most five bytes pending at the end of a write.
+const PASTE_OPEN: &[u8] = b"\x1b[200~";
+const PASTE_CLOSE: &[u8] = b"\x1b[201~";
 
 /// Whether a body completes a line of input: a return, a line feed, or a bracketed paste's closing marker.
 fn ends_line(bytes: &[u8]) -> bool {
-    bytes.ends_with(b"\r") || bytes.ends_with(b"\n") || bytes.ends_with(b"\x1b[201~")
+    bytes.ends_with(b"\r") || bytes.ends_with(b"\n") || bytes.ends_with(PASTE_CLOSE)
 }
 
-/// Keeps clipboard answers out of lines of queued commands.
+/// Keeps clipboard answers out of lines of queued commands, and outside bracketed pastes.
 ///
 /// The shell tool types a whole command line while a person may still be typing, and the person's own
-/// keystrokes are dropped while that runs — but the clipboard buffer is not: a program can ask `OSC 52` and
-/// the terminal's answer reaches the child's stdin exactly like a key. Were it written in the middle of a
-/// queued command, that command would read the clipboard as its own argument text. So while a line is in
-/// progress, an answer waits; it is written before anything that could complete that line, and the line then
-/// ends the way its sender meant. A program waiting for its own request still gets its answer either way.
+/// keystrokes are dropped while that runs — but the terminal's *replies* are not: a program can ask
+/// `OSC 52` (or where the cursor is) and the answer reaches the child's stdin exactly like a key. Were it
+/// written in the middle of a queued command, that command would read the clipboard as its own argument
+/// text; were it written between a paste's opening and closing markers, the pasted program would read it
+/// as pasted text. So while a line is in progress, an answer waits; it is written before the return that
+/// completes that line, and after a paste's closing marker when a paste was holding it. A program waiting
+/// for its own request still gets its answer either way.
+///
+/// A reply body is recognised by its leading `ESC` — replies are OSC/CSI and start with one, and no paste
+/// marker does. A paste marker that is split across two writes is held as `pending` and put in front of
+/// the next body, so the state still sees the whole marker.
 #[derive(Default)]
 struct Guard {
     /// A line of input is in progress: something has been written since the last return.
     partial: bool,
     /// A bracketed paste is open (`ESC [ 200 ~` written, `ESC [ 201 ~` not yet): its returns are text.
     paste: bool,
-    /// Answers held while a line was in progress.
+    /// Answers held while a line or a paste was in progress.
     answer: Vec<u8>,
+    /// The tail of the last write that could be the start of a paste marker split across two writes:
+    /// at most `PASTE_OPEN.len() - 1` bytes, put in front of the next body. A body that completes a
+    /// line never holds a tail, so typed input is not lost on a flush boundary either.
+    pending: Vec<u8>,
 }
 
 impl Guard {
@@ -1204,40 +1355,187 @@ impl Guard {
     /// Separated from [`Self::write`] so the ordering is a value a test can read, not a side effect it has
     /// to observe through a pipe.
     fn plan(&mut self, body: &[u8], completes_line: bool) -> Vec<Vec<u8>> {
-        let is_answer = body.starts_with(CLIPBOARD_ANSWER);
-        if is_answer && self.partial {
-            // Held until the line in progress ends: written into it, it would be that command's input.
-            self.answer.extend_from_slice(body);
-            return Vec::new();
+        // A reply is a whole sequence written by the terminal model: it never continues a split
+        // paste marker, so it is recognised on `body` alone and a held marker tail is not glued to it.
+        // A body that is only the start of a paste marker (`ESC`, `ESC [ 20`, ...) is typed input
+        // waiting for its tail, not a reply.
+        let is_reply = body.starts_with(REPLY_PREFIX)
+            && longest_paste_prefix(body) != body.len()
+            && !body.starts_with(PASTE_OPEN)
+            && !body.starts_with(PASTE_CLOSE);
+        if is_reply {
+            // A held marker tail is typed text that was waiting for its next write; it must be
+            // written before the reply, not swallowed into it.
+            let tail = std::mem::take(&mut self.pending);
+            if self.partial {
+                // Held until the line in progress ends: written into it, it would be that command's
+                // input. (A reply is an OSC/CSI starting with ESC; a paste marker also starts with ESC
+                // but is typed input, not a reply, so it is tested first.)
+                if !tail.is_empty() {
+                    self.answer.extend_from_slice(&tail);
+                }
+                self.answer.extend_from_slice(body);
+                return Vec::new();
+            }
+            let mut out = Vec::with_capacity(2);
+            if !tail.is_empty() {
+                out.push(tail);
+            }
+            out.push(body.to_vec());
+            return out;
         }
-        let mut out = Vec::with_capacity(2);
-        if self.partial && !self.paste {
-            // This body completes the line (or is its own return): the held answers go first, so they
-            // cannot become part of it.
+
+        // A tail held from the previous write goes in front of this body, so a paste marker split
+        // across two writes is still seen whole by the marker walk below.
+        let mut full = std::mem::take(&mut self.pending);
+        full.extend_from_slice(body);
+
+        let was_paste = self.paste;
+        // Hold the tail that may be the start of a paste marker split across the next write. A body
+        // that completes the line has no next write to continue it.
+        let hold = if completes_line { 0 } else { longest_paste_prefix(&full) };
+        let split = full.len().saturating_sub(hold);
+        let (head, tail) = full.split_at(split);
+        self.pending = tail.to_vec();
+
+        // Write the pieces in order, putting a held answer right after the closing marker that
+        // ends a paste (outside the pasted text) and before any return that follows it. A queued
+        // line's ending return releases the answer before the return, so it never becomes part of
+        // the command; an idle terminal never holds anything at all.
+        let mut out: Vec<Vec<u8>> = Vec::with_capacity(4);
+        if self.partial && !was_paste && !self.answer.is_empty() && completes_line {
             out.push(std::mem::take(&mut self.answer));
         }
-        self.paste = track_paste(self.paste, body);
+        let runs = paste_runs(head, was_paste);
+        for (piece, paste_before, paste_after) in &runs {
+            let closing = *paste_before && !*paste_after;
+            out.push((*piece).to_vec());
+            if closing && !self.answer.is_empty() {
+                out.push(std::mem::take(&mut self.answer));
+            }
+        }
+        // The held tail can hold only a prefix of a marker (a complete marker was never held), so
+        // the state after `head` and after `full` agree; `track_paste` is the single definition of
+        // that state and handles the split marker that the next write completes.
+        self.paste = track_paste(was_paste, &full);
         self.partial = !completes_line && (!body.is_empty() || self.partial);
-        out.push(body.to_vec());
+        if !self.paste && !self.partial && !self.answer.is_empty() {
+            // Nothing holds the answer any more: an idle terminal after a closed paste or a line
+            // that ended earlier without carrying it out.
+            out.push(std::mem::take(&mut self.answer));
+        }
         out.retain(|b| !b.is_empty());
+        out
+    }
+
+    /// Bytes still held for the next write: a possible partial paste marker and any answer a line
+    /// held. A caller abandoning the write stream (the child is gone) flushes this, so input is
+    /// never stranded in the guard.
+    fn flush_pending(&mut self) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let tail = std::mem::take(&mut self.pending);
+        if !tail.is_empty() {
+            out.push(tail);
+        }
+        let answer = std::mem::take(&mut self.answer);
+        if !answer.is_empty() {
+            out.push(answer);
+        }
         out
     }
 }
 
 /// Track the bracketed-paste markers an input body writes.
+///
+/// `body` is the whole body after any carried tail has been put in front, so a marker split across
+/// two writes is seen complete here. A body may contain several markers; the last one decides.
 fn track_paste(open: bool, body: &[u8]) -> bool {
-    let mut open = open;
-    for ch in body.windows(6) {
-        if ch == b"\x1b[200" {
-            open = true;
-        } else if ch == b"\x1b[201" {
-            open = false;
+    paste_runs(body, open)
+        .last()
+        .map_or(open, |(_, _, paste_after)| *paste_after)
+}
+
+/// One piece of a body: the bytes, the paste state before and after it.
+///
+/// A body is cut at bracketed-paste markers: runs of text between markers, and each marker as its
+/// own piece. A caller writes each piece in order and can place a held answer right after a piece
+/// whose `paste_before` is true and whose `paste_after` is false (the closing marker, where the
+/// paste body ends) while still keeping every byte the child receives.
+fn paste_runs(body: &[u8], mut paste: bool) -> Vec<(&[u8], bool, bool)> {
+    let mut runs = Vec::new();
+    let mut at = 0usize;
+    let mut cursor = 0usize;
+    while cursor < body.len() {
+        let Some(rest) = body.get(cursor..) else {
+            break;
+        };
+        let marker = if rest.starts_with(PASTE_OPEN) {
+            Some((PASTE_OPEN, true))
+        } else if rest.starts_with(PASTE_CLOSE) {
+            Some((PASTE_CLOSE, false))
+        } else {
+            None
+        };
+        let Some((marker, opens)) = marker else {
+            cursor += 1;
+            continue;
+        };
+        if let Some(text) = body.get(at..cursor)
+            && !text.is_empty()
+        {
+            runs.push((text, paste, paste));
+        }
+        let before = paste;
+        paste = opens;
+        let end = cursor.saturating_add(marker.len());
+        if let Some(piece) = body.get(cursor..end) {
+            runs.push((piece, before, paste));
+        }
+        cursor = end;
+        at = end;
+    }
+    if let Some(text) = body.get(at..)
+        && !text.is_empty()
+    {
+        runs.push((text, paste, paste));
+    }
+    runs
+}
+
+/// The length of the longest suffix of `body` that could be the beginning of a bracketed-paste marker.
+///
+/// Both markers are six bytes long and the prefix test is meaningful for any length 1..=5; a complete
+/// marker at the end is not a split tail and returns 0, because the marker was seen whole.
+fn longest_paste_prefix(body: &[u8]) -> usize {
+    if body.ends_with(PASTE_OPEN) || body.ends_with(PASTE_CLOSE) {
+        // A complete marker at the end was already seen whole: there is no split tail.
+        return 0;
+    }
+    let max = PASTE_OPEN.len().saturating_sub(1).min(body.len());
+    for len in (1..=max).rev() {
+        let Some(start) = body.len().checked_sub(len) else {
+            continue;
+        };
+        let Some(tail) = body.get(start..) else {
+            continue;
+        };
+        let Some(head) = PASTE_OPEN.get(..len) else {
+            continue;
+        };
+        let Some(head_close) = PASTE_CLOSE.get(..len) else {
+            continue;
+        };
+        if tail == head || tail == head_close {
+            return len;
         }
     }
-    open
+    0
 }
 
 /// Write `body` to the child, all of it or none: a short write is retried, never dropped.
+///
+/// This may park on a full pipe, which is why the handle must not be closed under the caller: the
+/// teardown cancels a parked write and joins this thread *before* it closes the handle.
 fn write_body(pipe: RawHandle, body: &[u8]) {
     let mut offset = 0usize;
     while offset < body.len() {
@@ -1259,6 +1557,14 @@ fn write_body(pipe: RawHandle, body: &[u8]) {
 /// tail in `carry` for the next read.
 fn decode_carry(carry: &mut Vec<u8>, fresh: &[u8]) -> String {
     carry.extend_from_slice(fresh);
+    // The whole buffer is complete, valid UTF-8 on nearly every read. Hand the buffer itself to the
+    // `String` — one validation pass, no copy and no second allocation — instead of draining a copy out
+    // of it and pushing that into another buffer. `from_utf8` gives the buffer back on failure, so the
+    // torn-sequence and bad-byte paths below still start from exactly what they used to.
+    match String::from_utf8(std::mem::take(carry)) {
+        Ok(text) => return text,
+        Err(e) => *carry = e.into_bytes(),
+    }
     let mut out = String::new();
     loop {
         // Decide first, then mutate: `from_utf8` borrows the buffer, so its verdict has to be reduced to
@@ -1294,7 +1600,8 @@ fn decode_carry(carry: &mut Vec<u8>, fresh: &[u8]) -> String {
 mod tests {
     use super::*;
 
-
+    /// A test stand-in for the input thread: feeds bodies through the guard and keeps everything it
+    /// decided to write, in order. `flush` models the thread stopping.
     #[derive(Default)]
     struct Recorder {
         guard: Guard,
@@ -1306,10 +1613,22 @@ mod tests {
             self.bodies.extend(self.guard.plan(body, completes_line));
         }
 
+        fn flush(&mut self) {
+            self.bodies.extend(self.guard.flush_pending());
+        }
+
         fn bodies(&self) -> Vec<Vec<u8>> {
             self.bodies.clone()
         }
+
+        /// Everything the guard ever emitted, concatenated: what the child's stdin saw.
+        fn joined(&self) -> Vec<u8> {
+            self.bodies.iter().flatten().copied().collect()
+        }
     }
+
+    /// The body of an `OSC 52` answer as the terminal model produces it.
+    const CLIPBOARD_ANSWER: &[u8] = b"\x1b]52;";
 
     #[test]
     fn a_clipboard_answer_is_never_what_completes_a_queued_line() {
@@ -1321,8 +1640,7 @@ mod tests {
         pipe.write(CLIPBOARD_ANSWER, false);
         pipe.write(b"\r", true);
         pipe.write(b"echo LATER\r", true);
-        let bodies = pipe.bodies();
-        let joined: Vec<u8> = bodies.iter().flatten().copied().collect();
+        let joined = pipe.joined();
         let first_line_end = joined.iter().position(|b| *b == b'\r').unwrap_or(joined.len());
         let answer_at = joined
             .windows(CLIPBOARD_ANSWER.len())
@@ -1331,7 +1649,7 @@ mod tests {
         assert!(
             answer_at < first_line_end,
             "the answer was held but the line still ended first: {:?}",
-            bodies
+            pipe.bodies()
         );
         assert!(
             joined.starts_with(b"echo secret\x1b]52;\r"),
@@ -1351,15 +1669,160 @@ mod tests {
     #[test]
     fn a_pastes_returns_do_not_complete_the_line_that_holds_it() {
         let mut pipe = Recorder::default();
+        // The opening marker, text with returns inside, then the answer arrives mid-paste, then the
+        // closing marker and the return that submits the pasted command.
         pipe.write(b"\x1b[200~line one\rline two", false);
         pipe.write(CLIPBOARD_ANSWER, false);
-        pipe.write(b"\x1b[201~\r", true);
-        let bodies = pipe.bodies();
-        let joined: Vec<u8> = bodies.iter().flatten().copied().collect();
+        pipe.write(b"\x1b[201~", false);
+        pipe.write(b"\r", true);
+        let joined = pipe.joined();
+        let close = joined
+            .windows(PASTE_CLOSE.len())
+            .rposition(|w| w == PASTE_CLOSE)
+            .expect("the closing marker must be written");
+        let answer_at = joined
+            .windows(CLIPBOARD_ANSWER.len())
+            .position(|w| w == CLIPBOARD_ANSWER)
+            .expect("the answer must still be written");
         assert!(
-            joined.ends_with(b"line one\rline two\x1b]52;\x1b[201~\r"),
-            "a paste's text is inside the paste, not a line end: {joined:?}"
+            close < answer_at,
+            "the answer must land after the closing marker, outside the paste body: {joined:?}"
         );
+        assert!(
+            joined.ends_with(b"\x1b[201~\x1b]52;\r"),
+            "close marker, then the answer, then the return: {joined:?}"
+        );
+    }
+
+    #[test]
+    fn a_reply_held_during_a_paste_lands_after_the_closing_marker_and_before_the_final_return() {
+        // The whole paste arrives as one body from the paste encoder, but a reply can still be written
+        // between its opening and closing markers when the model answers a query (OSC 52, DSR, ...).
+        // The reply must not be pasted text: the pasted program would read it as input. It goes out
+        // after `ESC [ 201 ~` and before the `\r` that submits the pasted command.
+        let mut pipe = Recorder::default();
+        pipe.write(b"\x1b[200~echo one\r", false);
+        pipe.write(b"\x1b]11;rgb:1111/1111/1313\x1b\\", false);
+        pipe.write(b"echo two", false);
+        // Closing marker and the return can arrive as one body (`write_line`).
+        pipe.write(b"\x1b[201~\r", true);
+        let joined = pipe.joined();
+        let close = joined
+            .windows(PASTE_CLOSE.len())
+            .rposition(|w| w == PASTE_CLOSE)
+            .expect("the closing marker must be written");
+        let answer_at = joined
+            .windows(b"\x1b]11;".len())
+            .position(|w| w == b"\x1b]11;")
+            .expect("the answer must still be written");
+        let cr = joined.iter().rposition(|b| *b == b'\r').expect("the return");
+        assert!(
+            close < answer_at,
+            "the answer must be outside the paste body: {joined:?}"
+        );
+        assert!(
+            answer_at < cr,
+            "the answer must precede the submitting return: {joined:?}"
+        );
+        assert_eq!(
+            &joined[close..],
+            b"\x1b[201~\x1b]11;rgb:1111/1111/1313\x1b\\\r",
+            "the tail must be marker, answer, return"
+        );
+    }
+
+    #[test]
+    fn a_paste_marker_split_across_writes_is_still_tracked() {
+        // The bug the 5-byte slice hid: `ESC[200~` / `ESC[201~` written in two pieces (a 3-byte chunk
+        // plus the rest) used to be invisible, so the paste state never opened or never closed. The
+        // state must survive the split, and the held tail must go out with the next write.
+        assert!(track_paste(false, b"\x1b[200~"));
+        assert!(!track_paste(true, b"\x1b[201~"));
+        assert!(!track_paste(false, b"\x1b[200~\x1b[201~"));
+        assert!(track_paste(true, b"\x1b[200~x\x1b[201~\x1b[200~"));
+
+        // Through the guard, cut the *text* between the markers at every point: a reply written in
+        // the middle of the paste must hold until the closing marker, and land after it and before
+        // the submitting return. (The paste marker bytes themselves are split in the test below.)
+        let text = b"echo hi\r";
+        for cut in 0..=text.len() {
+            let mut pipe = Recorder::default();
+            pipe.write(b"\x1b[200~", false);
+            pipe.write(&text[..cut], false);
+            pipe.write(CLIPBOARD_ANSWER, false);
+            pipe.write(&text[cut..], false);
+            pipe.write(b"\x1b[201~", false);
+            pipe.write(b"\r", true);
+            let joined = pipe.joined();
+            assert_eq!(
+                joined,
+                b"\x1b[200~echo hi\r\x1b[201~\x1b]52;\r".to_vec(),
+                "text cut at {cut}: {joined:?}"
+            );
+            assert!(
+                pipe.guard.pending.is_empty(),
+                "nothing may be left pending after a return, cut {cut}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_marker_split_across_writes_still_opens_and_closes_the_paste() {
+        // The marker bytes themselves arrive in two pieces and are rejoined: the paste opens at the
+        // right write, a reply written inside stays held, and the closing marker (also split)
+        // releases the reply after it and before the return. Without the hold-and-prepend tail a
+        // split `ESC [ 20 | 0 ~` was invisible and the reply became pasted text.
+        for open_cut in 1..PASTE_OPEN.len() {
+            for close_cut in 1..PASTE_CLOSE.len() {
+                let mut pipe = Recorder::default();
+                pipe.write(&PASTE_OPEN[..open_cut], false);
+                pipe.write(&PASTE_OPEN[open_cut..], false);
+                pipe.write(b"echo hi\r", false);
+                pipe.write(CLIPBOARD_ANSWER, false);
+                pipe.write(&PASTE_CLOSE[..close_cut], false);
+                pipe.write(&PASTE_CLOSE[close_cut..], false);
+                pipe.write(b"\r", true);
+                let joined = pipe.joined();
+                assert_eq!(
+                    joined,
+                    b"\x1b[200~echo hi\r\x1b[201~\x1b]52;\r".to_vec(),
+                    "open cut {open_cut}, close cut {close_cut}: {joined:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_marker_split_inside_a_closing_marker_still_closes_the_paste() {
+        // The closing marker arrives in two pieces: the guard holds the first part and rejoins it, so
+        // the paste closes and the held reply goes out after the marker, before the submitting return.
+        let mut pipe = Recorder::default();
+        pipe.write(b"\x1b[200~echo hi\r", false);
+        pipe.write(CLIPBOARD_ANSWER, false);
+        pipe.write(b"\x1b[20", false);
+        pipe.write(b"1~\r", true);
+        let joined = pipe.joined();
+        assert_eq!(joined, b"\x1b[200~echo hi\r\x1b[201~\x1b]52;\r".to_vec(), "{joined:?}");
+    }
+
+    #[test]
+    fn a_held_marker_tail_is_flushed_so_typed_input_is_not_lost() {
+        // A write that ends in something that could be the start of a paste marker is held for the
+        // next write — but the input thread stopping (or a caller flushing) must emit it rather than
+        // swallow it. And a write that completes a line never holds a tail at all.
+        let mut pipe = Recorder::default();
+        pipe.write(b"echo ab\x1b", false);
+        assert!(pipe.guard.pending == b"\x1b", "the tail waits for its next write");
+        assert_eq!(pipe.joined(), b"echo ab", "the ready part is out at once");
+        pipe.flush();
+        assert_eq!(pipe.joined(), b"echo ab\x1b", "flush releases the held tail");
+
+        // A body that completes the line carries no hold: its trailing bytes are typed input, not a
+        // split marker.
+        let mut pipe = Recorder::default();
+        pipe.write(b"echo ab\x1b", true);
+        assert!(pipe.guard.pending.is_empty(), "a line-ending body holds nothing");
+        assert_eq!(pipe.joined(), b"echo ab\x1b");
     }
     #[test]
     fn output_wakes_coalesce_and_rearm_for_backlog_and_eof() {
@@ -1466,6 +1929,111 @@ mod tests {
         drop(tx);
         assert!(finished.recv_timeout(Duration::from_secs(2)).is_ok());
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_write_parked_on_a_full_pipe_is_cancelled_until_the_worker_is_finished() {
+        // The teardown's contract: it may not close the input thread's handle while that thread can
+        // still write, and it may not hang waiting for a write parked on a full pipe. Both halves are
+        // here — a worker parked inside `WriteFile` with nobody draining the pipe, and a handle that is
+        // still usable afterwards.
+        let mut read = HANDLE::default();
+        let mut write = HANDLE::default();
+        // SAFETY: two out-pointers into locals; `None` security attributes make both non-inheritable.
+        unsafe { CreatePipe(&mut read, &mut write, None, 1024).expect("CreatePipe") };
+        let pipe = RawHandle(write);
+        let (started_tx, started_rx) = channel();
+        let worker = std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            // Far more than the pipe holds, with nobody draining it: this parks inside `WriteFile`.
+            write_body(pipe, &vec![b'x'; 4 * 1024 * 1024]);
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the worker started");
+        // Let it reach the blocking write before the cancel loop starts.
+        std::thread::sleep(Duration::from_millis(100));
+
+        // Run the teardown's loop on a thread of its own, so a hang fails the assertion instead of
+        // hanging the suite.
+        let (done_tx, done_rx) = channel();
+        let closer = std::thread::spawn(move || {
+            cancel_until_finished(pipe, worker);
+            let _ = done_tx.send(());
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "a write parked on a full pipe was never cancelled"
+        );
+        let _ = closer.join();
+        // The handle is still ours and still valid: the teardown closes it only after the join.
+        let mut queued = 0u32;
+        // SAFETY: this test's own live read end plus one local out parameter.
+        let peeked = unsafe { PeekNamedPipe(read, None, 0, None, Some(&mut queued), None) };
+        assert!(peeked.is_ok(), "the pipe must still be usable after the cancel loop");
+        // SAFETY: this test's own handles, each closed once.
+        unsafe {
+            let _ = CloseHandle(read);
+            let _ = CloseHandle(write);
+        }
+    }
+
+    #[test]
+    fn the_reported_size_is_the_grid_the_console_is_given() {
+        // `resize` used to store the raw request while only the console-side call clamped it, so
+        // `size()` could answer a grid the child never had: a pane laying out zero columns over a
+        // one-column console.
+        let packed = pack_size(coord(0, 0));
+        assert_eq!(((packed >> 16) as u16, packed as u16), (1, 1));
+        let packed = pack_size(coord(120, 40));
+        assert_eq!(((packed >> 16) as u16, packed as u16), (120, 40));
+        // Past `i16::MAX` the `COORD` cannot hold the request, and the fallback is the same one `spawn`
+        // has always used rather than a silent wrap.
+        assert_eq!(coord(u16::MAX, u16::MAX).X, 80);
+        assert_eq!(coord(u16::MAX, u16::MAX).Y, 24);
+    }
+
+    #[test]
+    fn a_poisoned_slot_still_gives_up_what_it_holds() {
+        // `Drop` reads three of these. A poisoned mutex must not hide the sender (the input thread is
+        // then never told to stop) or a `JoinHandle` (the teardown then closes the handle that thread
+        // writes to without joining it first).
+        let mut slot = Mutex::new(Some(7u32));
+        std::thread::scope(|scope| {
+            let panicking = std::thread::Builder::new()
+                .spawn_scoped(scope, || {
+                    let _held = slot.lock().unwrap();
+                    panic!("poison the slot");
+                })
+                .expect("spawn the panicking thread");
+            assert!(
+                panicking.join().is_err(),
+                "the thread must panic while holding the lock"
+            );
+        });
+        assert!(slot.is_poisoned(), "the test must actually poison the slot");
+        assert_eq!(
+            take_slot(&mut slot),
+            Some(7),
+            "a poisoned slot must still give up what it holds"
+        );
+        assert_eq!(take_slot(&mut slot), None, "and only once");
+    }
+
+    #[test]
+    fn a_complete_buffer_is_handed_over_whole() {
+        // The fast path `decode_carry` takes on every read that needs no repair: the text comes back
+        // exactly, and nothing is left behind in the carry for the next read to re-decode.
+        let mut carry = Vec::new();
+        let out = decode_carry(&mut carry, b"plain ascii \xe4\xb8\xad\xe6\x96\x87");
+        assert_eq!(out, "plain ascii \u{4e2d}\u{6587}");
+        assert!(carry.is_empty(), "a complete buffer leaves nothing behind");
+        // A torn sequence still waits for its tail rather than becoming a replacement character.
+        let mut carry = Vec::new();
+        assert_eq!(decode_carry(&mut carry, b"ok \xe4"), "ok ");
+        assert_eq!(carry.len(), 1, "the leading byte waits for its tail");
+        assert_eq!(decode_carry(&mut carry, b"\xb8\xad"), "\u{4e2d}");
+        assert!(carry.is_empty());
     }
 
     fn drain_subscription(rx: &PtySubscription) -> Vec<u8> {

@@ -2,6 +2,7 @@
 //! Tab metadata is bounded and session-local. WebView2 remains the system browser engine.
 
 use std::collections::VecDeque;
+use std::io::Cursor;
 use std::net::{IpAddr, Ipv6Addr};
 
 use barehand_core::config::Language;
@@ -16,6 +17,9 @@ use super::{PreviewSurface, i18n::t};
 
 const MAX_ADDRESS_BYTES: usize = 8192;
 const MAX_SAVED_SESSIONS: usize = 8;
+const MAX_FAVICON_BYTES: usize = 256 * 1024;
+const MAX_FAVICON_EDGE: u32 = 1024;
+const MAX_FAVICON_ALLOC: u64 = 8 * 1024 * 1024;
 
 /// Shared compact treatment for Workbench-owned single-line fields: the Files filter and this
 /// address field, for the Git panel to mirror. The height includes the hairline on both sides.
@@ -36,6 +40,8 @@ struct BrowserTab {
     live: bool,
     dirty_address: bool,
     error: Option<String>,
+    /// The last favicon input considered, including bytes that failed to decode, so a bad
+    /// favicon is not decoded again on every snapshot update.
     favicon_bytes: Option<Vec<u8>>,
     favicon: Option<TextureHandle>,
 }
@@ -267,10 +273,11 @@ impl PreviewState {
             tab.title.clone_from(&snapshot.title);
             if let Some(bytes) = snapshot.favicon.as_deref()
                 && tab.favicon_bytes.as_deref() != Some(bytes)
-                && let Some(texture) = favicon_texture(ctx, tab.id, bytes)
             {
+                // Decode at most once per distinct favicon stream, even when the stream is
+                // corrupt or outside the decode budget. A later good favicon replaces both.
+                tab.favicon = favicon_texture(ctx, tab.id, bytes);
                 tab.favicon_bytes = Some(bytes.to_vec());
-                tab.favicon = Some(texture);
             }
             if snapshot.error.is_some() || !tab.dirty_address {
                 tab.error.clone_from(&snapshot.error);
@@ -395,7 +402,22 @@ impl PreviewState {
 fn favicon_texture(ctx: &Context, tab: u64, bytes: &[u8]) -> Option<TextureHandle> {
     // The WebView2 host bounds the stream at 256 KiB and always asks for PNG. Decode it once when
     // it changes, then keep a 32-px texture: the Workbench paints it at 16 px.
-    let image = image::load_from_memory(bytes).ok()?.thumbnail(32, 32).into_rgba8();
+    // Favicons come from web content, so apply the same kind of header/alloc budget as local
+    // images before decoding on the UI thread instead of accepting the default 512 MiB.
+    if bytes.is_empty() || bytes.len() > MAX_FAVICON_BYTES {
+        return None;
+    }
+    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_FAVICON_EDGE);
+    limits.max_image_height = Some(MAX_FAVICON_EDGE);
+    limits.max_alloc = Some(MAX_FAVICON_ALLOC);
+    reader.limits(limits);
+    let image = reader.decode().ok()?;
+    if image.width() == 0 || image.height() == 0 {
+        return None;
+    }
+    let image = image.thumbnail(32, 32).into_rgba8();
     let (width, height) = image.dimensions();
     let pixels = egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], image.as_raw());
     Some(ctx.load_texture(format!("preview-favicon-{tab}"), pixels, egui::TextureOptions::LINEAR))
@@ -1099,5 +1121,50 @@ mod tests {
         let texture = loaded.expect("a valid PNG favicon");
         assert_eq!(texture.size_vec2(), Vec2::new(32.0, 32.0));
         assert!(favicon_texture(&ctx, 8, b"not an image").is_none());
+        let oversized = image::RgbaImage::from_pixel(MAX_FAVICON_EDGE + 1, 8, image::Rgba([220, 40, 60, 255]));
+        let mut oversized_png = Vec::new();
+        oversized
+            .write_to(&mut std::io::Cursor::new(&mut oversized_png), image::ImageFormat::Png)
+            .unwrap();
+        assert!(favicon_texture(&ctx, 9, &oversized_png).is_none());
+        assert!(favicon_texture(&ctx, 10, &vec![0; MAX_FAVICON_BYTES + 1]).is_none());
+    }
+
+    #[test]
+    fn failed_favicon_bytes_are_remembered_and_a_later_good_favicon_replaces_them() {
+        let ctx = Context::default();
+        let mut state = PreviewState::default();
+        assert!(state.add_tab(Some("https://example.com/".into())));
+        let id = state.tabs[0].id;
+        let generation = state.tabs[0].generation;
+        let bad = b"not a png".to_vec();
+        let snapshot = |favicon| PreviewSnapshot {
+            tabs: vec![PreviewTabSnapshot {
+                id,
+                generation,
+                url: "https://example.com/".into(),
+                favicon: Some(favicon),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        state.update(&ctx, snapshot(bad.clone()), Language::English);
+        assert!(state.tabs[0].favicon.is_none());
+        assert_eq!(state.tabs[0].favicon_bytes.as_deref(), Some(bad.as_slice()));
+        // Repeating the same invalid stream is a no-op, so the UI thread does not decode it again.
+        state.update(&ctx, snapshot(bad), Language::English);
+        assert!(state.tabs[0].favicon.is_none());
+        assert_eq!(state.tabs[0].favicon_bytes.as_deref(), Some(b"not a png".as_slice()));
+
+        let image = image::RgbaImage::from_pixel(16, 16, image::Rgba([20, 120, 220, 255]));
+        let mut png = Vec::new();
+        image
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let mut output = ctx.run_ui(Default::default(), |_| {});
+        output.textures_delta.clear();
+        state.update(&ctx, snapshot(png.clone()), Language::English);
+        assert!(state.tabs[0].favicon.is_some());
+        assert_eq!(state.tabs[0].favicon_bytes.as_deref(), Some(png.as_slice()));
     }
 }

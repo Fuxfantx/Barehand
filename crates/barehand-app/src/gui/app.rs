@@ -15,7 +15,7 @@ use barehand_agent::{
     prompt_cache_key, run_turn, run_turn_with_steer, shell_tool,
 };
 use barehand_core::CancelToken;
-use barehand_core::config::{Config, Density, FontChoice, Language, Project, ThemeMode};
+use barehand_core::config::{Config, Density, FontChoice, Language, LeaveMode, Project, ThemeMode};
 use barehand_core::models::{ConnectionConfig, ModelEntry, ModelRef, ServiceAuth};
 use barehand_core::paths::Paths;
 use barehand_core::script::ShellInstance;
@@ -24,6 +24,7 @@ use barehand_core::time::now_unix;
 use barehand_core::transcript;
 use barehand_http::{HttpTimeouts, RetryPolicy, Transport, WinHttpTransport};
 use barehand_platform::instance_cap::{self, ActiveDelegate};
+use barehand_platform::power::PowerGuard;
 use barehand_provider::{CompletionRequest, FinishReason, StreamSink, complete};
 use barehand_ui::brand::{BrandCache, LOCKUP_ASPECT, TAGLINE_ASPECT};
 use barehand_ui::fonts;
@@ -40,9 +41,8 @@ use super::find;
 use super::search::{ContentHit, HistorySearch};
 use super::sidebar_history::{self, FocusToken, PageKind, State as SidebarHistory};
 use crate::connections::{
-    ModelChoice, ResolvedConnection,
-    capture_connection, connection_default_effort, default_model, extra_body_for, resolve_connections, resolve_model,
-    turn_wire,
+    ModelChoice, ModelResolveError, ResolvedConnection, capture_connection, connection_default_effort, default_model,
+    extra_body_for, resolve_connections, resolve_model, turn_wire,
 };
 use crate::gui::UserEvent;
 use crate::gui::attachments;
@@ -76,8 +76,6 @@ mod side_chat;
 mod slash;
 #[path = "splash.rs"]
 mod splash;
-#[path = "suggestions.rs"]
-mod suggestions;
 #[path = "titles.rs"]
 mod titles;
 #[path = "user_commands.rs"]
@@ -88,6 +86,8 @@ mod welcome_picker;
 mod workbench;
 
 const HEADER_HEIGHT: f32 = 64.0;
+const CAPTION_WIDTH: f32 = 12.0 + 3.0 * 34.0;
+const PANEL_TOGGLE_SPACE: f32 = 30.0 + 8.0;
 /// Depth of the soft transition from the header into the conversation.
 const HEADER_FADE: f32 = 14.0;
 const HEADER_CRUMB_SIZE: f32 = 11.0;
@@ -191,18 +191,23 @@ impl LabelDrag {
     // Only a single unmodified press *on an existing highlight* can drag text
     // out. A re-layout in the same frame must not reclassify the new selection.
     fn before_layout(&mut self, ctx: &Context, menu_open: bool) {
-        if *self == Self::Native { return; }
+        if *self == Self::Native {
+            return;
+        }
         let plugin = ctx.plugin::<egui::text_selection::LabelSelectionState>();
         let mut labels = plugin.lock();
         if ctx.current_pass_index() == 0
             && let Some((pos, modifiers)) = ctx.input(|i| i.pointer_button_event(egui::PointerButton::Primary, true))
         {
-            *self = if !menu_open && modifiers == egui::Modifiers::NONE
+            *self = if !menu_open
+                && modifiers == egui::Modifiers::NONE
                 && ctx.input(|i| !i.primary_press_is_touch() && i.pointer.press_click_count() == 1)
                 && labels.selection_hit(ctx, egui::PointerButton::Primary, pos)
             {
                 Self::Armed
-            } else { Self::Idle };
+            } else {
+                Self::Idle
+            };
         }
         if !ctx.input(|i| i.pointer.primary_down()) {
             if *self == Self::Armed && ctx.input(|i| i.pointer.primary_released()) {
@@ -217,13 +222,22 @@ impl LabelDrag {
     }
 
     fn after_layout(&mut self, ctx: &Context) {
-        if *self == Self::Armed && ctx.input(|i| i.pointer.moved_beyond_click())
+        if *self == Self::Armed
+            && ctx.input(|i| i.pointer.moved_beyond_click())
             && !egui::DragAndDrop::has_any_payload(ctx)
-            && let Some(text) = ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().selected_text()
+            && let Some(text) = ctx
+                .plugin::<egui::text_selection::LabelSelectionState>()
+                .lock()
+                .selected_text()
         {
-            egui::DragAndDrop::set_payload(ctx, egui::text_selection::DraggedText {
-                text, source: None, source_range: None,
-            });
+            egui::DragAndDrop::set_payload(
+                ctx,
+                egui::text_selection::DraggedText {
+                    text,
+                    source: None,
+                    source_range: None,
+                },
+            );
             *self = Self::Dragging;
             ctx.request_repaint();
         }
@@ -232,7 +246,6 @@ impl LabelDrag {
 
 /// Rows the find bar examines per frame while a query scans a long history.
 const FIND_ROWS_PER_FRAME: usize = 512;
-const SUGGESTION_GAP: f32 = 8.0;
 const SIDEBAR_PAD: f32 = 12.0;
 /// Navigation rows include vertical padding around their label; add only this much before the
 /// Conversations heading so its visible top matches the logo-to-action gap.
@@ -298,6 +311,26 @@ struct HistoryLoaded {
     result: std::io::Result<conversation::JournalDelta>,
 }
 
+/// Branches and exports read the journal and potentially large attachment trees. Retain
+/// their original session through completion, even if another conversation is now open.
+struct SessionTransfer {
+    source: String,
+    job: super::background::Worker<Result<TransferResult, String>>,
+}
+
+enum TransferResult {
+    Branch(Box<SessionMeta>),
+    Export(PathBuf),
+}
+
+struct Rewound {
+    session: String,
+    index: u32,
+    draft: ComposerDraft,
+    retry: bool,
+    warning: Option<String>,
+}
+
 enum WorkerMessage {
     History(Box<HistoryLoaded>),
     Delegates(Vec<ActiveDelegate>),
@@ -316,12 +349,6 @@ enum WorkerMessage {
     SideDone {
         side_id: u64,
         outcome: TurnOutcome,
-    },
-    SuggestionDone {
-        session_id: String,
-        turn: String,
-        status: suggestions::Status,
-        text: String,
     },
     TitleDone {
         session_id: String,
@@ -398,13 +425,44 @@ impl StreamSink for IgnoreStreamText {
     fn on_text(&mut self, _delta: &str) {}
 }
 
-/// One small, tool-less auxiliary call (next-question hint or automatic title) on the
-/// conversation's model. Its tokens are intentionally not recorded in the run's token totals.
-fn auxiliary_request(connection: &ResolvedConnection, model: &str, items: Vec<serde_json::Value>) -> CompletionRequest {
+/// One small, tool-less auxiliary call (automatic title) on `model` at `effort`. Its tokens are
+/// intentionally not recorded in the run's token totals.
+///
+/// The one call an automatic conversation title makes: the default provider's default model, at
+/// that model's lowest reasoning effort. The title is a naming task, so it must cost the cheapest
+/// request the default model accepts, and it must not follow the conversation's own model - that
+/// model may be a reasoning heavyweight, may have changed, or may be gone by the time the first
+/// reply lands.
+struct AutoTitleTarget {
+    connection_index: usize,
+    model: String,
+    effort: Option<String>,
+}
+
+fn auto_title_target(connections: &[ResolvedConnection], config: &Config) -> Option<AutoTitleTarget> {
+    let choice = default_model(connections, config)?;
+    let connection = connections.get(choice.connection_index)?;
+    if !connection.connected {
+        return None;
+    }
+    let offered = barehand_core::models::efforts_for_model(connection.style, &choice.model.efforts);
+    Some(AutoTitleTarget {
+        connection_index: choice.connection_index,
+        model: choice.reference.model.clone(),
+        effort: barehand_core::models::lowest_effort(&offered),
+    })
+}
+
+fn auxiliary_request(
+    connection: &ResolvedConnection,
+    model: &str,
+    effort: Option<&str>,
+    items: Vec<serde_json::Value>,
+) -> CompletionRequest {
     let mut request = CompletionRequest::new(connection.style, connection.base_url.clone(), model.to_owned(), items);
     request.service_id = connection.service.id.to_owned();
     request.api_key = connection.api_key.clone();
-    request.effort = Some("low".to_owned());
+    request.effort = effort.map(str::to_owned);
     request.extra_body = extra_body_for(connection);
     request.max_output_tokens = Some(512);
     request.include_usage = false;
@@ -488,33 +546,63 @@ fn pointer_owns_main_layer(ctx: &Context, position: Pos2) -> bool {
         .is_some_and(|layer| layer.order == egui::Order::Background)
 }
 
-/// Workbench drawer width and the main-page width the layout settles at.
+/// The width an open Workbench drawer settles at for this window and sidebar.
 ///
 /// The drawer is sized from the sidebar's settled width, not its animated width, so the drawer
-/// itself does not move while the sidebar slides. The returned page width is what the Session Log
-/// wraps at for the whole transition: the rows then shift/clip with the sidebar instead of
-/// rewrapping on every animation frame.
-fn main_drawer_widths(window_width: f32, drawer_open: bool, sidebar_settled: f32, drawer_preferred: f32) -> (f32, f32) {
-    let narrow = window_width <= 760.0;
-    let drawer_width = if drawer_open {
-        if narrow {
-            window_width.min(640.0)
-        } else {
-            let max = (window_width - sidebar_settled - 350.0)
-                .max(340.0)
-                .min((window_width * 0.42).max(340.0));
-            drawer_preferred.clamp(340.0, 900.0).min(max)
-        }
+/// itself does not move while the sidebar slides.
+fn drawer_settled_width(window_width: f32, sidebar_settled: f32, drawer_preferred: f32) -> f32 {
+    if window_width <= 760.0 {
+        window_width.min(640.0)
     } else {
-        0.0
-    };
-    let main_right = if drawer_open && !narrow {
+        let max = (window_width - sidebar_settled - 350.0)
+            .max(340.0)
+            .min((window_width * 0.42).max(340.0));
+        drawer_preferred.clamp(340.0, 900.0).min(max)
+    }
+}
+
+/// The main-page width the layout settles at for a drawer of `drawer_width` (`0` when the drawer
+/// is fully closed).
+fn main_drawer_widths(window_width: f32, drawer_width: f32, sidebar_settled: f32) -> (f32, f32) {
+    let narrow = window_width <= 760.0;
+    let main_right = if drawer_width > 0.0 && !narrow {
         window_width - drawer_width
     } else {
         window_width
     };
-    let settled_main = (main_right - sidebar_settled).max(0.0);
-    (drawer_width, settled_main)
+    (drawer_width, (main_right - sidebar_settled).max(0.0))
+}
+
+/// Reversible slide geometry for the Workbench drawer and the page beside it.
+///
+/// Returns `(main_right, drawer_translate_x)`. The drawer itself is painted at its settled rect
+/// `[window_right - target_width, window_right]` and shifted by `drawer_translate_x`, so its painted
+/// left edge always equals `main_right` on desktop: the Session Log / Composer right edge and the
+/// drawer's left edge travel as one seam with no gap, overlap or mid-frame jump.
+fn workbench_slide_geometry(window_right: f32, target_width: f32, progress: f32, narrow: bool) -> (f32, f32) {
+    let p = progress.clamp(0.0, 1.0);
+    if narrow {
+        (window_right, target_width * (1.0 - p))
+    } else {
+        (window_right - target_width * p, target_width * (1.0 - p))
+    }
+}
+
+/// Composer `(x, width)` on a frame whose page rect is `main_rect` while its settled width is
+/// `measure_dock_w`. Width only changes if the settled column itself is narrower than the visible
+/// page (narrow screens); otherwise the box keeps its width and glides with the page centre.
+///
+/// While a slide is in flight the box keeps the width it wrapped at even when the page is already
+/// narrower: the departing drawer covers its right end, which is a slide, while clamping it to the
+/// moving page would rewrap the composer on every frame of the animation.
+fn session_slide_dock(main_rect: Rect, measure_dock_w: f32, sliding: bool) -> (f32, f32) {
+    let dock_w = if sliding {
+        measure_dock_w
+    } else {
+        measure_dock_w.min(main_rect.width().max(1.0))
+    };
+    let dock_x = (main_rect.center().x - dock_w * 0.5).max(main_rect.left());
+    (dock_x, dock_w)
 }
 
 struct ChipInfo {
@@ -530,6 +618,20 @@ struct WorkerHandle {
     cancel: CancelToken,
     steer: Sender<SteerMessage>,
     model_updates: Arc<Mutex<Option<ModelUpdate>>>,
+    unconfirmed: Option<Submitted>,
+}
+
+enum Submitted {
+    Draft(ComposerDraft),
+    Queued(outbox::WaitingMessage),
+}
+
+/// The running session owns a single live row across model calls. TurnStarted resets
+/// its per-call contents, not its lifetime or elapsed-time origin.
+fn apply_live_event(live: &mut HashMap<String, LiveTurn>, id: &str, event: &AgentEvent) {
+    if let Some(turn) = live.get_mut(id) {
+        turn.apply(event);
+    }
 }
 
 /// How long a timeline jump keeps re-aiming its target before it trusts the layout.
@@ -569,7 +671,10 @@ struct PendingFinalReply {
 struct FindScroll {
     session: String,
     target: usize,
+    ordinal: usize,
     frames_left: u8,
+    last_y: Option<f32>,
+    stable_frames: u8,
 }
 
 struct TrayFileItem {
@@ -601,6 +706,15 @@ struct HistoryNav {
 struct ComposerDraft {
     text: String,
     attachments: Vec<attachments::PendingAttachment>,
+}
+
+/// One outstanding durable write per window. Rapid view changes only dirty the latest
+/// state; they never queue entire stale copies of all drafts or race two atomic renames.
+#[derive(Default)]
+struct ProfileWrites {
+    ui: bool,
+    drafts: bool,
+    pending: Option<super::background::Worker<std::io::Result<()>>>,
 }
 
 struct TrayImageItem {
@@ -968,14 +1082,11 @@ pub struct App {
     auth_model_refreshed_at: HashMap<String, Instant>,
     engine: Option<ShellInstance>,
     sessions: Vec<SessionMeta>,
-    /// Archived conversation metadata read at startup, so Settings can count them without
-    /// listing the profile folders again.
-    pub(super) archived_sessions: Vec<SessionMeta>,
     delegates: Vec<ActiveDelegate>,
     delegate_monitor_stop: Arc<AtomicBool>,
     activity_details: HashMap<String, String>,
     sidebar_rows: SidebarRows,
-    project_availability: super::background::Snapshot<Vec<(String, bool)>>,
+    project_availability: super::background::Snapshot<HashSet<String>>,
     project_availability_key: Vec<Project>,
     store: SessionStore,
     focused: bool,
@@ -983,17 +1094,14 @@ pub struct App {
     composer: String,
     mention: mentions::State,
     slash: slash::State,
-    /// Markdown slash commands that write a message for the model, for the current project.
-    user_commands: Vec<user_commands::Command>,
-    user_commands_key: String,
+    /// Personal Markdown commands, independent of the current project.
+    user_commands: super::background::Snapshot<Vec<user_commands::Command>>,
     /// Side Chat output per composer key: `""` for the new conversation, otherwise the session id.
     side_chats: HashMap<String, side_chat::Chat>,
     /// The single active Side Chat worker of each composer key.
     side_running: HashMap<String, u64>,
     /// Unique id and fresh temporary folder for each Side Chat message.
     next_side_worker: u64,
-    /// Optional next-question predictions, keyed by conversation id.
-    suggestions: suggestions::State,
     /// Conversations that already used their one automatic title request in this run.
     title_attempted: HashSet<String>,
     /// Conversations whose `on_session_start` hooks have already run in this app run.
@@ -1001,6 +1109,7 @@ pub struct App {
     history_nav: Option<HistoryNav>,
     sent_history: Vec<String>,
     drafts: HashMap<String, ComposerDraft>,
+    profile_writes: ProfileWrites,
     ui_state: crate::ui_state::UiState,
     view_new: bool,
     view_session: Option<String>,
@@ -1012,6 +1121,8 @@ pub struct App {
     current_index: std::cell::Cell<Option<usize>>,
     conv_cache: ConversationCache,
     history: HistoryLoading,
+    transfer: Option<SessionTransfer>,
+    rewinding: Option<super::background::Worker<Result<Rewound, String>>>,
     timeline_cache: TimelineCache,
     conversation_ui: ConversationUiState,
     conversation_scroll_to_bottom: bool,
@@ -1058,6 +1169,7 @@ pub struct App {
     sidebar_history: SidebarHistory,
     palette_search: HistorySearch,
     model_picker_open: bool,
+    picker_catalogue: Option<Vec<model_picker::PickerModel>>,
     /// The last maximized state reported by the host; icon and click both use it.
     window_maximized: bool,
     /// Interactive controls inside the top strip; every other square is native title bar.
@@ -1067,6 +1179,14 @@ pub struct App {
     scrollbars_checked: Option<Instant>,
     /// How far the overlay sidebar has travelled in the current frame (0 when it is not present).
     sidebar_overlay_progress: f32,
+    /// The width the Workbench drawer last settled at while open. The exit slide keeps it, because
+    /// the closed layout has no drawer width to recompute from.
+    drawer_settled_width: f32,
+    /// The page width the Session Log and Composer wrapped at on the last frame no slide was in
+    /// flight. Slides pin it, so a toggle never rewraps the transcript on its first frame.
+    layout_main_width: f32,
+    /// Whether a sidebar or Workbench slide is still travelling this frame.
+    slide_in_flight: bool,
     /// Set after a Close click while a task is running; a second click before it expires exits.
     close_armed_until: Option<Instant>,
     model_search: String,
@@ -1076,6 +1196,12 @@ pub struct App {
     /// A model and effort chosen in the open picker, applied only when the picker closes.
     pending_picker_model: Option<PendingPickerModel>,
     toasts: Vec<Toast>,
+    toast_clear_above: Option<f32>,
+    toast_dock_rect: Option<Rect>,
+    power_guard: Option<PowerGuard>,
+    power_guard_mode: LeaveMode,
+    composer_card_top: Option<f32>,
+    toast_back_latest_top: Option<f32>,
     settings: Option<settings::SettingsState>,
     storage: super::storage::Storage,
     shortcut_recording: Option<shortcuts::ShortcutAction>,
@@ -1090,6 +1216,7 @@ pub struct App {
     /// A setup tile or settings row asking the window to open a service.
     pending_service: Option<&'static str>,
     composer_attachments: Vec<attachments::PendingAttachment>,
+    imports: attachments::Imports,
     attachment_images: attachments::AttachmentImages,
     file_thumbnails: attachments::FileThumbnails,
     image_viewer: Option<image_viewer::ImageViewer>,
@@ -1104,6 +1231,7 @@ pub struct App {
     workspace_open: bool,
     archived_open: bool,
     archived_project: Option<(String, String)>,
+    archive_rows: super::background::Snapshot<Vec<overlays::ArchiveRow>>,
     menu: Option<overlays::MenuState>,
     context_menu: Option<ContextMenu>,
     context_focus_before: Option<egui::Id>,
@@ -1145,14 +1273,8 @@ impl App {
         config_recovery: Option<crate::config_health::Recovery>,
     ) -> Self {
         let store = SessionStore::new(paths.clone());
-        let (archived_sessions, mut sessions): (Vec<_>, Vec<_>) =
-            store.list().into_iter().partition(|session| session.archived);
+        let mut sessions = store.list();
         sessions.retain(|session| !session.archived);
-        sessions.sort_by(|a, b| {
-            b.pinned
-                .cmp(&a.pinned)
-                .then_with(|| b.updated.partial_cmp(&a.updated).unwrap_or(std::cmp::Ordering::Equal))
-        });
         let connections = resolve_connections(&cfg);
         let engine = shells::default_engine();
         let (tx, worker_rx) = mpsc::sync_channel(WORKER_QUEUE_LIMIT);
@@ -1183,7 +1305,6 @@ impl App {
             auth_model_refreshed_at: HashMap::new(),
             engine,
             sessions,
-            archived_sessions,
             delegates: Vec::new(),
             delegate_monitor_stop,
             activity_details: HashMap::new(),
@@ -1196,17 +1317,16 @@ impl App {
             composer: String::new(),
             mention: mentions::State::default(),
             slash: slash::State::default(),
-            user_commands: Vec::new(),
-            user_commands_key: String::new(),
+            user_commands: super::background::Snapshot::default(),
             side_chats: HashMap::new(),
             side_running: HashMap::new(),
             next_side_worker: 1,
-            suggestions: suggestions::State::default(),
             title_attempted: HashSet::new(),
             hooks_started: HashSet::new(),
             history_nav: None,
             sent_history: Vec::new(),
             drafts: HashMap::new(),
+            profile_writes: ProfileWrites::default(),
             ui_state: crate::ui_state::UiState::default(),
             view_new: true,
             view_session: None,
@@ -1215,6 +1335,8 @@ impl App {
             current_index: std::cell::Cell::new(None),
             conv_cache: ConversationCache::default(),
             history: HistoryLoading::default(),
+            transfer: None,
+            rewinding: None,
             timeline_cache: TimelineCache::default(),
             conversation_ui: ConversationUiState::default(),
             conversation_scroll_to_bottom: false,
@@ -1252,11 +1374,15 @@ impl App {
             sidebar_history: SidebarHistory::default(),
             palette_search: HistorySearch::default(),
             model_picker_open: false,
+            picker_catalogue: None,
             window_maximized: false,
             titlebar_exclusions: Vec::new(),
             scrollbars_always_visible: false,
             scrollbars_checked: None,
             sidebar_overlay_progress: 0.0,
+            drawer_settled_width: 0.0,
+            layout_main_width: 0.0,
+            slide_in_flight: false,
             close_armed_until: None,
             model_search: String::new(),
             model_search_focus: false,
@@ -1264,6 +1390,12 @@ impl App {
             next_effort: None,
             pending_picker_model: None,
             toasts: Vec::new(),
+            toast_clear_above: None,
+            toast_dock_rect: None,
+            power_guard: None,
+            power_guard_mode: LeaveMode::Off,
+            composer_card_top: None,
+            toast_back_latest_top: None,
             settings: None,
             storage: super::storage::Storage::default(),
             shortcut_recording: None,
@@ -1276,6 +1408,7 @@ impl App {
             config_error: None,
             pending_service: None,
             composer_attachments: Vec::new(),
+            imports: attachments::Imports::default(),
             attachment_images: attachments::AttachmentImages::default(),
             file_thumbnails: attachments::FileThumbnails::default(),
             image_viewer: None,
@@ -1290,6 +1423,7 @@ impl App {
             workspace_open: false,
             archived_open: false,
             archived_project: None,
+            archive_rows: Default::default(),
             menu: None,
             context_menu: None,
             context_focus_before: None,
@@ -1467,7 +1601,64 @@ impl App {
         let find = &mut self.find;
         let counter = find.counter();
         let count = line(&ctx, &counter, FontId::new(12.0, fonts::regular()), palette.muted);
-        let (field, counter_rect, actions) = find_bar_regions(panel.shrink2(Vec2::new(8.0, 6.0)), count.size().x);
+        let (field, counter_rect, actions, scope_rect) =
+            find_bar_regions(panel.shrink2(Vec2::new(8.0, 6.0)), count.size().x);
+        let scope_response = ui.interact(scope_rect, Id::unique("find-scope-toggle"), Sense::click());
+        let scope_hover = motion::hover(
+            &ctx,
+            Id::unique("find-scope-hover"),
+            scope_response.hovered() || scope_response.has_focus(),
+        );
+        let scope_progress = motion::fraction_with(
+            &ctx,
+            Id::unique("find-scope-progress"),
+            if find.include_work { 1.0 } else { 0.0 },
+            0.26,
+        );
+        let scope_color = palette.muted.lerp_to_gamma(palette.ink, scope_hover);
+        paint_find_scope_glyph(
+            &ctx,
+            ui.painter(),
+            &mut self.icons,
+            scope_rect.center(),
+            15.0,
+            scope_color,
+            scope_progress,
+        );
+        if scope_response.clicked() {
+            let next = !find.include_work;
+            find.set_include_work(next);
+            // Clicking the scope button must not leave keyboard focus stranded on the icon.
+            find.focus = true;
+            ctx.request_repaint();
+        }
+        scope_response
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(if find.include_work {
+                t(
+                    language,
+                    "Searching all journal events — click to search messages and final replies only",
+                    "正在搜索全部日志内容 — 点击仅搜索用户消息与最终回复",
+                )
+            } else if find.scanning {
+                t(
+                    language,
+                    "Searching messages and final replies… Click to include work history.",
+                    "正在搜索消息与最终回复…点击可包含工作记录。",
+                )
+            } else if find.scope_matches_work(&self.view_items) {
+                t(
+                    language,
+                    "Searching messages and final replies (more matches in work history — click to include)",
+                    "仅搜索用户消息与最终回复（工作记录中还有匹配 — 点击包含）",
+                )
+            } else {
+                t(
+                    language,
+                    "Searching messages and final replies — click to search all journal events",
+                    "仅搜索用户消息与最终回复 — 点击搜索全部日志内容",
+                )
+            });
         let response = ui.put(
             field,
             egui::TextEdit::singleline(&mut find.query)
@@ -1525,6 +1716,7 @@ impl App {
     }
 
     fn refresh_runtime(&mut self) {
+        self.picker_catalogue = None;
         self.connections = resolve_connections(&self.cfg);
         self.engine = shells::default_engine();
     }
@@ -1630,7 +1822,7 @@ impl App {
         }
     }
 
-    fn apply_theme(&mut self, ctx: &Context) {
+    pub(super) fn apply_theme(&mut self, ctx: &Context) {
         let dark = match self.cfg.theme {
             ThemeMode::System => barehand_platform::system::prefers_dark(),
             ThemeMode::Light => false,
@@ -1661,6 +1853,8 @@ impl App {
     pub fn set_focused(&mut self, focused: bool) {
         if focused && !self.focused {
             self.project_availability.invalidate();
+            self.archive_rows.invalidate();
+            self.mention.invalidate_files();
         }
         self.focused = focused;
         if !focused {
@@ -1714,8 +1908,6 @@ impl App {
         self.delegate_monitor_stop.store(true, Ordering::Release);
         self.sidebar_filter_search.invalidate();
         self.palette_search.invalidate();
-        self.remember_view();
-        self.persist_drafts();
         for worker in self.workers.values() {
             worker.cancel.cancel();
         }
@@ -1727,6 +1919,13 @@ impl App {
         }
         self.side_chats.clear();
         self.side_running.clear();
+        // An older rename cannot be allowed to overwrite the final profile on exit.
+        if let Some(writer) = self.profile_writes.pending.take() {
+            writer.finish_writer();
+        }
+        self.remember_view();
+        let _ = crate::ui_state::save(&self.ui_state_path(), &self.ui_state);
+        let _ = crate::drafts::save(&self.drafts_path(), &self.stored_drafts());
         let _ = std::fs::remove_dir_all(self.paths.root().join("side-chat"));
     }
 
@@ -1789,10 +1988,13 @@ impl App {
                 WorkerMessage::History(loaded) => self.finish_history(*loaded),
                 WorkerMessage::Delegates(delegates) => self.delegates = delegates,
                 WorkerMessage::Event { session_id, event } => {
-                    if let Some(live) = self.live.get_mut(&session_id) {
-                        live.apply(&event);
-                    }
+                    apply_live_event(&mut self.live, &session_id, &event);
                     match event {
+                        AgentEvent::InputAccepted => {
+                            if let Some(worker) = self.workers.get_mut(&session_id) {
+                                worker.unconfirmed = None;
+                            }
+                        }
                         AgentEvent::TurnStarted { .. } => {
                             self.failed_sessions.remove(&session_id);
                             if self.view_session.as_deref() == Some(session_id.as_str()) {
@@ -1853,12 +2055,6 @@ impl App {
                         }
                     }
                 }
-                WorkerMessage::SuggestionDone {
-                    session_id,
-                    turn,
-                    status,
-                    text,
-                } => self.suggestions.finish(&session_id, &turn, status, text),
                 WorkerMessage::TitleDone {
                     session_id,
                     expected_title,
@@ -1902,7 +2098,9 @@ impl App {
             && let Some((position, _)) = ctx.input(|i| i.pointer_button_event(egui::PointerButton::Secondary, true))
         {
             // Give the selection menu priority over the reply's own menu.
-            let inside_existing = self.context_menu.as_ref()
+            let inside_existing = self
+                .context_menu
+                .as_ref()
                 .is_some_and(|menu| menu.selection && menu.panel.contains(position));
             if !inside_existing && self.context_menu.as_ref().is_some_and(|menu| menu.selection) {
                 self.context_menu = None;
@@ -1919,7 +2117,7 @@ impl App {
                 }
             }
         }
-        self.sync_suggestion_draft();
+        self.sync_leave_mode_power();
         // The Preview tab sets this again while drawing; absent it, the Shell hides WebView2.
         self.preview_surface = None;
         let splash_gate = splash::begin_frame(self, &ctx, ui);
@@ -2068,15 +2266,34 @@ impl App {
             self.attention_reset = false;
             self.attention_active = false;
         }
+        self.toast_clear_above = if self.any_modal() {
+            None
+        } else if !self.conversation_at_bottom {
+            self.toast_back_latest_top
+        } else {
+            self.composer_card_top
+        };
         self.draw_toasts(&ctx, rect);
         splash::draw(self, &ctx, rect);
         if self.splash.is_some() {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
         self.brand.maintain(&ctx);
+        self.flush_profile(&ctx);
     }
 
     fn draw(&mut self, ui: &mut Ui, rect: Rect) {
+        self.poll_storage(ui.ctx());
+        self.poll_session_transfer();
+        self.poll_rewind(ui.ctx());
+        self.poll_git_write();
+        match self.workbench.poll_restore() {
+            Some(Err(error)) => self.notice(&error),
+            Some(Ok(Some(summary))) => self.notify(summary, 5.0, Some("check")),
+            _ => {}
+        }
+        self.poll_imports(ui.ctx());
+        self.refresh_user_commands(ui.ctx());
         self.titlebar_exclusions.clear();
         // Every text field uses one caret: a 2 px FreeHand-violet bar with rounded ends.
         let caret_color = self.palette.violet;
@@ -2100,12 +2317,13 @@ impl App {
         } else {
             barehand_ui::motion::SIDEBAR_EXIT_SECONDS
         };
-        let sidebar_progress = barehand_ui::motion::fraction_with(
-            &ctx,
-            Id::unique("sidebar-dock-open"),
-            if sidebar_visible { 1.0 } else { 0.0 },
-            sidebar_seconds,
-        );
+        let sidebar_target = if sidebar_visible { 1.0 } else { 0.0 };
+        let sidebar_progress =
+            barehand_ui::motion::fraction_with(&ctx, Id::unique("sidebar-dock-open"), sidebar_target, sidebar_seconds);
+        // Sampled after `fraction_with`, which registers this frame's target: a toggle is already
+        // "in flight" on the frame it starts, when the eased value still sits at the old end.
+        let sidebar_at_rest =
+            barehand_ui::motion::fraction_at_rest(&ctx, Id::unique("sidebar-dock-open"), sidebar_target);
         let sidebar_target_width = self.cfg.window.sidebar_width;
         let sidebar_layout_width = sidebar_target_width * sidebar_progress;
         // The width the sidebar will settle at. The Workbench drawer is sized from this target
@@ -2120,30 +2338,66 @@ impl App {
             barehand_ui::motion::CALM_SECONDS,
         );
         self.sidebar_overlay_progress = overlay_progress;
-        let (drawer_width, settled_main_width) =
-            main_drawer_widths(width, drawer_open, sidebar_settled_width, self.cfg.window.drawer_width);
-        let main_right = if drawer_open && !narrow {
-            rect.right() - drawer_width
+        // Workbench open/close is one reversible eased clock on Barehand's CALM_SECONDS curve.
+        // Both the main page edge and the drawer travel on this progress; layout widths for text
+        // wrapping stay at the settled width so the Session Log and Composer never rewrap mid-slide.
+        let drawer_target = if drawer_open { 1.0 } else { 0.0 };
+        let workbench_progress = barehand_ui::motion::fraction_with(
+            &ctx,
+            Id::unique("workbench-dock-open"),
+            drawer_target,
+            barehand_ui::motion::CALM_SECONDS,
+        );
+        let workbench_at_rest =
+            barehand_ui::motion::fraction_at_rest(&ctx, Id::unique("workbench-dock-open"), drawer_target);
+        // An exit slide has no open layout to size the drawer from, so it keeps the width the
+        // drawer settled at. Recomputing it from the closed layout would collapse the drawer to
+        // zero on the click frame and the page would jump back with no animation at all.
+        let drawer_target_width = if drawer_open {
+            let drawer_width = drawer_settled_width(width, sidebar_settled_width, self.cfg.window.drawer_width);
+            self.drawer_settled_width = drawer_width;
+            drawer_width
+        } else if workbench_at_rest {
+            0.0
         } else {
-            rect.right()
+            self.drawer_settled_width
         };
+        let (_, settled_main_width) = main_drawer_widths(width, drawer_target_width, sidebar_settled_width);
+        // The Session Log and Composer wrap at the width the page settles at, but adopting that
+        // width on the first frame of a slide rewraps and recentres the whole transcript before
+        // the slide has moved a pixel. Pin the width the page last rested at while any slide is in
+        // flight and adopt the settled one when they all come to rest.
+        let layout_main_width = if sidebar_at_rest && workbench_at_rest {
+            self.layout_main_width = settled_main_width;
+            settled_main_width
+        } else if self.layout_main_width > 0.0 {
+            self.layout_main_width
+        } else {
+            settled_main_width
+        };
+        self.slide_in_flight = !(sidebar_at_rest && workbench_at_rest);
+        let (main_right, drawer_translate_x) =
+            workbench_slide_geometry(rect.right(), drawer_target_width, workbench_progress, narrow);
         let main_rect = Rect::from_min_max(
             Pos2::new(sidebar_layout_width, 0.0),
             Pos2::new(main_right, rect.bottom()),
         );
-        let drawer_left = drawer_open.then(|| rect.right() - drawer_width);
+        let drawer_left = (!narrow && workbench_progress > 0.001).then_some(main_right);
         let menu_weight = (1.0 - sidebar_progress).clamp(0.0, 1.0);
         self.draw_header(ui, main_rect, rect.right(), drawer_left, menu_weight);
 
-        let has_model = self.has_usable_model();
-        if self.view_new {
-            if has_model {
-                self.draw_ready_welcome(ui, main_rect, settled_main_width);
+        if narrow && drawer_open && drawer_target_width >= width {
+            // The drawer covers every pixel below the title bar. Do not register invisible
+            // composer and log controls or spend frames laying them out underneath it.
+            self.composer_card_top = None;
+        } else if self.view_new {
+            if self.has_usable_model() {
+                self.draw_ready_welcome(ui, main_rect, layout_main_width);
             } else {
-                self.draw_setup_welcome(ui, main_rect, settled_main_width);
+                self.draw_setup_welcome(ui, main_rect, layout_main_width);
             }
         } else {
-            self.draw_session(ui, main_rect, settled_main_width);
+            self.draw_session(ui, main_rect, layout_main_width);
         }
         if sidebar_visible {
             // The strip follows title-bar semantics; only its hide control is a client button.
@@ -2174,37 +2428,64 @@ impl App {
         } else if !sidebar_visible {
             self.sidebar_brand_rect = None;
         }
-        if narrow && drawer_open {
+        if narrow && workbench_progress > 0.001 && drawer_target_width < width {
             // The narrow drawer is a fixed overlay: dim and dismiss it by clicking the page.
             // The title bar stays out of the scrim: its window buttons must keep their native
             // hover/click behavior and its color must match the drawer's tab bar.
-            let scrim_rect = Rect::from_min_max(Pos2::new(rect.left(), self.header_height()), rect.max);
-            let scrim = ui.interact(scrim_rect, Id::unique("drawer-scrim"), Sense::click());
-            ui.painter().rect_filled(scrim_rect, 0.0, Color32::from_black_alpha(96));
-            if scrim.clicked() {
-                self.workbench.open = false;
+            let scrim_rect = Rect::from_min_max(
+                Pos2::new(rect.left(), self.header_height()),
+                Pos2::new(rect.right() - drawer_target_width * workbench_progress, rect.bottom()),
+            );
+            ui.painter().rect_filled(
+                scrim_rect,
+                0.0,
+                Color32::from_black_alpha((96.0 * workbench_progress).round() as u8),
+            );
+            if drawer_open {
+                let scrim = ui.interact(scrim_rect, Id::unique("drawer-scrim"), Sense::click());
+                if scrim.clicked() {
+                    self.workbench.open = false;
+                }
             }
         }
-        if drawer_open {
-            let drawer_rect = Rect::from_min_max(Pos2::new(rect.right() - drawer_width, 0.0), rect.max);
-            let tabs_right = rect.right() - 12.0 - 3.0 * 34.0;
-            // The drawer slides in from its own edge; the page under it is already in place.
-            let arrival = barehand_ui::motion::Entrance::calm(Id::unique("workbench-drawer"));
-            let layer = ui.layer_id();
-            let mark = barehand_ui::motion::mark(ui.ctx(), layer);
-            workbench::draw(self, ui, drawer_rect, tabs_right);
-            arrival.settle(ui.ctx(), layer, mark, Vec2::new(barehand_ui::motion::DRAWER_FROM, 0.0));
-            let end = barehand_ui::motion::mark(ui.ctx(), layer);
-            barehand_ui::motion::remember_slide(
-                ui.ctx(),
-                Id::unique("workbench-drawer-slide"),
-                layer,
-                mark..end,
-                Vec2::new(barehand_ui::motion::DRAWER_FROM, 0.0),
-                barehand_ui::motion::CALM_SECONDS,
-            );
+        if drawer_open || workbench_progress > 0.001 {
+            // The drawer lives on its own layer at its settled rect and translates with one layer
+            // transform on the same clock as `main_rect.right()`. Its text never greys out during
+            // exit and `AreaState.interactable` makes the whole layer click-through while closing.
+            let drawer_layer = egui::LayerId::new(egui::Order::Background, Id::unique("workbench-drawer-layer"));
+            let drawer_rect = Rect::from_min_max(Pos2::new(rect.right() - drawer_target_width, 0.0), rect.max);
+            let tabs_right = rect.right() - CAPTION_WIDTH - if narrow { PANEL_TOGGLE_SPACE + 4.0 } else { 0.0 };
+            ui.scope_builder(egui::UiBuilder::new().layer_id(drawer_layer), |ui| {
+                ui.set_clip_rect(drawer_rect);
+                workbench::draw(self, ui, drawer_rect, tabs_right);
+            });
+            if drawer_translate_x.abs() > 0.001 {
+                ctx.transform_layer_shapes_after_rounding(
+                    drawer_layer,
+                    egui::emath::TSTransform::from_translation(Vec2::new(drawer_translate_x, 0.0)),
+                );
+            }
             if let Some(selector) = self.workbench.selector_rect {
-                self.titlebar_exclusions.push(selector);
+                self.titlebar_exclusions
+                    .push(selector.translate(Vec2::new(drawer_translate_x, 0.0)));
+            }
+            let drawn_rect = drawer_rect.translate(Vec2::new(drawer_translate_x, 0.0));
+            // Read clock time outside `memory_mut`: `memory_mut` and `input` both lock ContextImpl.
+            let now_time = ctx.input(|i| i.time);
+            ctx.memory_mut(|memory| {
+                memory.areas_mut().set_state(
+                    drawer_layer,
+                    egui::AreaState {
+                        pivot_pos: Some(drawn_rect.min),
+                        pivot: egui::Align2::LEFT_TOP,
+                        size: Some(drawn_rect.size()),
+                        interactable: drawer_open,
+                        last_became_visible_at: Some(now_time),
+                    },
+                );
+            });
+            if !drawer_open {
+                self.workbench.pump_terminals();
             }
         } else {
             self.workbench.pump_terminals();
@@ -2263,13 +2544,6 @@ impl App {
         default_model(&self.connections, &self.cfg)
     }
 
-    /// The model a saved conversation last used, or the default when that connection is gone.
-    fn session_model(&self, meta: &SessionMeta) -> Option<ModelChoice> {
-        meta.model_ref()
-            .and_then(|reference| resolve_model(&self.connections, &reference).ok())
-            .or_else(|| default_model(&self.connections, &self.cfg))
-    }
-
     /// A short human label for a resolved model, used in model-switch notes and toasts.
     fn model_choice_label(choice: &ModelChoice) -> String {
         let label = choice.model.label.trim();
@@ -2320,8 +2594,10 @@ impl App {
         })
     }
 
-    /// Hand the selected model to the running turn. False means no worker was running (the
-    /// saved session metadata is enough for the next message).
+    /// Hand the session's selected model to the running turn. False means no worker was running
+    /// (the saved session metadata is enough for the next message). A selection that cannot run
+    /// right now is not written into the turn: the running turn keeps its current model, and the
+    /// next queued message returns unsent when its turn is prepared.
     fn update_running_model(&self, session_id: &str, notice: Option<String>) -> Result<bool, String> {
         let Some(worker) = self.workers.get(session_id) else {
             return Ok(false);
@@ -2329,11 +2605,13 @@ impl App {
         let Some(meta) = self.sessions.iter().find(|session| session.id == session_id) else {
             return Ok(false);
         };
-        let Some(choice) = self.current_model() else {
+        let choice = session_choice(&self.connections, &self.cfg, meta).map_err(|error| error.to_string())?;
+        self.validate_turnable(&choice)?;
+        let Some(connection) = self.connections.get(choice.connection_index) else {
             return Err("The selected model is no longer available.".to_owned());
         };
-        self.validate_turnable(&choice)?;
-        let update = self.model_update_for(meta, &choice, self.current_effort(), notice)?;
+        let effort = fitted_session_effort(meta, connection, &choice, &self.cfg);
+        let update = self.model_update_for(meta, &choice, effort, notice)?;
         let mut slot = worker
             .model_updates
             .lock()
@@ -2342,11 +2620,15 @@ impl App {
         Ok(true)
     }
 
-    /// After the session metadata changed, hand the current selection to a running turn. A real
-    /// model switch records a yellow note at the next step; an effort-only change is applied
+    /// After the session metadata changed, hand the session's selection to a running turn. A
+    /// real model switch records a yellow note at the next step; an effort-only change is applied
     /// silently. The visible toast still answers the picker immediately.
     fn deliver_running_model_change(&mut self, session_id: &str, previous_ref: Option<ModelRef>) {
-        let new_choice = self.current_model();
+        let new_choice = self
+            .sessions
+            .iter()
+            .find(|session| session.id == session_id)
+            .and_then(|meta| session_choice(&self.connections, &self.cfg, meta).ok());
         let new_ref = new_choice.as_ref().map(|choice| choice.reference.clone());
         let new_label = new_choice
             .as_ref()
@@ -2363,7 +2645,11 @@ impl App {
                 self.notice(&toast);
             }
             Ok(_) => {}
-            Err(error) => self.notice(&error),
+            Err(error) => self.notice_with(
+                "The new model is not ready; the running turn keeps its current model",
+                "新模型尚未就绪，当前回合继续使用原模型",
+                error,
+            ),
         }
     }
 
@@ -2379,27 +2665,30 @@ impl App {
 
     /// Read the personal message-command folder (`~/.barehand/commands`); project folders are
     /// deliberately never scanned.
-    fn refresh_user_commands(&mut self) {
-        let dir = self.paths.root().join("commands");
-        let key = dir.to_string_lossy().into_owned();
-        if key == self.user_commands_key {
+    fn refresh_user_commands(&mut self, ctx: &Context) {
+        if !self.user_commands.needs_load() {
             return;
         }
-        let taken: Vec<&str> = slash::COMMANDS
-            .iter()
-            .map(|info| info.name.trim_start_matches('/'))
-            .collect();
-        self.user_commands = user_commands::load(&dir, &taken);
-        self.user_commands_key = key;
+        let dir = self.paths.root().join("commands");
+        self.user_commands.update(ctx, move |_, cancel| {
+            let taken: Vec<_> = slash::COMMANDS
+                .iter()
+                .map(|info| info.name.trim_start_matches('/'))
+                .collect();
+            Ok(user_commands::load(&dir, &taken, cancel))
+        });
     }
 
     /// Picking a conversation or opening Settings reads the commands folder again.
     fn reload_user_commands(&mut self) {
-        self.user_commands_key.clear();
-        self.refresh_user_commands();
+        self.user_commands.invalidate();
     }
 
     fn current_effort(&self) -> Option<String> {
+        self.effort_for_choice(self.current_model().as_ref())
+    }
+
+    fn effort_for_choice(&self, choice: Option<&ModelChoice>) -> Option<String> {
         if self.view_new
             && let Some(effort) = self.next_effort.clone()
         {
@@ -2407,16 +2696,21 @@ impl App {
         }
         self.current_meta()
             .and_then(|meta| meta.effort.clone())
-            .or_else(|| self.connection_default_effort())
+            .or_else(|| {
+                let choice = choice?;
+                let connection = self.connections.get(choice.connection_index)?;
+                connection_default_effort(connection, &choice.reference.model)
+            })
             .or_else(|| self.cfg.default_effort.clone())
             .and_then(normalized_effort)
     }
 
-    /// The effort the connection of the model in view prefers, before the application default.
-    fn connection_default_effort(&self) -> Option<String> {
-        let choice = self.current_model()?;
-        let connection = self.connections.get(choice.connection_index)?;
-        connection_default_effort(connection, &choice.reference.model)
+    fn connection_efforts_for(&self, provider: &str, model: &ModelEntry) -> Vec<String> {
+        self.connections
+            .iter()
+            .find(|connection| connection.id == provider)
+            .map(|connection| barehand_core::models::efforts_for_model(connection.style, &model.efforts))
+            .unwrap_or_else(|| model.efforts.clone())
     }
 
     fn picker_models(&self) -> Vec<model_picker::PickerModel> {
@@ -2431,7 +2725,7 @@ impl App {
                     model_id: model.id.clone(),
                     label: model.label.clone(),
                     service_name: connection.label.clone(),
-                    efforts: model.efforts.clone(),
+                    efforts: barehand_core::models::efforts_for_model(connection.style, &model.efforts),
                 });
             }
         }
@@ -2467,7 +2761,7 @@ impl App {
         let staged = picker_choice_is_staged(&choice);
         match choice {
             model_picker::PickerChoice::Model(index) => {
-                let Some(picked) = models.get(index).cloned() else {
+                let Some(picked) = models.get(index) else {
                     return;
                 };
                 let effort = self
@@ -2477,8 +2771,8 @@ impl App {
                     .or_else(|| self.current_effort());
                 let fitted = fit_effort(effort, &picked.efforts);
                 self.pending_picker_model = Some(PendingPickerModel {
-                    provider: picked.provider,
-                    model: picked.model_id,
+                    provider: picked.provider.clone(),
+                    model: picked.model_id.clone(),
                     effort: fitted,
                 });
             }
@@ -2601,6 +2895,7 @@ impl App {
     }
 
     fn invalidate_session_index(&mut self) {
+        self.archive_rows.invalidate();
         self.sidebar_rows.valid = false;
         self.sidebar_filter_last_query.clear();
         self.sidebar_filter_search.invalidate();
@@ -2618,8 +2913,8 @@ impl App {
     }
 
     fn notify_open(&mut self, text: impl Into<String>, seconds: f32, mark: Option<&'static str>, session: &str) {
-        let text: String = text.into();
-        let text = format!("{text} \u{b7} Open");
+        let mut text: String = text.into();
+        text.push_str(t(self.cfg.language, " · Open", " · 打开"));
         self.push_toast(text, seconds, mark, Some(session.to_owned()));
     }
 
@@ -2677,12 +2972,16 @@ impl App {
         }
     }
 
-    fn draft_key(&self) -> String {
+    fn draft_id(&self) -> &str {
         if self.view_new {
-            String::new()
+            ""
         } else {
-            self.view_session.clone().unwrap_or_default()
+            self.view_session.as_deref().unwrap_or_default()
         }
+    }
+
+    fn draft_key(&self) -> String {
+        self.draft_id().to_owned()
     }
 
     fn drafts_path(&self) -> PathBuf {
@@ -2739,12 +3038,16 @@ impl App {
         }
     }
 
-    /// Write the store plus the active composer without copying image bytes.
-    fn persist_drafts(&self) {
-        let mut stored: HashMap<String, crate::drafts::StoredDraft> = HashMap::new();
-        let active = self.draft_key();
+    fn persist_drafts(&mut self) {
+        self.profile_writes.drafts = true;
+    }
+
+    /// Snapshot the store plus the active composer without copying image bytes.
+    fn stored_drafts(&self) -> HashMap<String, crate::drafts::StoredDraft> {
+        let mut stored = HashMap::with_capacity(self.drafts.len());
+        let active = self.draft_id();
         for (key, draft) in &self.drafts {
-            if *key == active {
+            if key == active {
                 continue;
             }
             if let Some(snapshot) = store_draft(&draft.text, &draft.attachments) {
@@ -2752,9 +3055,9 @@ impl App {
             }
         }
         if let Some(snapshot) = store_draft(&self.composer, &self.composer_attachments) {
-            stored.insert(active, snapshot);
+            stored.insert(active.to_owned(), snapshot);
         }
-        let _ = crate::drafts::save(&self.drafts_path(), &stored);
+        stored
     }
 
     fn ui_state_path(&self) -> PathBuf {
@@ -2782,8 +3085,40 @@ impl App {
         self.unread.extend(self.manual_unread.iter().cloned());
     }
 
-    fn save_ui_state(&self) {
-        let _ = crate::ui_state::save(&self.ui_state_path(), &self.ui_state);
+    fn save_ui_state(&mut self) {
+        self.profile_writes.ui = true;
+    }
+
+    fn flush_profile(&mut self, ctx: &Context) {
+        if let Some(job) = &self.profile_writes.pending {
+            match job.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.notice_l("The profile writer stopped.", "用户数据保存线程已停止。")
+                }
+                Ok(Err(error)) => {
+                    self.notice_with("Could not save window state or drafts", "无法保存窗口状态或草稿", error)
+                }
+                Ok(Ok(())) => {}
+            }
+            self.profile_writes.pending = None;
+        }
+        if !self.profile_writes.ui && !self.profile_writes.drafts {
+            return;
+        }
+        let ui = std::mem::take(&mut self.profile_writes.ui).then(|| (self.ui_state_path(), self.ui_state.clone()));
+        let drafts =
+            std::mem::take(&mut self.profile_writes.drafts).then(|| (self.drafts_path(), self.stored_drafts()));
+        let writer = super::background::Worker::spawn(ctx, "barehand-profile", move |_, sender| {
+            // Try both files independently; a failure writing one must not discard the other.
+            let ui = ui.map_or(Ok(()), |(path, state)| crate::ui_state::save(&path, &state));
+            let drafts = drafts.map_or(Ok(()), |(path, stored)| crate::drafts::save(&path, &stored));
+            let _ = sender.send(ui.and(drafts));
+        });
+        match writer {
+            Ok(job) => self.profile_writes.pending = Some(job),
+            Err(error) => self.notice_with("Could not start the profile writer", "无法启动用户数据保存线程", error),
+        }
     }
 
     fn persist_unread(&mut self) {
@@ -2942,12 +3277,6 @@ impl App {
             }
         }
         self.start_history();
-        if !self.history.busy
-            && !self.history.dirty
-            && let Some(id) = self.history.session.clone()
-        {
-            self.maybe_request_suggestion(&id);
-        }
     }
 
     /// Drop the optimistic final assistant once its persisted row is in the loaded prefix.
@@ -2959,12 +3288,11 @@ impl App {
         if now <= pending.persisted_finals_before {
             return;
         }
-        let text = pending.text.clone();
         remove_optimistic_final(
             &mut self.view_items,
             self.history.rows,
             &mut self.history.optimistic,
-            &text,
+            &pending.text,
         );
         self.bump_view_items_revision();
         self.pending_final = None;
@@ -2997,9 +3325,9 @@ impl App {
     fn cancel_reading_anchors_for_input(&mut self, ctx: &Context, log_rect: Rect, dock: Rect, session_id: &str) {
         // Only input that actually reaches the main page counts. A wheel over the Settings sheet
         // (or any other foreground overlay) belongs to that overlay, not to the log underneath it.
-        let over = ctx
-            .input(|input| input.pointer.latest_pos())
-            .is_some_and(|position| log_rect.contains(position) && !dock.contains(position) && pointer_owns_main_layer(ctx, position));
+        let over = ctx.input(|input| input.pointer.latest_pos()).is_some_and(|position| {
+            log_rect.contains(position) && !dock.contains(position) && pointer_owns_main_layer(ctx, position)
+        });
         let (wheel, direct, press, escape) = ctx.input(|input| {
             let wheel = over && input.has_vertical_wheel_motion();
             (
@@ -3032,53 +3360,57 @@ impl App {
     }
 
     /// Scroll to the current find occurrence. The first pass uses the item top because a skipped
-    /// row may not have text shapes yet; the next few frames centre the exact matched text.
+    /// row may not have text shapes yet or its fold is still unfolding; keep following the exact
+    /// matched text until its position settles, not merely on the first frame it is painted.
     fn drive_find_scroll(&mut self, ui: &mut Ui, session_id: &str, content_width: f32) {
         let open = self.find.open && !self.find.scanning;
-        let current = self.find.hit().map(|hit| hit.0);
+        let hit = self.find.hit();
         if !open {
             self.find_scroll = None;
             return;
         }
-        if let Some(target) = self.find.scroll_to.take() {
-            if current == Some(target) {
-                if let Some(rect) = self.conversation_ui.find_target_rect {
-                    ui.scroll_to_rect(rect, Some(egui::Align::Center));
-                    self.find_scroll = None;
-                } else if let Some(top) = self.conversation_ui.item_top(target) {
-                    ui.scroll_to_rect(
-                        Rect::from_min_size(Pos2::new(0.0, top), Vec2::new(content_width, 1.0)),
-                        Some(egui::Align::Center),
-                    );
-                    self.find_scroll = Some(FindScroll {
-                        session: session_id.to_owned(),
-                        target,
-                        frames_left: 8,
-                    });
-                    self.timeline_jump = None;
-                    ui.ctx().request_repaint();
-                }
-            }
-            return;
+        if let Some(target) = self.find.scroll_to.take()
+            && hit.is_some_and(|(item, _)| item == target)
+        {
+            self.find_scroll = hit.map(|(_, ordinal)| FindScroll {
+                session: session_id.to_owned(),
+                target,
+                ordinal,
+                frames_left: 30,
+                last_y: None,
+                stable_frames: 0,
+            });
         }
-        let Some(scroll) = self.find_scroll.as_ref() else {
+        let Some(mut scroll) = self.find_scroll.take() else {
             return;
         };
-        if scroll.session != session_id || Some(scroll.target) != current {
-            self.find_scroll = None;
+        if scroll.session != session_id || hit != Some((scroll.target, scroll.ordinal)) {
             return;
         }
-        if let Some(rect) = self.conversation_ui.find_target_rect {
+        let exact = self.conversation_ui.find_target_rect;
+        let rect = exact.or_else(|| {
+            self.conversation_ui
+                .item_top(scroll.target)
+                .map(|top| Rect::from_min_size(Pos2::new(0.0, top), Vec2::new(content_width, 1.0)))
+        });
+        scroll.frames_left = scroll.frames_left.saturating_sub(1);
+        if let Some(rect) = rect {
             ui.scroll_to_rect(rect, Some(egui::Align::Center));
-            self.find_scroll = None;
-            self.timeline_jump = None;
-        } else if let Some(scroll) = self.find_scroll.as_mut()
-            && scroll.frames_left > 0
-        {
-            scroll.frames_left -= 1;
-            ui.ctx().request_repaint_after(Duration::from_millis(16));
+            let center = rect.center().y;
+            scroll.stable_frames = if scroll.last_y.is_some_and(|last| (last - center).abs() < 0.5) {
+                scroll.stable_frames.saturating_add(1)
+            } else {
+                0
+            };
+            scroll.last_y = Some(center);
         } else {
-            self.find_scroll = None;
+            scroll.stable_frames = 0;
+            scroll.last_y = None;
+        }
+        if scroll.frames_left > 0 && !(exact.is_some() && scroll.stable_frames >= 2) {
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+            self.timeline_jump = None;
+            self.find_scroll = Some(scroll);
         }
     }
 
@@ -3281,11 +3613,80 @@ impl App {
         }
     }
 
+    fn transfer_reads(&self, id: &str) -> bool {
+        self.transfer.as_ref().is_some_and(|transfer| transfer.source == id)
+    }
+
+    fn start_session_transfer(
+        &mut self,
+        ctx: &Context,
+        source: String,
+        work: impl FnOnce() -> Result<TransferResult, String> + Send + 'static,
+    ) {
+        match super::background::Worker::spawn(ctx, "barehand-session-files", move |_, tx| {
+            let _ = tx.send(work());
+        }) {
+            Ok(job) => {
+                self.transfer = Some(SessionTransfer { source, job });
+                self.notify_l("Copying conversation…", "正在复制对话…", 2.0, None);
+            }
+            Err(error) => self.notice_with("The copy could not start", "无法开始复制", error),
+        }
+    }
+
+    fn poll_session_transfer(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        let Some(transfer) = &self.transfer else { return };
+        let result = match transfer.job.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                Err(t(self.cfg.language, "The copy stopped unexpectedly.", "复制意外中止。").to_owned())
+            }
+        };
+        let still_here = self.view_session.as_deref() == Some(transfer.source.as_str());
+        self.transfer = None;
+        match result {
+            Ok(TransferResult::Branch(meta)) => {
+                let id = meta.id.clone();
+                self.index_session(*meta);
+                self.storage.workspaces.invalidate();
+                if still_here && !self.any_modal() {
+                    self.open_session(&id);
+                    self.workbench.refresh_changes();
+                    self.notice_l("Branched in a new chat.", "已在新对话中创建分支。");
+                } else {
+                    self.notify_open(
+                        t(self.cfg.language, "Open new branch", "打开新分支"),
+                        5.0,
+                        Some("check"),
+                        &id,
+                    );
+                }
+            }
+            Ok(TransferResult::Export(path)) => {
+                let text = match self.cfg.language {
+                    Language::Chinese => format!("已导出到 {}", path.display()),
+                    Language::English => format!("Exported to {}", path.display()),
+                };
+                self.notify(text, 4.0, Some("check"));
+            }
+            Err(error) => self.notice(&error),
+        }
+    }
+
     /// Fork the selected final reply into a new conversation sharing the same working folder.
-    fn branch_in_new_chat(&mut self, request: BranchRequest) {
+    fn branch_in_new_chat(&mut self, ctx: &Context, request: BranchRequest) {
         let Some(source_id) = self.view_session.clone() else {
             return;
         };
+        if self.transfer.is_some() || self.storage.busy() {
+            self.notice_l(
+                "Wait for the current file operation to finish.",
+                "请等待当前文件操作完成。",
+            );
+            return;
+        }
         if self.workers.contains_key(&source_id) {
             self.notice_l(
                 "Wait until this turn finishes before branching.",
@@ -3293,20 +3694,17 @@ impl App {
             );
             return;
         }
-        let branch = self.current_meta().filter(|meta| meta.id == source_id)
-            .ok_or_else(|| "The conversation is no longer available.".to_owned())
-            .and_then(|meta| branch_session(&self.store, meta, &request));
-        match branch {
-            Ok(meta) => {
-                let id = meta.id.clone();
-                self.index_session(meta);
-                self.open_session(&id);
-                self.conversation_ui = ConversationUiState::default();
-                self.workbench.refresh_changes();
-                self.notice_l("Branched in a new chat.", "已在新对话中创建分支。");
-            }
-            Err(error) => self.notice_with("The branch could not be created", "无法创建分支", error),
-        }
+        let Some(meta) = self.current_meta().cloned() else {
+            self.notice_l("The conversation is no longer available.", "该对话已不存在。");
+            return;
+        };
+        let store = self.store.clone();
+        let language = self.cfg.language;
+        self.start_session_transfer(ctx, source_id, move || {
+            branch_session(&store, &meta, &request)
+                .map(|meta| TransferResult::Branch(Box::new(meta)))
+                .map_err(|error| detail_text(language, "The branch could not be created", "无法创建分支", &error))
+        });
     }
 
     /// Rewind the latest failed turn to before its user message and send that message again.
@@ -3314,70 +3712,15 @@ impl App {
         let Some(session_id) = self.view_session.clone() else {
             return;
         };
-        if self.workers.contains_key(&session_id) {
-            self.notice_l(
-                "Wait until this turn finishes before trying again.",
-                "请等本轮结束后再重试。",
-            );
+        let Some(choice) = self.current_model() else {
+            self.notice_l("Connect a model before trying again.", "请先连接模型再重试。");
             return;
-        }
-        let session_files = match self.store.files(&session_id) {
-            Ok(files) => files,
-            Err(error) => {
-                self.notice_with("That conversation is no longer available", "该对话已不存在", error);
-                return;
-            }
         };
-        let mut next_id = self.next_attachment_id;
-        let mut images = Vec::new();
-        for name in &request.images {
-            let path = session_files.images().join(name);
-            match attachments::read_image_attachment(ctx, next_id, &path) {
-                Ok(attachment) => {
-                    images.push(attachment);
-                    next_id = next_id.wrapping_add(1);
-                }
-                Err(error) => {
-                    self.notice_with("The image could not be restored", "无法恢复图片", error);
-                    return;
-                }
-            }
-        }
-        for name in &request.audio {
-            let path = session_files.audio().join(name);
-            match attachments::read_audio_attachment(&path) {
-                Ok(audio) => {
-                    images.push(attachments::PendingAttachment {
-                        id: next_id,
-                        kind: attachments::PendingKind::Audio(audio),
-                    });
-                    next_id = next_id.wrapping_add(1);
-                }
-                Err(error) => {
-                    self.notice_with("The audio could not be restored", "无法恢复音频", error);
-                    return;
-                }
-            }
-        }
-        if let Err(error) = crate::rewind::truncate_conversation(&session_files, request.user_index) {
-            self.notice_with("The conversation could not be rewound", "无法回退对话", error);
+        if let Err(error) = self.validate_turnable(&choice) {
+            self.notice(&error);
             return;
         }
-        self.rewind_view_history(request.user_index);
-        self.next_attachment_id = next_id;
-        let draft_text = std::mem::take(&mut self.composer);
-        let draft_attachments = std::mem::take(&mut self.composer_attachments);
-        self.composer = request.text;
-        self.composer_attachments = images;
-        let fresh_items = self.conversation_items(&session_id);
-        self.replace_view_items(fresh_items);
-        self.conversation_ui = ConversationUiState::default();
-        self.scroll_conversation_to_latest(false);
-        self.send_current(ctx);
-        if self.workers.contains_key(&session_id) {
-            self.composer = draft_text;
-            self.composer_attachments = draft_attachments;
-        }
+        self.start_rewind(ctx, session_id, request, None);
     }
 
     fn overlay_open(&self) -> bool {
@@ -3391,6 +3734,7 @@ impl App {
             || self.branch_chip.new_branch_open
             || self.git_quick.is_some()
             || self.image_viewer.is_some()
+            || self.rewinding.is_some()
             || self.rewind_dialog.is_some()
     }
 
@@ -3532,6 +3876,7 @@ impl App {
     fn open_archived(&mut self) {
         self.overlay_suppress = true;
         self.model_picker_open = false;
+        self.archive_rows.clear();
         self.archived_project = None;
         self.archived_open = true;
     }
@@ -3556,6 +3901,7 @@ impl App {
     }
 
     fn open_project_menu(&mut self, project: &Project, anchor: Pos2) {
+        self.archive_rows.clear();
         self.context_menu = None;
         self.overlay_suppress = true;
         self.model_picker_open = false;
@@ -3624,7 +3970,9 @@ impl App {
 
     pub fn finish_text_drag(&mut self, ctx: &Context) {
         self.label_drag = LabelDrag::Idle;
-        ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().clear_selection();
+        ctx.plugin::<egui::text_selection::LabelSelectionState>()
+            .lock()
+            .clear_selection();
     }
     pub(super) fn drag_style(&self) -> barehand_platform::drag_out::DragStyle {
         let rgb = |color: Color32| ((u32::from(color.r())) << 16) | (u32::from(color.g()) << 8) | u32::from(color.b());
@@ -3925,7 +4273,7 @@ impl App {
                     self.notice(&error);
                 }
             }
-            ContextAction::Branch(request) => self.branch_in_new_chat(request),
+            ContextAction::Branch(request) => self.branch_in_new_chat(ctx, request),
             ContextAction::Retry(request) => self.retry_turn(request, ctx),
             ContextAction::RewindTo { user_index } => {
                 if let Some(ConvItem::User {
@@ -3992,14 +4340,40 @@ impl App {
     }
 
     fn composer_paste(&mut self, ctx: &Context) {
-        let Ok(text) = barehand_platform::clipboard::read_text() else {
-            self.notice_l("The clipboard has no text.", "剪贴板中没有文本。");
-            return;
-        };
-        if text.is_empty() {
-            return;
+        self.composer_paste_from_host(ctx, false);
+    }
+
+    pub(super) fn composer_wants_clipboard_paste(&self, ctx: &Context) -> bool {
+        !self.any_modal()
+            && self.splash.is_none()
+            && !self.model_picker_open
+            && !self.workbench.terminal_focused()
+            && (self.focus_composer || ctx.memory(|memory| memory.has_focus(Id::unique("composer-input"))))
+    }
+
+    pub(super) fn composer_paste_from_host(&mut self, ctx: &Context, prefer_text: bool) {
+        use barehand_platform::clipboard::{Paste, read_paste};
+        match read_paste(prefer_text) {
+            Ok(Paste::Text(text)) if !text.is_empty() => {
+                if text.contains("\r\n") {
+                    self.composer_insert_text(ctx, &text.replace("\r\n", "\n"));
+                } else {
+                    self.composer_insert_text(ctx, &text);
+                }
+            }
+            Ok(Paste::Files(paths)) => self.attach_paths(ctx, paths),
+            Ok(Paste::Image(image)) => self.queue_attachment(ctx, attachments::Import::Image(image)),
+            Ok(Paste::Wave(bytes)) => self.queue_attachment(
+                ctx,
+                attachments::Import::Wave {
+                    dir: self.paths.root().join("clipboard"),
+                    bytes,
+                },
+            ),
+            Ok(Paste::Text(_)) => self.notice_l("The clipboard has nothing to paste.", "剪贴板中没有可粘贴的内容。"),
+            Err(error) => self.notice(&error),
         }
-        self.composer_insert_text(ctx, &text);
+        ctx.request_repaint();
     }
 
     fn composer_insert_text(&mut self, ctx: &Context, text: &str) {
@@ -4012,7 +4386,10 @@ impl App {
                 let [min, max] = range.sorted_cursors();
                 (min.index.0, max.index.0)
             })
-            .unwrap_or((self.composer.chars().count(), self.composer.chars().count()));
+            .unwrap_or_else(|| {
+                let end = self.composer.chars().count();
+                (end, end)
+            });
         if let (Some(start_byte), Some(end_byte)) =
             (char_offset(&self.composer, start), char_offset(&self.composer, end))
         {
@@ -4060,10 +4437,10 @@ impl App {
         let Some(session_id) = self.view_session.clone() else {
             return;
         };
-        if self.workers.contains_key(&session_id) {
+        if self.workers.contains_key(&session_id) || self.transfer_reads(&session_id) {
             self.notice_l(
-                "Wait until this turn finishes before rewinding.",
-                "请等本轮结束后再回退。",
+                "Wait for the conversation to finish working before rewinding.",
+                "请等对话处理完成后再回退。",
             );
             return;
         }
@@ -4101,93 +4478,165 @@ impl App {
     }
 
     fn perform_rewind(&mut self, ctx: &Context, state: rewind_dialog::RewindState) {
-        let session_id = state.session_id.clone();
-        if self.workers.contains_key(&session_id) {
+        let message = RetryRequest {
+            user_index: state.user_index,
+            text: state.text,
+            images: state.images,
+            audio: state.audio,
+            ts: state.ts,
+        };
+        let plan = crate::rewind::FilePlan {
+            turn: state.turn,
+            boundary: state.boundary,
+            restore: state.restore_files,
+            force: state.conflicts > 0,
+        };
+        self.start_rewind(ctx, state.session_id, message, Some(plan));
+    }
+
+    fn start_rewind(
+        &mut self,
+        ctx: &Context,
+        session_id: String,
+        message: RetryRequest,
+        plan: Option<crate::rewind::FilePlan>,
+    ) {
+        if self.file_operation_busy()
+            || self.view_session.as_deref() != Some(&session_id)
+            || self.workers.contains_key(&session_id)
+            || self.transfer_reads(&session_id)
+            || self.imports.pending(&session_id)
+        {
             self.notice_l(
-                "Wait until this turn finishes before rewinding.",
-                "请等本轮结束后再回退。",
+                "Wait for the conversation to finish working before rewinding.",
+                "请等对话处理完成后再回退。",
             );
-            self.rewind_dialog = None;
             return;
         }
-        let Some(meta) = self.sessions.iter().find(|session| session.id == session_id).cloned() else {
+        let Some(meta) = self.current_meta() else {
             self.notice_l("That conversation is no longer available.", "该对话已不存在。");
-            self.rewind_dialog = None;
             return;
         };
-        let session_files = match self.store.files(&session_id) {
+        let work_dir = PathBuf::from(&meta.cwd);
+        let files = match self.store.files(&session_id) {
             Ok(files) => files,
             Err(error) => {
                 self.notice_with("The conversation files are unavailable", "对话文件不可用", error);
-                self.rewind_dialog = None;
                 return;
             }
         };
-        let work_dir = std::path::Path::new(&meta.cwd);
-        if state.restore_files
-            && let Some(turn) = state.turn
-            && let Err(error) = crate::rewind::restore_files(&session_files.dir, work_dir, turn, state.conflicts > 0)
-        {
-            self.notice_with("The files could not be restored", "无法恢复文件", error);
-            self.rewind_dialog = None;
-            return;
-        }
-        if let Err(error) = crate::rewind::truncate_conversation(&session_files, state.user_index) {
-            self.notice_with("The conversation could not be rewound", "无法回退对话", error);
-            self.rewind_dialog = None;
-            return;
-        }
-        self.rewind_view_history(state.user_index);
-        self.suggestions.remove(&session_id);
-        if let Some(turn) = state.turn
-            && let Err(error) = crate::rewind::truncate_checkpoints(&session_files.dir, work_dir, turn)
-        {
-            self.notice_with("The checkpoint list could not be updated", "无法更新检查点列表", error);
-        }
-        self.composer = state.text;
-        self.composer_attachments.clear();
-        for name in &state.images {
-            let path = session_files.images().join(name);
-            let id = self.next_attachment_id;
-            match attachments::read_image_attachment(ctx, id, &path) {
-                Ok(attachment) => {
-                    self.next_attachment_id = self.next_attachment_id.wrapping_add(1);
-                    self.composer_attachments.push(attachment);
+        let first_id = self.next_attachment_id;
+        self.next_attachment_id = first_id.wrapping_add((message.images.len() + message.audio.len()) as u64);
+        let textures = ctx.clone();
+        let job = super::background::Worker::spawn(ctx, "barehand-rewind", move |_, tx| {
+            let result = (|| {
+                let mut attachments = Vec::with_capacity(message.images.len() + message.audio.len());
+                for name in message.images {
+                    let id = first_id.wrapping_add(attachments.len() as u64);
+                    attachments.push(returned_image(&textures, id, &files.images(), name.clone(), name)?);
                 }
-                Err(error) => {
-                    self.notice_with("An image could not be restored", "无法恢复某张图片", error);
-                }
-            }
-        }
-        for name in &state.audio {
-            let path = session_files.audio().join(name);
-            let id = self.next_attachment_id;
-            match attachments::read_audio_attachment(&path) {
-                Ok(audio) => {
-                    self.next_attachment_id = self.next_attachment_id.wrapping_add(1);
-                    self.composer_attachments.push(attachments::PendingAttachment {
-                        id,
-                        kind: attachments::PendingKind::Audio(audio),
+                for name in message.audio {
+                    let path = files.audio().join(&name);
+                    if !barehand_core::paths::is_safe_component(&name)
+                        || !path.symlink_metadata().is_ok_and(|meta| meta.is_file())
+                    {
+                        return Err(format!("Audio file unavailable: {name}"));
+                    }
+                    attachments.push(attachments::PendingAttachment {
+                        id: first_id.wrapping_add(attachments.len() as u64),
+                        kind: attachments::PendingKind::Audio(attachments::read_audio_attachment(&path)?),
                     });
                 }
-                Err(error) => {
-                    self.notice_with("The audio could not be restored", "无法恢复音频", error);
-                }
-            }
+                let warning = crate::rewind::apply(
+                    &files,
+                    &work_dir,
+                    message.user_index,
+                    &message.text,
+                    message.ts,
+                    plan.as_ref(),
+                )?;
+                Ok(Rewound {
+                    session: session_id,
+                    index: message.user_index,
+                    draft: ComposerDraft {
+                        text: message.text,
+                        attachments,
+                    },
+                    retry: plan.is_none(),
+                    warning,
+                })
+            })();
+            let _ = tx.send(result);
+        });
+        match job {
+            Ok(job) => self.rewinding = Some(job),
+            Err(error) => self.notice_with("Rewind could not start", "无法开始回退", error),
         }
+        ctx.request_repaint();
+    }
+
+    fn poll_rewind(&mut self, ctx: &Context) {
+        use std::sync::mpsc::TryRecvError;
+        let Some(job) = &self.rewinding else { return };
+        let result = match job.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("The rewind worker stopped.".into()),
+            Ok(result) => result,
+        };
+        self.rewinding = None;
+        let done = match result {
+            Ok(result) => result,
+            Err(error) => {
+                self.notice_with("The conversation could not be rewound", "无法回退对话", error);
+                return;
+            }
+        };
+        if self.view_session.as_deref() != Some(&done.session) {
+            self.conv_cache.remove(&done.session);
+            self.notify_open(
+                t(self.cfg.language, "Rewound conversation", "对话已回退"),
+                5.0,
+                None,
+                &done.session,
+            );
+            self.drafts.insert(done.session, done.draft);
+            return;
+        }
+        self.rewind_view_history(done.index);
+        if let Some(error) = done.warning {
+            self.notice_with("The checkpoint list could not be updated", "无法更新检查点列表", error);
+        }
+        let previous = std::mem::replace(&mut self.composer, done.draft.text);
+        let attachments = std::mem::replace(&mut self.composer_attachments, done.draft.attachments);
         self.focus_composer = true;
-        self.view_session = Some(session_id.clone());
-        let fresh_items = self.conversation_items(&session_id);
+        let fresh_items = self.conversation_items(&done.session);
         self.replace_view_items(fresh_items);
         self.conversation_ui = ConversationUiState::default();
         self.scroll_conversation_to_latest(false);
         self.workbench.refresh_changes();
-        self.reload_sessions();
-        self.rewind_dialog = None;
-        self.notice_l(
-            "Rewound. The message is back in the composer for editing.",
-            "已回退。消息已回到输入框，可继续编辑。",
-        );
+        self.workbench.refresh_files();
+        self.invalidate_session_index();
+        if done.retry {
+            // Retry is already expanded user text, not a new slash command.
+            self.send_message(ctx, false);
+            if self.workers.contains_key(&done.session) {
+                self.composer = previous;
+                self.composer_attachments = attachments;
+                return;
+            }
+        } else {
+            self.notice_l(
+                "Rewound. The message is back in the composer for editing.",
+                "已回退。消息已回到输入框，可继续编辑。",
+            );
+        }
+        if !previous.is_empty() {
+            if !self.composer.is_empty() {
+                self.composer.push_str("\n\n");
+            }
+            self.composer.push_str(&previous);
+        }
+        self.composer_attachments.extend(attachments);
     }
 
     fn new_conversation_in_project(&mut self, name: &str) {
@@ -4381,28 +4830,16 @@ impl App {
         self.notify_l("archived", "已归档", 4.0, None);
     }
 
-    fn export_session(&mut self, id: &str, format: crate::export::Format) {
-        let meta = match self.store.load(id) {
-            Ok(meta) => meta,
-            Err(error) => {
-                self.notice_with("That conversation is no longer available", "该对话已不存在", error);
-                return;
-            }
+    fn export_session(&mut self, ctx: &Context, id: &str, format: crate::export::Format) {
+        if self.transfer.is_some() {
+            self.notice_l("Wait for the current copy to finish.", "请等待当前复制操作完成。");
+            return;
+        }
+        let Some(meta) = self.sessions.iter().find(|meta| meta.id == id) else {
+            self.notice_l("That conversation is no longer available.", "该对话已不存在。");
+            return;
         };
-        let files = match self.store.files(id) {
-            Ok(files) => files,
-            Err(error) => {
-                self.notice_with("That conversation is no longer available", "该对话已不存在", error);
-                return;
-            }
-        };
-        let content = match crate::export::render_session(&meta, &files, format) {
-            Ok(content) => content,
-            Err(error) => {
-                self.notice_with("The conversation could not be exported", "无法导出对话", error);
-                return;
-            }
-        };
+        // The native Save dialog is modal by design. Do no disk or rendering work on cancel.
         let label = format.label();
         let extension = format.extension();
         let default_name = export_file_name(&meta.title, &meta.id, extension);
@@ -4422,15 +4859,18 @@ impl App {
                 return;
             }
         };
-        if let Err(error) = barehand_core::paths::atomic_write(&destination, content.as_bytes()) {
-            self.notice_with("The export could not be written", "无法写入导出文件", error);
-            return;
-        }
-        let text = match self.cfg.language {
-            Language::Chinese => format!("已导出到 {}", destination.display()),
-            Language::English => format!("Exported to {}", destination.display()),
-        };
-        self.notify(text, 4.0, None);
+        let store = self.store.clone();
+        let language = self.cfg.language;
+        let source = id.to_owned();
+        self.start_session_transfer(ctx, id.to_owned(), move || {
+            let meta = store.load(&source).map_err(|e| e.to_string())?;
+            let files = store.files(&source).map_err(|e| e.to_string())?;
+            let content = crate::export::render_session(&meta, &files, format)
+                .map_err(|e| detail_text(language, "The conversation could not be exported", "无法导出对话", &e))?;
+            barehand_core::paths::atomic_write(&destination, content.as_bytes())
+                .map_err(|e| detail_text(language, "The export could not be written", "无法写入导出文件", &e))?;
+            Ok(TransferResult::Export(destination))
+        });
     }
 
     fn show_context_view(&mut self, id: &str) {
@@ -4446,20 +4886,44 @@ impl App {
         self.workbench.stop_terminals_for_workspace(cwd);
     }
 
+    /// Every foreground action that can change a working tree shares the same exclusion gate.
+    /// Workers continue when their originating tab closes, so visibility is not a busy flag.
+    fn file_operation_busy(&self) -> bool {
+        self.rewinding.is_some()
+            || self.workbench.restoring()
+            || self.workbench.git_busy()
+            || self.branch_chip.busy()
+            || self.storage.busy()
+    }
+
     fn workspace_busy(&self, workspace: &Path) -> bool {
-        self.sessions
-            .iter()
-            .any(|meta| self.workers.contains_key(&meta.id) && crate::same_file_path(Path::new(&meta.cwd), workspace))
+        self.file_operation_busy()
+            || self.sessions.iter().any(|meta| {
+                (self.workers.contains_key(&meta.id)
+                    || self.side_running.contains_key(&meta.id)
+                    || self.transfer_reads(&meta.id))
+                    && crate::same_file_path(Path::new(&meta.cwd), workspace)
+            })
     }
 
     fn refresh_workbench_files(&mut self) {
         self.workbench.refresh_files();
     }
 
-    fn run_git_quick(&mut self, kind: crate::gui::git_panel::QuickKind, message: &str) {
-        match self.workbench.run_quick_git(kind, message) {
-            Ok(text) => self.notify(text, 4.0, Some("check")),
-            Err(error) => self.notice(&error),
+    fn poll_git_write(&mut self) {
+        use super::git_panel::WriteResult;
+        if !self.workbench.git_busy() {
+            return;
+        }
+        let cwd = self.current_folder().map(PathBuf::from);
+        if let Some(result) = self.workbench.poll_git(cwd.as_deref()) {
+            self.workbench.refresh_files();
+            match result {
+                WriteResult::Done => {}
+                WriteResult::Notice(text) => self.notify(text, 4.0, Some("check")),
+                WriteResult::Failed(error) => self.notice(&error),
+                WriteResult::OpenProject(path) => self.open_project_path(path),
+            }
         }
     }
 
@@ -4467,7 +4931,9 @@ impl App {
         let Ok(mut meta) = self.store.load(id) else {
             return false;
         };
-        if meta.id != id || !meta.archived { return false; }
+        if meta.id != id || !meta.archived {
+            return false;
+        }
         meta.archived = false;
         if let Err(error) = self.store.save_meta(&meta) {
             self.notice_with("The conversation could not be saved", "无法保存对话", error);
@@ -4497,6 +4963,10 @@ impl App {
     }
 
     fn delete_session(&mut self, id: &str) -> bool {
+        if self.transfer_reads(id) {
+            self.notice_l("Wait for the current copy to finish.", "请等待当前复制操作完成。");
+            return false;
+        }
         if self.workers.contains_key(id) {
             self.notice_l(
                 "Stop the running turn before deleting this conversation.",
@@ -4514,7 +4984,6 @@ impl App {
         }
         self.clear_side_lane(id);
         self.workbench.stop_terminals_for_session(id);
-        self.suggestions.remove(id);
         self.title_attempted.remove(id);
         self.hooks_started.remove(id);
         self.drafts.remove(id);
@@ -4541,8 +5010,12 @@ impl App {
     }
 
     fn current_working_directory(&self) -> Option<String> {
+        self.current_folder().map(str::to_owned)
+    }
+
+    fn current_folder(&self) -> Option<&str> {
         if let Some(meta) = self.current_meta() {
-            return Some(meta.cwd.clone());
+            return (!meta.cwd.trim().is_empty()).then_some(meta.cwd.as_str());
         }
         if self.view_new
             && let Some(name) = &self.pending_project
@@ -4552,13 +5025,19 @@ impl App {
                 .projects
                 .iter()
                 .find(|project| &project.name == name)
-                .map(|project| project.path.clone());
+                .map(|project| project.path.as_str())
+                .filter(|path| !path.trim().is_empty());
         }
         None
     }
 
     fn first_message_context(&self, cwd: &Path, journal: Option<&Path>) -> barehand_agent::FirstMessageContext {
-        let projects: Vec<_> = self.cfg.projects.iter().map(|project| PathBuf::from(&project.path)).collect();
+        let projects: Vec<_> = self
+            .cfg
+            .projects
+            .iter()
+            .map(|project| PathBuf::from(&project.path))
+            .collect();
         let context_cwd = cwd.to_path_buf();
         let context_journal = journal.map(Path::to_path_buf);
         Arc::new(move || -> String {
@@ -4566,7 +5045,8 @@ impl App {
             let mut env = barehand_agent::context::EnvInfo::collect(&context_cwd, &host);
             env.date = barehand_platform::system::local_today();
             env.journal = context_journal.clone();
-            let project_instructions = projects.iter()
+            let project_instructions = projects
+                .iter()
                 .find(|root| crate::folder_is_inside_or_equal(root, &context_cwd))
                 .and_then(|root| barehand_agent::context::load_project_instructions(root));
             barehand_agent::context::render_context(&env, project_instructions.as_ref())
@@ -4574,51 +5054,7 @@ impl App {
     }
 
     fn validate_turnable(&self, choice: &ModelChoice) -> Result<(), String> {
-        let Some(connection) = self.connections.get(choice.connection_index) else {
-            return Err("The selected model is no longer available.".into());
-        };
-        if !connection.connected {
-            return Err(format!(
-                "{} is not connected. Add its details in Settings.",
-                connection.service.name
-            ));
-        }
-        if connection.base_url.trim().is_empty() {
-            return Err(format!(
-                "{} has no API base URL. Set one in Settings.",
-                connection.service.name
-            ));
-        }
-        if choice.model.context_window.is_none_or(|window| window == 0) {
-            return Err(format!(
-                "{} has no context window. Add one in Settings → Models.",
-                connection.service.name
-            ));
-        }
-        if connection.service.auth == ServiceAuth::ApiKey && connection.api_key.is_none() {
-            return Err(format!(
-                "{} needs an API key. Add one in Settings.",
-                connection.service.name
-            ));
-        }
-        if self.engine.is_none() {
-            return Err("PowerShell 7 or Windows PowerShell 5.1 was not found.".into());
-        }
-        Ok(())
-    }
-
-    fn pending_image_count(&self) -> usize {
-        self.composer_attachments
-            .iter()
-            .filter(|attachment| matches!(&attachment.kind, attachments::PendingKind::Image(_)))
-            .count()
-    }
-
-    fn pending_audio_count(&self) -> usize {
-        self.composer_attachments
-            .iter()
-            .filter(|attachment| matches!(&attachment.kind, attachments::PendingKind::Audio(_)))
-            .count()
+        validate_turnable_choice(&self.connections, choice, self.engine.is_some())
     }
 
     /// Store the queued pictures in the session and turn them into model content parts.
@@ -4647,11 +5083,7 @@ impl App {
         for image in images {
             let name = store_image(&files, &image.bytes, &image.extension).map_err(|error| error.to_string())?;
             if supported {
-                let data_uri = format!(
-                    "data:{};base64,{}",
-                    image.mime,
-                    attachments::base64_encode(&image.bytes)
-                );
+                let data_uri = attachments::data_uri(&image.mime, &image.bytes);
                 user_images.push(UserImage {
                     file_name: name.clone(),
                     data_uri,
@@ -4700,7 +5132,7 @@ impl App {
         for audio in audios {
             let bytes = attachments::read_bounded(&audio.path, attachments::MAX_AUDIO_BYTES)?;
             let name = store_audio(&files, &bytes, &audio.extension).map_err(|error| error.to_string())?;
-            let data_uri = format!("data:{};base64,{}", audio.mime, attachments::base64_encode(&bytes));
+            let data_uri = attachments::data_uri(&audio.mime, &bytes);
             user_audio.push(UserAudio {
                 file_name: name.clone(),
                 name: audio.name.clone(),
@@ -4798,7 +5230,7 @@ impl App {
         for stored in images {
             let path = files.images().join(stored);
             if supports_image {
-                let bytes = std::fs::read(&path)
+                let bytes = attachments::read_bounded(&path, attachments::MAX_IMAGE_BYTES)
                     .map_err(|error| format!("Could not read the queued image {stored}: {error}"))?;
                 let extension = Path::new(stored)
                     .extension()
@@ -4806,7 +5238,7 @@ impl App {
                     .unwrap_or("png")
                     .to_ascii_lowercase();
                 let mime = attachments::image_mime(&extension);
-                let data_uri = format!("data:{mime};base64,{}", attachments::base64_encode(&bytes));
+                let data_uri = attachments::data_uri(&mime, &bytes);
                 user_images.push(UserImage {
                     file_name: stored.to_owned(),
                     data_uri,
@@ -4830,11 +5262,7 @@ impl App {
                 .to_ascii_lowercase();
             let bytes = attachments::read_bounded(path, attachments::MAX_AUDIO_BYTES)?;
             let stored = store_audio(&files, &bytes, &extension).map_err(|error| error.to_string())?;
-            let data_uri = format!(
-                "data:{};base64,{}",
-                attachments::audio_mime(&extension),
-                attachments::base64_encode(&bytes)
-            );
+            let data_uri = attachments::data_uri(attachments::audio_mime(&extension), &bytes);
             user_audio.push(UserAudio {
                 file_name: stored.clone(),
                 name: file.name.clone(),
@@ -4888,100 +5316,54 @@ impl App {
     }
 
     fn attach_paths(&mut self, ctx: &Context, paths: Vec<PathBuf>) {
-        let mut errors = Vec::new();
         for path in paths {
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .map(str::to_owned)
-                .unwrap_or_else(|| path.to_string_lossy().into_owned());
-            if attachments::is_image_path(&path) {
-                if self.pending_image_count() >= attachments::MAX_IMAGES {
-                    errors.push(match self.cfg.language {
-                        Language::Chinese => format!("{name}：最多八张图片"),
-                        Language::English => format!("{name}: Eight images at most"),
-                    });
-                    continue;
-                }
-                let id = self.next_attachment_id;
-                match attachments::read_image_attachment(ctx, id, &path) {
-                    Ok(attachment) => {
-                        self.next_attachment_id = self.next_attachment_id.wrapping_add(1);
-                        self.composer_attachments.push(attachment);
-                    }
-                    Err(error) => errors.push(format!("{name}: {error}")),
-                }
-            } else if attachments::is_audio_path(&path) {
-                if self.pending_audio_count() >= attachments::MAX_AUDIOS {
-                    errors.push(match self.cfg.language {
-                        Language::Chinese => format!("{name}：最多八段音频"),
-                        Language::English => format!("{name}: Eight audio clips at most"),
-                    });
-                    continue;
-                }
-                let duplicate = self.composer_attachments.iter().any(|attachment| {
-                    matches!(&attachment.kind, attachments::PendingKind::Audio(audio) if audio.path == path)
-                });
-                if duplicate {
-                    continue;
-                }
-                let id = self.next_attachment_id;
-                match attachments::read_audio_attachment(&path) {
-                    Ok(audio) => {
-                        self.next_attachment_id = self.next_attachment_id.wrapping_add(1);
-                        self.composer_attachments.push(attachments::PendingAttachment {
-                            id,
-                            kind: attachments::PendingKind::Audio(audio),
-                        });
-                    }
-                    Err(error) => errors.push(format!("{name}: {error}")),
-                }
-            } else {
-                let duplicate = self.composer_attachments.iter().any(|attachment| {
-                    matches!(
-                        &attachment.kind,
-                        attachments::PendingKind::File(attachments::PendingFile {
-                            content: attachments::PendingFileContent::Path(existing),
-                            ..
-                        }) if existing == &path
-                    )
-                });
-                if duplicate {
-                    continue;
-                }
-                let id = self.next_attachment_id;
-                match attachments::read_file_attachment(&path) {
-                    Ok(file) => {
-                        self.next_attachment_id = self.next_attachment_id.wrapping_add(1);
-                        self.composer_attachments.push(attachments::PendingAttachment {
-                            id,
-                            kind: attachments::PendingKind::File(file),
-                        });
-                    }
-                    Err(error) => errors.push(format!("{name}: {error}")),
-                }
-            }
+            self.queue_attachment(ctx, attachments::Import::Path(path));
         }
-        if !errors.is_empty() {
-            self.notice(&errors.join("\n"));
-        }
-        self.focus_composer = true;
     }
 
     fn attach_pasted_image(&mut self, ctx: &Context, image: Arc<egui::ColorImage>) {
-        if self.pending_image_count() >= attachments::MAX_IMAGES {
-            self.notice(t(self.cfg.language, "Eight images at most", "最多八张图片"));
+        self.queue_attachment(ctx, attachments::Import::Pixels(image));
+    }
+
+    fn queue_attachment(&mut self, ctx: &Context, source: attachments::Import) {
+        let key = self.view_session.as_deref().unwrap_or_default();
+        if !self.imports.push(key, self.next_attachment_id, source) {
+            self.notice_l(
+                "Too many attachments waiting. Try a smaller batch.",
+                "等待处理的附件过多，请分批添加。",
+            );
             return;
         }
-        let id = self.next_attachment_id;
-        match attachments::image_attachment_from_color_image(ctx, id, &image) {
-            Ok(attachment) => {
-                self.next_attachment_id = self.next_attachment_id.wrapping_add(1);
-                self.composer_attachments.push(attachment);
-                self.focus_composer = true;
+        self.next_attachment_id = self.next_attachment_id.wrapping_add(1);
+        self.focus_composer = true;
+        ctx.request_repaint();
+    }
+
+    fn poll_imports(&mut self, ctx: &Context) {
+        if let Some((key, batch)) = self.imports.poll() {
+            let errors = if key == self.draft_id() {
+                batch.append_to(&mut self.composer_attachments)
+            } else if key.is_empty() || self.sessions.iter().any(|meta| meta.id == key) {
+                batch.append_to(&mut self.drafts.entry(key).or_default().attachments)
+            } else {
+                Vec::new() // deleted while loading
+            };
+            if !errors.is_empty() {
+                self.notice(&errors.join("\n"));
+            }
+        }
+        if let Some(key) = self.imports.next_draft() {
+            let existing = if key == self.draft_id() {
+                self.composer_attachments.as_slice()
+            } else {
+                self.drafts
+                    .get(key)
+                    .map_or(&[][..], |draft| draft.attachments.as_slice())
+            };
+            if let Err(error) = self.imports.start(ctx, existing) {
+                self.notice_with("Attachments could not be loaded", "无法加载附件", error);
                 ctx.request_repaint();
             }
-            Err(error) => self.notice(&error),
         }
     }
 
@@ -5039,6 +5421,14 @@ impl App {
         audios: Vec<UserAudio>,
     ) -> Result<(), String> {
         self.validate_turnable(choice)?;
+        if self.storage.transferring(Path::new(&meta.cwd)) {
+            return Err(t(
+                self.cfg.language,
+                "Wait for the workspace transfer to finish.",
+                "请等待工作区传输完成。",
+            )
+            .to_owned());
+        }
         let files = self.store.files(&meta.id).map_err(|error| error.to_string())?;
         let transcript = files.transcript();
         let cwd = PathBuf::from(&meta.cwd);
@@ -5152,6 +5542,7 @@ impl App {
                 cancel,
                 steer: steer_tx,
                 model_updates,
+                unconfirmed: None,
             },
         );
         self.live.insert(
@@ -5313,7 +5704,7 @@ impl App {
                     self.notice_l("There is no session yet.", "还没有会话。");
                     return;
                 };
-                self.export_session(&id, crate::export::Format::Html);
+                self.export_session(ctx, &id, crate::export::Format::Html);
             }
             Command::Copy => self.copy_last_reply(ctx),
             Command::Pin => {
@@ -5448,13 +5839,24 @@ impl App {
     }
 
     fn send_current(&mut self, ctx: &Context) {
+        self.send_message(ctx, true);
+    }
+
+    fn send_message(&mut self, ctx: &Context, parse_commands: bool) {
+        if self.imports.pending(self.draft_id()) {
+            self.notice_l("Wait for attachments to finish loading.", "请等待附件加载完成。");
+            return;
+        }
+        if self.view_session.as_deref().is_some_and(|id| self.transfer_reads(id)) {
+            self.notice_l("Wait for the current copy to finish.", "请等待当前复制操作完成。");
+            return;
+        }
         let mut typed = self.composer.trim().to_owned();
         let was_new = self.view_new;
         if typed.is_empty() && self.composer_attachments.is_empty() {
             return;
         }
-        if self.composer.starts_with('/') {
-            self.refresh_user_commands();
+        if parse_commands && self.composer.starts_with('/') {
             match slash::parse(&typed) {
                 slash::Parsed::Command(command) => {
                     self.composer.clear();
@@ -5470,18 +5872,25 @@ impl App {
                     return;
                 }
                 slash::Parsed::Unknown { name, near } => {
-                    if let Some(expanded) = user_commands::expand(&self.user_commands, &typed) {
+                    // A local file can override /init or /review. Don't send an old body while
+                    // the new catalogue is still being read, and never consume the draft on failure.
+                    if self.user_commands.pending() {
+                        self.notice_l(
+                            "Still reading commands. Try again shortly.",
+                            "正在读取命令，请稍后重试。",
+                        );
+                        return;
+                    }
+                    if let Some(commands) = self.user_commands.value.as_deref()
+                        && let Some(expanded) = user_commands::expand(commands, &typed)
+                    {
                         typed = expanded;
                     } else {
                         self.notice(&slash::unknown_message(&name, near));
                         return;
                     }
                 }
-                slash::Parsed::Message => {
-                    if let Some(expanded) = user_commands::expand(&self.user_commands, &typed) {
-                        typed = expanded;
-                    }
-                }
+                slash::Parsed::Message => {}
             }
         }
         if typed.trim().is_empty() && self.composer_attachments.is_empty() {
@@ -5566,7 +5975,6 @@ impl App {
             meta.model = Some(choice.reference.model.clone());
             meta.effort = effort.clone();
             self.capture_connection(&mut meta, &choice);
-            meta.suggestions = self.cfg.suggestions;
             if let Err(error) = self.store.save_meta(&meta) {
                 let _ = self.store.trash(&meta.id);
                 self.notice_with("The conversation could not be saved", "无法保存对话", error);
@@ -5590,14 +5998,9 @@ impl App {
             };
             Self::append_fallback_paths(&mut outgoing_text, image_fallback);
             Self::append_fallback_paths(&mut outgoing_text, audio_fallback);
-            if let Err(error) = self.spawn_session_turn(
-                &meta,
-                &choice,
-                effort,
-                outgoing_text.clone(),
-                user_images,
-                user_audio,
-            ) {
+            if let Err(error) =
+                self.spawn_session_turn(&meta, &choice, effort, outgoing_text.clone(), user_images, user_audio)
+            {
                 let _ = self.store.trash(&meta.id);
                 self.notice(&error);
                 return;
@@ -5658,21 +6061,21 @@ impl App {
             };
             Self::append_fallback_paths(&mut outgoing_text, image_fallback);
             Self::append_fallback_paths(&mut outgoing_text, audio_fallback);
-            if let Err(error) = self.spawn_session_turn(
-                &meta,
-                &choice,
-                effort,
-                outgoing_text.clone(),
-                user_images,
-                user_audio,
-            ) {
+            if let Err(error) =
+                self.spawn_session_turn(&meta, &choice, effort, outgoing_text.clone(), user_images, user_audio)
+            {
                 self.notice(&error);
                 return;
             }
-            let user_index = self.view_items.iter().rev().find_map(|item| match item {
-                ConvItem::User { user_index, .. } => Some(user_index.saturating_add(1)),
-                _ => None,
-            }).unwrap_or(0);
+            let user_index = self
+                .view_items
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    ConvItem::User { user_index, .. } => Some(user_index.saturating_add(1)),
+                    _ => None,
+                })
+                .unwrap_or(0);
             self.append_view_item(ConvItem::User {
                 text: outgoing_text,
                 images: image_names,
@@ -5687,8 +6090,14 @@ impl App {
 
         self.remember_sent(&typed);
         self.history_nav = None;
-        self.composer.clear();
-        self.composer_attachments.clear();
+        if let Some(id) = self.view_session.as_deref()
+            && let Some(worker) = self.workers.get_mut(id)
+        {
+            worker.unconfirmed = Some(Submitted::Draft(ComposerDraft {
+                text: std::mem::take(&mut self.composer),
+                attachments: std::mem::take(&mut self.composer_attachments),
+            }));
+        }
         self.mention.clear();
         self.slash.clear();
         self.focus_composer = true;
@@ -5704,6 +6113,13 @@ impl App {
 
     /// Ctrl+Enter: ask a temporary Side Chat question without interrupting the main turn.
     fn send_side_current(&mut self, ctx: &Context) {
+        if self
+            .current_folder()
+            .is_some_and(|cwd| self.storage.transferring(Path::new(cwd)))
+        {
+            self.notice_l("Wait for the workspace transfer to finish.", "请等待工作区传输完成。");
+            return;
+        }
         let key = self.draft_key();
         let mut typed = self.composer.trim().to_owned();
         if self.side_running.contains_key(&key) || self.side_chats.get(&key).is_some_and(side_chat::Chat::is_running) {
@@ -5713,7 +6129,7 @@ impl App {
             );
             return;
         }
-        if !self.composer_attachments.is_empty() {
+        if !self.composer_attachments.is_empty() || self.imports.pending(self.draft_id()) {
             self.notice_l(
                 "Side chat is text-only. Remove the attachments or send them with Enter.",
                 "过问只支持文本。请移除附件，或用 Enter 发送。",
@@ -5835,7 +6251,7 @@ impl App {
     }
 
     fn current_side_chat(&self) -> Option<&side_chat::Chat> {
-        self.side_chats.get(&self.draft_key())
+        self.side_chats.get(self.draft_id())
     }
 
     /// The message Ctrl+Enter sends when the composer is empty. `None` means the shortcut is
@@ -5941,6 +6357,52 @@ impl App {
         Ok(cancel)
     }
 
+    fn steer_message(
+        &self,
+        session_id: &str,
+        id: u64,
+        text: &str,
+        attachments: &[outbox::WaitingAttachment],
+    ) -> Result<SteerMessage, String> {
+        let model = self.current_model();
+        let supports_image = model.as_ref().is_some_and(|choice| choice.model.supports_image());
+        let supports_audio = model.as_ref().is_some_and(|choice| choice.model.supports_audio());
+        let (images, image_names, audio, _audio_names, image_fallback) =
+            self.queued_media(session_id, attachments, supports_image, supports_audio)?;
+        let mut attachments_text = queued_outgoing_text(
+            &outbox::WaitingMessage {
+                id,
+                text: String::new(),
+                mode: outbox::WaitingMode::Steer,
+                attachments: attachments.to_vec(),
+            },
+            supports_audio,
+        );
+        Self::append_fallback_paths(&mut attachments_text, image_fallback);
+        let mut files = Vec::new();
+        for attachment in attachments {
+            if let outbox::WaitingAttachment::File(file) = attachment
+                && !(supports_audio
+                    && matches!(&file.content, outbox::QueuedFileContent::Path(path) if attachments::is_audio_path(path)))
+            {
+                files.push(file.name.clone());
+            }
+        }
+        for stored in image_names {
+            if !images.iter().any(|image| image.file_name == stored) && !files.iter().any(|name| name == &stored) {
+                files.push(stored);
+            }
+        }
+        Ok(SteerMessage {
+            id,
+            text: text.to_owned(),
+            attachments_text,
+            images,
+            audio,
+            files,
+        })
+    }
+
     fn wait_current(
         &mut self,
         session_id: &str,
@@ -5950,21 +6412,15 @@ impl App {
     ) {
         let id = self.next_waiting_id;
         self.next_waiting_id = self.next_waiting_id.wrapping_add(1);
-        let mode = if mode == outbox::WaitingMode::Steer && !attachments.is_empty() {
-            outbox::WaitingMode::Queue
-        } else {
-            mode
-        };
         if mode == outbox::WaitingMode::Steer {
-            let sent = self.workers.get(session_id).is_some_and(|worker| {
-                worker
-                    .steer
-                    .send(SteerMessage {
-                        id,
-                        text: text.to_owned(),
-                    })
-                    .is_ok()
-            });
+            let Ok(message) = self.steer_message(session_id, id, text, &attachments) else {
+                self.notice_l("The steer attachments could not be prepared.", "无法准备插话附件。");
+                return;
+            };
+            let sent = self
+                .workers
+                .get(session_id)
+                .is_some_and(|worker| worker.steer.send(message).is_ok());
             if !sent {
                 self.notice_l(
                     "That conversation is no longer working. Send the message again.",
@@ -6009,7 +6465,7 @@ impl App {
     }
 
     fn restore_unsent(&mut self, ctx: &Context, session_id: &str, messages: Vec<outbox::WaitingMessage>) {
-        let current = self.draft_key() == session_id;
+        let current = self.draft_id() == session_id;
         let mut draft = if current {
             self.history_nav = None;
             ComposerDraft {
@@ -6038,6 +6494,16 @@ impl App {
 }
 
 impl ComposerDraft {
+    fn append_draft(&mut self, other: Self) {
+        if !other.text.is_empty() {
+            if !self.text.is_empty() && !self.text.ends_with('\n') {
+                self.text.push('\n');
+            }
+            self.text.push_str(&other.text);
+        }
+        self.attachments.extend(other.attachments);
+    }
+
     fn append_waiting(
         &mut self,
         ctx: &Context,
@@ -6099,48 +6565,31 @@ impl App {
         let Some(index) = waiting.iter().position(|message| message.id == id) else {
             return;
         };
-        let mut message = waiting[index].clone();
+        let message = &waiting[index];
         if message.mode != outbox::WaitingMode::Queue {
             return;
         }
-        if !message.attachments.is_empty() {
-            self.notice(
-                "Only a text message can be inserted immediately. Let the attachments wait, or take the message back and edit it.",
-            );
-            return;
-        }
-        let empty = if let Some(waiting) = self.waiting.get_mut(session_id) {
-            waiting.remove(index);
-            waiting.is_empty()
-        } else {
-            false
+        let steer = match self.steer_message(session_id, message.id, &message.text, &message.attachments) {
+            Ok(steer) => steer,
+            Err(error) => {
+                self.notice(&error);
+                return;
+            }
         };
-        if empty {
-            self.waiting.remove(session_id);
-        }
-        let sent = self.workers.get(session_id).is_some_and(|worker| {
-            worker
-                .steer
-                .send(SteerMessage {
-                    id,
-                    text: message.text.clone(),
-                })
-                .is_ok()
-        });
+        let sent = self
+            .workers
+            .get(session_id)
+            .is_some_and(|worker| worker.steer.send(steer).is_ok());
         if !sent {
-            let waiting = self.waiting.entry(session_id.to_owned()).or_default();
-            let at = index.min(waiting.len());
-            waiting.insert(at, message);
             self.notice_l(
                 "That conversation is no longer working. The message is still queued.",
                 "该对话已不再运行，消息仍在队列中。",
             );
             return;
         }
-        message.mode = outbox::WaitingMode::Steer;
-        let waiting = self.waiting.entry(session_id.to_owned()).or_default();
-        let at = index.min(waiting.len());
-        waiting.insert(at, message);
+        if let Some(waiting) = self.waiting.get_mut(session_id) {
+            waiting[index].mode = outbox::WaitingMode::Steer;
+        }
         ctx.request_repaint();
     }
 
@@ -6169,11 +6618,17 @@ impl App {
             .find(|session| session.id == session_id)
             .map(|session| session.title.clone())
             .unwrap_or_else(|| "a conversation".to_owned());
-        self.acknowledge_optimistic_final();
-        let final_text = (outcome.status == TurnStatus::Replied && !outcome.final_text.trim().is_empty())
-            .then(|| outcome.final_text.clone());
+        if current {
+            self.mention.invalidate_files();
+            self.workbench.refresh_files();
+            self.workbench.refresh_changes();
+            self.workbench.refresh_git();
+            self.acknowledge_optimistic_final();
+        }
+        let final_text = (current && outcome.status == TurnStatus::Replied && !outcome.final_text.trim().is_empty())
+            .then_some(outcome.final_text.as_str());
         let finish_anchor = if current
-            && final_text.is_some()
+            && let Some(final_text) = final_text
             && !self.conversation_at_bottom
             && let Some(reply) = self.conversation_ui.live_reply_rect
             && let Some(viewport) = self.conversation_viewport
@@ -6182,7 +6637,7 @@ impl App {
         {
             Some(FinishAnchor {
                 session: session_id.clone(),
-                final_text: final_text.clone().unwrap_or_default(),
+                final_text: final_text.to_owned(),
                 old_content_top: reply.top() + self.conversation_scroll_offset,
                 started: Instant::now(),
             })
@@ -6190,7 +6645,41 @@ impl App {
             None
         };
 
-        self.workers.remove(&session_id);
+        if let Some(input) = self.workers.remove(&session_id).and_then(|handle| handle.unconfirmed) {
+            // Local preflight failed before the user message entered either history. Recover
+            // the actual composer contents (including unexpanded slash commands and media).
+            match input {
+                Submitted::Draft(mut original) => {
+                    if current {
+                        original.append_draft(ComposerDraft {
+                            text: std::mem::take(&mut self.composer),
+                            attachments: std::mem::take(&mut self.composer_attachments),
+                        });
+                        self.composer = original.text;
+                        self.composer_attachments = original.attachments;
+                        self.history
+                            .optimistic
+                            .retain(|item| !matches!(item, ConvItem::User { .. }));
+                        let items = Arc::make_mut(&mut self.view_items);
+                        items.truncate(self.history.rows);
+                        items.extend_from_slice(&self.history.optimistic);
+                        self.bump_view_items_revision();
+                    } else {
+                        if let Some(later) = self.drafts.remove(&session_id) {
+                            original.append_draft(later);
+                        }
+                        self.drafts.insert(session_id.clone(), original);
+                    }
+                    self.persist_drafts();
+                }
+                Submitted::Queued(message) => self.waiting.entry(session_id.clone()).or_default().insert(0, message),
+            }
+            self.notice_with(
+                "Message not sent; restored to drafts",
+                "消息未发送，已放回草稿",
+                &outcome.summary,
+            );
+        }
         self.live.remove(&session_id);
         if matches!(
             outcome.status,
@@ -6217,7 +6706,7 @@ impl App {
         if current {
             let fresh_items = self.conversation_items(&session_id);
             self.replace_view_items(fresh_items);
-            if let Some(text) = final_text.as_deref()
+            if let Some(text) = final_text
                 && final_reply_after_last_user(&self.view_items, text).is_none()
                 && self.pending_final.is_none()
             {
@@ -6232,14 +6721,12 @@ impl App {
                     persisted_finals_before: before,
                 });
             }
-            let finish_anchor = if final_text
-                .as_deref()
-                .is_some_and(|text| final_reply_after_last_user(&self.view_items, text).is_some())
-            {
-                finish_anchor
-            } else {
-                None
-            };
+            let finish_anchor =
+                if final_text.is_some_and(|text| final_reply_after_last_user(&self.view_items, text).is_some()) {
+                    finish_anchor
+                } else {
+                    None
+                };
             if finish_anchor.is_some() {
                 self.timeline_jump = None;
                 self.conversation_scroll_override = None;
@@ -6251,14 +6738,11 @@ impl App {
         }
         // A queued follow-up is not a finished conversation: keep the busy indicator and wait
         // for the last turn in the chain before drawing attention to it.
-        if !self.start_next_waiting(&session_id) {
+        if !self.start_next_waiting(ctx, &session_id) {
             // A preflight failure (missing connection, unreadable attachment,
             // worker startup) leaves the entire batch unsent too.
             if let Some(messages) = self.waiting.remove(&session_id) {
                 self.restore_unsent(ctx, &session_id, messages);
-            }
-            if !current {
-                self.maybe_request_suggestion(&session_id);
             }
             if !(self.focused && current) {
                 self.unread.insert(session_id.clone());
@@ -6276,201 +6760,6 @@ impl App {
         }
     }
 
-    /// The ready next-question hint for the open conversation, when its composer is idle and empty.
-    fn current_suggestion_text(&self) -> Option<&str> {
-        if !self.composer.is_empty()
-            || !self.composer_attachments.is_empty()
-            || self.any_modal()
-            || self.model_picker_open
-            || self.slash.is_active()
-            || self.mention.is_active()
-        {
-            return None;
-        }
-        let session = self.view_session.as_deref()?;
-        if !self.suggestion_enabled(session) {
-            return None;
-        }
-        if self.workers.contains_key(session) || self.live.contains_key(session) || self.waiting.contains_key(session) {
-            return None;
-        }
-        let turn = conversation::completed_turn_key(&self.view_items)?;
-        self.suggestions.ready(session, &turn)
-    }
-
-    /// Whether next-question suggestions are on for one conversation.
-    fn suggestion_enabled(&self, session: &str) -> bool {
-        self.sessions
-            .iter()
-            .find(|meta| meta.id == session)
-            .map_or(self.cfg.suggestions, |meta| meta.suggestions)
-    }
-
-    /// Writing into the composer before accepting abandons the suggestion for this turn. An
-    /// accepted suggestion remains restorable when the draft is emptied.
-    fn sync_suggestion_draft(&mut self) {
-        if self.composer.is_empty() && self.composer_attachments.is_empty() {
-            return;
-        }
-        let Some(session) = self.view_session.as_deref() else {
-            return;
-        };
-        self.suggestions.cancel_unaccepted(session);
-    }
-
-    /// Request one optional suggestion for the turn that just finished. It never touches the
-    /// conversation transcript, journal or usage totals.
-    fn maybe_request_suggestion(&mut self, session_id: &str) {
-        if self.view_session.as_deref() != Some(session_id)
-            || !self.composer.is_empty()
-            || !self.composer_attachments.is_empty()
-            || self.waiting.contains_key(session_id)
-            || self.workers.contains_key(session_id)
-            || self.live.contains_key(session_id)
-        {
-            return;
-        }
-        let Some(turn) = conversation::completed_turn_key(&self.view_items) else {
-            return;
-        };
-        if self.suggestions.turn(session_id) == Some(turn.as_str()) {
-            return;
-        }
-        let Some(meta) = self.sessions.iter().find(|session| session.id == session_id).cloned() else {
-            return;
-        };
-        if !self.suggestion_enabled(session_id) {
-            return;
-        }
-        let choice = self.session_model(&meta);
-        let Some(choice) = choice else {
-            return;
-        };
-        let Some(connection) = self.connections.get(choice.connection_index) else {
-            return;
-        };
-        if !connection.connected {
-            return;
-        }
-        let context = suggestions::context(&self.view_items);
-        if context == "[]" {
-            return;
-        }
-        let items = vec![
-            transcript::system_message(suggestions::PROMPT),
-            transcript::user_message(&context, &[]),
-        ];
-        let request = auxiliary_request(connection, &choice.reference.model, items);
-        let cancel = CancelToken::new();
-        let worker_cancel = cancel.clone();
-        let timer_cancel = cancel.clone();
-        let thread_session = session_id.to_owned();
-        let thread_turn = turn.clone();
-        let tx = self.worker_tx.clone();
-        self.suggestions.begin(session_id, turn.clone(), cancel);
-        let spawn = thread::Builder::new()
-            .name("barehand-suggestion".into())
-            .spawn(move || {
-                let _ = thread::Builder::new()
-                    .name("barehand-suggestion-timer".into())
-                    .spawn(move || {
-                        thread::sleep(suggestions::TIMEOUT);
-                        timer_cancel.cancel();
-                    });
-                // Let the completed reply settle before spending a request.
-                thread::sleep(Duration::from_millis(250));
-                if worker_cancel.is_cancelled() {
-                    return;
-                }
-                let mut sink = IgnoreStreamText;
-                let (status, text) = match complete(&WinHttpTransport::default(), &request, &worker_cancel, &mut sink) {
-                    Ok(completion) if completion.finish == FinishReason::Stop && completion.tool_calls.is_empty() => {
-                        let text = suggestions::clean(&completion.text);
-                        if text.is_empty() {
-                            (suggestions::Status::Empty, String::new())
-                        } else {
-                            (suggestions::Status::Ready, text)
-                        }
-                    }
-                    Ok(_) => (suggestions::Status::Empty, String::new()),
-                    Err(_) if worker_cancel.is_cancelled() => (suggestions::Status::Cancelled, String::new()),
-                    Err(_) => (suggestions::Status::Failed, String::new()),
-                };
-                let _ = tx.send(WorkerMessage::SuggestionDone {
-                    session_id: thread_session,
-                    turn: thread_turn,
-                    status,
-                    text,
-                });
-            });
-        if spawn.is_err() {
-            self.suggestions
-                .finish(session_id, &turn, suggestions::Status::Failed, String::new());
-        }
-    }
-
-    /// Fill the composer with the already-paid suggestion. Acceptance never sends it.
-    fn accept_suggestion(&mut self, ctx: &Context, text: String) {
-        let Some(session) = self.view_session.clone() else {
-            return;
-        };
-        if self.suggestions.accept(&session).is_none() {
-            return;
-        }
-        self.composer = text;
-        let chars = self.composer.chars().count();
-        let input_id = Id::unique("composer-input");
-        let mut state = egui::text_edit::TextEditState::load(ctx, input_id).unwrap_or_default();
-        state
-            .cursor
-            .set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(chars))));
-        state.store(ctx, input_id);
-        self.history_nav = None;
-        self.slash.clear();
-        self.mention.clear();
-        self.focus_composer = true;
-        ctx.request_repaint();
-    }
-
-    fn dismiss_suggestion(&mut self) {
-        if let Some(session) = self.view_session.as_deref() {
-            self.suggestions.dismiss(session);
-        }
-    }
-
-    /// Change next-question suggestions for new conversations, and for `session_id` when it is
-    /// given (the "This conversation and new ones" scope). Conversations carry their own value,
-    /// so the global setting only affects new conversations.
-    fn apply_suggestions(&mut self, enabled: bool, session_id: Option<&str>) {
-        if self.cfg.suggestions != enabled {
-            self.cfg.suggestions = enabled;
-            if enabled {
-                self.notify(
-                    "Next-question suggestions are on: each suggestion sends recent conversation text to this conversation's model in a separate request. Cancelling cannot undo requests already sent.",
-                    7.0,
-                    None,
-                );
-            }
-            self.save_config();
-        }
-        if !enabled {
-            self.suggestions.cancel_pending();
-        }
-        if let Some(id) = session_id {
-            let Some(index) = self.sessions.iter().position(|meta| meta.id == id) else {
-                return;
-            };
-            if self.sessions[index].suggestions == enabled {
-                return;
-            }
-            self.sessions[index].suggestions = enabled;
-            let meta = self.sessions[index].clone();
-            if let Err(error) = self.store.save_meta(&meta) {
-                self.notice_with("The conversation could not be saved", "无法保存对话", error);
-            }
-        }
-    }
-
     /// Name a new conversation once after its first successful reply. Manual renames and
     /// branched copies are never overwritten.
     fn maybe_request_title(&mut self, session_id: &str) {
@@ -6483,20 +6772,15 @@ impl App {
         if !meta.title_auto {
             return;
         }
-        let Some(choice) = self.session_model(&meta) else {
+        let Some(target) = auto_title_target(&self.connections, &self.cfg) else {
             return;
         };
-        let Some(connection) = self.connections.get(choice.connection_index) else {
+        let Some(connection) = self.connections.get(target.connection_index) else {
             return;
         };
-        if !connection.connected {
-            return;
-        }
-        let mut request = auxiliary_request(connection, &choice.reference.model, Vec::new());
+        let mut request = auxiliary_request(connection, &target.model, target.effort.as_deref(), Vec::new());
         let history_paths = self.paths.clone();
         self.title_attempted.insert(session_id.to_owned());
-        let cancel = CancelToken::new();
-        let timer_cancel = cancel.clone();
         let thread_session = session_id.to_owned();
         let expected_title = meta.title;
         let tx = self.worker_tx.clone();
@@ -6510,12 +6794,7 @@ impl App {
                 transcript::system_message(titles::PROMPT),
                 transcript::user_message(&titles::request_text(&asked, &said), &[]),
             ];
-            let _ = thread::Builder::new()
-                .name("barehand-title-timer".into())
-                .spawn(move || {
-                    thread::sleep(suggestions::TIMEOUT);
-                    timer_cancel.cancel();
-                });
+            let cancel = CancelToken::with_timeout(Duration::from_secs(15));
             let mut sink = IgnoreStreamText;
             let Ok(completion) = complete(&WinHttpTransport::default(), &request, &cancel, &mut sink) else {
                 return;
@@ -6551,9 +6830,20 @@ impl App {
         }
     }
 
+    /// Return every queued message of `session_id` to the composer, unsent.
+    fn abandon_waiting(&mut self, ctx: &Context, session_id: &str) {
+        if let Some(messages) = self.waiting.remove(session_id) {
+            self.restore_unsent(ctx, session_id, messages);
+        }
+    }
+
     /// Turn a queued message into the next turn. Steering that was never injected becomes a
     /// queued follow-up here, so a message typed near the end of a turn is not lost.
-    fn start_next_waiting(&mut self, session_id: &str) -> bool {
+    ///
+    /// The target model, connection and effort are resolved and validated before the message is
+    /// taken from the queue. A switch that cannot be applied returns the queued messages to the
+    /// composer unsent instead of sending them to the previous connection.
+    fn start_next_waiting(&mut self, ctx: &Context, session_id: &str) -> bool {
         let Some(waiting) = self.waiting.get_mut(session_id) else {
             return false;
         };
@@ -6566,49 +6856,36 @@ impl App {
             self.waiting.remove(session_id);
             return false;
         }
-        let next = waiting.remove(0);
-        if waiting.is_empty() {
-            self.waiting.remove(session_id);
-        }
-        self.waiting_expanded.remove(&next.id);
-
         let Some(meta) = self.sessions.iter().find(|session| session.id == session_id).cloned() else {
-            self.waiting.entry(session_id.to_owned()).or_default().insert(0, next);
+            self.abandon_waiting(ctx, session_id);
             self.notice_l(
                 "The queued message belongs to a conversation that is no longer available.",
                 "排队消息所属的对话已不存在。",
             );
             return false;
         };
-        let choice = meta
-            .model_ref()
-            .and_then(|reference| resolve_model(&self.connections, &reference).ok())
-            .or_else(|| default_model(&self.connections, &self.cfg));
-        let Some(choice) = choice else {
-            self.waiting.entry(session_id.to_owned()).or_default().insert(0, next);
-            self.notice_l(
-                "Connect a model to send the queued message.",
-                "请先连接模型，再发送排队消息。",
-            );
+        let prepared = match prepare_next_waiting(meta, &self.connections, &self.cfg, self.engine.is_some()) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.abandon_waiting(ctx, session_id);
+                self.notice_with(
+                    "The queued message was not sent; it is back in the composer",
+                    "排队消息未发送，已放回输入框",
+                    error,
+                );
+                return false;
+            }
+        };
+        let PreparedNextTurn { meta, choice, effort } = prepared;
+        let Some(waiting) = self.waiting.get_mut(session_id) else {
             return false;
         };
-        let effort = meta
-            .effort
-            .clone()
-            .or_else(|| {
-                self.connections
-                    .get(choice.connection_index)
-                    .and_then(|connection| connection_default_effort(connection, &choice.reference.model))
-            })
-            .or_else(|| self.cfg.default_effort.clone())
-            .and_then(normalized_effort);
-        let mut meta = meta;
-        meta.provider = Some(choice.reference.provider.clone());
-        meta.model = Some(choice.reference.model.clone());
-        meta.effort = effort.clone();
-        self.capture_connection(&mut meta, &choice);
-        meta.updated = now_unix();
-        meta.interactive = true;
+        let next = waiting.remove(0);
+        if waiting.is_empty() {
+            self.waiting.remove(session_id);
+        }
+        self.waiting_expanded.remove(&next.id);
+
         if let Err(error) = self.store.save_meta(&meta) {
             self.waiting.entry(session_id.to_owned()).or_default().insert(0, next);
             self.notice_with("The queued message could not be prepared", "无法准备排队消息", error);
@@ -6636,19 +6913,61 @@ impl App {
             self.notice(&error);
             return false;
         }
+        if let Some(worker) = self.workers.get_mut(session_id) {
+            worker.unconfirmed = Some(Submitted::Queued(next));
+        }
         self.index_session(meta);
         true
+    }
+
+    fn sync_leave_mode_power(&mut self) {
+        // The delegate monitor already reads the cross-process registry and wakes us on
+        // changes. Never acquire its file lock in a frame (not even when Leave mode is off).
+        let idle = self.workers.is_empty() && self.side_running.is_empty() && self.delegates.is_empty();
+        let mode = if idle { LeaveMode::Off } else { self.cfg.leave_mode };
+        if self.power_guard_mode != mode {
+            // Rust evaluates the RHS before dropping the old value. Releasing it *after*
+            // setting the new mode would undo the new execution flags on this thread.
+            self.power_guard = None;
+            self.power_guard = PowerGuard::acquire(mode);
+            self.power_guard_mode = mode;
+        }
     }
 
     fn draw_toasts(&mut self, ctx: &Context, rect: Rect) {
         let now = Instant::now();
         self.toasts.retain(|toast| toast.until > now);
+        if self.toasts.is_empty() {
+            return;
+        }
         let max_width = (rect.width() - 32.0).clamp(1.0, 520.0);
         let text_color = Color32::from_rgb(0xf4, 0xf4, 0xf5);
         let font = FontId::new(13.0, fonts::named(fonts::SEMIBOLD));
-        let mut bottom = rect.bottom() - 24.0;
+        let dock = self.toast_dock_rect;
+        let clear_above = self.toast_clear_above;
+        let mut bottom = if !self.any_modal() && self.splash.is_none() && self.view_session.is_some() {
+            if let Some(top) = clear_above {
+                (top - 12.0).max(rect.top() + 80.0)
+            } else if let Some(dock) = dock {
+                (dock.top() - 12.0).max(rect.top() + 80.0)
+            } else {
+                rect.bottom() - 24.0
+            }
+        } else {
+            rect.bottom() - 24.0
+        };
+        let center_x = if !self.any_modal() && self.splash.is_none() && self.view_session.is_some() {
+            dock.map_or(rect.center().x, |dock| dock.center().x)
+        } else {
+            rect.center().x
+        };
         let mut clicked_session = None;
         for toast in self.toasts.iter().rev() {
+            let line_height = 13.0 * 1.45;
+            let room = bottom - rect.top() - 16.0;
+            if room < line_height + 18.0 {
+                break;
+            }
             let (opacity, next) = toast_frame(toast, now, barehand_ui::motion::enabled(ctx));
             ctx.request_repaint_after(next);
             let layer = egui::LayerId::new(egui::Order::Foreground, Id::unique("toast-layer"));
@@ -6656,20 +6975,26 @@ impl App {
             let mut painter = ctx.layer_painter(layer);
             painter.set_opacity(opacity);
             let gutter = if toast.mark.is_some() { 37.0 } else { 15.0 };
-            let galley = layout_text(
-                ctx,
+            let mut job = egui::text::LayoutJob::default();
+            job.wrap.max_width = (max_width - gutter - 15.0).max(1.0);
+            job.wrap.max_rows = (((room - 18.0) / line_height).floor() as usize).clamp(1, 8);
+            job.wrap.overflow_character = Some('…');
+            job.append(
                 &toast.text,
-                font.clone(),
-                text_color,
-                (max_width - gutter - 15.0).max(1.0),
-                Some(13.0 * 1.45),
+                0.0,
+                egui::TextFormat {
+                    font_id: font.clone(),
+                    color: text_color,
+                    line_height: Some(line_height),
+                    ..Default::default()
+                },
             );
+            let galley = ctx.fonts_mut(|fonts| fonts.layout_job(job));
             let height = galley.size().y + 18.0;
             let width = (gutter + galley.size().x + 15.0).min(max_width);
-            let toast_rect = Rect::from_center_size(
-                Pos2::new(rect.center().x, bottom - height * 0.5),
-                Vec2::new(width, height),
-            );
+            let inset = (16.0 + width * 0.5).min(rect.width() * 0.5);
+            let center = center_x.clamp(rect.left() + inset, rect.right() - inset);
+            let toast_rect = Rect::from_center_size(Pos2::new(center, bottom - height * 0.5), Vec2::new(width, height));
             let background = if self.dark {
                 Color32::from_rgba_unmultiplied(46, 46, 52, 235)
             } else {
@@ -6709,7 +7034,9 @@ impl App {
                 mark,
                 toast_arrival(toast, now, barehand_ui::motion::enabled(ctx)),
             );
-            if let Some(session) = &toast.session {
+            if let Some(session) = &toast.session
+                && !self.any_modal()
+            {
                 let clicked = egui::Area::new(Id::unique(("toast-open", toast.started)))
                     .order(egui::Order::Foreground)
                     .fixed_pos(toast_rect.min)
@@ -6739,9 +7066,8 @@ impl App {
     fn project_available(&self, path: &str) -> bool {
         self.project_availability
             .value
-            .as_ref()
-            .and_then(|rows| rows.iter().find(|(entry, _)| entry == path))
-            .is_none_or(|(_, exists)| *exists)
+            .as_deref()
+            .is_none_or(|missing| !missing.contains(path))
     }
 
     fn refresh_project_availability(&mut self, ctx: &Context) {
@@ -6749,18 +7075,15 @@ impl App {
             self.project_availability.invalidate();
             self.project_availability_key.clone_from(&self.cfg.projects);
         }
-        if self.cfg.projects.is_empty() || self.project_availability.ready() {
+        if self.cfg.projects.is_empty() || !self.project_availability.needs_load() {
             return;
         }
-        let projects = self.cfg.projects.clone();
+        let paths: Vec<_> = self.cfg.projects.iter().map(|project| project.path.clone()).collect();
         self.project_availability.update(ctx, move |_, cancel| {
-            Ok(projects
+            Ok(paths
                 .into_iter()
                 .take_while(|_| !cancel.is_cancelled())
-                .map(|project| {
-                    let exists = Path::new(&project.path).is_dir();
-                    (project.path, exists)
-                })
+                .filter(|path| !Path::new(path).is_dir())
                 .collect())
         });
     }
@@ -6774,10 +7097,9 @@ impl App {
         let language = self.cfg.language;
         let ctx = ui.ctx().clone();
         let applied = self.sidebar_history.apply_pending().is_some();
-        let project_paths: Vec<String> = self.cfg.projects.iter().map(|project| project.path.clone()).collect();
         let pruned = self
             .sidebar_history
-            .retain_projects(|path| project_paths.iter().any(|known| known == path));
+            .retain_projects(|path| self.cfg.projects.iter().any(|project| project.path == path));
         if applied || pruned {
             ctx.request_repaint();
         }
@@ -7412,7 +7734,7 @@ impl App {
             painter.rect_stroke(
                 field,
                 8.0,
-                Stroke::new(1.0, if focused { palette.faint } else { palette.hair }),
+                Stroke::new(1.0, if focused { palette.edge } else { palette.hair }),
                 StrokeKind::Inside,
             );
             self.icons.paint(
@@ -7877,7 +8199,7 @@ impl App {
         painter.rect_stroke(
             rect,
             8.0,
-            Stroke::new(1.0, if focused { palette.faint } else { palette.hair }),
+            Stroke::new(1.0, if focused { palette.edge } else { palette.hair }),
             StrokeKind::Inside,
         );
         self.icons.paint(
@@ -8960,7 +9282,19 @@ impl App {
     /// True when the window may close now. A running task turns the first Close click into an
     /// armed confirmation and a toast; a second click inside the arm window exits.
     pub(super) fn confirm_close(&mut self) -> bool {
-        let running = !self.workers.is_empty() || !self.side_running.is_empty();
+        if self.storage.busy()
+            || self.branch_chip.busy()
+            || self.transfer.is_some()
+            || self.workbench.restoring()
+            || self.rewinding.is_some()
+        {
+            self.notice_l(
+                "Wait for the file operation to finish before closing.",
+                "请在文件操作完成后再关闭窗口。",
+            );
+            return false;
+        }
+        let running = !self.workers.is_empty() || !self.side_running.is_empty() || self.workbench.git_busy();
         let now = Instant::now();
         if !close_should_wait(running, self.close_armed_until, now) {
             return true;
@@ -8995,7 +9329,7 @@ impl App {
         let maximized = self.window_maximized;
         let control_width = 30.0;
         let control_step = 34.0;
-        let controls_left = window_right - 12.0 - 3.0 * control_step;
+        let controls_left = window_right - CAPTION_WIDTH;
         let controls_top = (header_height - control_width) * 0.5;
         let header_context_rect =
             Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(controls_left - 4.0, header.bottom()));
@@ -9003,10 +9337,10 @@ impl App {
         // same sidebar fraction, and reveal the button only once the inset has made room for it,
         // so the two titles never jump sideways when the button changes place.
         let menu_weight = menu_weight.clamp(0.0, 1.0);
-        let show_menu = menu_weight > 0.75;
-        // A floating (narrow) right panel owns the title bar: its three conversation tools
-        // would sit under the panel's tab strip, so they are hidden at that width.
+        // A floating drawer owns the title strip. It still needs a close affordance when
+        // there isn't a single pixel of scrim left to click outside it.
         let hide_head_tools = drawer_left.is_some() && window_right <= 760.0;
+        let show_menu = menu_weight > 0.75 && !hide_head_tools;
         let title_x = main_rect.left() + 24.0 + 36.0 * menu_weight;
         if show_menu {
             let menu_rect = Rect::from_min_size(
@@ -9032,9 +9366,20 @@ impl App {
             }
         }
 
-        let branch_cwd = self.current_working_directory().map(PathBuf::from);
-        self.branch_chip
-            .ensure(branch_cwd.as_deref(), self.workbench.queue_mut());
+        let branch_cwd = self.current_folder().map(Path::new);
+        if !self.branch_chip.tracks(branch_cwd) {
+            self.branch_chip.set_folder(branch_cwd.map(Path::to_path_buf));
+        }
+        if let Some(result) = self.branch_chip.poll_action() {
+            match result {
+                Ok(()) => {
+                    self.workbench.refresh_git();
+                    self.workbench.refresh_files();
+                }
+                Err(error) => self.notify(error, 5.0, None),
+            }
+        }
+        self.branch_chip.ensure(self.workbench.queue_mut());
         let branch_visible = self.branch_chip.visible() && !hide_head_tools;
         // Reserve a readable title and the three tool targets before fitting the branch chip.
         let tools_right = drawer_left.map_or(controls_left - 8.0, |left| left - 8.0);
@@ -9052,14 +9397,16 @@ impl App {
         let tools_left = tools_right - tools_total;
         let available_title = (tools_left - title_x - 18.0).max(20.0);
         let mut title_hit: Option<Rect> = None;
-        if self.view_new {
+        if hide_head_tools {
+            // The selector occupies the former title and menu hit regions.
+        } else if self.view_new {
             // The new-conversation composer belongs to the Conversations group until a project is
             // selected; keep its crumb visible there rather than showing only the draft title.
             let project = self
                 .pending_project
-                .clone()
-                .unwrap_or_else(|| t(self.cfg.language, "Barehand Conversation", "Barehand 对话").to_owned());
-            let crumb = header_crumb_galley(&ctx, &project, palette, available_title);
+                .as_deref()
+                .unwrap_or_else(|| t(self.cfg.language, "Barehand Conversation", "Barehand 对话"));
+            let crumb = header_crumb_galley(&ctx, project, palette, available_title);
             let title = header_title_galley(
                 &ctx,
                 t(self.cfg.language, "New Conversation", "新对话"),
@@ -9070,36 +9417,35 @@ impl App {
             paint_galley(&painter, crumb_pos, crumb);
             paint_galley(&painter, title_pos, title);
         } else {
-            let session_id = self.view_session.clone();
             let (crumb, title) = match self.current_meta() {
                 Some(meta) => {
                     let crumb = meta
                         .project
-                        .clone()
+                        .as_deref()
                         .or_else(|| {
                             self.cfg
                                 .projects
                                 .iter()
                                 .find(|project| project.path == meta.cwd)
-                                .map(|project| project.name.clone())
+                                .map(|project| project.name.as_str())
                         })
-                        .unwrap_or_else(|| t(self.cfg.language, "Barehand Conversation", "Barehand 对话").to_owned());
+                        .unwrap_or_else(|| t(self.cfg.language, "Barehand Conversation", "Barehand 对话"));
                     let title = if meta.title.trim().is_empty() {
-                        t(self.cfg.language, "(no title)", "（无标题）").to_owned()
+                        t(self.cfg.language, "(no title)", "（无标题）")
                     } else {
-                        meta.title.clone()
+                        meta.title.as_str()
                     };
                     (crumb, title)
                 }
                 None => (
-                    t(self.cfg.language, "Barehand Conversation", "Barehand 对话").to_owned(),
-                    t(self.cfg.language, "Conversation", "对话").to_owned(),
+                    t(self.cfg.language, "Barehand Conversation", "Barehand 对话"),
+                    t(self.cfg.language, "Conversation", "对话"),
                 ),
             };
-            let crumb_galley = header_crumb_galley(&ctx, &crumb, palette, available_title);
-            let title_galley = header_title_galley(&ctx, &title, palette.ink, available_title);
+            let crumb_galley = header_crumb_galley(&ctx, crumb, palette, available_title);
+            let title_galley = header_title_galley(&ctx, title, palette.ink, available_title);
             let (crumb_pos, title_pos) = header_title_positions(title_x, header_height, crumb_galley.size().y);
-            paint_galley(&painter, crumb_pos, crumb_galley.clone());
+            paint_galley(&painter, crumb_pos, crumb_galley);
             let title_rect =
                 Rect::from_min_size(title_pos, Vec2::new(title_galley.size().x.max(24.0), HEADER_TITLE_LINE));
             let title_response = ui.interact(
@@ -9109,7 +9455,7 @@ impl App {
             );
             title_hit = Some(title_rect.expand2(Vec2::new(4.0, 2.0)));
             let title_galley = if title_response.hovered() {
-                header_title_galley(&ctx, &title, palette.violet, available_title)
+                header_title_galley(&ctx, title, palette.violet, available_title)
             } else {
                 title_galley
             };
@@ -9118,7 +9464,7 @@ impl App {
             title_response
                 .on_hover_cursor(CursorIcon::PointingHand)
                 .on_hover_text(t(self.cfg.language, "Rename (F2)", "重命名（F2）"));
-            if rename && let Some(id) = session_id {
+            if rename && let Some(id) = self.view_session.clone() {
                 self.open_rename_dialog(&id);
             }
         }
@@ -9138,17 +9484,26 @@ impl App {
             );
             let response = self.branch_chip.chip(ui, chip_rect, &ctx, &mut self.icons, palette);
             self.titlebar_exclusions.push(chip_rect);
-            if response.clicked() {
+            if response.clicked() && !self.file_operation_busy() {
                 self.branch_chip.toggle();
+                ctx.request_repaint();
             }
-            if self.branch_chip.menu(ui, &response, &ctx, &mut self.icons, palette) {
-                self.workbench.refresh_git();
+            if !self.file_operation_busy()
+                && let Err(error) =
+                    self.branch_chip
+                        .menu(ui, &response, &ctx, &mut self.icons, palette, self.cfg.language)
+            {
+                self.notify(error, 5.0, None);
             }
         }
-        let mut x = tools_left + branch_width + branch_gap;
+        let mut x = if hide_head_tools {
+            controls_left - PANEL_TOGGLE_SPACE
+        } else {
+            tools_left + branch_width + branch_gap
+        };
         for (id, icon, enabled) in tools {
-            if hide_head_tools {
-                break;
+            if hide_head_tools && id != "header-panel" {
+                continue;
             }
             let rect = Rect::from_min_size(Pos2::new(x, (header_height - 30.0) * 0.5), Vec2::new(30.0, 30.0));
             let response = ui.interact(
@@ -9318,13 +9673,8 @@ impl App {
     // Welcome
 
     fn welcome_log_geometry(&self, main_rect: Rect) -> (f32, f32) {
-        // #log pads 32 on each side; its children are max 760 wide and centered.
-        let narrow = main_rect.width() <= 760.0;
-        let (pad_left, pad_right) = if narrow { (14.0, 14.0) } else { (32.0, 32.0) };
-        let available = (main_rect.width() - pad_left - pad_right).max(0.0);
-        let content_w = available.min(760.0);
-        let content_x = main_rect.left() + pad_left + (available - content_w) * 0.5;
-        (content_x, content_w)
+        let (left, width, _) = self.welcome_dock_geometry(main_rect);
+        (left, width)
     }
 
     fn welcome_dock_geometry(&self, main_rect: Rect) -> (f32, f32, f32) {
@@ -9373,23 +9723,14 @@ impl App {
         let line_h = self.composer_line_height();
         let max_height = max_height.max(line_h);
         if self.composer.is_empty() {
-            let hint = self.current_suggestion_text().is_some();
             if let Some(galley) = self.side_placeholder_galley(ctx, composer_width) {
-                if hint {
-                    let side_max = (max_height - line_h - SUGGESTION_GAP).max(line_h);
-                    let side = galley.size().y.clamp(line_h, side_max);
-                    return (line_h + SUGGESTION_GAP + side).min(max_height).max(line_h);
-                }
                 return galley.size().y.clamp(line_h, max_height);
             }
-            return if hint {
-                line_h
-            } else {
-                self.composer_placeholder(ctx, composer_width)
-                    .size()
-                    .y
-                    .clamp(line_h, max_height)
-            };
+            return self
+                .composer_placeholder(ctx, composer_width)
+                .size()
+                .y
+                .clamp(line_h, max_height);
         }
         let text_width = self.composer_inner_text_width(composer_width);
         let galley = layout_text(
@@ -9419,36 +9760,6 @@ impl App {
             self.composer_inner_text_width(composer_width),
             self.composer_line_height(),
         ))
-    }
-
-    fn paint_suggestion_hint(
-        &self,
-        ctx: &Context,
-        painter: &egui::Painter,
-        rect: Rect,
-        text: &str,
-        line_h: f32,
-        palette: Palette,
-    ) {
-        let font = FontId::new(self.cfg.font_size, reading_family(self.cfg.font));
-        let key_font = FontId::new(10.0, fonts::regular());
-        let key = line(ctx, "Tab", key_font, palette.faint);
-        let key_w = key.size().x + 8.0;
-        let key_h = 16.0;
-        let text_w = (rect.width() - key_w - 12.0).max(1.0);
-        let shown = ellipsize_font(ctx, text, font.clone(), text_w);
-        let hint = layout_text(ctx, &shown, font, palette.faint, text_w, Some(line_h));
-        painter.galley(rect.min, hint, Color32::PLACEHOLDER);
-        let key_rect = Rect::from_min_size(
-            Pos2::new(rect.right() - key_w, rect.top() + (line_h - key_h) * 0.5),
-            Vec2::new(key_w, key_h),
-        );
-        painter.rect_stroke(key_rect, 4.0, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
-        painter.galley(
-            barehand_ui::widgets::text_band_centered_top(&key, key_rect.left() + 4.0, key_rect.center().y),
-            key,
-            Color32::PLACEHOLDER,
-        );
     }
 
     fn paint_side_placeholder(
@@ -9715,23 +10026,44 @@ impl App {
         // Size to the usable pane when the sidebar/workbench consumes the rest of the window.
         let title_size = (main_rect.width() * 0.024).clamp(24.0, 32.0);
         let title_line = title_size * 1.25;
-        let brand_w = (content_w * 0.7).min(300.0);
-        let brand_img_h = brand_w / LOCKUP_ASPECT;
-        let brand_box_h = brand_img_h + 5.05;
         let lede_line = 14.0 * BODY_LINE;
         let note_line = 12.0 * BODY_LINE;
         let setup_w = content_w.min(520.0);
         let tile_gap = 10.0;
-        // Stack setup tiles when the available pane, not just the window, is narrow.
-        let single_column = main_rect.width() <= 560.0;
+        let tiles = [
+            (
+                "chatgpt",
+                "ChatGPT",
+                t(language, "Use Your ChatGPT Plan", "使用你的 ChatGPT 套餐"),
+            ),
+            (
+                "more",
+                t(language, "More Services", "更多服务"),
+                t(language, "Copilot, Custom API, …", "Copilot、自定义 API 等"),
+            ),
+        ];
+        // The same icon and chevron gutters used by setup_tile must leave enough room for
+        // both lines. Use the actual language and fonts, not a window-width breakpoint.
+        let min_tile_width = tiles
+            .iter()
+            .map(|&(_, title, detail)| {
+                let title = widgets::line(
+                    &ctx,
+                    title,
+                    FontId::new(14.0, fonts::named(fonts::SEMIBOLD)),
+                    palette.ink,
+                );
+                let detail = widgets::line(&ctx, detail, FontId::new(12.0, fonts::regular()), palette.muted);
+                title.size().x.max(detail.size().x) + SETUP_TILE_GUTTERS
+            })
+            .fold(0.0, f32::max);
+        let single_column = setup_w < 2.0 * min_tile_width + tile_gap;
         let tile_w = if single_column {
             setup_w
         } else {
             (setup_w - tile_gap) * 0.5
         };
-        let tile_h = 72.3;
         let tile_rows = if single_column { 2.0 } else { 1.0 };
-        let tiles_h = tile_h * tile_rows + tile_gap * (tile_rows - 1.0);
         let lede = layout_text(
             &ctx,
             t(
@@ -9756,15 +10088,20 @@ impl App {
             setup_w,
             Some(note_line),
         );
-        let setup_h = lede.size().y + 14.0 + tiles_h + 14.0 + note.size().y;
-        let welcome_h = 24.0 + brand_box_h + 22.0 + title_line + 28.0 + setup_h;
-        let log_h = 20.0 + welcome_h + 24.0;
-
         let measure_dock_w = self.settled_dock_width(settled_width, main_rect.height());
         let composer = self.composer_layout(&ctx, main_rect, measure_dock_w, 0.0);
         let (composer_h, composer_tray) = self.animated_composer(&ctx, &composer);
         let hint_h = 24.0;
         let dock_h = composer_h + hint_h + 18.0;
+        let layout = setup_layout(
+            main_rect.height() - self.header_height() - dock_h,
+            content_w,
+            title_line + lede.size().y + note.size().y + tile_gap * (tile_rows - 1.0),
+            tile_rows,
+        );
+        let tile_h = layout.tile_height;
+        let tiles_h = tile_h * tile_rows + tile_gap * (tile_rows - 1.0);
+        let log_h = layout.height;
         let (body_rect, composer_top) = welcome_regions(main_rect, self.header_height(), log_h, dock_h);
         let mut body = ui.new_child(egui::UiBuilder::new().max_rect(body_rect));
         body.set_clip_rect(body_rect.intersect(ui.clip_rect()));
@@ -9777,12 +10114,15 @@ impl App {
                 let top = ui.cursor().top();
                 ui.allocate_space(Vec2::new(body_rect.width(), log_h));
                 let painter = ui.painter().clone();
-                let brand_top = top + 20.0 + 24.0;
+                let brand_top = top + layout.top;
+                let brand_w = layout.brand_height * LOCKUP_ASPECT;
                 let brand_rect = Rect::from_min_size(
                     Pos2::new(center_x - brand_w * 0.5, brand_top),
-                    Vec2::new(brand_w, brand_img_h),
+                    Vec2::new(brand_w, layout.brand_height),
                 );
-                if let Some(texture) = self.brand.lockup(&ctx, self.dark, brand_w) {
+                if brand_w > 0.0
+                    && let Some(texture) = self.brand.lockup(&ctx, self.dark, brand_w)
+                {
                     painter.add(egui::Shape::image(
                         texture.id(),
                         brand_rect,
@@ -9790,7 +10130,7 @@ impl App {
                         Color32::WHITE,
                     ));
                 }
-                let title_top = brand_top + brand_box_h + 22.0;
+                let title_top = brand_rect.bottom() + layout.brand_gap;
                 let title_galley = layout_text_tracking(
                     &ctx,
                     t(language, "Welcome to Barehand", "欢迎使用 Barehand"),
@@ -9806,22 +10146,10 @@ impl App {
                     title_galley,
                 );
 
-                let setup_top = title_top + title_line + 28.0;
+                let setup_top = title_top + title_line + layout.title_gap;
                 let setup_x = content_x + (content_w - setup_w) * 0.5;
-                let tiles_top = setup_top + lede.size().y + 14.0;
+                let tiles_top = setup_top + lede.size().y + layout.tile_gap;
                 paint_galley(&painter, Pos2::new(center_x - lede.size().x * 0.5, setup_top), lede);
-                let tiles = [
-                    (
-                        "chatgpt",
-                        "ChatGPT",
-                        t(language, "Use Your ChatGPT Plan", "使用你的 ChatGPT 套餐"),
-                    ),
-                    (
-                        "more",
-                        t(language, "More Services", "更多服务"),
-                        "Copilot, Custom API, ...",
-                    ),
-                ];
                 for (index, (id, name, detail)) in tiles.into_iter().enumerate() {
                     let (col, row) = if single_column {
                         (0, index)
@@ -9839,7 +10167,7 @@ impl App {
                         self.pending_service = Some(id);
                     }
                 }
-                let note_top = tiles_top + tiles_h + 14.0;
+                let note_top = tiles_top + tiles_h + layout.tile_gap;
                 paint_galley(&painter, Pos2::new(center_x - note.size().x * 0.5, note_top), note);
             });
         self.draw_composer(ui, dock_x, dock_w, composer_top, composer, composer_h, composer_tray);
@@ -9935,7 +10263,9 @@ impl App {
             }
         }
         let outcome = if self.welcome_picker.is_some() && !self.any_modal() {
+            self.refresh_project_availability(&ctx);
             if let Some(state) = self.welcome_picker.as_mut() {
+                state.update_catalogue(&self.cfg.projects, self.project_availability.value.as_deref(), language);
                 welcome_picker::show(
                     &ctx,
                     chip_rect,
@@ -10092,14 +10422,15 @@ impl App {
             self.icons
                 .paint_mark(ctx, &painter, "openai", centered_square(mark_rect, 24.0), palette.ink);
         }
-        let words_x = visual.left() + 15.0 + 28.0 + 12.0;
+        let words_x = visual.left() + SETUP_TILE_LEADING;
         let chevron_w = 15.0;
-        let words_w = (visual.right() - 1.0 - 14.0 - chevron_w - 12.0 - words_x).max(10.0);
+        let words_w = (visual.width() - SETUP_TILE_GUTTERS).max(1.0);
         let b_line = 14.0 * BODY_LINE;
         let span_line = 12.0 * BODY_LINE;
+        let text_top = visual.center().y - (b_line + 2.0 + span_line) * 0.5;
         paint_galley(
             &painter,
-            Pos2::new(words_x, visual.top() + 1.0 + 14.0),
+            Pos2::new(words_x, text_top),
             layout_text(
                 ctx,
                 name,
@@ -10113,7 +10444,7 @@ impl App {
         widgets::paint_galley_text_band_centered(
             &painter.with_clip_rect(visual.intersect(ui.clip_rect())),
             words_x,
-            visual.top() + 15.0 + b_line + 2.0 + span_line * 0.5,
+            text_top + b_line + 2.0 + span_line * 0.5,
             detail,
         );
         self.icons.paint(
@@ -10144,8 +10475,11 @@ impl App {
         let palette = self.palette;
         let ctx = ui.ctx().clone();
         let height = main_rect.height();
-        let (dock_x, dock_w, _) = self.welcome_dock_geometry(main_rect);
+        // The Composer and the log column keep the width they will settle at (so wrapping, caret
+        // and scroll position never churn mid-transition) and glide horizontally with main_rect's
+        // eased edge. Composer hints and Side Chat notes live inside draw_composer and move with it.
         let measure_dock_w = self.settled_dock_width(settled_width, main_rect.height());
+        let (dock_x, dock_w) = session_slide_dock(main_rect, measure_dock_w, self.slide_in_flight);
         let waiting = self
             .view_session
             .as_deref()
@@ -10185,7 +10519,10 @@ impl App {
                 ctx.request_repaint();
             }
             self.cancel_reading_anchors_for_input(&ctx, log_rect, dock_rect, &session_id);
-            let reading_active = self.timeline_jump.is_some() || self.finish_anchor.is_some();
+            let reading_active = self.timeline_jump.is_some()
+                || self.finish_anchor.is_some()
+                || self.find_scroll.is_some()
+                || self.find.scroll_to.is_some();
             let images_dir = self
                 .store
                 .files(&session_id)
@@ -10270,15 +10607,16 @@ impl App {
                                 let mut context_request = None;
                                 self.conversation_ui.note_items_revision(self.view_items_revision);
                                 let find = self.find.hit().filter(|_| self.find.open);
-                                if let Some((current, _)) = find
-                                    && let Some(target) = self.find.scroll_to
-                                    && current == target
+                                if let Some((current, ordinal)) = find
+                                    && (self.find.last_revealed != Some((current, ordinal))
+                                        || self.find.scroll_to.is_some())
                                 {
                                     conversation::reveal_find_target(
                                         &self.view_items,
-                                        target,
+                                        current,
                                         &mut self.conversation_ui,
                                     );
+                                    self.find.last_revealed = Some((current, ordinal));
                                 }
                                 let find = find.map(|(target, ordinal)| (&self.find.compiled, target, ordinal));
                                 let live = self.view_session.as_deref().and_then(|id| self.live.get(id));
@@ -10329,7 +10667,7 @@ impl App {
                                     self.open_rewind(request, &ctx);
                                 }
                                 if let Some(request) = branch_request {
-                                    self.branch_in_new_chat(request);
+                                    self.branch_in_new_chat(&ctx, request);
                                 }
                                 if let Some(request) = retry_request {
                                     let ctx = ui.ctx().clone();
@@ -10493,6 +10831,8 @@ impl App {
             composer_height,
             composer_tray,
         );
+        self.toast_back_latest_top =
+            show_back_to_latest.then(|| (dock_top - 10.0 - 31.0).max(self.header_height() + 4.0));
         if show_back_to_latest {
             let label = t(self.cfg.language, "Back to latest ↓", "回到最新 ↓");
             let galley = layout_text(
@@ -10654,23 +10994,13 @@ impl App {
                 self.accept_mention(&ctx, None);
             }
         }
-        let mut suggestion = self.current_suggestion_text().map(str::to_owned);
-        if composer_focused && !slash_active && !mention_active && suggestion.is_some() {
-            let accept = ctx.input_mut(|input| {
-                input.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
-                    || input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)
-            });
-            if accept {
-                if let Some(text) = suggestion.take() {
-                    self.accept_suggestion(&ctx, text);
-                }
-            } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-                self.dismiss_suggestion();
-                suggestion = None;
-            }
-        }
         let text_height = layout.text_height;
         let card_rect = Rect::from_min_size(Pos2::new(x, top), Vec2::new(width, card_height));
+        self.composer_card_top = Some(card_rect.top());
+        self.toast_dock_rect = Some(Rect::from_min_max(
+            Pos2::new(x, card_rect.top()),
+            Pos2::new(x + width, card_rect.bottom() + 40.0),
+        ));
         // The control bar rides the card's bottom edge while the text viewport grows upward. During
         // the height animation the session viewport is clipped at this line, so its own scroll area
         // never sees a temporarily shorter viewport and never scrolls the caret.
@@ -10773,25 +11103,7 @@ impl App {
         // field is focused and empty, as in the reference.
         if self.composer.is_empty() {
             let side = self.side_placeholder_galley(&ctx, width);
-            if let Some(text) = suggestion.as_deref() {
-                self.paint_suggestion_hint(&ctx, &painter, text_rect, text, line_h, palette);
-                if let Some(galley) = side {
-                    let side_top = text_rect.top() + line_h + SUGGESTION_GAP;
-                    let view_height = (text_rect.bottom() - side_top).max(0.0);
-                    if view_height >= line_h {
-                        self.paint_side_placeholder(
-                            &ctx,
-                            &painter,
-                            galley,
-                            Rect::from_min_size(
-                                Pos2::new(text_rect.left(), side_top),
-                                Vec2::new(text_rect.width(), view_height),
-                            ),
-                            palette,
-                        );
-                    }
-                }
-            } else if let Some(galley) = side {
+            if let Some(galley) = side {
                 self.paint_side_placeholder(&ctx, &painter, galley, text_rect, palette);
             } else {
                 let placeholder = self.composer_placeholder(&ctx, width);
@@ -10943,9 +11255,8 @@ impl App {
         let cwd = (popup_focus && self.composer.contains('@'))
             .then(|| self.current_working_directory())
             .flatten();
-        self.refresh_user_commands();
-        self.slash
-            .refresh(&self.composer, caret, popup_focus, &self.user_commands);
+        let commands = self.user_commands.value.as_deref().map_or(&[][..], Vec::as_slice);
+        self.slash.refresh(&self.composer, caret, popup_focus, commands);
         self.mention.refresh(
             &ctx,
             &self.composer,
@@ -10982,7 +11293,7 @@ impl App {
                 if drop_highlight {
                     palette.violet
                 } else {
-                    palette.hair.lerp_to_gamma(palette.faint, focus)
+                    palette.hair.lerp_to_gamma(palette.edge, focus)
                 },
             ),
             StrokeKind::Inside,
@@ -11015,8 +11326,9 @@ impl App {
         let mut chip_present = false;
         let chip_budget = (send_rect.left() - attach_rect.right() - 12.0).max(0.0);
         if chip_budget >= 32.0 {
-            let current_effort = self.current_effort();
             let chip = self.current_model().map(|choice| {
+                let effort = self.effort_for_choice(Some(&choice));
+                let efforts = self.connection_efforts_for(&choice.reference.provider, &choice.model);
                 let initial = self
                     .connections
                     .get(choice.connection_index)
@@ -11025,15 +11337,15 @@ impl App {
                     .map(|letter| letter.to_uppercase().collect::<String>())
                     .unwrap_or_default();
                 ChipInfo {
-                    provider: choice.reference.provider.clone(),
-                    model: choice.reference.model.clone(),
+                    provider: choice.reference.provider,
+                    model: choice.reference.model,
                     label: if choice.model.label.trim().is_empty() {
-                        choice.reference.model.clone()
+                        choice.model.id
                     } else {
-                        choice.model.label.clone()
+                        choice.model.label
                     },
-                    efforts: choice.model.efforts.clone(),
-                    effort: current_effort.clone(),
+                    efforts,
+                    effort,
                     initial,
                 }
             });
@@ -11234,35 +11546,30 @@ impl App {
                     let mut picker_open = self.model_picker_open;
                     let mut search = std::mem::take(&mut self.model_search);
                     let mut focus_search = std::mem::take(&mut self.model_search_focus);
-                    let current_choice = self.current_model();
-                    let models = self.picker_models();
+                    let models = self.picker_catalogue.take().unwrap_or_else(|| self.picker_models());
                     let (current_provider, current_model, offered_efforts, current_effort) =
                         if let Some(pending) = self.pending_picker_model.as_ref() {
                             let offered = models
                                 .iter()
                                 .find(|model| model.provider == pending.provider && model.model_id == pending.model)
-                                .map(|model| model.efforts.clone())
+                                .map(|model| model.efforts.as_slice())
                                 .unwrap_or_default();
                             (
-                                Some(pending.provider.clone()),
-                                Some(pending.model.clone()),
+                                pending.provider.as_str(),
+                                pending.model.as_str(),
                                 offered,
-                                pending.effort.clone(),
+                                pending.effort.as_deref(),
                             )
                         } else {
                             (
-                                current_choice.as_ref().map(|choice| choice.reference.provider.clone()),
-                                current_choice.as_ref().map(|choice| choice.reference.model.clone()),
-                                current_choice
-                                    .as_ref()
-                                    .map(|choice| choice.model.efforts.clone())
-                                    .unwrap_or_default(),
-                                self.current_effort(),
+                                chip.provider.as_str(),
+                                chip.model.as_str(),
+                                chip.efforts.as_slice(),
+                                chip.effort.as_deref(),
                             )
                         };
                     let favorites = &self.ui_state.favorite_models;
                     let recent = &self.ui_state.recent_models;
-                    let can_custom = current_provider.is_some();
                     let list_max = ((chip_rect.top() - 16.0) - 130.0).clamp(120.0, 340.0);
                     let mut choice = None;
                     let frame = egui::Frame::popup(ui.style())
@@ -11289,10 +11596,10 @@ impl App {
                                 &models,
                                 favorites,
                                 recent,
-                                can_custom,
-                                current_provider.as_deref().zip(current_model.as_deref()),
-                                &offered_efforts,
-                                current_effort.as_deref(),
+                                true,
+                                Some((current_provider, current_model)),
+                                offered_efforts,
+                                current_effort,
                                 &mut search,
                                 &mut focus_search,
                                 list_max,
@@ -11319,7 +11626,9 @@ impl App {
                         picker_open = false;
                     }
                     self.model_picker_open = picker_open;
-                    if !picker_open {
+                    if picker_open {
+                        self.picker_catalogue = Some(models);
+                    } else {
                         self.commit_pending_picker_model();
                         self.focus_composer = true;
                     }
@@ -11330,9 +11639,13 @@ impl App {
             self.model_picker_open = false;
             self.pending_picker_model = None;
         }
+        if !self.model_picker_open {
+            self.picker_catalogue = None;
+        }
 
         let empty = self.composer.trim().is_empty() && self.composer_attachments.is_empty();
-        let can_send = running || !empty;
+        let importing = self.imports.pending(self.draft_id());
+        let can_send = running || (!empty && !importing);
         let send = ui.interact(
             send_rect,
             Id::unique("composer-send"),
@@ -11373,6 +11686,10 @@ impl App {
                     fill: true,
                 },
             );
+        } else if importing {
+            egui::Spinner::new().color(palette.ink).paint_at(ui, send_icon);
+            send.clone()
+                .on_hover_text(t(language, "Preparing attachments…", "正在准备附件…"));
         } else {
             self.icons.paint(&ctx, &painter, "send", send_icon, ink);
         }
@@ -12092,39 +12409,7 @@ fn char_offset(text: &str, index: usize) -> Option<usize> {
 
 /// Pick the closest effort a new model still takes, preferring a higher level on a tie.
 fn fit_effort(current: Option<String>, offered: &[String]) -> Option<String> {
-    if offered.is_empty()
-        || current
-            .as_ref()
-            .is_some_and(|current| offered.iter().any(|effort| effort == current))
-    {
-        return current;
-    }
-    const LEVELS: [&str; 8] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
-    let target = current
-        .as_deref()
-        .filter(|level| LEVELS.contains(level))
-        .unwrap_or("high");
-    let target_index = LEVELS.iter().position(|level| *level == target).unwrap_or(4) as isize;
-    let on: Vec<&String> = offered.iter().filter(|effort| effort.as_str() != "none").collect();
-    let choices: Vec<&String> = if on.is_empty() { offered.iter().collect() } else { on };
-    let distance = |effort: &str| -> isize {
-        let index = LEVELS
-            .iter()
-            .position(|level| *level == effort)
-            .map(|index| index as isize)
-            .unwrap_or(-1000);
-        (index - target_index).abs()
-    };
-    choices
-        .into_iter()
-        .min_by(|a, b| {
-            distance(a.as_str()).cmp(&distance(b.as_str())).then_with(|| {
-                let left = LEVELS.iter().position(|level| *level == a.as_str()).unwrap_or(0);
-                let right = LEVELS.iter().position(|level| *level == b.as_str()).unwrap_or(0);
-                right.cmp(&left)
-            })
-        })
-        .cloned()
+    barehand_core::models::fit_effort_choice(current.as_deref(), offered)
 }
 
 const MODEL_CHIP_ANIM_SECONDS: f32 = 0.44;
@@ -12198,7 +12483,7 @@ fn reading_family(choice: FontChoice) -> egui::FontFamily {
 fn service_mark(service_id: &str, palette: &Palette) -> Option<(&'static str, Color32)> {
     let mark = match service_id {
         "chatgpt" | "openai" => ("openai", palette.ink),
-        "copilot" => ("github", palette.ink),
+        "copilot" => ("githubcopilot", palette.ink),
         "anthropic" => ("claude", palette.ink),
         "openrouter" => ("openrouter", palette.ink),
         "gemini" => ("gemini", palette.ink),
@@ -12226,8 +12511,10 @@ fn effort_label(effort: &str, offered: &[String]) -> String {
         "Off".into()
     } else if effort == "high" && offered.len() == 2 && offered.first().is_some_and(|effort| effort == "none") {
         "On".into()
+    } else if effort == "persistent" {
+        "\u{221e}".into()
     } else if effort == "xhigh" {
-        "Extra high".into()
+        "Xhigh".into()
     } else {
         let mut chars = effort.chars();
         match chars.next() {
@@ -12272,7 +12559,74 @@ fn composer_budget(height: f32, header: f32, outbox: f32, tray: f32, line: f32, 
     )
 }
 
-fn find_bar_regions(row: Rect, count_width: f32) -> (Rect, Rect, [Rect; 3]) {
+/// The `(chat, list)` glyph weights for an animated scope amount.
+///
+/// `progress` is the eased amount toward "search every journal event", so the weights follow the
+/// animation alone and never the direction the toggle is heading: `chat` (the person's messages
+/// and the final replies) owns the bar at `0` and `list` owns it at `1`, and a settled bar paints
+/// exactly one glyph. Deriving them from the *target* instead made both settled states paint
+/// `list`, so the bar read "search all" by default and never showed the narrow scope.
+fn find_scope_weights(progress: f32) -> (f32, f32) {
+    let progress = progress.clamp(0.0, 1.0);
+    (1.0 - progress, progress)
+}
+
+fn paint_find_scope_glyph(
+    ctx: &Context,
+    painter: &egui::Painter,
+    icons: &mut IconCache,
+    center: Pos2,
+    size: f32,
+    color: Color32,
+    progress: f32,
+) {
+    let progress = progress.clamp(0.0, 1.0);
+    if progress > 0.0 && progress < 1.0 {
+        let fade = (1.0 - progress).powi(2);
+        painter.circle_stroke(
+            center,
+            size * (0.30 + 0.48 * progress),
+            Stroke::new(
+                1.2,
+                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), (0.40 * fade * 255.0) as u8),
+            ),
+        );
+        painter.circle_stroke(
+            center,
+            size * (0.18 + 0.22 * progress),
+            Stroke::new(
+                1.0,
+                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), (0.20 * fade * 255.0) as u8),
+            ),
+        );
+    }
+    let (chat, list) = find_scope_weights(progress);
+    if chat > 0.005 {
+        let rect = Rect::from_center_size(center, Vec2::splat(size * (0.55 + 0.45 * chat)));
+        icons.paint_rotated(
+            ctx,
+            painter,
+            "chat",
+            rect,
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), (chat.powf(1.5) * 255.0) as u8),
+            0.6 * (1.0 - chat),
+        );
+    }
+    if list > 0.005 {
+        let bump = (std::f32::consts::PI * list).sin();
+        let rect = Rect::from_center_size(center, Vec2::splat(size * (0.52 + 0.48 * list + 0.22 * bump)));
+        icons.paint_rotated(
+            ctx,
+            painter,
+            "list",
+            rect,
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), (list * 255.0) as u8),
+            -0.55 * (1.0 - list),
+        );
+    }
+}
+
+fn find_bar_regions(row: Rect, count_width: f32) -> (Rect, Rect, [Rect; 3], Rect) {
     let side = row.height().min(28.0).min(row.width().max(0.0) / 5.0);
     let gap = 4.0_f32.min(row.width().max(0.0) / 20.0);
     let actions = std::array::from_fn(|index| {
@@ -12284,14 +12638,63 @@ fn find_bar_regions(row: Rect, count_width: f32) -> (Rect, Rect, [Rect; 3]) {
             Vec2::splat(side),
         )
     });
+    let scope = Rect::from_center_size(Pos2::new(row.left() + side * 0.5, row.center().y), Vec2::splat(side));
     let count_right = actions[0].left() - gap;
-    let count_width = (count_width + 8.0).min(row.width().max(0.0) * 0.24).max(0.0);
+    let field_left = scope.right() + gap;
+    let max_count_width = (count_right - field_left - gap - (row.width() * 0.2).min(40.0)).max(0.0);
+    let count_width = (count_width + 8.0)
+        .min(max_count_width)
+        .min(row.width().max(0.0) * 0.24)
+        .max(0.0);
     let counter = Rect::from_min_max(
-        Pos2::new(count_right - count_width, row.top()),
+        Pos2::new((count_right - count_width).max(field_left), row.top()),
         Pos2::new(count_right, row.bottom()),
     );
-    let field = Rect::from_min_max(row.min, Pos2::new((counter.left() - gap).max(row.left()), row.bottom()));
-    (field, counter, actions)
+    let field = Rect::from_min_max(
+        Pos2::new(field_left, row.top()),
+        Pos2::new((counter.left() - gap).max(field_left), row.bottom()),
+    );
+    (field, counter, actions, scope)
+}
+
+const SETUP_TILE_LEADING: f32 = 15.0 + 28.0 + 12.0;
+const SETUP_TILE_GUTTERS: f32 = SETUP_TILE_LEADING + 12.0 + 15.0 + 14.0 + 1.0;
+
+struct SetupLayout {
+    top: f32,
+    brand_height: f32,
+    brand_gap: f32,
+    title_gap: f32,
+    tile_gap: f32,
+    tile_height: f32,
+    height: f32,
+}
+
+/// Fit functional content before decorative art. Elastic spacing shares one scale so the
+/// card paddings, gaps and logo shrink together; scroll only after reaching the minimum.
+fn setup_layout(available: f32, width: f32, measured: f32, rows: f32) -> SetupLayout {
+    let brand = (width * 0.7).min(300.0) / LOCKUP_ASPECT;
+    let min_tile = 26.0 * BODY_LINE + 2.0 + 16.0;
+    let minimum = measured + rows * min_tile + 8.0 + 10.0 + 2.0 * 8.0 + 12.0;
+    let natural = measured + rows * 72.3 + 44.0 + brand + 27.05 + 28.0 + 2.0 * 14.0 + 24.0;
+    let scale = ((available - minimum) / (natural - minimum)).clamp(0.0, 1.0);
+    let brand_height = if brand * scale >= 28.0 { brand * scale } else { 0.0 };
+    let brand_gap = if brand_height > 0.0 { 27.05 * scale } else { 0.0 };
+    let top = 8.0 + 36.0 * scale;
+    let title_gap = 10.0 + 18.0 * scale;
+    let tile_gap = 8.0 + 6.0 * scale;
+    let tile_height = min_tile + (72.3 - min_tile) * scale;
+    let bottom = 12.0 + 12.0 * scale;
+    let height = measured + rows * tile_height + top + brand_height + brand_gap + title_gap + 2.0 * tile_gap + bottom;
+    SetupLayout {
+        top,
+        brand_height,
+        brand_gap,
+        title_gap,
+        tile_gap,
+        tile_height,
+        height,
+    }
 }
 
 /// Keep the complete welcome block centered when it fits. On short windows, the decorative /
@@ -12388,7 +12791,7 @@ fn composer_editor(
                 .layouter(&mut layouter)
                 .show(ui);
             if let Some(cursor) = edit.cursor_range {
-                // History recall, suggestions and context-menu paste update TextEditState before
+                // History recall and context-menu paste update TextEditState before
                 // the editor runs. Its internal event diff cannot detect those cursor moves.
                 let marker = (
                     Id::unique(("composer-draft", draft)),
@@ -12562,6 +12965,130 @@ fn queued_outgoing_text(message: &outbox::WaitingMessage, supports_audio: bool) 
         }
     }
     parts.join("\n\n")
+}
+
+/// The model and effort a turn on `choice` runs with: the conversation's own effort, else the
+/// connection's default, else the application default, fitted to what the model offers on this
+/// connection's wire API (`persistent` survives only where the connection offers it).
+fn fitted_session_effort(
+    meta: &SessionMeta,
+    connection: &ResolvedConnection,
+    choice: &ModelChoice,
+    config: &Config,
+) -> Option<String> {
+    let offered = barehand_core::models::efforts_for_model(connection.style, &choice.model.efforts);
+    let effort = meta
+        .effort
+        .clone()
+        .or_else(|| connection_default_effort(connection, &choice.reference.model))
+        .or_else(|| config.default_effort.clone())
+        .and_then(normalized_effort);
+    fit_effort(effort, &offered)
+}
+
+/// Resolve the model a conversation's next turn will use. A saved model that no longer resolves
+/// is reported as an error instead of falling back to another (the previous) connection.
+fn session_choice(
+    connections: &[ResolvedConnection],
+    config: &Config,
+    meta: &SessionMeta,
+) -> Result<ModelChoice, PrepareNextError> {
+    match meta.model_ref() {
+        Some(reference) => resolve_model(connections, &reference).map_err(PrepareNextError::Unresolved),
+        None => default_model(connections, config).ok_or(PrepareNextError::NoModel),
+    }
+}
+
+/// Why a model choice cannot run a turn on this machine, if it cannot.
+fn validate_turnable_choice(
+    connections: &[ResolvedConnection],
+    choice: &ModelChoice,
+    engine_available: bool,
+) -> Result<(), String> {
+    let Some(connection) = connections.get(choice.connection_index) else {
+        return Err("The selected model is no longer available.".into());
+    };
+    if !connection.connected {
+        return Err(format!(
+            "{} is not connected. Add its details in Settings.",
+            connection.service.name
+        ));
+    }
+    if connection.base_url.trim().is_empty() {
+        return Err(format!(
+            "{} has no API base URL. Set one in Settings.",
+            connection.service.name
+        ));
+    }
+    if choice.model.context_window.is_none_or(|window| window == 0) {
+        return Err(format!(
+            "{} has no context window. Add one in Settings → Models.",
+            connection.service.name
+        ));
+    }
+    if connection.service.auth == ServiceAuth::ApiKey && connection.api_key.is_none() {
+        return Err(format!(
+            "{} needs an API key. Add one in Settings.",
+            connection.service.name
+        ));
+    }
+    if !engine_available {
+        return Err("PowerShell 7 or Windows PowerShell 5.1 was not found.".into());
+    }
+    Ok(())
+}
+
+/// The session metadata, model choice and effort a queued follow-up will run with.
+#[derive(Debug, Clone)]
+struct PreparedNextTurn {
+    meta: SessionMeta,
+    choice: ModelChoice,
+    effort: Option<String>,
+}
+
+/// Why a queued follow-up cannot become a turn now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PrepareNextError {
+    /// No model was ever saved for the conversation and none is configured.
+    NoModel,
+    /// The saved model's connection is unknown or not usable.
+    Unresolved(ModelResolveError),
+    /// The resolved model or connection is missing something a turn needs.
+    Unusable(String),
+}
+
+impl std::fmt::Display for PrepareNextError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoModel => f.write_str("Connect a model to send the queued message."),
+            Self::Unresolved(error) => write!(f, "{error}"),
+            Self::Unusable(reason) => f.write_str(reason),
+        }
+    }
+}
+
+/// Resolve and validate the target of a queued follow-up before it is taken from the queue: the
+/// conversation's chosen model and connection must still be usable, and its effort is fitted to
+/// what that model offers. On error nothing is sent and the caller returns the message unsent.
+fn prepare_next_waiting(
+    mut meta: SessionMeta,
+    connections: &[ResolvedConnection],
+    config: &Config,
+    engine_available: bool,
+) -> Result<PreparedNextTurn, PrepareNextError> {
+    let choice = session_choice(connections, config, &meta)?;
+    validate_turnable_choice(connections, &choice, engine_available).map_err(PrepareNextError::Unusable)?;
+    let connection = connections
+        .get(choice.connection_index)
+        .ok_or_else(|| PrepareNextError::Unusable("The selected model is no longer available.".to_owned()))?;
+    let effort = fitted_session_effort(&meta, connection, &choice, config);
+    meta.provider = Some(choice.reference.provider.clone());
+    meta.model = Some(choice.reference.model.clone());
+    meta.effort = effort.clone();
+    capture_connection(&mut meta, connection);
+    meta.updated = now_unix();
+    meta.interactive = true;
+    Ok(PreparedNextTurn { meta, choice, effort })
 }
 
 fn session_belongs_to_project(session: &SessionMeta, name: &str, path: &str) -> bool {
@@ -12757,30 +13284,41 @@ fn branch_session(store: &SessionStore, meta: &SessionMeta, request: &BranchRequ
     let mut doc = transcript::load(&source_files.transcript()).map_err(|error| error.to_string())?;
     let cut = conversation::branch_cut(&doc.items, request.assistant, &request.text)?;
     doc.items.truncate(cut);
-    store.create_with(&meta.cwd, |new_files, branch| {
-        barehand_core::journal::copy_reply_prefix(
-            &source_files.journal(), &new_files.journal(), request.assistant, &request.text,
-        )?;
-        transcript::save(&new_files.transcript(), &doc)?;
-        for (from, to) in [
-            (source_files.images(), new_files.images()),
-            (source_files.audio(), new_files.audio()),
-            (source_files.outputs(), new_files.outputs()),
-            (source_files.dir.join("snapshots.json"), new_files.dir.join("snapshots.json")),
-            (source_files.state_meta(), new_files.state_meta()),
-        ] {
-            copy_session_files(&from, &to)?;
-        }
-        if !meta.title.trim().is_empty() { branch.title.clone_from(&meta.title); }
-        if !branch.title.ends_with("(branch)") { branch.title.push_str(" (branch)"); }
-        branch.project.clone_from(&meta.project);
-        branch.provider.clone_from(&meta.provider);
-        branch.model.clone_from(&meta.model);
-        branch.effort.clone_from(&meta.effort);
-        branch.connection.clone_from(&meta.connection);
-        branch.suggestions = meta.suggestions;
-        Ok(())
-    }).map_err(|error| error.to_string())
+    store
+        .create_with(&meta.cwd, |new_files, branch| {
+            barehand_core::journal::copy_reply_prefix(
+                &source_files.journal(),
+                &new_files.journal(),
+                request.assistant,
+                &request.text,
+            )?;
+            transcript::save(&new_files.transcript(), &doc)?;
+            for (from, to) in [
+                (source_files.images(), new_files.images()),
+                (source_files.audio(), new_files.audio()),
+                (source_files.outputs(), new_files.outputs()),
+                (
+                    source_files.dir.join("snapshots.json"),
+                    new_files.dir.join("snapshots.json"),
+                ),
+                (source_files.state_meta(), new_files.state_meta()),
+            ] {
+                copy_session_files(&from, &to)?;
+            }
+            if !meta.title.trim().is_empty() {
+                branch.title.clone_from(&meta.title);
+            }
+            if !branch.title.ends_with("(branch)") {
+                branch.title.push_str(" (branch)");
+            }
+            branch.project.clone_from(&meta.project);
+            branch.provider.clone_from(&meta.provider);
+            branch.model.clone_from(&meta.model);
+            branch.effort.clone_from(&meta.effort);
+            branch.connection.clone_from(&meta.connection);
+            Ok(())
+        })
+        .map_err(|error| error.to_string())
 }
 
 /// Copy only local regular files. Do not traverse junctions or links in a
@@ -12796,7 +13334,9 @@ fn copy_session_files(from: &Path, to: &Path) -> barehand_core::Result<()> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound && source == from => continue,
             Err(error) => return Err(Error::io(source, error)),
         };
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 { continue; }
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            continue;
+        }
         if meta.is_file() {
             std::fs::copy(&source, &target).map_err(|e| Error::io(&source, e))?;
         } else if meta.is_dir() {
@@ -12846,36 +13386,64 @@ mod tests {
         let mut frame = |events, retry| {
             time += 0.016;
             let mut points = Vec::new();
-            let input = egui::RawInput { time: Some(time), events, ..Default::default() };
+            let input = egui::RawInput {
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
             let mut output = ctx.run_ui(input, |ui| {
                 drag.before_layout(&ctx, false);
                 points.clear();
                 for line in ["before alpha", "middle", "omega after"] {
-                    let galley = ui.painter().layout_no_wrap(line.into(), FontId::proportional(16.0), Color32::WHITE);
+                    let galley = ui
+                        .painter()
+                        .layout_no_wrap(line.into(), FontId::proportional(16.0), Color32::WHITE);
                     let (rect, _) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
                     for index in 0..=line.len() {
-                        points.push(rect.min + galley.pos_from_cursor(egui::text::CCursor::new(index)).center().to_vec2());
+                        points.push(
+                            rect.min
+                                + galley
+                                    .pos_from_cursor(egui::text::CCursor::new(index))
+                                    .center()
+                                    .to_vec2(),
+                        );
                     }
                     crate::gui::selectable::galley(ui, rect, galley);
                 }
                 drag.after_layout(&ctx);
-                if retry && ctx.current_pass_index() == 0 { ctx.request_discard("test layout replay"); }
+                if retry && ctx.current_pass_index() == 0 {
+                    ctx.request_discard("test layout replay");
+                }
             });
             output.textures_delta.clear();
             let copied = output.platform_output.commands.iter().find_map(|c| match c {
-                egui::OutputCommand::CopyText(s) => Some(s.clone()), _ => None,
+                egui::OutputCommand::CopyText(s) => Some(s.clone()),
+                _ => None,
             });
             (points, copied)
         };
-        let button = |pos, pressed| Event::PointerButton { pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE };
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
         let (points, _) = frame(vec![], false);
         let (a, b) = (points[7], points[25]);
         for (from, to) in [(b, a), (a, b)] {
-            frame(vec![button(from, true), Event::PointerMoved(to), button(to, false)], true);
+            frame(
+                vec![button(from, true), Event::PointerMoved(to), button(to, false)],
+                true,
+            );
             let (_, text) = frame(vec![Event::Copy], false);
-            assert_eq!(text.unwrap().split_whitespace().collect::<Vec<_>>(), ["alpha", "middle", "omega"]);
+            assert_eq!(
+                text.unwrap().split_whitespace().collect::<Vec<_>>(),
+                ["alpha", "middle", "omega"]
+            );
             assert!(!egui::DragAndDrop::has_any_payload(&ctx));
-            ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().clear_selection();
+            ctx.plugin::<egui::text_selection::LabelSelectionState>()
+                .lock()
+                .clear_selection();
         }
         // A new drag can end over its own freshly painted highlight in pass 2.
         frame(vec![button(a, true), Event::PointerMoved(b)], true);
@@ -12883,7 +13451,10 @@ mod tests {
         frame(vec![button(b, false)], false);
         frame(vec![button(points[9], true), Event::PointerMoved(points[0])], false);
         let payload = egui::DragAndDrop::payload::<egui::text_selection::DraggedText>(&ctx).unwrap();
-        assert_eq!(payload.text.split_whitespace().collect::<Vec<_>>(), ["alpha", "middle", "omega"]);
+        assert_eq!(
+            payload.text.split_whitespace().collect::<Vec<_>>(),
+            ["alpha", "middle", "omega"]
+        );
     }
 
     fn history_note(text: &str) -> ConvItem {
@@ -13079,11 +13650,25 @@ mod tests {
     }
 
     #[test]
+    fn effort_slider_keeps_fixed_level_labels_and_uses_infinity_for_persistent() {
+        let offered = ["low", "medium", "high", "xhigh", "max", "persistent"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        assert_eq!(effort_label("low", &offered), "Low");
+        assert_eq!(effort_label("medium", &offered), "Medium");
+        assert_eq!(effort_label("high", &offered), "High");
+        assert_eq!(effort_label("xhigh", &offered), "Xhigh");
+        assert_eq!(effort_label("max", &offered), "Max");
+        assert_eq!(effort_label("persistent", &offered), "\u{221e}");
+    }
+
+    #[test]
     fn find_bar_columns_fit_narrow_panes_on_one_axis() {
-        for width in [100.0, 180.0, 280.0, 380.0, 720.0] {
+        for width in [220.0, 280.0, 380.0, 720.0] {
             let row = Rect::from_min_size(Pos2::new(24.0, 70.0), Vec2::new(width, 32.0));
-            let (field, count, buttons) = find_bar_regions(row, 92.0);
-            let columns = [field, count, buttons[0], buttons[1], buttons[2]];
+            let (field, count, buttons, scope) = find_bar_regions(row, 40.0);
+            let columns = [scope, field, count, buttons[0], buttons[1], buttons[2]];
             for column in columns {
                 assert!(row.contains_rect(column));
                 assert_eq!(column.center().y, row.center().y);
@@ -13114,6 +13699,22 @@ mod tests {
         ));
         assert_eq!(visited, 1);
         assert_eq!(composer, "draft");
+    }
+
+    #[test]
+    fn service_choices_fit_before_artwork_on_a_minimum_size_window() {
+        for rows in [1.0, 2.0] {
+            let measured = 30.0 + 26.0 * BODY_LINE + (rows - 1.0) * 10.0;
+            for available in 258..600 {
+                let layout = setup_layout(available as f32, 392.0, measured, rows);
+                assert!(layout.height <= available as f32 + 0.01);
+                assert!(layout.tile_height >= 26.0 * BODY_LINE + 18.0);
+                assert!(layout.brand_height == 0.0 || layout.brand_height >= 28.0);
+            }
+            let full = setup_layout(800.0, 720.0, measured, rows);
+            assert!((full.brand_height * LOCKUP_ASPECT - 300.0).abs() < 0.01);
+            assert_eq!(full.tile_height, 72.3);
+        }
     }
 
     #[test]
@@ -13537,6 +14138,7 @@ mod tests {
         timeline.prepare(&items, 500.0);
         let mut find = find::State {
             query: "needle".into(),
+            include_work: true,
             ..find::State::default()
         };
         let mut rows = items.len();
@@ -13845,6 +14447,28 @@ mod tests {
     }
 
     #[test]
+    fn model_call_start_preserves_the_live_lane_for_subsequent_deltas() {
+        let mut live = HashMap::from([(
+            "one".to_owned(),
+            LiveTurn {
+                started: 2.0,
+                ..Default::default()
+            },
+        )]);
+        for model_call in 1..=2 {
+            apply_live_event(&mut live, "one", &AgentEvent::TurnStarted { model_call });
+            apply_live_event(&mut live, "one", &AgentEvent::ReasoningDelta { text: "step".into() });
+            apply_live_event(&mut live, "one", &AgentEvent::TextDelta { text: "stream".into() });
+            assert_eq!(live["one"].assistant_text, "stream");
+            assert_eq!(live["one"].reasoning_text, "step");
+            assert_eq!(live["one"].model_call, model_call);
+            assert_eq!(live["one"].started, 2.0);
+        }
+        apply_live_event(&mut live, "retired", &AgentEvent::TextDelta { text: "stale".into() });
+        assert_eq!(live.len(), 1);
+    }
+
+    #[test]
     fn worker_wake_is_coalesced_across_threads_and_rearmed_before_drain() {
         let wake = Arc::new(WorkerWake::default());
         let workers: Vec<_> = (0..32)
@@ -13903,6 +14527,7 @@ mod tests {
     fn find_snapshot_cache_invalidates_equal_length_replacements_and_append() {
         let mut find = find::State {
             query: "needle".into(),
+            include_work: true,
             ..find::State::default()
         };
         let mut source = Weak::new();
@@ -14049,9 +14674,10 @@ mod tests {
         meta.model = Some("model".into());
         meta.effort = Some("high".into());
         meta.connection = Some(barehand_core::session::SessionConnection {
-            id: "provider".into(), base_url: "https://frozen.invalid/v1".into(), ..Default::default()
+            id: "provider".into(),
+            base_url: "https://frozen.invalid/v1".into(),
+            ..Default::default()
         });
-        meta.suggestions = true;
         meta.pinned = true;
         store.save_meta(&meta).unwrap();
         let request = BranchRequest {
@@ -14068,7 +14694,6 @@ mod tests {
         assert_eq!(new_meta.model.as_deref(), Some("model"));
         assert_eq!(new_meta.effort.as_deref(), Some("high"));
         assert_eq!(new_meta.connection, meta.connection);
-        assert!(new_meta.suggestions);
         assert!(!new_meta.pinned);
         let new_files = store.files(&id).unwrap();
         let new_doc = transcript::load(&new_files.transcript()).unwrap();
@@ -14499,7 +15124,7 @@ mod tests {
         for width in [1280.0, 1320.0, 1600.0] {
             // Closed Workbench: the sidebar is docked (for these widths).
             let sidebar_before = if dock_sidebar(width, true, false) { sidebar } else { 0.0 };
-            let (_, main_before) = main_drawer_widths(width, false, sidebar_before, drawer_preferred);
+            let (_, main_before) = main_drawer_widths(width, 0.0, sidebar_before);
             let before = log_column(main_before, main_before);
             assert_eq!(
                 before.content_width, 760.0,
@@ -14509,7 +15134,11 @@ mod tests {
             // Open Workbench at or below 1320: the sidebar leaves as an overlay. Above it, the
             // sidebar stays docked. Either way the settled column is still at its 760 px cap.
             let sidebar_after = if dock_sidebar(width, true, true) { sidebar } else { 0.0 };
-            let (_, main_after) = main_drawer_widths(width, true, sidebar_after, drawer_preferred);
+            let (_, main_after) = main_drawer_widths(
+                width,
+                drawer_settled_width(width, sidebar_after, drawer_preferred),
+                sidebar_after,
+            );
             let after = log_column(main_after, main_after);
             assert_eq!(
                 after.content_width, 760.0,
@@ -14537,7 +15166,7 @@ mod tests {
 
         // A narrower window settles below the cap. That is one reflow when the drawer opens, but
         // the in-between frames keep the settled wrap width instead of following the sidebar.
-        let settled = main_drawer_widths(1120.0, true, 0.0, drawer_preferred).1;
+        let settled = main_drawer_widths(1120.0, drawer_settled_width(1120.0, 0.0, drawer_preferred), 0.0).1;
         let column = log_column(settled, settled);
         assert!(column.content_width < 760.0);
         for visible in [settled - 264.0, settled - 132.0, settled] {
@@ -14547,6 +15176,111 @@ mod tests {
                 "a below-cap column rewrapped mid-slide"
             );
         }
+    }
+
+    #[test]
+    fn workbench_slide_moves_log_and_composer_without_a_jump_or_rewrap() {
+        let window_right = 1440.0;
+        let target_width = 420.0;
+        let sidebar = 264.0;
+        let measure_dock_w = 700.0;
+        for progress in [0.0, 0.05, 0.2, 0.4, 0.6, 0.8, 0.95, 1.0] {
+            let (main_right, translate_x) = workbench_slide_geometry(window_right, target_width, progress, false);
+            let drawer_left_on_screen = window_right - target_width + translate_x;
+            assert!(
+                (main_right - drawer_left_on_screen).abs() < 1e-4,
+                "page right edge and drawer left edge must meet at progress {progress}"
+            );
+            let main_rect = Rect::from_min_max(Pos2::new(sidebar, 0.0), Pos2::new(main_right, 800.0));
+            let (dock_x, dock_w) = session_slide_dock(main_rect, measure_dock_w, true);
+            assert_eq!(dock_w, measure_dock_w, "Composer never rewraps mid-slide");
+            assert!(
+                dock_x >= main_rect.left(),
+                "the Composer never slides under the sidebar"
+            );
+            // At rest the box is clamped to the page instead of being covered by the drawer.
+            let (_, rest_w) = session_slide_dock(main_rect, measure_dock_w, false);
+            assert!(rest_w <= main_rect.width().max(1.0));
+        }
+        // Endpoints coincide exactly with the settled layout on both sides.
+        let (closed_right, closed_dx) = workbench_slide_geometry(window_right, target_width, 0.0, false);
+        assert_eq!(closed_right, window_right);
+        assert_eq!(closed_dx, target_width);
+        let (open_right, open_dx) = workbench_slide_geometry(window_right, target_width, 1.0, false);
+        assert_eq!(open_right, window_right - target_width);
+        assert_eq!(open_dx, 0.0);
+
+        // Narrow screens keep the page in place and overlay-slide the drawer instead.
+        for progress in [0.0, 0.5, 1.0] {
+            let (main_right, dx) = workbench_slide_geometry(420.0, 420.0, progress, true);
+            assert_eq!(main_right, 420.0);
+            assert!((420.0 - 420.0 + dx - (420.0 - 420.0 * progress)).abs() < 1e-4);
+        }
+
+        // The exit slide keeps the width the drawer settled at. Sizing it from the closed layout
+        // (which has no drawer) collapses it to zero on the click frame, and the page jumps back
+        // with no animation at all.
+        let settled = drawer_settled_width(window_right, sidebar, target_width);
+        assert!(settled > 0.0);
+        let (_, open_main) = main_drawer_widths(window_right, settled, sidebar);
+        let (_, closed_main) = main_drawer_widths(window_right, 0.0, sidebar);
+        assert!(closed_main > open_main, "closing the drawer widens the page");
+        for progress in [1.0, 0.75, 0.5, 0.25, 0.0] {
+            let (main_right, translate_x) = workbench_slide_geometry(window_right, settled, progress, false);
+            let expected = window_right - settled * progress;
+            assert!(
+                (main_right - expected).abs() < 1e-3,
+                "exit keeps the settled width at {progress}"
+            );
+            assert!((translate_x - settled * (1.0 - progress)).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn workbench_slide_clock_is_nonlinear_and_reversible() {
+        let ctx = Context::default();
+        barehand_ui::motion::set_enabled(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let tick = |t: f64, target: f32| {
+            let mut value = 0.0;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(t),
+                    predicted_dt: 1.0 / 60.0,
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    value = barehand_ui::motion::fraction_with(
+                        ui.ctx(),
+                        Id::unique("wb-clock-test"),
+                        target,
+                        barehand_ui::motion::CALM_SECONDS,
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            value
+        };
+        // First use primes at the initial target (closed = 0).
+        assert_eq!(tick(1.0, 0.0), 0.0);
+        // Opening samples at equal 20 ms steps on CALM_SECONDS (0.26 s).
+        let samples: Vec<f32> = (1..=8).map(|i| tick(1.0 + f64::from(i) * 0.02, 1.0)).collect();
+        assert!(
+            samples[1] > 0.3,
+            "expected non-linear deceleration, got {:?}",
+            samples[1]
+        );
+        assert!(samples[0] < samples[1] && samples[1] < samples[7]);
+        assert!(samples[1] - samples[0] > samples[6] - samples[5]);
+        // Reversing mid-flight starts from the current value and moves downwards from the next step.
+        let mid = tick(1.2, 0.0);
+        let next = tick(1.22, 0.0);
+        assert!(
+            next < mid && mid < 1.0,
+            "reversal heads down from current value: next {next}, mid {mid}"
+        );
+        assert_eq!(tick(2.5, 0.0), 0.0);
     }
 
     #[test]
@@ -14757,5 +15491,834 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert!(matches!(&items[1], ConvItem::User { text, .. } if text == "next"));
         assert!(!remove_optimistic_final(&mut items, 1, &mut optimistic, "done"));
+    }
+
+    fn test_connection(id: &str, service_id: &str, connected: bool, models: Vec<ModelEntry>) -> ResolvedConnection {
+        let service = barehand_core::models::SERVICES
+            .iter()
+            .find(|service| service.id == service_id)
+            .expect("a built-in service");
+        ResolvedConnection {
+            id: id.to_owned(),
+            label: id.to_owned(),
+            service,
+            config: None,
+            base_url: format!("https://{id}.invalid/v1"),
+            style: service.api_style,
+            api_key: connected.then(|| "sk-test".to_owned()),
+            key_error: None,
+            key_env: None,
+            connected,
+            models,
+            default_model: None,
+        }
+    }
+
+    fn test_model(id: &str, context_window: Option<u32>, efforts: &[&str]) -> ModelEntry {
+        ModelEntry {
+            id: id.to_owned(),
+            label: id.to_owned(),
+            context_window,
+            efforts: efforts.iter().map(|effort| (*effort).to_owned()).collect(),
+            reasoning: !efforts.is_empty(),
+            ..ModelEntry::default()
+        }
+    }
+
+    fn test_meta(provider: &str, model: &str, effort: Option<&str>) -> SessionMeta {
+        SessionMeta {
+            id: "session-1".into(),
+            provider: Some(provider.into()),
+            model: Some(model.into()),
+            effort: effort.map(str::to_owned),
+            ..SessionMeta::default()
+        }
+    }
+
+    /// The two connections a mid-turn switch moves between: `first` (old) and `second` (new).
+    fn switch_connections(second_connected: bool) -> Vec<ResolvedConnection> {
+        vec![
+            test_connection(
+                "first",
+                "deepseek",
+                true,
+                vec![test_model("old-model", Some(1_000_000), &["low", "high"])],
+            ),
+            test_connection(
+                "second",
+                "deepseek",
+                second_connected,
+                vec![test_model("new-model", Some(1_000_000), &["low", "medium", "high"])],
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_queued_turn_uses_the_model_and_effort_chosen_mid_turn() {
+        let connections = switch_connections(true);
+        let config = Config::default();
+        // The turn ended on `first`, then the person switched to `second/new-model` with `high`
+        // while it ran; the saved metadata carries the new choice.
+        let mut meta = test_meta("second", "new-model", Some("high"));
+        meta.connection = Some(barehand_core::session::SessionConnection {
+            id: "first".into(),
+            service: "deepseek".into(),
+            base_url: "https://first.invalid/v1".into(),
+            style: barehand_core::models::ApiStyle::Chat,
+            ..Default::default()
+        });
+        let prepared = prepare_next_waiting(meta, &connections, &config, true).expect("the queued turn prepares");
+        assert_eq!(prepared.meta.provider.as_deref(), Some("second"));
+        assert_eq!(prepared.meta.model.as_deref(), Some("new-model"));
+        assert_eq!(prepared.meta.effort.as_deref(), Some("high"));
+        assert_eq!(prepared.effort.as_deref(), Some("high"));
+        assert_eq!(prepared.choice.reference.provider, "second");
+        assert_eq!(prepared.choice.reference.model, "new-model");
+        // The stale snapshot of the old connection is replaced by the new one.
+        let snapshot = prepared.meta.connection.as_ref().expect("a connection snapshot");
+        assert_eq!(snapshot.id, "second");
+        assert_eq!(snapshot.base_url, "https://second.invalid/v1");
+    }
+
+    #[test]
+    fn a_queued_turn_routes_to_the_new_connection_not_the_old_one() {
+        let connections = switch_connections(true);
+        let config = Config::default();
+        let meta = test_meta("second", "new-model", None);
+        let prepared = prepare_next_waiting(meta, &connections, &config, true).expect("the queued turn prepares");
+        let connection = connections
+            .get(prepared.choice.connection_index)
+            .expect("the new connection");
+        let (style, base_url, _) = turn_wire(prepared.meta.connection.as_ref(), connection);
+        assert_eq!(style, barehand_core::models::ApiStyle::Chat);
+        assert_eq!(base_url, "https://second.invalid/v1");
+    }
+
+    #[test]
+    fn a_failed_model_connection_switch_is_reported_instead_of_falling_back_to_the_old_connection() {
+        let config = Config::default();
+        // The person picked `second/new-model` while the first turn ran on `first`; `second` is no
+        // longer connected. The queued message must not fall back to `first/old-model`.
+        let meta = test_meta("second", "new-model", None);
+        let error = prepare_next_waiting(meta.clone(), &switch_connections(false), &config, true)
+            .expect_err("the unconnected switch must fail");
+        assert!(
+            matches!(
+                error,
+                PrepareNextError::Unresolved(ModelResolveError::NotConnected { .. })
+            ),
+            "{error:?}"
+        );
+        // The same switch prepares normally once `second` is connected again.
+        let prepared = prepare_next_waiting(meta.clone(), &switch_connections(true), &config, true)
+            .expect("the connected switch prepares");
+        assert_eq!(prepared.choice.reference.provider, "second");
+        // A connection that no longer exists at all is an error too, not a fallback.
+        let removed = test_meta("gone", "new-model", None);
+        let error = prepare_next_waiting(removed, &switch_connections(true), &config, true)
+            .expect_err("the missing connection must fail");
+        assert!(
+            matches!(
+                error,
+                PrepareNextError::Unresolved(ModelResolveError::UnknownConnection(_))
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_connected_connection_without_a_key_or_context_window_fails_with_a_typed_error() {
+        let config = Config::default();
+        let mut connections = switch_connections(true);
+        connections[1].connected = true;
+        connections[1].api_key = None;
+        // resolve_model refuses an unconnected connection; a connected one missing its key is
+        // caught by the turnable check.
+        let error = prepare_next_waiting(test_meta("second", "new-model", None), &connections, &config, true)
+            .expect_err("a missing API key must fail");
+        assert!(matches!(error, PrepareNextError::Unusable(_)), "{error:?}");
+        assert!(error.to_string().contains("API key"), "{error}");
+
+        let connections = vec![
+            test_connection(
+                "first",
+                "deepseek",
+                true,
+                vec![test_model("old-model", Some(1_000_000), &[])],
+            ),
+            test_connection("second", "deepseek", true, vec![test_model("no-window", None, &[])]),
+        ];
+        let error = prepare_next_waiting(test_meta("second", "no-window", None), &connections, &config, true)
+            .expect_err("a missing context window must fail");
+        assert!(matches!(error, PrepareNextError::Unusable(_)), "{error:?}");
+        assert!(error.to_string().contains("context window"), "{error}");
+    }
+
+    #[test]
+    fn a_queued_turn_without_a_saved_model_uses_the_default_and_without_any_is_typed() {
+        let connections = switch_connections(true);
+        let mut config = Config::default();
+        let unsaved = || SessionMeta {
+            id: "session-1".into(),
+            ..SessionMeta::default()
+        };
+        // No saved model and no usable connection: nothing can be sent.
+        let error = prepare_next_waiting(unsaved(), &[], &config, true).expect_err("no model means no turn");
+        assert_eq!(error, PrepareNextError::NoModel);
+        // A saved model is never replaced by the default when its own connection is gone.
+        config.default_model = Some("first/old-model".into());
+        let error = prepare_next_waiting(test_meta("gone", "new-model", None), &connections, &config, true)
+            .expect_err("the saved model must not fall back to the default");
+        assert!(matches!(error, PrepareNextError::Unresolved(_)), "{error:?}");
+        // With no saved model at all the default is used.
+        let defaulted =
+            prepare_next_waiting(unsaved(), &connections, &config, true).expect("the default model prepares");
+        assert_eq!(defaulted.choice.reference.provider, "first");
+        assert_eq!(defaulted.choice.reference.model, "old-model");
+    }
+
+    #[test]
+    fn a_queued_turn_fits_a_stale_effort_to_the_new_model_and_keeps_persistent_only_on_responses() {
+        let config = Config::default();
+        // `second` has a Responses connection; it is built with the Responses service style.
+        let chat_connections = vec![test_connection(
+            "second",
+            "deepseek",
+            true,
+            vec![test_model("new-model", Some(1_000_000), &["low", "medium", "high"])],
+        )];
+        let mut meta = test_meta("second", "new-model", Some("xhigh"));
+        let prepared = prepare_next_waiting(meta.clone(), &chat_connections, &config, true).expect("prepared");
+        assert_eq!(
+            prepared.effort.as_deref(),
+            Some("high"),
+            "xhigh is fitted to the closest offered level"
+        );
+        assert_eq!(prepared.meta.effort.as_deref(), Some("high"));
+
+        // A model with no effort list keeps the chosen level; the turnable check passes too.
+        meta.effort = Some("high".into());
+        let mut connections = vec![test_connection(
+            "second",
+            "deepseek",
+            true,
+            vec![test_model("new-model", Some(1_000_000), &[])],
+        )];
+        let prepared = prepare_next_waiting(meta.clone(), &connections, &config, true).expect("prepared");
+        assert_eq!(prepared.effort.as_deref(), Some("high"));
+
+        // `persistent` is offered only on a Responses connection listing it, and falls back
+        // otherwise.
+        let persistent_model = test_model("resp-model", Some(1_000_000), &["low", "high", "persistent"]);
+        let mut responses = test_connection("second", "deepseek", true, vec![persistent_model.clone()]);
+        responses.style = barehand_core::models::ApiStyle::Responses;
+        let prepared = prepare_next_waiting(
+            test_meta("second", "resp-model", Some("persistent")),
+            &[responses.clone()],
+            &config,
+            true,
+        )
+        .expect("prepared");
+        assert_eq!(prepared.effort.as_deref(), Some("persistent"));
+        responses.style = barehand_core::models::ApiStyle::Chat;
+        let prepared = prepare_next_waiting(
+            test_meta("second", "resp-model", Some("persistent")),
+            &[responses],
+            &config,
+            true,
+        )
+        .expect("prepared");
+        assert_eq!(
+            prepared.effort.as_deref(),
+            Some("high"),
+            "Chat keeps persistent out of its levels"
+        );
+
+        // A conversation effort that the model still offers is kept as chosen.
+        connections[0].models[0].efforts = vec!["low".into(), "high".into()];
+        meta.effort = Some("high".into());
+        let prepared = prepare_next_waiting(meta, &connections, &config, true).expect("prepared");
+        assert_eq!(prepared.effort.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn a_queued_turn_needs_the_powershell_engine() {
+        let connections = switch_connections(true);
+        let error = prepare_next_waiting(
+            test_meta("second", "new-model", None),
+            &connections,
+            &Config::default(),
+            false,
+        )
+        .expect_err("no engine means no turn");
+        assert!(matches!(error, PrepareNextError::Unusable(_)), "{error:?}");
+        assert!(error.to_string().contains("PowerShell"), "{error}");
+    }
+
+    #[cfg(windows)]
+    fn shared_test_event_proxy() -> winit::event_loop::EventLoopProxy<crate::gui::UserEvent> {
+        static PROXY: std::sync::OnceLock<winit::event_loop::EventLoopProxy<crate::gui::UserEvent>> =
+            std::sync::OnceLock::new();
+        PROXY
+            .get_or_init(|| {
+                use winit::platform::windows::EventLoopBuilderExtWindows;
+                let (tx, rx) = mpsc::channel();
+                thread::Builder::new()
+                    .name("barehand-test-event-loop".into())
+                    .spawn(move || {
+                        let event_loop = winit::event_loop::EventLoop::<crate::gui::UserEvent>::with_user_event()
+                            .with_any_thread(true)
+                            .build()
+                            .expect("one test event loop for the process");
+                        tx.send(event_loop.create_proxy())
+                            .expect("receiver waiting for the proxy");
+                        // Keep the EventLoop alive (and never dropped) while tests hold proxies
+                        // to it. Tests never pump this loop or create windows on it.
+                        loop {
+                            thread::park();
+                        }
+                    })
+                    .expect("spawn event loop thread");
+                rx.recv().expect("event loop proxy delivered")
+            })
+            .clone()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ctrl_f_scope_toggle_end_to_end_finds_unfolds_and_scrolls_to_work_matches() {
+        let root = std::env::temp_dir().join(format!(
+            "barehand-find-e2e-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let paths = Paths::rooted(&root);
+        let ctx = Context::default();
+        barehand_ui::install(&ctx, false);
+        fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, false);
+        let mut app = App::new(&ctx, paths, Config::default(), false, shared_test_event_proxy(), None);
+        app.splash = None;
+        app.splash_considered = true;
+
+        let tool_symbol = super::conversation::test_symbol("find-tool");
+        let items = vec![
+            ConvItem::User {
+                text: "release plan".into(),
+                images: Vec::new(),
+                audio: Vec::new(),
+                queued: false,
+                user_index: 0,
+                ts: 0.0,
+            },
+            ConvItem::Assistant {
+                text: "Working on it.".into(),
+                ts: 1.0,
+                final_reply: false,
+            },
+            ConvItem::Tool {
+                id: tool_symbol,
+                name: "run_command".into(),
+                args: serde_json::json!({"command": "echo toolneedleunique"}),
+                result: Some(conversation::ToolResultInfo {
+                    exit_code: Some(0),
+                    killed: false,
+                    cancelled: false,
+                    result: "output has toolneedleunique".into(),
+                }),
+                ts: 2.0,
+            },
+            ConvItem::Assistant {
+                text: "Release is ready.".into(),
+                ts: 4.0,
+                final_reply: true,
+            },
+            ConvItem::TurnEnd {
+                status: "completed".into(),
+                summary: "done".into(),
+                ts: 4.1,
+            },
+        ];
+        app.view_session = Some("find-e2e-session".to_owned());
+        app.view_new = false;
+        app.replace_view_items(Arc::new(items));
+        app.conversation_scroll_to_bottom = false;
+        app.find.close();
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1120.0, 760.0));
+        let mut now = 10.0_f64;
+        let mut step = |app: &mut App, events: Vec<egui::Event>| {
+            now += 0.05;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(now),
+                    predicted_dt: 0.05,
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.ui(ui),
+            );
+            output.textures_delta.clear();
+        };
+        let click = |pos: Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+
+        for _ in 0..5 {
+            step(&mut app, Vec::new());
+        }
+        let key_ctrl = |key, pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        };
+        step(
+            &mut app,
+            vec![key_ctrl(egui::Key::F, true), key_ctrl(egui::Key::F, false)],
+        );
+        assert!(app.find.open, "Ctrl+F opens the find bar");
+        step(&mut app, Vec::new());
+        assert!(
+            ctx.memory(|m| m.has_focus(Id::unique("conversation-find-query"))),
+            "the query field receives keyboard focus"
+        );
+        step(&mut app, vec![egui::Event::Text("toolneedleunique".into())]);
+        assert_eq!(app.find.query, "toolneedleunique");
+        for _ in 0..3 {
+            step(&mut app, Vec::new());
+        }
+        assert_eq!(app.find.counter(), "0/0", "default scope hides tool output");
+        assert!(app.find.scope_matches_work(&app.view_items));
+        assert!(!app.conversation_ui.open_tools.contains(&tool_symbol));
+
+        let scope_rect = ctx
+            .read_response(Id::unique("find-scope-toggle"))
+            .expect("scope toggle painted")
+            .rect;
+        let scope_center = scope_rect.center();
+        step(&mut app, click(scope_center));
+        for _ in 0..30 {
+            step(&mut app, Vec::new());
+        }
+        assert!(app.find.include_work, "clicking scope icon enables work history");
+        assert_ne!(app.find.counter(), "0/0", "work match becomes visible");
+        assert_eq!(
+            app.find.hit().map(|(item, _)| item),
+            Some(2),
+            "the first match is on the tool item"
+        );
+        assert!(
+            app.conversation_ui.open_tools.contains(&tool_symbol),
+            "reveal_find_target opened the tool card"
+        );
+        let exact = app
+            .conversation_ui
+            .find_target_rect
+            .expect("the matched text rectangle is computed after unfolding");
+        let viewport = app.conversation_viewport.expect("log viewport exists");
+        assert!(
+            (exact.center().y - viewport.center().y).abs() < 30.0,
+            "the match is scrolled near the viewport centre: target {exact:?}, viewport {viewport:?}"
+        );
+
+        // Turning scope back off returns to conversation-only matches (none for this query).
+        step(&mut app, click(scope_center));
+        for _ in 0..10 {
+            step(&mut app, Vec::new());
+        }
+        assert!(!app.find.include_work);
+        assert_eq!(app.find.counter(), "0/0");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn find_scope_weights_follow_the_animation_and_show_one_glyph_at_rest() {
+        assert_eq!(
+            find_scope_weights(0.0),
+            (1.0, 0.0),
+            "default scope is messages and final replies"
+        );
+        assert_eq!(
+            find_scope_weights(1.0),
+            (0.0, 1.0),
+            "widened scope is every journal event"
+        );
+        let (chat, list) = find_scope_weights(0.4);
+        assert!((chat - 0.6).abs() < 1e-6 && (list - 0.4).abs() < 1e-6);
+        assert!((chat + list - 1.0).abs() < 1e-6, "the two glyphs cross-fade, they never both vanish");
+        // Out-of-range input cannot hide both glyphs.
+        assert_eq!(find_scope_weights(-3.0), (1.0, 0.0));
+        assert_eq!(find_scope_weights(7.0), (0.0, 1.0));
+    }
+
+    #[test]
+    fn find_scope_glyph_paints_chat_by_default_and_list_only_when_widened() {
+        let ctx = Context::default();
+        barehand_ui::install(&ctx, false);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 120.0));
+        let center = Pos2::new(60.0, 60.0);
+        let color = Color32::from_rgb(20, 20, 20);
+        let size = 15.0;
+
+        // Learn which atlas uv belongs to which glyph by painting each one on its own.
+        let mut icons = IconCache::new();
+        let mut reference: Vec<(Pos2, &'static str)> = Vec::new();
+        for name in ["chat", "list"] {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    let painter = ui.painter().clone();
+                    icons.paint(
+                        &ctx,
+                        &painter,
+                        name,
+                        Rect::from_center_size(center, Vec2::splat(size)),
+                        color,
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            let uv = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Mesh(mesh) => mesh.vertices.first().map(|vertex| vertex.uv),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("the {name} glyph painted no mesh"));
+            reference.push((uv, name));
+        }
+        assert_eq!(reference.len(), 2, "chat and list occupy different atlas regions");
+        assert!(
+            reference[0].0 != reference[1].0,
+            "chat and list must not share an atlas region"
+        );
+
+        let painted = |icons: &mut IconCache, progress: f32| -> Vec<(String, u8)> {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    let painter = ui.painter().clone();
+                    paint_find_scope_glyph(&ctx, &painter, icons, center, size, color, progress);
+                },
+            );
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Mesh(mesh) => {
+                        let uv = mesh.vertices.first()?.uv;
+                        let name = reference
+                            .iter()
+                            .find(|(candidate, _)| *candidate == uv)
+                            .map_or("unknown", |(_, name)| *name);
+                        Some((name.to_owned(), mesh.vertices.first()?.color.a()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+
+        assert_eq!(
+            painted(&mut icons, 0.0),
+            vec![("chat".to_owned(), 255)],
+            "the default scope shows the conversation glyph at full strength"
+        );
+        assert_eq!(
+            painted(&mut icons, 1.0),
+            vec![("list".to_owned(), 255)],
+            "the widened scope shows the all-events glyph at full strength"
+        );
+        let mid = painted(&mut icons, 0.5);
+        assert_eq!(mid.len(), 2, "mid-slide both glyphs are on screen: {mid:?}");
+        assert!(mid.iter().all(|(_, alpha)| *alpha > 0 && *alpha < 255), "{mid:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn workbench_slide_animates_both_ways_and_never_rewraps_while_it_travels() {
+        // 1600 keeps the sidebar docked, so only the drawer moves. 1120 is the reported case: the
+        // page is narrow enough that opening the drawer would rewrap the transcript.
+        for window_width in [1600.0_f32, 1120.0_f32] {
+            let root = std::env::temp_dir().join(format!(
+                "barehand-slide-{window_width}-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let ctx = Context::default();
+            barehand_ui::install(&ctx, false);
+            fonts::install(&ctx);
+            barehand_ui::motion::set_enabled(&ctx, true);
+            let mut app = App::new(
+                &ctx,
+                Paths::rooted(&root),
+                Config::default(),
+                false,
+                shared_test_event_proxy(),
+                None,
+            );
+            app.splash = None;
+            app.splash_considered = true;
+            app.cfg.window.sidebar_visible = true;
+            app.cfg.window.drawer_width = 500.0;
+            app.view_session = Some("slide-session".to_owned());
+            app.view_new = false;
+            app.replace_view_items(Arc::new(vec![
+                ConvItem::User {
+                    text: "a question long enough to wrap across more than one line of the log column".into(),
+                    images: Vec::new(),
+                    audio: Vec::new(),
+                    queued: false,
+                    user_index: 0,
+                    ts: 0.0,
+                },
+                ConvItem::Assistant {
+                    text: "an answer long enough to wrap across more than one line of the log column".into(),
+                    ts: 1.0,
+                    final_reply: true,
+                },
+                ConvItem::TurnEnd {
+                    status: "completed".into(),
+                    summary: String::new(),
+                    ts: 1.1,
+                },
+            ]));
+            app.conversation_scroll_to_bottom = false;
+
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(window_width, 900.0));
+            let mut now = 100.0_f64;
+            let mut step = |app: &mut App| {
+                now += 1.0 / 60.0;
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        time: Some(now),
+                        predicted_dt: 1.0 / 60.0,
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| app.ui(ui),
+                );
+                output.textures_delta.clear();
+            };
+            let sample = |app: &App| {
+                (
+                    app.conversation_viewport.expect("log viewport").right(),
+                    app.conversation_ui.last_layout_width().expect("log layout width"),
+                )
+            };
+
+            for _ in 0..8 {
+                step(&mut app);
+            }
+            let (closed_right, closed_layout) = sample(&app);
+            assert!(!app.workbench.open);
+
+            let drawer_width = drawer_settled_width(
+                window_width,
+                if dock_sidebar(window_width, true, true) {
+                    264.0
+                } else {
+                    0.0
+                },
+                500.0,
+            );
+            assert!(drawer_width > 0.0);
+
+            // --- open ---
+            app.workbench.open = true;
+            let mut opening = Vec::new();
+            for _ in 0..45 {
+                step(&mut app);
+                opening.push(sample(&app));
+            }
+            let (open_right, open_layout) = *opening.last().expect("frames");
+            assert!(
+                (opening[0].0 - closed_right).abs() < 2.0,
+                "the page jumped on the first frame of the opening slide: {} -> {}",
+                closed_right,
+                opening[0].0
+            );
+            let settled_at = opening
+                .iter()
+                .position(|(right, _)| (right - open_right).abs() < 0.5)
+                .expect("the slide settles");
+            assert!(
+                settled_at > 3,
+                "the opening slide must travel over several frames, not snap"
+            );
+            for (index, (right, layout)) in opening.iter().enumerate() {
+                if index > 0 {
+                    assert!(
+                        *right <= opening[index - 1].0 + 1.0,
+                        "the page moved back while opening at frame {index}: {:?}",
+                        &opening[index - 3..=index]
+                    );
+                }
+                if index < settled_at {
+                    assert!(
+                        (*layout - closed_layout).abs() < 0.01,
+                        "the transcript rewrapped while the drawer was still sliding (frame {index}): {layout} != {closed_layout}"
+                    );
+                }
+            }
+            assert!(
+                ((closed_right - open_right) - drawer_width).abs() < 40.0,
+                "the page gave up {} px for a {drawer_width} px drawer",
+                closed_right - open_right
+            );
+            assert!(
+                (open_layout - closed_layout).abs() < 0.01 || open_layout < closed_layout,
+                "an opened drawer may only narrow the settled column"
+            );
+
+            // --- close ---
+            app.workbench.open = false;
+            let mut closing = Vec::new();
+            for _ in 0..45 {
+                step(&mut app);
+                closing.push(sample(&app));
+            }
+            let (reclosed_right, reclosed_layout) = *closing.last().expect("frames");
+            assert!(
+                (closing[0].0 - open_right).abs() < 2.0,
+                "the page jumped on the first frame of the closing slide: {} -> {}",
+                open_right,
+                closing[0].0
+            );
+            let closed_at = closing
+                .iter()
+                .position(|(right, _)| (right - reclosed_right).abs() < 0.5)
+                .expect("the slide settles");
+            assert!(
+                closed_at > 3,
+                "the closing slide must travel over several frames, not snap"
+            );
+            for (index, (right, layout)) in closing.iter().enumerate() {
+                if index > 0 {
+                    assert!(
+                        *right >= closing[index - 1].0 - 1.0,
+                        "the page moved forward while closing at frame {index}: {:?}",
+                        &closing[index - 3..=index]
+                    );
+                }
+                if index < closed_at {
+                    assert!(
+                        (*layout - open_layout).abs() < 0.01,
+                        "the transcript rewrapped while the drawer was sliding away (frame {index}): {layout} != {open_layout}"
+                    );
+                }
+            }
+            assert!(
+                (reclosed_right - closed_right).abs() < 2.0,
+                "closing must restore the page edge: {reclosed_right} vs {closed_right}"
+            );
+            assert!(
+                (reclosed_layout - closed_layout).abs() < 0.01,
+                "closing must restore the settled column: {reclosed_layout} vs {closed_layout}"
+            );
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn automatic_titles_use_the_default_model_at_its_lowest_effort() {
+        let connections = vec![
+            test_connection(
+                "first",
+                "deepseek",
+                true,
+                vec![test_model("old-model", Some(1_000_000), &["low", "high"])],
+            ),
+            test_connection(
+                "second",
+                "deepseek",
+                true,
+                vec![test_model("new-model", Some(1_000_000), &["medium", "high", "xhigh"])],
+            ),
+        ];
+        let config = Config {
+            default_model: Some("second/new-model".into()),
+            ..Config::default()
+        };
+        let target = auto_title_target(&connections, &config).expect("a default model");
+        assert_eq!(target.connection_index, 1, "the default provider's connection");
+        assert_eq!(target.model, "new-model");
+        assert_eq!(target.effort.as_deref(), Some("medium"), "the lowest level it offers");
+
+        // A model that can switch reasoning off is named with it off, not with a level above it.
+        let switchable = vec![test_connection(
+            "switchable",
+            "deepseek",
+            true,
+            vec![test_model("switch-model", Some(1_000_000), &["high", "none", "low"])],
+        )];
+        let config = Config {
+            default_model: Some("switchable/switch-model".into()),
+            ..Config::default()
+        };
+        assert_eq!(
+            auto_title_target(&switchable, &config).and_then(|target| target.effort),
+            Some("none".to_owned())
+        );
+
+        // A model that lists no levels leaves the effort to the provider.
+        let plain = vec![test_connection(
+            "plain",
+            "deepseek",
+            true,
+            vec![test_model("plain-model", Some(1_000_000), &[])],
+        )];
+        let config = Config {
+            default_model: Some("plain/plain-model".into()),
+            ..Config::default()
+        };
+        assert_eq!(
+            auto_title_target(&plain, &config).expect("a default model").effort,
+            None
+        );
+
+        // No configured default falls back to the first connected connection's default model.
+        let fallback = auto_title_target(&connections, &Config::default()).expect("a fallback model");
+        assert_eq!(fallback.model, "old-model");
+        assert_eq!(fallback.effort.as_deref(), Some("low"));
+
+        // Nothing usable means no title request at all, never a guessed model or effort.
+        assert!(auto_title_target(&[], &Config::default()).is_none());
+        let unconnected = vec![test_connection(
+            "first",
+            "deepseek",
+            false,
+            vec![test_model("old-model", None, &["low"])],
+        )];
+        assert!(auto_title_target(&unconnected, &Config::default()).is_none());
     }
 }

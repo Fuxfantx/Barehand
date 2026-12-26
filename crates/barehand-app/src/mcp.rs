@@ -1,5 +1,8 @@
 //! The `barehand -u` / `--use` helper the shell tool's model uses. It is one command:
 //! `<server>` lists the server's tools and descriptions; `<server> <tool> [JSON]` calls the tool.
+//! `bu-login` and `bu-logout` are built-in tools handled locally (never sent to the server), so a
+//! server that is not signed in yet can still be signed in through the same `-u <server> <tool>`
+//! shape. They shadow any server tool with the same name.
 
 use std::io::Read;
 use std::path::Path;
@@ -8,15 +11,29 @@ use std::time::Duration;
 use barehand_core::config::{Config, McpServerConfig};
 use barehand_mcp::{Client, result_text};
 use barehand_platform::console::Console;
+use serde_json::{Value, json};
 
 use crate::gui::i18n::t;
 
 const DEFAULT_TIMEOUT_S: u64 = 120;
+const LOGIN_TIMEOUT_S: u64 = 300;
+const BUILTIN_LOGIN: &str = "bu-login";
+const BUILTIN_LOGOUT: &str = "bu-logout";
+
+/// Whether this server can use OAuth sign-in (HTTP transport without a configured bearer header).
+fn oauth_eligible(spec: &McpServerConfig) -> bool {
+    spec.url.as_deref().is_some_and(|url| !url.trim().is_empty())
+        && !spec
+            .headers
+            .keys()
+            .any(|name| name.eq_ignore_ascii_case("authorization"))
+}
 
 /// Run one `barehand -u` command and return its exit status.
 pub fn run(args: &[String], console: &mut Console, config: &Config, config_path: &Path) -> i32 {
     let language = config.language;
     let mut timeout_s = DEFAULT_TIMEOUT_S;
+    let mut explicit_timeout = false;
     let mut positional: Vec<&str> = Vec::new();
     let mut index = 0;
     while index < args.len() {
@@ -31,15 +48,8 @@ pub fn run(args: &[String], console: &mut Console, config: &Config, config_path:
                 ),
             );
             return 2;
-        } else if arg == "-t"
-            || arg == "--timeout"
-            || arg.starts_with("--timeout=")
-            || arg.starts_with("-t=")
-        {
-            let value = if let Some(value) = arg
-                .strip_prefix("--timeout=")
-                .or_else(|| arg.strip_prefix("-t="))
-            {
+        } else if arg == "-t" || arg == "--timeout" || arg.starts_with("--timeout=") || arg.starts_with("-t=") {
+            let value = if let Some(value) = arg.strip_prefix("--timeout=").or_else(|| arg.strip_prefix("-t=")) {
                 value.to_owned()
             } else {
                 index += 1;
@@ -57,7 +67,10 @@ pub fn run(args: &[String], console: &mut Console, config: &Config, config_path:
                 value.clone()
             };
             match value.parse::<u64>() {
-                Ok(seconds) if (1..=86_400).contains(&seconds) => timeout_s = seconds,
+                Ok(seconds) if (1..=86_400).contains(&seconds) => {
+                    timeout_s = seconds;
+                    explicit_timeout = true;
+                }
                 _ => {
                     err(
                         console,
@@ -119,7 +132,64 @@ pub fn run(args: &[String], console: &mut Console, config: &Config, config_path:
     let Some(spec) = usable_server(config, name, console, config_path, language) else {
         return 2;
     };
-    let mut client = match Client::open(spec, Duration::from_secs(timeout_s)) {
+    let arguments = match parse_arguments(tool, positional.get(2).copied(), console, language) {
+        Ok(arguments) => arguments,
+        Err(code) => return code,
+    };
+    if let Some(tool) = tool {
+        if tool == BUILTIN_LOGIN {
+            let Some(options) = parse_login_arguments(&arguments, console, language) else {
+                return 2;
+            };
+            let login_timeout = if explicit_timeout { timeout_s } else { LOGIN_TIMEOUT_S };
+            return login_server(
+                name,
+                options.no_browser,
+                options.port,
+                login_timeout,
+                console,
+                config,
+                config_path,
+                language,
+            );
+        }
+        if tool == BUILTIN_LOGOUT {
+            if !arguments.as_object().is_some_and(|object| object.is_empty()) {
+                err(
+                    console,
+                    t(
+                        language,
+                        "`bu-logout` takes no arguments (omit JSON or pass `{}`).",
+                        "`bu-logout` 不接受参数（省略 JSON 或传 `{}`）。",
+                    ),
+                );
+                return 2;
+            }
+            return match barehand_mcp::oauth::forget(name) {
+                Ok(true) => {
+                    let text = match language {
+                        barehand_core::config::Language::English => format!("Signed out of {name}."),
+                        barehand_core::config::Language::Chinese => format!("已退出 {name} 的登录。"),
+                    };
+                    out(console, &text);
+                    0
+                }
+                Ok(false) => {
+                    let text = match language {
+                        barehand_core::config::Language::English => format!("Not signed in to {name}."),
+                        barehand_core::config::Language::Chinese => format!("{name} 尚未登录。"),
+                    };
+                    out(console, &text);
+                    0
+                }
+                Err(error) => {
+                    err(console, &format!("{name}: {error}"));
+                    1
+                }
+            };
+        }
+    }
+    let mut client = match Client::open_named(name, spec, Duration::from_secs(timeout_s)) {
         Ok(client) => client,
         Err(error) => {
             err(console, &format!("{name}: {error}"));
@@ -127,13 +197,16 @@ pub fn run(args: &[String], console: &mut Console, config: &Config, config_path:
         }
     };
     let Some(tool) = tool else {
-        let tools = match client.tools() {
+        let mut tools = match client.tools() {
             Ok(tools) => tools,
             Err(error) => {
                 err(console, &format!("{name}: {error}"));
                 return 1;
             }
         };
+        if oauth_eligible(spec) {
+            tools.extend(builtin_tool_descriptors(language));
+        }
         if tools.is_empty() {
             out(console, &format!("{name} offers no tools."));
             return 0;
@@ -155,48 +228,6 @@ pub fn run(args: &[String], console: &mut Console, config: &Config, config_path:
         out(console, &text);
         return 0;
     };
-    let arguments = match positional.get(2) {
-        Some(raw) => {
-            let text = if *raw == "-" {
-                let mut buffer = String::new();
-                if let Err(error) = std::io::stdin().read_to_string(&mut buffer) {
-                    err(
-                        console,
-                        &match language {
-                            barehand_core::config::Language::English => {
-                                format!("Could not read the arguments from stdin ({error}).")
-                            }
-                            barehand_core::config::Language::Chinese => {
-                                format!("无法从 stdin 读取参数（{error}）。")
-                            }
-                        },
-                    );
-                    return 2;
-                }
-                buffer
-            } else {
-                (*raw).to_owned()
-            };
-            match serde_json::from_str(text.trim()) {
-                Ok(value) => value,
-                Err(error) => {
-                    err(
-                        console,
-                        &match language {
-                            barehand_core::config::Language::English => {
-                                format!("The arguments are not valid JSON ({error}).")
-                            }
-                            barehand_core::config::Language::Chinese => {
-                                format!("参数不是有效的 JSON（{error}）。")
-                            }
-                        },
-                    );
-                    return 2;
-                }
-            }
-        }
-        None => serde_json::json!({}),
-    };
     let result = match client.call(tool, arguments) {
         Ok(result) => result,
         Err(error) => {
@@ -206,6 +237,234 @@ pub fn run(args: &[String], console: &mut Console, config: &Config, config_path:
     };
     out(console, &result_text(&result));
     i32::from(result.get("isError").and_then(serde_json::Value::as_bool) == Some(true))
+}
+
+fn parse_arguments(
+    tool: Option<&str>,
+    raw: Option<&str>,
+    console: &mut Console,
+    language: barehand_core::config::Language,
+) -> Result<Value, i32> {
+    let Some(raw) = raw else {
+        return Ok(json!({}));
+    };
+    if tool.is_none() {
+        err(
+            console,
+            t(
+                language,
+                "JSON arguments need a tool name: `<server> <tool> [JSON]`.",
+                "提供 JSON 参数时必须指定工具名：`<server> <tool> [JSON]`。",
+            ),
+        );
+        return Err(2);
+    }
+    let text = if raw == "-" {
+        let mut buffer = String::new();
+        if let Err(error) = std::io::stdin().read_to_string(&mut buffer) {
+            err(
+                console,
+                &match language {
+                    barehand_core::config::Language::English => {
+                        format!("Could not read the arguments from stdin ({error}).")
+                    }
+                    barehand_core::config::Language::Chinese => {
+                        format!("无法从 stdin 读取参数（{error}）。")
+                    }
+                },
+            );
+            return Err(2);
+        }
+        buffer
+    } else {
+        raw.to_owned()
+    };
+    serde_json::from_str(text.trim()).map_err(|error| {
+        err(
+            console,
+            &match language {
+                barehand_core::config::Language::English => {
+                    format!("The arguments are not valid JSON ({error}).")
+                }
+                barehand_core::config::Language::Chinese => {
+                    format!("参数不是有效的 JSON（{error}）。")
+                }
+            },
+        );
+        2
+    })
+}
+
+struct LoginToolOptions {
+    no_browser: bool,
+    port: u16,
+}
+
+fn parse_login_arguments(
+    arguments: &Value,
+    console: &mut Console,
+    language: barehand_core::config::Language,
+) -> Option<LoginToolOptions> {
+    let Some(object) = arguments.as_object() else {
+        err(
+            console,
+            t(
+                language,
+                "`bu-login` expects a JSON object, e.g. `{\"port\":8484,\"no_browser\":false}`.",
+                "`bu-login` 需要 JSON 对象，例如 `{\"port\":8484,\"no_browser\":false}`。",
+            ),
+        );
+        return None;
+    };
+    let port = match object.get("port") {
+        None | Some(Value::Null) => 0,
+        Some(value) => match value.as_u64().and_then(|n| u16::try_from(n).ok()) {
+            Some(port) => port,
+            None => {
+                err(
+                    console,
+                    t(
+                        language,
+                        "`port` must be an integer between 0 and 65535 (0 picks a free port).",
+                        "`port` 必须是 0 到 65535 之间的整数（0 表示自动选择空闲端口）。",
+                    ),
+                );
+                return None;
+            }
+        },
+    };
+    let no_browser = match object.get("no_browser") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            err(
+                console,
+                t(
+                    language,
+                    "`no_browser` must be a boolean (true or false).",
+                    "`no_browser` 必须是布尔值（true 或 false）。",
+                ),
+            );
+            return None;
+        }
+    };
+    Some(LoginToolOptions { no_browser, port })
+}
+
+fn builtin_tool_descriptors(language: barehand_core::config::Language) -> Vec<Value> {
+    vec![
+        json!({
+            "name": BUILTIN_LOGIN,
+            "description": t(
+                language,
+                "Built-in Barehand tool (handled locally, not by the MCP server): sign in to this OAuth MCP server in a browser. Optional arguments: port (0-65535, default 0 = free port) and no_browser (default false; true prints the link without opening a browser).",
+                "Barehand 内置工具（本地处理，不发送给 MCP 服务器）：通过浏览器登录此 OAuth MCP 服务器。可选参数：port（0-65535，默认 0 为自动选端口）与 no_browser（默认 false；true 表示只打印链接不打开浏览器）。",
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "port": {"type": "integer", "minimum": 0, "maximum": 65535},
+                    "no_browser": {"type": "boolean"}
+                }
+            }
+        }),
+        json!({
+            "name": BUILTIN_LOGOUT,
+            "description": t(
+                language,
+                "Built-in Barehand tool (handled locally, not by the MCP server): sign out of this OAuth MCP server and forget its saved tokens. Takes no arguments.",
+                "Barehand 内置工具（本地处理，不发送给 MCP 服务器）：退出此 OAuth MCP 服务器的登录并清除已保存的令牌。无需参数。",
+            ),
+            "inputSchema": {"type": "object", "properties": {}}
+        }),
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn login_server(
+    server: &str,
+    no_browser: bool,
+    port: u16,
+    timeout_s: u64,
+    console: &mut Console,
+    config: &Config,
+    config_path: &Path,
+    language: barehand_core::config::Language,
+) -> i32 {
+    let Some(spec) = usable_server(config, server, console, config_path, language) else {
+        return 2;
+    };
+    if spec.url.as_deref().is_none_or(|url| url.trim().is_empty()) {
+        let text = match language {
+            barehand_core::config::Language::English => {
+                format!("{server} is not reached over HTTP, so there is nothing to sign in to.")
+            }
+            barehand_core::config::Language::Chinese => {
+                format!("{server} 不是通过 HTTP 访问的服务器，无需登录。")
+            }
+        };
+        err(console, &text);
+        return 2;
+    }
+    if spec
+        .headers
+        .keys()
+        .any(|name| name.eq_ignore_ascii_case("authorization"))
+    {
+        let text = match language {
+            barehand_core::config::Language::English => {
+                format!("{server} has an Authorization header configured, which is used instead of a sign-in.")
+            }
+            barehand_core::config::Language::Chinese => {
+                format!("{server} 已配置 Authorization 请求头，将使用它而不是浏览器登录。")
+            }
+        };
+        err(console, &text);
+        return 2;
+    }
+    let mut notify = |text: &str| {
+        let _ = console.write_stderr(text);
+        let _ = console.write_stderr("\n");
+    };
+    match barehand_mcp::oauth::login_with_options(
+        server,
+        spec,
+        barehand_mcp::oauth::LoginOptions {
+            open_browser: !no_browser,
+            port,
+            timeout: Duration::from_secs(timeout_s.max(1)),
+            header: None,
+            cancel: None,
+        },
+        &mut notify,
+    ) {
+        Ok(outcome) => {
+            let text = match language {
+                barehand_core::config::Language::English => {
+                    let renewal = if outcome.refreshable {
+                        "; it is renewed automatically"
+                    } else {
+                        "; sign in again when it stops working"
+                    };
+                    format!("Signed in to {server}{renewal}.\n`barehand -u {server}` checks that it answers.")
+                }
+                barehand_core::config::Language::Chinese => {
+                    let renewal = if outcome.refreshable {
+                        "；到期会自动续期"
+                    } else {
+                        "；失效后请重新登录"
+                    };
+                    format!("已登录 {server}{renewal}。\n运行 `barehand -u {server}` 可验证连接。")
+                }
+            };
+            out(console, &text);
+            0
+        }
+        Err(error) => {
+            err(console, &format!("{server}: {error}"));
+            1
+        }
+    }
 }
 
 fn usable_server<'a>(
@@ -241,7 +500,159 @@ fn out(console: &mut Console, text: &str) {
     let _ = console.write_stdout("\n");
 }
 
+/// Report a usage or transport failure. The diagnostic stays on stderr, and its one-line plain
+/// form goes to stdout right before the non-zero exit, so a caller reading stdout gets a short
+/// explanation. A tool that answered with `isError` is not routed here: its text is already
+/// stdout (`out`) and must not be mixed with a second line.
 fn err(console: &mut Console, text: &str) {
     let _ = console.write_stderr(text);
     let _ = console.write_stderr("\n");
+    let short = crate::delegate::flatten_error_line(text);
+    let _ = console.write_stdout(&format!("barehand: {short}\n"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_and_logout_are_builtin_tools_validated_without_network() {
+        let mut config = Config::default();
+        config.mcp_servers.insert(
+            "local".to_owned(),
+            McpServerConfig {
+                command: Some("pwsh".to_owned()),
+                ..Default::default()
+            },
+        );
+        config.mcp_servers.insert(
+            "headed".to_owned(),
+            McpServerConfig {
+                url: Some("https://example.invalid/mcp".to_owned()),
+                headers: [("Authorization".to_owned(), "Bearer token".to_owned())]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            },
+        );
+        let path = Path::new("config.json");
+        let mut console = barehand_platform::console::Console::attach();
+        let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+
+        // `login` and `logout` are ordinary server names now, not subcommands.
+        assert_eq!(run(&to_vec(&["login"]), &mut console, &config, path), 2);
+        assert_eq!(run(&to_vec(&["login", "local"]), &mut console, &config, path), 2);
+        assert_eq!(
+            run(
+                &to_vec(&["local", "bu-login", "--no-browser"]),
+                &mut console,
+                &config,
+                path
+            ),
+            2
+        );
+        assert_eq!(
+            run(
+                &to_vec(&["local", "bu-login", "--port", "8484"]),
+                &mut console,
+                &config,
+                path
+            ),
+            2
+        );
+
+        // Bad option types, non-object JSON, non-OAuth servers and bad logout arguments fail
+        // locally with usage code 2 before any client or network work.
+        assert_eq!(
+            run(&to_vec(&["local", "bu-login", "[1]"]), &mut console, &config, path),
+            2
+        );
+        assert_eq!(
+            run(
+                &to_vec(&["local", "bu-login", "{\"port\":\"8484\"}"]),
+                &mut console,
+                &config,
+                path
+            ),
+            2
+        );
+        assert_eq!(
+            run(
+                &to_vec(&["local", "bu-login", "{\"port\":70000}"]),
+                &mut console,
+                &config,
+                path
+            ),
+            2
+        );
+        assert_eq!(
+            run(
+                &to_vec(&["local", "bu-login", "{\"no_browser\":\"yes\"}"]),
+                &mut console,
+                &config,
+                path
+            ),
+            2
+        );
+        assert_eq!(run(&to_vec(&["local", "bu-login"]), &mut console, &config, path), 2);
+        assert_eq!(run(&to_vec(&["headed", "bu-login"]), &mut console, &config, path), 2);
+        assert_eq!(run(&to_vec(&["missing", "bu-login"]), &mut console, &config, path), 2);
+        assert_eq!(
+            run(
+                &to_vec(&["local", "bu-logout", "{\"x\":1}"]),
+                &mut console,
+                &config,
+                path
+            ),
+            2
+        );
+        assert_eq!(run(&to_vec(&["missing", "bu-logout"]), &mut console, &config, path), 2);
+
+        // Valid options parse cleanly, including stdin-free defaults and explicit port/browser.
+        let ok = parse_login_arguments(
+            &serde_json::json!({"port": 8484, "no_browser": false}),
+            &mut console,
+            config.language,
+        );
+        assert!(matches!(
+            ok,
+            Some(LoginToolOptions {
+                port: 8484,
+                no_browser: false
+            })
+        ));
+        let default = parse_login_arguments(&serde_json::json!({}), &mut console, config.language);
+        assert!(matches!(
+            default,
+            Some(LoginToolOptions {
+                port: 0,
+                no_browser: false
+            })
+        ));
+        let explicit_no_browser = parse_login_arguments(
+            &serde_json::json!({"no_browser": true}),
+            &mut console,
+            config.language,
+        );
+        assert!(matches!(
+            explicit_no_browser,
+            Some(LoginToolOptions { no_browser: true, .. })
+        ));
+
+        // OAuth-eligible servers advertise the built-ins in their tool listing; servers with
+        // their own Authorization header or stdio transport do not.
+        config.mcp_servers.insert(
+            "plain".to_owned(),
+            McpServerConfig {
+                url: Some("https://example.invalid/mcp".to_owned()),
+                ..Default::default()
+            },
+        );
+        assert!(oauth_eligible(&config.mcp_servers["plain"]));
+        assert!(!oauth_eligible(&config.mcp_servers["headed"]));
+        assert!(!oauth_eligible(&config.mcp_servers["local"]));
+        let listed = builtin_tool_descriptors(config.language);
+        assert_eq!(listed[0]["name"], "bu-login");
+        assert_eq!(listed[1]["name"], "bu-logout");
+    }
 }

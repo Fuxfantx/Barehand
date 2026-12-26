@@ -14,7 +14,7 @@ use barehand_core::transcript;
 use barehand_ui::fonts;
 use barehand_ui::icons::IconCache;
 use barehand_ui::theme::Palette;
-use barehand_ui::widgets::{layout_text, line, paint_galley, wash};
+use barehand_ui::widgets::{layout_text, line, wash};
 use egui::{Color32, CursorIcon, FontId, Galley, Id, Pos2, Rect, Sense, Stroke, StrokeKind, TextureId, Ui, Vec2};
 use serde_json::Value;
 
@@ -23,7 +23,9 @@ use super::context_menu::{ContextAction, ContextMenu};
 use super::i18n::t;
 use super::markdown;
 use super::pacing;
-use super::selectable::{LayoutBands, WrappedLine, line_top, measure_lines};
+use super::selectable::{
+    LayoutBands, WrappedLine, begin_chrome_frame, chrome_cursor, chrome_shapes, line_top, mark_chrome, measure_lines,
+};
 use super::timeline;
 use crate::sent_files::{SentFile, split_message_files};
 
@@ -133,6 +135,13 @@ pub enum ConvItem {
         text: String,
         ts: f64,
     },
+    Steer {
+        text: String,
+        images: Vec<String>,
+        audio: Vec<String>,
+        files: Vec<String>,
+        ts: f64,
+    },
     Tool {
         /// The journal's call id, interned by `JournalParser` into the session's counted symbols, so a
         /// 20,000-round transcript holds each id once instead of on every row that mentions it.
@@ -184,19 +193,7 @@ pub struct RetryRequest {
     pub text: String,
     pub images: Vec<String>,
     pub audio: Vec<String>,
-}
-
-/// A stable identifier for the last completed turn. Suggestions are tied to this key, so a new
-/// user message, a rewind or an edit that changes the tail makes an older hint irrelevant.
-pub fn completed_turn_key(items: &[ConvItem]) -> Option<String> {
-    match items.last()? {
-        ConvItem::TurnEnd { status, ts, .. } if status == "replied" => Some(format!("{:016x}", ts.to_bits())),
-        // Successful TurnEnd records are folded into the preceding assistant by JournalParser.
-        ConvItem::Assistant {
-            final_reply: true, ts, ..
-        } => Some(format!("{:016x}", ts.to_bits())),
-        _ => None,
-    }
+    pub ts: f64,
 }
 
 /// The message a failed latest turn can try again with, if the failure is the last row.
@@ -209,7 +206,7 @@ pub fn retry_target(items: &[ConvItem]) -> Option<RetryRequest> {
     else {
         return None;
     };
-    if status != "error" {
+    if !matches!(status.as_str(), "error" | "refused" | "context_full") {
         return None;
     }
     let end = items.len().saturating_sub(1);
@@ -230,12 +227,13 @@ pub fn retry_target(items: &[ConvItem]) -> Option<RetryRequest> {
             audio,
             user_index,
             queued: false,
-            ..
+            ts,
         } => Some(RetryRequest {
             user_index: *user_index,
             text: text.clone(),
             images: images.clone(),
             audio: audio.clone(),
+            ts: *ts,
         }),
         _ => None,
     })
@@ -254,14 +252,22 @@ pub struct BranchRequest {
 /// next user message. The journal is validated separately while copying.
 pub fn branch_cut(items: &[Value], assistant: usize, expected_text: &str) -> Result<usize, String> {
     let mut remaining = items.iter();
-    let selected = assistant.checked_sub(1).and_then(|ordinal| {
-        remaining.by_ref().filter(|item| transcript::is_message(item, "assistant")).nth(ordinal)
-    }).ok_or("That reply is no longer in the transcript.")?;
+    let selected = assistant
+        .checked_sub(1)
+        .and_then(|ordinal| {
+            remaining
+                .by_ref()
+                .filter(|item| transcript::is_message(item, "assistant"))
+                .nth(ordinal)
+        })
+        .ok_or("That reply is no longer in the transcript.")?;
     if transcript::text_of(selected) != expected_text {
         return Err("The transcript no longer matches the conversation.".into());
     }
     let after = items.len() - remaining.len();
-    Ok(remaining.position(|item| transcript::is_message(item, "user")).map_or(items.len(), |i| after + i))
+    Ok(remaining
+        .position(|item| transcript::is_message(item, "user"))
+        .map_or(items.len(), |i| after + i))
 }
 
 /// A tool call that is still streaming.
@@ -304,6 +310,46 @@ fn retry_note_text(retry: &RetryInfo, language: Language) -> String {
             retry.message
         ),
     }
+}
+
+/// Display labels and resolved on-disk names of one steer message's attachments.
+struct SteerLink {
+    label: String,
+    kind: SteerLinkKind,
+}
+
+enum SteerLinkKind {
+    Image(usize),
+    Audio,
+    File(String),
+}
+
+fn steer_links(images: &[String], audio: &[String], files: &[String]) -> Vec<SteerLink> {
+    let mut links = Vec::with_capacity(images.len() + audio.len() + files.len());
+    for (index, _) in images.iter().enumerate() {
+        links.push(SteerLink {
+            label: format!("Image {}", index + 1),
+            kind: SteerLinkKind::Image(index),
+        });
+    }
+    for (index, _) in audio.iter().enumerate() {
+        links.push(SteerLink {
+            label: format!("Audio Clip {}", index + 1),
+            kind: SteerLinkKind::Audio,
+        });
+    }
+    for name in files {
+        let display = Path::new(name)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| name.clone());
+        links.push(SteerLink {
+            label: display,
+            kind: SteerLinkKind::File(name.clone()),
+        });
+    }
+    links
 }
 
 /// Process notes carry no kind in the journal. A model switched mid-turn is informational and a
@@ -522,6 +568,7 @@ pub struct ConversationUiState {
     pub live_text_auto_folded: bool,
     /// Reasoning nodes the person opened, keyed by item or live identity.
     pub open_reasoning: HashSet<String>,
+    pub open_steers: HashSet<String>,
     /// Content-relative tops stay valid when the viewport moves. Convert only
     /// the anchors that a caller actually needs into screen space.
     item_tops: Vec<Option<f32>>,
@@ -619,6 +666,7 @@ impl Default for ConversationUiState {
             live_work_open: true,
             live_text_auto_folded: false,
             open_reasoning: HashSet::new(),
+            open_steers: HashSet::new(),
             item_tops: Vec::new(),
             origin: 0.0,
             live_reply_rect: None,
@@ -654,6 +702,12 @@ impl ConversationUiState {
 
     pub fn item_top(&self, index: usize) -> Option<f32> {
         Some(self.origin + self.item_tops.get(index).copied().flatten()?)
+    }
+
+    /// The column width the last rendered frame laid its rows out at.
+    #[cfg(test)]
+    pub(crate) fn last_layout_width(&self) -> Option<f32> {
+        self.last_reflow_width
     }
 
     /// Supply the revision of the `items` slice for the **next** [`render`] call.
@@ -766,7 +820,10 @@ impl ConversationUiState {
         let prefix = self.layout.pages.last().map_or(0, |page| page.index);
         let (stable, live) = self.item_tops.split_at(prefix);
         let above = |top: &Option<f32>| top.is_some_and(|y| self.origin + y <= viewport_top + 0.5);
-        let item = live.iter().rposition(above).map(|i| i + prefix)
+        let item = live
+            .iter()
+            .rposition(above)
+            .map(|i| i + prefix)
             .or_else(|| stable.partition_point(above).checked_sub(1));
         self.reading_anchor = item.and_then(|item| {
             let top = &self.item_tops[item];
@@ -1028,6 +1085,18 @@ fn row_fingerprint(item: &ConvItem) -> u64 {
             final_reply.hash(&mut hash);
         }
         ConvItem::Note { text, .. } => text.hash(&mut hash),
+        ConvItem::Steer {
+            text,
+            images,
+            audio,
+            files,
+            ..
+        } => {
+            text.hash(&mut hash);
+            images.hash(&mut hash);
+            audio.hash(&mut hash);
+            files.hash(&mut hash);
+        }
         _ => {}
     }
     hash.finish()
@@ -1044,7 +1113,8 @@ fn process_node(
     draw: impl FnOnce(&mut Ui),
 ) {
     let start = ui.cursor().top();
-    if can_skip && let Some(&size) = layout.process_heights.get(&index)
+    if can_skip
+        && let Some(&size) = layout.process_heights.get(&index)
         && outside_viewport(ui, size.advance)
     {
         // add_space expands min_rect all the way to the new cursor, whereas
@@ -1057,7 +1127,13 @@ fn process_node(
     ui.with_auto_id_scope(ui.unique_id().with(("process", index)), draw);
     let advance = ui.cursor().top() - start;
     if advance > 0.0 {
-        layout.process_heights.insert(index, NodeSize { advance, extent: ui.min_rect().bottom() - start });
+        layout.process_heights.insert(
+            index,
+            NodeSize {
+                advance,
+                extent: ui.min_rect().bottom() - start,
+            },
+        );
     }
 }
 
@@ -1067,7 +1143,8 @@ fn paint_timeline(ui: &Ui, x: f32, dots: &[f32], palette: Palette) {
         let start = pair[0] + 5.5;
         let end = pair[1] - 5.5;
         if end > start && end >= clip.top() && start <= clip.bottom() {
-            ui.painter().line_segment([Pos2::new(x, start), Pos2::new(x, end)], Stroke::new(1.0, palette.faint));
+            ui.painter()
+                .line_segment([Pos2::new(x, start), Pos2::new(x, end)], Stroke::new(1.0, palette.edge));
         }
     }
 }
@@ -1120,13 +1197,17 @@ fn tool_line(ctx: &egui::Context, line: &str, width: f32, palette: Palette) -> A
     let font = FontId::new(12.5, fonts::named(fonts::MONO));
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = width;
-    job.append(line, 0.0, egui::TextFormat {
-        baseline_from_center: Some(fonts::code_baseline(font.size)),
-        font_id: font,
-        color: palette.soft,
-        line_height: Some(TOOL_LINE_HEIGHT),
-        ..Default::default()
-    });
+    job.append(
+        line,
+        0.0,
+        egui::TextFormat {
+            baseline_from_center: Some(fonts::code_baseline(font.size)),
+            font_id: font,
+            color: palette.soft,
+            line_height: Some(TOOL_LINE_HEIGHT),
+            ..Default::default()
+        },
+    );
     ctx.fonts_mut(|f| f.layout_job(job))
 }
 
@@ -1150,7 +1231,10 @@ fn build_tool_card_layout(
     let body_width = width - 18.0;
     let full_text_width = (body_width - border * 2.0 - pad * 2.0).max(20.0);
     let command_height = command.map_or(0.0, |text| {
-        tool_line(ctx, text, full_text_width, palette).size().y.max(TOOL_LINE_HEIGHT)
+        tool_line(ctx, text, full_text_width, palette)
+            .size()
+            .y
+            .max(TOOL_LINE_HEIGHT)
     });
     let line_count = output.lines().count();
     let digits = (line_count.max(1).ilog10() + 1) as f32;
@@ -1158,7 +1242,10 @@ fn build_tool_card_layout(
     let output_width = (full_text_width - gutter - 8.0).max(20.0);
     let mut rows = Vec::new();
     measure_lines(&mut rows, output, line_count, |_, line| {
-        tool_line(ctx, line, output_width, palette).size().y.max(TOOL_LINE_HEIGHT)
+        tool_line(ctx, line, output_width, palette)
+            .size()
+            .y
+            .max(TOOL_LINE_HEIGHT)
     });
     let output_height = rows.last().map_or(0.0, |row| row.bottom);
     let separator_space = if command.is_some() && has_output {
@@ -1228,7 +1315,8 @@ const FOLD_LIFT: f32 = 4.0;
 /// A closed group can still be shrinking. Its own transition, not the saved open states
 /// of hidden children, determines whether only the header remains.
 fn closed_fold_offscreen(ui: &Ui, body_id: Id, open: bool) -> bool {
-    !open && outside_viewport(ui, 22.0)
+    !open
+        && outside_viewport(ui, 22.0)
         && barehand_ui::motion::fraction_at_rest(ui.ctx(), body_id.with("progress"), 0.0)
 }
 
@@ -1339,6 +1427,7 @@ struct ToolRun {
 fn item_ts(item: &ConvItem) -> f64 {
     match item {
         ConvItem::User { ts, .. }
+        | ConvItem::Steer { ts, .. }
         | ConvItem::Assistant { ts, .. }
         | ConvItem::Reasoning { ts, .. }
         | ConvItem::Note { ts, .. }
@@ -1434,6 +1523,7 @@ fn folded_turns(items: &[ConvItem]) -> Vec<FoldedTurn> {
                 start = None;
                 has_work = false;
             }
+            ConvItem::Steer { .. } => {}
             ConvItem::Assistant { final_reply: true, .. } => {
                 if let Some(begin) = start
                     && has_work
@@ -1749,6 +1839,27 @@ impl JournalParser {
                     self.push(delta, ConvItem::Note { text, ts });
                 }
             }
+            JournalEvent::Steer {
+                text,
+                images,
+                audio,
+                files,
+                ts,
+            } => {
+                if !text.trim().is_empty() || !images.is_empty() || !audio.is_empty() || !files.is_empty() {
+                    self.last_assistant = None;
+                    self.push(
+                        delta,
+                        ConvItem::Steer {
+                            text,
+                            images,
+                            audio,
+                            files,
+                            ts,
+                        },
+                    );
+                }
+            }
             JournalEvent::ToolCall { id, tool, args, ts } => {
                 push_tool_call(self, delta, id, tool, args, ts, None);
             }
@@ -1848,7 +1959,11 @@ impl JournalCursor {
     /// A changed timestamp *without* growth warrants checking the middle as well.
     fn verify(&mut self, file: &mut std::fs::File, buffer: &mut [u8], full: bool) -> std::io::Result<bool> {
         use std::io::{Read, Seek, SeekFrom};
-        let first = if full { 0 } else { self.blocks.len().saturating_sub(RECHECK_BLOCKS) };
+        let first = if full {
+            0
+        } else {
+            self.blocks.len().saturating_sub(RECHECK_BLOCKS)
+        };
         for index in (0..first.min(1)).chain(first..self.blocks.len()) {
             let offset = index * VERIFY_BLOCK;
             if index == first && index > 1 {
@@ -1857,7 +1972,9 @@ impl JournalCursor {
             let block = &mut buffer[..(self.bytes - offset).min(VERIFY_BLOCK)];
             file.read_exact(block)?;
             #[cfg(test)]
-            { self.verified += block.len(); }
+            {
+                self.verified += block.len();
+            }
             if block_digest(block) != self.blocks[index] {
                 return Ok(false);
             }
@@ -1920,7 +2037,9 @@ impl JournalCursor {
         let len = before.len() as usize;
         let mut buffer = vec![0; VERIFY_BLOCK.min(len)];
         #[cfg(test)]
-        { self.verified = 0; }
+        {
+            self.verified = 0;
+        }
         let reset = self.file_id != Some(file_id)
             || created != self.created
             || len < self.bytes
@@ -1936,7 +2055,9 @@ impl JournalCursor {
             ..Default::default()
         };
         #[cfg(test)]
-        { self.last_read = self.verified + len - self.bytes; }
+        {
+            self.last_read = self.verified + len - self.bytes;
+        }
         while self.bytes < len {
             let start = self.bytes % VERIFY_BLOCK;
             let end = start + (len - self.bytes).min(VERIFY_BLOCK - start);
@@ -1956,12 +2077,15 @@ impl JournalCursor {
         // prefix now instead of restarting from byte zero until the writer stops.
         delta.more = current.len() > before.len();
         let stable = |meta: &std::fs::Metadata| {
-            meta.created().ok() == created && (meta.len() > before.len()
-                || (meta.len() == before.len() && meta.modified().ok() == modified))
+            meta.created().ok() == created
+                && (meta.len() > before.len() || (meta.len() == before.len() && meta.modified().ok() == modified))
         };
         let mut current_file = current_file;
-        if !stable(&after) || !stable(&current) || journal_file_id(&current_file)? != file_id
-            || (delta.more && !self.verify(&mut current_file, &mut buffer, false)?) {
+        if !stable(&after)
+            || !stable(&current)
+            || journal_file_id(&current_file)? != file_id
+            || (delta.more && !self.verify(&mut current_file, &mut buffer, false)?)
+        {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
                 "journal changed while reading",
@@ -2041,6 +2165,9 @@ pub fn render(
         ui.ctx()
             .graphics_mut(|graphics| graphics.get(highlight_layer).map_or(0, |list| list.next_idx().0))
     });
+    // Chrome text (line numbers, timestamps, fold headers) is excluded from the find overlay's
+    // occurrence order. Record it only while find is open so idle frames pay nothing.
+    begin_chrome_frame(ui.ctx(), find.is_some());
     state.live_reply_rect = None;
     state.find_target_rect = None;
     let pacing_call = live.map(|turn| (turn.started.to_bits(), turn.model_call));
@@ -2144,7 +2271,11 @@ pub fn render(
     // The previous selection is in screen coordinates. Project only that
     // band into this frame, not the entire document on every button press.
     let previous_selection = ui.selection_rect();
-    let selected = ui.ctx().plugin::<egui::text_selection::LabelSelectionState>().lock().layout_span(ui);
+    let selected = ui
+        .ctx()
+        .plugin::<egui::text_selection::LabelSelectionState>()
+        .lock()
+        .layout_span(ui);
     if selected.is_positive() {
         ui.set_selection_rect(selected.translate(Vec2::new(0.0, origin - state.origin)));
     }
@@ -2159,22 +2290,32 @@ pub fn render(
     let history_len = trailing.map_or(items.len(), |run| run.start);
     let indexed = items_revision.is_some() && history_len >= PAGE_ROWS * 2;
     let pages = &mut state.layout.pages;
-    if std::mem::take(&mut state.layout.disclosures_changed) || !indexed
-        || pages.last().is_some_and(|last| last.index > history_len) {
+    if std::mem::take(&mut state.layout.disclosures_changed)
+        || !indexed
+        || pages.last().is_some_and(|last| last.index > history_len)
+    {
         pages.clear();
     }
     let mut recording = indexed && pages.is_empty();
     let mut start = Page::default();
     let mut skips = [None; 2];
     if can_skip && let Some(&last) = pages.last() {
-        let before = |band: Rect| pages[pages.partition_point(|page| origin + page.y < band.top()).saturating_sub(1)];
+        let before = |band: Rect| {
+            pages[pages
+                .partition_point(|page| origin + page.y < band.top())
+                .saturating_sub(1)]
+        };
         start = before(bands.0);
         // Seek over the gap between a selected page and the viewport, then
         // over the settled suffix. The dynamic tail is always laid out.
         for (slot, band, next) in [(0, bands.0, before(bands.1)), (1, bands.1, last)] {
-            if !band.is_positive() { continue; }
+            if !band.is_positive() {
+                continue;
+            }
             let after = pages.partition_point(|page| origin + page.y <= band.bottom());
-            if let Some(page) = pages.get(after) && page.index < next.index {
+            if let Some(page) = pages.get(after)
+                && page.index < next.index
+            {
                 skips[slot] = Some((page.index, next));
             }
         }
@@ -2184,18 +2325,27 @@ pub fn render(
     let mut widgets = start.widgets;
     let mut assistant_number = start.assistants;
     let mut pending_margin = start.margin;
-    let mut culled = CulledRows { count: widgets, next: origin + start.y };
+    let mut culled = CulledRows {
+        count: widgets,
+        next: origin + start.y,
+    };
     let mut runs_at = runs[runs.partition_point(|run| run.start < index)..].iter().peekable();
-    let mut folded_at = folded[folded.partition_point(|turn| turn.start < index)..].iter().peekable();
+    let mut folded_at = folded[folded.partition_point(|turn| turn.start < index)..]
+        .iter()
+        .peekable();
     #[cfg(test)]
-    { state.layout.skipped += start.index; }
+    {
+        state.layout.skipped += start.index;
+    }
     while index < history_len {
         if let Some(&(_, last)) = skips.peek().filter(|(from, _)| index == *from) {
             skips.next();
             // Skip whole settled pages below the viewport, then resume at
             // the first dynamic page (media, disclosures, or live content).
             #[cfg(test)]
-            { state.layout.skipped += last.index - index; }
+            {
+                state.layout.skipped += last.index - index;
+            }
             culled.count += last.widgets - widgets;
             culled.next = origin + last.y;
             pending_margin = last.margin;
@@ -2203,17 +2353,25 @@ pub fn render(
             widgets = last.widgets;
             index = last.index;
             runs_at = runs[runs.partition_point(|run| run.start < index)..].iter().peekable();
-            folded_at = folded[folded.partition_point(|turn| turn.start < index)..].iter().peekable();
+            folded_at = folded[folded.partition_point(|turn| turn.start < index)..]
+                .iter()
+                .peekable();
             continue;
         }
         if recording && widgets.is_multiple_of(PAGE_ROWS) {
             state.layout.pages.push(Page {
-                index, widgets, assistants: assistant_number, y: culled.top(ui) - origin, margin: pending_margin,
+                index,
+                widgets,
+                assistants: assistant_number,
+                y: culled.top(ui) - origin,
+                margin: pending_margin,
             });
         }
         widgets += 1;
         #[cfg(test)]
-        { state.layout.visited += 1; }
+        {
+            state.layout.visited += 1;
+        }
         while folded_at.peek().is_some_and(|turn| turn.start < index) {
             folded_at.next();
         }
@@ -2280,42 +2438,58 @@ pub fn render(
                             number_in_body += 1;
                             let inner_width = (body_width - 18.0).max(1.0);
                             let cacheable = state.layout.fingerprints[item_index].is_some();
-                            process_node(ui, &mut state.layout, item_index, body_width, can_skip && cacheable, |ui| {
-                                ui.horizontal_top(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 0.0;
-                                    ui.add_space(18.0);
-                                    ui.vertical(|ui| {
-                                        ui.set_width(inner_width);
-                                        draw_assistant(
-                                            ui,
-                                            text,
-                                            *final_reply,
-                                            *ts,
-                                            inner_width,
-                                            palette,
-                                            language,
-                                            font,
-                                            font_size,
-                                            icons,
-                                            Id::unique((base_id, "item", item_index)),
-                                            number_in_body,
-                                            branch_request,
-                                            link_base,
-                                            open_file_request,
-                                            open_image_path_request,
-                                            images_cache,
-                                        );
+                            process_node(
+                                ui,
+                                &mut state.layout,
+                                item_index,
+                                body_width,
+                                can_skip && cacheable,
+                                |ui| {
+                                    ui.horizontal_top(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 0.0;
+                                        ui.add_space(18.0);
+                                        ui.vertical(|ui| {
+                                            ui.set_width(inner_width);
+                                            draw_assistant(
+                                                ui,
+                                                text,
+                                                *final_reply,
+                                                *ts,
+                                                inner_width,
+                                                palette,
+                                                language,
+                                                font,
+                                                font_size,
+                                                icons,
+                                                Id::unique((base_id, "item", item_index)),
+                                                number_in_body,
+                                                branch_request,
+                                                link_base,
+                                                open_file_request,
+                                                open_image_path_request,
+                                                images_cache,
+                                            );
+                                        });
                                     });
-                                });
-                            });
+                                },
+                            );
                         }
                         ConvItem::Tool { .. } => {
                             let header_id = Id::unique((base_id, "tool", item_index, "header"));
                             history_tool(ui, state, item, header_id, body_width, palette, language, can_skip);
                         }
                         ConvItem::Reasoning { .. } => history_reasoning(
-                            ui, state, item, item_index, base_id, "fold-reasoning", body_width,
-                            palette, language, icons, can_skip,
+                            ui,
+                            state,
+                            item,
+                            item_index,
+                            base_id,
+                            "fold-reasoning",
+                            body_width,
+                            palette,
+                            language,
+                            icons,
+                            can_skip,
                         ),
                         ConvItem::Note { text, .. } => {
                             process_node(ui, &mut state.layout, item_index, body_width, can_skip, |ui| {
@@ -2387,62 +2561,60 @@ pub fn render(
                 state.toggle_work(&run.key);
             }
             let body_spacing = ui.spacing().item_spacing.y;
-            let _ = fold_body(
-                ui,
-                body_id,
-                open,
-                width.max(1.0),
-                0.0,
-                false,
-                |ui| {
-                    let node_x = ui.cursor().min.x + 3.5;
-                    let mut node_dots = Vec::new();
-                    let mut body_margin = 0.0_f32;
-                    for tool_index in run.start..run.end {
-                        let item = &items[tool_index];
-                        gap(ui, 2.0, &mut body_margin);
-                        let tool_start = ui.cursor().min;
-                        state.item_tops[tool_index] = Some(tool_start.y - origin);
-                        node_dots.push(tool_start.y + 11.0);
-                        if let ConvItem::Tool { id, args, result, .. } = item {
-                            let header_id = Id::unique((base_id, "tool", tool_index, "header"));
-                            history_tool(ui, state, item, header_id, width, palette, language, can_skip);
-                            let tool_end = ui.cursor().min;
-                            if pointer_in_content
-                                && ui.input(|input| input.pointer.secondary_clicked())
-                                && let Some(anchor) = ui.ctx().input(|input| input.pointer.latest_pos())
-                                && Rect::from_min_size(
-                                    tool_start,
-                                    Vec2::new(width, (tool_end.y - tool_start.y).max(1.0)),
-                                )
+            let _ = fold_body(ui, body_id, open, width.max(1.0), 0.0, false, |ui| {
+                let node_x = ui.cursor().min.x + 3.5;
+                let mut node_dots = Vec::new();
+                let mut body_margin = 0.0_f32;
+                for tool_index in run.start..run.end {
+                    let item = &items[tool_index];
+                    gap(ui, 2.0, &mut body_margin);
+                    let tool_start = ui.cursor().min;
+                    state.item_tops[tool_index] = Some(tool_start.y - origin);
+                    node_dots.push(tool_start.y + 11.0);
+                    if let ConvItem::Tool { id, args, result, .. } = item {
+                        let header_id = Id::unique((base_id, "tool", tool_index, "header"));
+                        history_tool(ui, state, item, header_id, width, palette, language, can_skip);
+                        let tool_end = ui.cursor().min;
+                        if pointer_in_content
+                            && ui.input(|input| input.pointer.secondary_clicked())
+                            && let Some(anchor) = ui.ctx().input(|input| input.pointer.latest_pos())
+                            && Rect::from_min_size(tool_start, Vec2::new(width, (tool_end.y - tool_start.y).max(1.0)))
                                 .contains(anchor)
-                            {
-                                *context_menu = Some(item_context_menu(item, anchor, language, None, None));
-                            }
-                            body_margin = if tool_card_is_open(state, *id, args, result.as_ref(), None) {
-                                TOOL_CARD_BOTTOM_GAP
-                            } else {
-                                2.0
-                            };
-                        } else if matches!(item, ConvItem::Reasoning { .. }) {
-                            history_reasoning(
-                                ui, state, item, tool_index, base_id, "reasoning", width,
-                                palette, language, icons, can_skip,
-                            );
-                            body_margin = 2.0;
-                        } else if let ConvItem::Note { text, .. } = item {
-                            process_node(ui, &mut state.layout, tool_index, width, can_skip, |ui| {
-                                draw_note(ui, text, width, note_color(text, palette));
-                            });
-                            body_margin = 2.0;
+                        {
+                            *context_menu = Some(item_context_menu(item, anchor, language, None, None));
                         }
+                        body_margin = if tool_card_is_open(state, *id, args, result.as_ref(), None) {
+                            TOOL_CARD_BOTTOM_GAP
+                        } else {
+                            2.0
+                        };
+                    } else if matches!(item, ConvItem::Reasoning { .. }) {
+                        history_reasoning(
+                            ui,
+                            state,
+                            item,
+                            tool_index,
+                            base_id,
+                            "reasoning",
+                            width,
+                            palette,
+                            language,
+                            icons,
+                            can_skip,
+                        );
+                        body_margin = 2.0;
+                    } else if let ConvItem::Note { text, .. } = item {
+                        process_node(ui, &mut state.layout, tool_index, width, can_skip, |ui| {
+                            draw_note(ui, text, width, note_color(text, palette));
+                        });
+                        body_margin = 2.0;
                     }
-                    paint_timeline(ui, node_x, &node_dots, palette);
-                    // The helper advances the parent by one item spacing; the last row already
-                    // added its own below, so remove that duplicate from the measured body.
-                    ui.add_space(-body_spacing);
-                },
-            );
+                }
+                paint_timeline(ui, node_x, &node_dots, palette);
+                // The helper advances the parent by one item spacing; the last row already
+                // added its own below, so remove that duplicate from the measured body.
+                ui.add_space(-body_spacing);
+            });
             pending_margin = pending_margin.max(4.0);
             index = run.end;
             continue;
@@ -2453,6 +2625,7 @@ pub fn render(
             ConvItem::Assistant { .. } => (12.0, 12.0),
             ConvItem::Reasoning { .. } => (4.0, 4.0),
             ConvItem::Note { .. } => (4.0, 4.0),
+            ConvItem::Steer { .. } => (10.0, 10.0),
             ConvItem::Tool { .. } => (4.0, 4.0),
             ConvItem::TurnEnd { .. } => (8.0, 8.0),
         };
@@ -2580,17 +2753,66 @@ pub fn render(
                     state,
                 ),
                 ConvItem::Reasoning { .. } => history_reasoning(
-                    ui, state, item, index, base_id, "reasoning", width, palette, language, icons, can_skip,
+                    ui,
+                    state,
+                    item,
+                    index,
+                    base_id,
+                    "reasoning",
+                    width,
+                    palette,
+                    language,
+                    icons,
+                    can_skip,
                 ),
                 ConvItem::Note { text, ts: _ } => {
                     draw_note(ui, text, width, palette.muted);
                 }
+                ConvItem::Steer {
+                    text,
+                    images,
+                    audio,
+                    files,
+                    ts: _,
+                } => {
+                    let key = format!("steer-{index}");
+                    let open = state.open_steers.contains(&key);
+                    if draw_steer(
+                        ui,
+                        text,
+                        images,
+                        audio,
+                        files,
+                        images_dir,
+                        open_image,
+                        open_file_request,
+                        link_base,
+                        Id::unique((base_id, "steer", index)),
+                        open,
+                        width,
+                        palette,
+                        language,
+                    ) {
+                        state.layout.disclosures_changed = true;
+                        if open {
+                            state.open_steers.remove(&key);
+                        } else {
+                            state.open_steers.insert(key);
+                        }
+                    }
+                }
                 ConvItem::TurnEnd { status, summary, ts: _ } => {
-                    draw_turn_end(ui, status, summary, width, palette, language);
-                    if status == "error"
-                        && index + 1 == items.len()
-                        && let Some(target) = retry.as_ref()
-                        && draw_try_again(ui, palette, language)
+                    if draw_turn_end(
+                        ui,
+                        status,
+                        summary,
+                        retry.as_ref(),
+                        width,
+                        palette,
+                        language,
+                        icons,
+                        Id::unique((base_id, "turn-end", index)),
+                    ) && let Some(target) = retry.as_ref()
                     {
                         *retry_request = Some(target.clone());
                     }
@@ -2632,7 +2854,11 @@ pub fn render(
 
     if recording {
         state.layout.pages.push(Page {
-            index: history_len, widgets, assistants: assistant_number, y: culled.top(ui) - origin, margin: pending_margin,
+            index: history_len,
+            widgets,
+            assistants: assistant_number,
+            y: culled.top(ui) - origin,
+            margin: pending_margin,
         });
     }
     culled.flush(ui, width);
@@ -2782,7 +3008,17 @@ pub fn render(
                         LiveNode::Retry => {
                             if let Some(retry) = &live.retry {
                                 let note = retry_note_text(retry, language);
-                                draw_note(ui, &note, width, palette.amber);
+                                ui.horizontal_top(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    ui.add_space(16.0);
+                                    super::status_card::draw_retry_status(
+                                        ui,
+                                        icons,
+                                        &note,
+                                        (width - 16.0).max(1.0),
+                                        palette,
+                                    );
+                                });
                                 pending_margin = 8.0;
                             }
                         }
@@ -2883,7 +3119,11 @@ pub fn render(
                 if let Some(retry) = &live.retry {
                     gap(ui, 8.0, &mut pending_margin);
                     let notice = retry_note_text(retry, language);
-                    draw_note(ui, &notice, width, palette.muted);
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.add_space(16.0);
+                        super::status_card::draw_retry_status(ui, icons, &notice, (width - 16.0).max(1.0), palette);
+                    });
                     pending_margin = 8.0;
                 }
                 if let Some(run) = trailing {
@@ -3041,7 +3281,8 @@ fn paint_find_highlights(
     current_ordinal: usize,
 ) -> Option<Rect> {
     let top = state.item_top(target)?;
-    let mut later = state.item_tops[target + 1..].iter()
+    let mut later = state.item_tops[target + 1..]
+        .iter()
         .flatten()
         .map(|y| state.origin + y)
         .filter(|candidate| *candidate > top + 0.5);
@@ -3054,17 +3295,28 @@ fn paint_find_highlights(
     if bottom <= top + 0.5 {
         return None;
     }
+    let chrome = chrome_shapes(ui.ctx());
+    let mut seen = HashSet::new();
     let texts: Vec<(Arc<Galley>, Pos2, egui::emath::TSTransform)> = ui.ctx().graphics_mut(|graphics| {
         graphics
             .get(layer)
             .map(|list| {
                 list.all_entries()
+                    .enumerate()
                     .skip(start)
-                    .filter_map(|clipped| {
+                    .filter_map(|(index, clipped)| {
+                        if chrome.contains(&(layer, index)) {
+                            return None;
+                        }
                         let egui::Shape::Text(text) = &clipped.shape else {
                             return None;
                         };
                         if text.opacity_factor <= 0.01 || text.pos.y < top - 0.5 || text.pos.y >= bottom - 0.5 {
+                            return None;
+                        }
+                        // A selected label is painted once per reveal clip at the same position.
+                        // Count its glyphs once, not once per copy.
+                        if !seen.insert((text.pos.x.to_bits(), text.pos.y.to_bits())) {
                             return None;
                         }
                         Some((text.galley.clone(), text.pos, clipped.transform_after_tessellation))
@@ -3086,10 +3338,14 @@ fn paint_find_highlights(
             let current = visual_ordinal == current_ordinal;
             galley_char_rects(&galley, range, &mut cursor, |rect| {
                 let rect = transform.mul_rect(rect.translate(pos.to_vec2()));
-                if current && target_rect.is_none() { target_rect = Some(rect); }
+                if current && target_rect.is_none() {
+                    target_rect = Some(rect);
+                }
                 if clip.intersects(rect) {
                     painter.rect_filled(rect, 3.0, color);
-                    if current { painter.rect_filled(rect, 3.0, color); }
+                    if current {
+                        painter.rect_filled(rect, 3.0, color);
+                    }
                 }
             });
             visual_ordinal += 1;
@@ -3118,7 +3374,9 @@ fn galley_char_rects(galley: &Galley, range: Range<usize>, cursor: &mut (usize, 
                 ));
             }
         }
-        if advanced >= range.end { break; }
+        if advanced >= range.end {
+            break;
+        }
         *cursor = (cursor.0 + 1, advanced);
     }
 }
@@ -3131,17 +3389,22 @@ pub(crate) fn reveal_find_target(items: &[ConvItem], index: usize, state: &mut C
     }
     state.structure.prepare_revision(items, state.items_revision);
     let turns = &state.structure.folded;
-    let turn = turns.get(turns.partition_point(|t| t.end <= index)).filter(|t| t.start <= index);
+    let turn = turns
+        .get(turns.partition_point(|t| t.end <= index))
+        .filter(|t| t.start <= index);
     if let Some(turn) = turn {
         state.layout.disclosures_changed |= state.open_work.insert(turn.key.clone());
     }
     let runs = &state.structure.runs;
-    if let Some(run) = runs.get(runs.partition_point(|r| r.end <= index)).filter(|r| r.start <= index) {
+    if let Some(run) = runs
+        .get(runs.partition_point(|r| r.end <= index))
+        .filter(|r| r.start <= index)
+    {
         state.layout.disclosures_changed |= state.open_work.insert(run.key.clone());
     }
     match &items[index] {
         ConvItem::Tool { id, .. } => {
-            state.open_tools.insert(*id);
+            state.layout.disclosures_changed |= state.open_tools.insert(*id);
         }
         ConvItem::Reasoning { .. } => {
             let key = if turn.is_some() {
@@ -3149,7 +3412,10 @@ pub(crate) fn reveal_find_target(items: &[ConvItem], index: usize, state: &mut C
             } else {
                 format!("reasoning-{index}")
             };
-            state.open_reasoning.insert(key);
+            state.layout.disclosures_changed |= state.open_reasoning.insert(key);
+        }
+        ConvItem::Steer { .. } => {
+            state.layout.disclosures_changed |= state.open_steers.insert(format!("steer-{index}"));
         }
         _ => {}
     }
@@ -3249,6 +3515,15 @@ fn item_context_menu(
                 ContextAction::Copy(text.clone()),
             );
         }
+        ConvItem::Steer { text, .. } => {
+            menu.heading = Some(t(language, "Steer message", "插话消息").to_owned());
+            menu.item(
+                t(language, "Copy the message", "复制此消息"),
+                Some("copy"),
+                None,
+                ContextAction::Copy(text.clone()),
+            );
+        }
         ConvItem::Tool { name, args, result, .. } => {
             menu.heading = Some(name.clone());
             let call = serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
@@ -3281,7 +3556,7 @@ fn item_context_menu(
                     ContextAction::CopySelectedOr(summary.clone()),
                 );
             }
-            if status == "error"
+            if matches!(status.as_str(), "error" | "refused" | "context_full")
                 && let Some(retry) = retry
             {
                 menu.item(
@@ -3507,6 +3782,7 @@ fn draw_user(
                 } else {
                     painter.rect_filled(target, 8.0, palette.fill);
                     painter.rect_stroke(target, 8.0, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
+                    let chrome = chrome_cursor(ui);
                     painter.text(
                         target.center(),
                         egui::Align2::CENTER_CENTER,
@@ -3514,6 +3790,7 @@ fn draw_user(
                         FontId::new(11.5, fonts::regular()),
                         palette.muted,
                     );
+                    mark_chrome(ui, chrome);
                 }
             }
         }
@@ -3540,12 +3817,14 @@ fn draw_user(
                 palette.soft,
                 (chip.width() - 34.0).max(0.0),
             );
+            let chrome = chrome_cursor(ui);
             barehand_ui::widgets::paint_galley_text_band_centered(
                 &painter,
                 chip.left() + 30.0,
                 chip.center().y,
                 galley,
             );
+            mark_chrome(ui, chrome);
         }
     }
 
@@ -3781,7 +4060,9 @@ fn draw_assistant(
     }
     ui.add_space(8.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::hover());
-    if !ui.is_rect_visible(rect) { return; }
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
     let painter = ui.painter().clone();
     let branch_rect = Rect::from_min_size(Pos2::new(rect.left() + 24.0, rect.top()), Vec2::new(28.0, 28.0));
     let branch = ui.interact(branch_rect, Id::unique((base_id, "branch-answer")), Sense::click());
@@ -3832,11 +4113,13 @@ fn draw_assistant(
     if !time.is_empty() {
         let time_galley = line(ui.ctx(), &time, FontId::new(12.0, fonts::regular()), palette.faint);
         let time_x = branch_rect.right() + 6.0;
+        let chrome = chrome_cursor(ui);
         painter.galley(
             barehand_ui::widgets::text_band_centered_top(&time_galley, time_x, branch_rect.center().y),
             time_galley,
             Color32::PLACEHOLDER,
         );
+        mark_chrome(ui, chrome);
     }
 }
 
@@ -3878,22 +4161,45 @@ struct ReasoningNode<'a> {
 
 #[allow(clippy::too_many_arguments)]
 fn history_reasoning(
-    ui: &mut Ui, state: &mut ConversationUiState, item: &ConvItem, index: usize, base: Id,
-    kind: &str, width: f32, palette: Palette, language: Language, icons: &mut IconCache, can_skip: bool,
+    ui: &mut Ui,
+    state: &mut ConversationUiState,
+    item: &ConvItem,
+    index: usize,
+    base: Id,
+    kind: &str,
+    width: f32,
+    palette: Palette,
+    language: Language,
+    icons: &mut IconCache,
+    can_skip: bool,
 ) {
-    let ConvItem::Reasoning { text, summary, .. } = item else { unreachable!() };
+    let ConvItem::Reasoning { text, summary, .. } = item else {
+        unreachable!()
+    };
     let id = Id::unique((base, kind, index));
     if *summary {
         // Summary Markdown has no disclosure. It is as static as a note and
         // otherwise gets parsed and shaped on every frame of a long open turn.
         process_node(ui, &mut state.layout, index, width, can_skip, |ui| {
-            let node = ReasoningNode { text, summary: true, open: true, width, id };
+            let node = ReasoningNode {
+                text,
+                summary: true,
+                open: true,
+                width,
+                id,
+            };
             draw_reasoning_node(ui, &node, palette, language, icons);
         });
     } else {
         let key = format!("{kind}-{index}");
         let open = state.open_reasoning.contains(&key);
-        let node = ReasoningNode { text, summary: false, open, width, id };
+        let node = ReasoningNode {
+            text,
+            summary: false,
+            open,
+            width,
+            id,
+        };
         if draw_reasoning_node(ui, &node, palette, language, icons) && !state.open_reasoning.remove(&key) {
             state.open_reasoning.insert(key);
         }
@@ -3956,12 +4262,14 @@ fn draw_reasoning_node(
     let painter = ui.painter().clone();
     let dot = Pos2::new(rect.left() + 3.5, rect.center().y);
     painter.circle_stroke(dot, 3.5, Stroke::new(1.5, palette.violet));
+    let chrome = chrome_cursor(ui);
     barehand_ui::widgets::paint_galley_text_band_centered(
         &painter,
         rect.left() + 18.0,
         rect.center().y,
         galley.clone(),
     );
+    mark_chrome(ui, chrome);
     if !summary {
         let center = Pos2::new(rect.left() + 18.0 + galley.size().x + 9.0, rect.center().y);
         barehand_ui::widgets::disclosure(ui, &painter, id, center, open, palette.faint);
@@ -4047,6 +4355,7 @@ fn draw_work_header(ui: &mut Ui, label: &str, counts: &str, open: bool, width: f
     );
     let label_width = label_galley.size().x;
     let painter = painter.with_clip_rect(rect.intersect(ui.clip_rect()));
+    let chrome = chrome_cursor(ui);
     barehand_ui::widgets::paint_galley_text_band_centered(&painter, text_x, rect.center().y, label_galley);
     if let Some(counts_galley) = counts_galley {
         barehand_ui::widgets::paint_galley_text_band_centered(
@@ -4056,6 +4365,7 @@ fn draw_work_header(ui: &mut Ui, label: &str, counts: &str, open: bool, width: f
             counts_galley,
         );
     }
+    mark_chrome(ui, chrome);
     barehand_ui::widgets::disclosure(
         ui,
         &painter,
@@ -4070,13 +4380,28 @@ fn draw_work_header(ui: &mut Ui, label: &str, counts: &str, open: bool, width: f
 /// Fast path for persisted Working nodes only. Streaming tools always recheck the current
 /// output. Cached advances include the exact spacing of this parent and expire on edits/reflow.
 #[allow(clippy::too_many_arguments)]
-fn history_tool(ui: &mut Ui, state: &mut ConversationUiState, item: &ConvItem, header: Id,
-                width: f32, palette: Palette, language: Language, can_skip: bool) {
-    let ConvItem::Tool { id, name, args, result, .. } = item else { unreachable!() };
+fn history_tool(
+    ui: &mut Ui,
+    state: &mut ConversationUiState,
+    item: &ConvItem,
+    header: Id,
+    width: f32,
+    palette: Palette,
+    language: Language,
+    can_skip: bool,
+) {
+    let ConvItem::Tool {
+        id, name, args, result, ..
+    } = item
+    else {
+        unreachable!()
+    };
     let fold = Id::unique((header, "tool-unfold", *id));
     let top = ui.cursor().top();
     let open = state.open_tools.contains(id);
-    if can_skip && open && let Some(&height) = state.layout.open_card_heights.get(&header)
+    if can_skip
+        && open
+        && let Some(&height) = state.layout.open_card_heights.get(&header)
         && outside_viewport(ui, height)
         && barehand_ui::motion::fraction_at_rest(ui.ctx(), fold.with("progress"), 1.0)
     {
@@ -4084,9 +4409,24 @@ fn history_tool(ui: &mut Ui, state: &mut ConversationUiState, item: &ConvItem, h
         return;
     }
     ui.with_auto_id_scope(header.with("tool"), |ui| {
-        draw_tool(ui, *id, name, args, result.as_ref(), None, false, false, width, palette, language, header, state);
+        draw_tool(
+            ui,
+            *id,
+            name,
+            args,
+            result.as_ref(),
+            None,
+            false,
+            false,
+            width,
+            palette,
+            language,
+            header,
+            state,
+        );
     });
-    if open && state.open_tools.contains(id)
+    if open
+        && state.open_tools.contains(id)
         && barehand_ui::motion::fraction_at_rest(ui.ctx(), fold.with("progress"), 1.0)
     {
         state.layout.open_card_heights.insert(header, ui.cursor().top() - top);
@@ -4116,8 +4456,10 @@ fn draw_tool(
     let fold_id = Id::unique((base_id, "tool-unfold", id));
     let progress_id = fold_id.with("progress");
     let step_top = ui.cursor().min.y;
-    if !open && outside_viewport(ui, 22.0)
-        && (!state.tool_cards.contains_key(&base_id) || barehand_ui::motion::fraction_at_rest(ui.ctx(), progress_id, 0.0))
+    if !open
+        && outside_viewport(ui, 22.0)
+        && (!state.tool_cards.contains_key(&base_id)
+            || barehand_ui::motion::fraction_at_rest(ui.ctx(), progress_id, 0.0))
     {
         ui.allocate_space(Vec2::new(width, 22.0));
         state.tool_cards.remove(&base_id);
@@ -4127,7 +4469,11 @@ fn draw_tool(
     }
     let command = args.get("command").and_then(Value::as_str);
     let raw_command = command.unwrap_or(name);
-    let description = args.get("description").and_then(Value::as_str).map(single_line).filter(|s| !s.is_empty());
+    let description = args
+        .get("description")
+        .and_then(Value::as_str)
+        .map(single_line)
+        .filter(|s| !s.is_empty());
     let status = tool_status(result, running, language);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
     let painter = ui.painter().clone();
@@ -4186,7 +4532,16 @@ fn draw_tool(
             palette.fill_strong,
         );
     }
+    // Only the duplicated command is chrome. A tool with neither field shows its name here
+    // and nowhere else; find counts that name as searchable content.
+    let summary_chrome = if description.is_none() && command.is_some() {
+        chrome_cursor(ui)
+    } else {
+        None
+    };
     barehand_ui::widgets::paint_galley_text_band_centered(&header_painter, text_x, rect.center().y, summary_galley);
+    mark_chrome(ui, summary_chrome);
+    let status_chrome = chrome_cursor(ui);
     if let Some(status_galley) = status_galley {
         barehand_ui::widgets::paint_galley_text_band_centered(
             &header_painter,
@@ -4195,6 +4550,7 @@ fn draw_tool(
             status_galley,
         );
     }
+    mark_chrome(ui, status_chrome);
     if description.is_some() {
         barehand_ui::widgets::disclosure(
             ui,
@@ -4278,8 +4634,10 @@ fn draw_tool(
         if layout.separator_space > 0.0 {
             let separator_y = y + 8.0;
             painter.line_segment(
-                [Pos2::new(box_rect.left() + border + pad, separator_y),
-                 Pos2::new(box_rect.right() - border - pad, separator_y)],
+                [
+                    Pos2::new(box_rect.left() + border + pad, separator_y),
+                    Pos2::new(box_rect.right() - border - pad, separator_y),
+                ],
                 Stroke::new(border, palette.hair),
             );
             y += layout.separator_space;
@@ -4296,11 +4654,13 @@ fn draw_tool(
             let number = state.gutter_numbers.get(ui.ctx(), index + 1, scale);
             let top = y + line_top(&layout.output, index);
             let number_top = barehand_ui::widgets::gutter_number_top(Some(&galley), &number, top, TOOL_LINE_HEIGHT);
+            let chrome = chrome_cursor(ui);
             painter.galley_with_override_text_color(
                 Pos2::new(output_text_x - 8.0 - number.size().x, number_top),
                 number,
                 palette.faint,
             );
+            mark_chrome(ui, chrome);
             super::selectable::galley_at(ui, Pos2::new(output_text_x, top), galley);
         }
         ui.skip_ahead_auto_ids(layout.output.len() - next);
@@ -4321,48 +4681,65 @@ fn draw_tool(
     }
 }
 
-fn draw_turn_end(ui: &mut Ui, status: &str, summary: &str, width: f32, palette: Palette, language: Language) {
-    let (text, color) = match status {
-        "interrupted" => (t(language, "Stopped", "已停止").to_owned(), palette.muted),
-        "context_full" => (
-            t(
-                language,
-                "The conversation no longer fits the model's context window.",
-                "对话已超出模型的上下文窗口。",
-            )
-            .to_owned(),
-            palette.red,
-        ),
-        "refused" => (
-            if summary.trim().is_empty() {
-                t(
+#[allow(clippy::too_many_arguments)]
+fn draw_turn_end(
+    ui: &mut Ui,
+    status: &str,
+    summary: &str,
+    retry: Option<&RetryRequest>,
+    width: f32,
+    palette: Palette,
+    language: Language,
+    icons: &mut IconCache,
+    id: Id,
+) -> bool {
+    match status {
+        "error" | "context_full" | "refused" => {
+            let text = match status {
+                "context_full" => t(
+                    language,
+                    "The conversation no longer fits the model's context window.",
+                    "对话已超出模型的上下文窗口。",
+                )
+                .to_owned(),
+                "refused" if summary.trim().is_empty() => t(
                     language,
                     "The provider's safety classifier stopped this response; nothing from it was kept.",
                     "服务商的安全分类器拦截了此回复；没有保留其中任何内容。",
                 )
-                .to_owned()
-            } else {
-                summary.to_owned()
-            },
-            palette.red,
-        ),
-        "error" => (
-            if summary.trim().is_empty() {
-                t(language, "The turn failed.", "本轮失败。").to_owned()
-            } else {
-                summary.to_owned()
-            },
-            palette.red,
-        ),
-        other => (
-            match language {
+                .to_owned(),
+                _ if summary.trim().is_empty() => t(language, "The turn failed.", "本轮失败。").to_owned(),
+                _ => summary.to_owned(),
+            };
+            super::status_card::draw_failed_turn(
+                ui,
+                icons,
+                id,
+                &text,
+                retry.is_some(),
+                t(language, "Try again", "重试"),
+                t(
+                    language,
+                    "Rewind the conversation to before this message and send it again",
+                    "把对话回退到此消息之前，然后重新发送",
+                ),
+                width,
+                palette,
+            )
+        }
+        "interrupted" => {
+            draw_note(ui, t(language, "Stopped", "已停止"), width, palette.muted);
+            false
+        }
+        other => {
+            let text = match language {
                 Language::Chinese => format!("本轮已结束（{other}）。"),
                 Language::English => format!("The turn ended ({other})."),
-            },
-            palette.muted,
-        ),
-    };
-    draw_note(ui, &text, width, color);
+            };
+            draw_note(ui, &text, width, palette.muted);
+            false
+        }
+    }
 }
 
 /// Whether a tool node is showing its command/output card. The timeline gives those nodes more
@@ -4383,32 +4760,164 @@ fn tool_card_is_open(
     command || output
 }
 
-fn draw_try_again(ui: &mut Ui, palette: Palette, language: Language) -> bool {
-    let galley = layout_text(
-        ui.ctx(),
-        t(language, "Try again", "重试"),
-        FontId::new(12.5, fonts::regular()),
-        palette.violet,
-        f32::INFINITY,
-        None,
-    );
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(galley.size().x + 18.0, 26.0), Sense::click());
-    if response.hovered() {
-        wash(&ui.painter().clone(), rect, 6.0, palette.hover);
+/// A steering message mid-turn: amber node mark and header like a model switch, reasoning-style
+/// collapsible body. Only the expanded body shows full text and attachment links.
+#[allow(clippy::too_many_arguments)]
+fn draw_steer(
+    ui: &mut Ui,
+    text: &str,
+    images: &[String],
+    audio: &[String],
+    files: &[String],
+    images_dir: &Path,
+    open_image: &mut Option<ImageOpen>,
+    open_file_request: &mut Option<PathBuf>,
+    link_base: Option<&Path>,
+    id: Id,
+    open: bool,
+    width: f32,
+    palette: Palette,
+    language: Language,
+) -> bool {
+    if closed_fold_offscreen(ui, id.with("unfold"), open) {
+        ui.allocate_space(Vec2::new(width, 22.0));
+        return false;
     }
-    paint_galley(
-        &ui.painter().clone(),
-        Pos2::new(rect.left() + 6.0, rect.top() + 4.0),
-        galley,
+    let title = t(language, "Steer", "插话").to_owned();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
+    let response = ui.interact(rect, id, Sense::click());
+    let hover = barehand_ui::motion::hover(ui.ctx(), id.with("hover"), response.hovered() || response.has_focus());
+    let ink = palette.amber.lerp_to_gamma(palette.ink, hover * 0.25);
+    let galley = barehand_ui::widgets::truncated_line(
+        ui.ctx(),
+        &title,
+        FontId::new(12.5, fonts::regular()),
+        ink,
+        (width - 40.0).max(0.0),
     );
-    response
-        .on_hover_text(t(
-            language,
-            "Rewind the conversation to before this message and send it again",
-            "把对话回退到此消息之前，然后重新发送",
-        ))
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .clicked()
+    let painter = ui.painter().clone();
+    painter.circle_stroke(
+        Pos2::new(rect.left() + 3.5, rect.center().y),
+        3.5,
+        Stroke::new(1.5, palette.amber),
+    );
+    let chrome = chrome_cursor(ui);
+    barehand_ui::widgets::paint_galley_text_band_centered(
+        &painter,
+        rect.left() + 18.0,
+        rect.center().y,
+        galley.clone(),
+    );
+    mark_chrome(ui, chrome);
+    let center = Pos2::new(rect.left() + 18.0 + galley.size().x + 9.0, rect.center().y);
+    barehand_ui::widgets::disclosure(ui, &painter, id, center, open, palette.faint);
+    // The "Steer" title is chrome; the message body below stays selectable and searchable.
+
+    let audio_dir = images_dir
+        .parent()
+        .map(|dir| dir.join("audio"))
+        .unwrap_or_else(|| images_dir.to_path_buf());
+    let mut action = None;
+    let _ = fold_body(ui, id.with("unfold"), open, width, FOLD_LIFT, true, |ui| {
+        ui.add_space(3.0);
+        let top = ui.cursor().min.y;
+        if !text.trim().is_empty() {
+            draw_note_body(ui, text, width, palette.soft);
+        }
+        let links = steer_links(images, audio, files);
+        if !links.is_empty() {
+            ui.add_space(4.0);
+            for (link_index, link) in links.iter().enumerate() {
+                let inner_width = (width - 18.0).max(20.0);
+                let font = FontId::new(13.0, fonts::regular());
+                let row = Rect::from_min_size(
+                    Pos2::new(ui.cursor().min.x + 18.0, ui.cursor().top()),
+                    Vec2::new(inner_width, 21.0),
+                );
+                ui.allocate_rect(
+                    Rect::from_min_size(ui.cursor().min, Vec2::new(width, 21.0)),
+                    Sense::hover(),
+                );
+                let link_response = ui.interact(row, id.with(("attachment", link_index)), Sense::click());
+                let link_hover = barehand_ui::motion::hover(
+                    ui.ctx(),
+                    id.with(("attachment-hover", link_index)),
+                    link_response.hovered() || link_response.has_focus(),
+                );
+                let galley = barehand_ui::widgets::truncated_line(
+                    ui.ctx(),
+                    &link.label,
+                    font,
+                    palette.link.lerp_to_gamma(palette.ink, link_hover * 0.35),
+                    inner_width,
+                );
+                let label_response = super::selectable::galley(ui, row, galley);
+                let response_clicked = link_response.clicked();
+                link_response.on_hover_cursor(CursorIcon::PointingHand);
+                if response_clicked || label_response.clicked() {
+                    action = Some(match &link.kind {
+                        SteerLinkKind::Image(index) => SteerAction::OpenImage(ImageOpen {
+                            images: images.to_vec(),
+                            index: *index,
+                        }),
+                        SteerLinkKind::Audio => {
+                            let clip = audio.get(audio_idx_for_link(&links[..link_index])).unwrap_or(&audio[0]);
+                            SteerAction::Path(audio_dir.join(clip))
+                        }
+                        SteerLinkKind::File(name) => {
+                            let candidate = PathBuf::from(name);
+                            let resolved = if candidate.is_absolute() || candidate.exists() {
+                                candidate
+                            } else {
+                                link_base
+                                    .map(|base| base.join(name))
+                                    .filter(|path| path.exists())
+                                    .unwrap_or(candidate)
+                            };
+                            SteerAction::File(resolved)
+                        }
+                    });
+                }
+            }
+        }
+        let bottom = ui.cursor().min.y;
+        if bottom > top {
+            ui.painter().line_segment(
+                [
+                    Pos2::new(rect.left() + 3.5, top),
+                    Pos2::new(rect.left() + 3.5, bottom - 2.0),
+                ],
+                Stroke::new(1.0, palette.amber.gamma_multiply(0.35)),
+            );
+        }
+        ui.add_space(5.0);
+    });
+    match action {
+        Some(SteerAction::OpenImage(open_request)) => {
+            *open_image = Some(open_request);
+        }
+        Some(SteerAction::Path(path)) => {
+            let _ = barehand_platform::system::open_path(&path);
+        }
+        Some(SteerAction::File(path)) => *open_file_request = Some(path),
+        None => {}
+    }
+    let clicked = response.clicked();
+    response.on_hover_cursor(CursorIcon::PointingHand);
+    clicked
+}
+
+enum SteerAction {
+    OpenImage(ImageOpen),
+    Path(PathBuf),
+    File(PathBuf),
+}
+
+fn audio_idx_for_link(prior: &[SteerLink]) -> usize {
+    prior
+        .iter()
+        .filter(|link| matches!(link.kind, SteerLinkKind::Audio))
+        .count()
 }
 
 fn draw_note(ui: &mut Ui, text: &str, width: f32, color: Color32) {
@@ -4542,10 +5051,27 @@ mod tests {
         find: Option<(&str, usize, usize)>,
         origin_x: f32,
     ) -> (f32, Option<ContextMenu>, Vec<egui::epaint::ClippedShape>) {
+        render_with_menu_and_find_at(ctx, None, items, state, width, origin_y, live, events, find, origin_x)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_with_menu_and_find_at(
+        ctx: &egui::Context,
+        time: Option<f64>,
+        items: &[ConvItem],
+        state: &mut ConversationUiState,
+        width: f32,
+        origin_y: f32,
+        live: Option<&LiveTurn>,
+        events: Vec<egui::Event>,
+        find: Option<(&str, usize, usize)>,
+        origin_x: f32,
+    ) -> (f32, Option<ContextMenu>, Vec<egui::epaint::ClippedShape>) {
         let mut menu = None;
         let mut bottom = 0.0;
         let find = find.map(|(query, target, ordinal)| (super::super::find::Query::new(query), target, ordinal));
         let input = egui::RawInput {
+            time,
             events,
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0))),
             ..Default::default()
@@ -4656,9 +5182,7 @@ mod tests {
         };
         let mut state = ConversationUiState::default();
         let origin_y = -1200.0;
-        let mut input = |events| {
-            render_input_frame(&ctx, &[], &mut state, 760.0, origin_y, Some(&live), events)
-        };
+        let mut input = |events| render_input_frame(&ctx, &[], &mut state, 760.0, origin_y, Some(&live), events);
         let first = input(Vec::new());
         SKIPPED_TOOL_NODES.with(|count| count.set(0));
         let skipped_bottom = input(Vec::new());
@@ -4687,10 +5211,12 @@ mod tests {
             skipped > 100,
             "most of the 200 closed nodes must be off screen yet skipped: {skipped}"
         );
-        assert_eq!(skipped_while_down, skipped, "a press outside text must not reflow closed tools");
+        assert_eq!(
+            skipped_while_down, skipped,
+            "a press outside text must not reflow closed tools"
+        );
         assert!(
-            (skipped_bottom - full_bottom).abs() < 0.01
-                && (released_bottom - full_bottom).abs() < 0.01,
+            (skipped_bottom - full_bottom).abs() < 0.01 && (released_bottom - full_bottom).abs() < 0.01,
             "skipping must keep the same total height: skipped={skipped_bottom} full={full_bottom} released={released_bottom}"
         );
     }
@@ -4703,13 +5229,21 @@ mod tests {
         fonts::install(&ctx);
         barehand_ui::motion::set_enabled(&ctx, false);
         let mut items = vec![text_user("run a long build", 0)];
-        let long_output = (0..80).map(|i| format!("output line {i} with visible sentinel text")).collect::<Vec<_>>().join("\n");
+        let long_output = (0..80)
+            .map(|i| format!("output line {i} with visible sentinel text"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let tool_id = test_symbol("long-tool");
         items.push(ConvItem::Tool {
             id: tool_id,
             name: "run_command".into(),
             args: serde_json::json!({"command": "cargo build --all"}),
-            result: Some(ToolResultInfo { exit_code: Some(0), killed: false, cancelled: false, result: long_output }),
+            result: Some(ToolResultInfo {
+                exit_code: Some(0),
+                killed: false,
+                cancelled: false,
+                result: long_output,
+            }),
             ts: 1.0,
         });
         items.push(ConvItem::Reasoning {
@@ -4754,11 +5288,30 @@ mod tests {
                                     ui.set_width(700.0);
                                     state.note_items_revision(1);
                                     render(
-                                        ui, &items, None, 700.0, 0.0, Palette::light(), Language::English,
-                                        FontChoice::System, 14.0, Density::Comfortable,
-                                        &mut icons, Id::unique(90001), &mut state, &mut images,
-                                        &PathBuf::new(), &mut None, &mut None, &mut None,
-                                        &mut None, &mut None, &mut None, None, &mut None, None,
+                                        ui,
+                                        &items,
+                                        None,
+                                        700.0,
+                                        0.0,
+                                        Palette::light(),
+                                        Language::English,
+                                        FontChoice::System,
+                                        14.0,
+                                        Density::Comfortable,
+                                        &mut icons,
+                                        Id::unique(90001),
+                                        &mut state,
+                                        &mut images,
+                                        &PathBuf::new(),
+                                        &mut None,
+                                        &mut None,
+                                        &mut None,
+                                        &mut None,
+                                        &mut None,
+                                        &mut None,
+                                        None,
+                                        &mut None,
+                                        None,
                                     );
                                 });
                             });
@@ -4778,12 +5331,15 @@ mod tests {
                             if let egui::Shape::Text(ts) = &cl.shape {
                                 let txt = ts.galley.text();
                                 submitted += usize::from(txt.contains("output line"));
-                                if txt.contains("output line") && ts.pos.y < out_h
-                                    && cl.clip_rect.intersects(Rect::from_min_size(ts.pos, ts.galley.size())) {
+                                if txt.contains("output line")
+                                    && ts.pos.y < out_h
+                                    && cl.clip_rect.intersects(Rect::from_min_size(ts.pos, ts.galley.size()))
+                                {
                                     visible_lines += 1;
                                 }
                             } else if let egui::Shape::Rect(r) = &cl.shape
-                                && (r.rect.width() - 682.0).abs() < 40.0 && r.rect.height() > 500.0
+                                && (r.rect.width() - 682.0).abs() < 40.0
+                                && r.rect.height() > 500.0
                             {
                                 box_rects += 1;
                             }
@@ -4791,10 +5347,16 @@ mod tests {
                     }
                     assert!(submitted <= 45, "submitted {submitted} out of 80 output lines");
                     if (120.0..=1300.0).contains(&off) {
-                        assert!(visible_lines > 10, "at offset {off} the expanded card body should have many visible lines on screen, got {visible_lines}");
+                        assert!(
+                            visible_lines > 10,
+                            "at offset {off} the expanded card body should have many visible lines on screen, got {visible_lines}"
+                        );
                     }
                     if off == 600.0 {
-                        assert!(box_rects >= 1, "card box rectangle must still paint at offset 600 (header off top)");
+                        assert!(
+                            box_rects >= 1,
+                            "card box rectangle must still paint at offset 600 (header off top)"
+                        );
                     }
                 }
             }
@@ -4802,10 +5364,12 @@ mod tests {
         }
         // Content height must stay constant regardless of which subset of lines were culled for painting.
         for h in &heights {
-            assert!((h - heights[0]).abs() < 0.05, "painting culling changed total content height: {heights:?}");
+            assert!(
+                (h - heights[0]).abs() < 0.05,
+                "painting culling changed total content height: {heights:?}"
+            );
         }
     }
-
 
     #[test]
     fn summary_nodes_render_formatted_text_without_a_false_fold_action() {
@@ -5475,7 +6039,11 @@ mod tests {
         let mut state = ConversationUiState::default();
         for (rev, width) in [(1, 500.0), (2, 319.0), (3, 500.0)] {
             match rev {
-                2 => items.push(ConvItem::Reasoning { text: "new tail".into(), summary: false, ts: 5.0 }),
+                2 => items.push(ConvItem::Reasoning {
+                    text: "new tail".into(),
+                    summary: false,
+                    ts: 5.0,
+                }),
                 3 => items.truncate(110 * 4),
                 _ => (),
             }
@@ -5567,10 +6135,19 @@ mod tests {
             assert!((height - cold).abs() < 1.0, "{height} vs {cold}");
             assert!(state.item_top(target).unwrap().abs() < 1.0);
             assert!(state.layout.measured < 30);
-            if i > 0 { assert!(state.layout.visited <= PAGE_ROWS * 2, "{} widgets", state.layout.visited); }
+            if i > 0 {
+                assert!(
+                    state.layout.visited <= PAGE_ROWS * 2,
+                    "{} widgets",
+                    state.layout.visited
+                );
+            }
         }
         elapsed.sort_unstable();
-        eprintln!("40,002 rows, versioned viewport sweep: median {:?}, max {:?}", elapsed[8], elapsed[15]);
+        eprintln!(
+            "40,002 rows, versioned viewport sweep: median {:?}, max {:?}",
+            elapsed[8], elapsed[15]
+        );
     }
 
     #[test]
@@ -5606,34 +6183,6 @@ mod tests {
             summary: String::new(),
             ts: 0.0,
         }
-    }
-
-    #[test]
-    fn completed_turn_key_requires_a_replied_turn_at_the_end() {
-        let replied = vec![ConvItem::TurnEnd {
-            status: "replied".to_owned(),
-            summary: String::new(),
-            ts: 1.5,
-        }];
-        assert_eq!(
-            completed_turn_key(&replied),
-            Some(format!("{:016x}", 1.5_f64.to_bits()))
-        );
-        let errored = vec![ConvItem::TurnEnd {
-            status: "error".to_owned(),
-            summary: String::new(),
-            ts: 1.5,
-        }];
-        assert_eq!(completed_turn_key(&errored), None);
-        let user = vec![ConvItem::User {
-            text: "hi".to_owned(),
-            images: Vec::new(),
-            audio: Vec::new(),
-            queued: false,
-            ts: 0.0,
-            user_index: 0,
-        }];
-        assert_eq!(completed_turn_key(&user), None);
     }
 
     #[test]
@@ -5949,7 +6498,7 @@ mod tests {
     }
 
     #[test]
-    fn loaded_success_is_a_retry_boundary_and_has_a_completion_key() {
+    fn loaded_success_is_a_retry_boundary() {
         let mut parser = JournalParser::default();
         let mut delta = JournalDelta::default();
         for turn in 0..20_001 {
@@ -5958,10 +6507,7 @@ mod tests {
             parser.event(event_end(), &mut delta);
         }
         let mut items = delta.appended;
-        assert!(
-            completed_turn_key(&items).is_some(),
-            "the loader folds successful TurnEnd rows"
-        );
+        assert!(retry_target(&items).is_none(), "a completed turn is not a retry target");
         let base_len = items.len();
         let mut delta = JournalDelta {
             base_len,
@@ -5980,7 +6526,7 @@ mod tests {
             parser.event(event, &mut delta);
         }
         delta.apply(&mut items);
-        assert!(completed_turn_key(&items).is_none());
+        assert!(retry_target(&items).is_some(), "a failed tail is a retry target");
         let retry = retry_target(&items).unwrap();
         assert_eq!(retry.user_index, 20_001);
         assert_eq!(retry.text, "retry this", "never rewind an earlier successful turn");
@@ -6356,6 +6902,127 @@ mod tests {
         );
     }
 
+    fn find_highlight_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<Rect> {
+        let expected = Palette::light().find_highlight();
+        shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.fill == expected => Some(rect.rect),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn text_shape_rect(shapes: &[egui::epaint::ClippedShape], text: &str) -> Rect {
+        shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(shape) if shape.galley.text() == text => {
+                    Some(Rect::from_min_size(shape.pos, shape.galley.size()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing text shape {text:?}"))
+    }
+
+    #[test]
+    fn find_highlight_skips_markdown_code_line_numbers() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, false);
+        let items = vec![ConvItem::Assistant {
+            text: "Before:\n\n```rust\n1\n2\n3\n```\n".into(),
+            ts: 1.0,
+            final_reply: true,
+        }];
+        let mut state = ConversationUiState::default();
+        let (_, _, shapes) = render_with_menu_and_find(
+            &ctx,
+            &items,
+            &mut state,
+            500.0,
+            0.0,
+            None,
+            Vec::new(),
+            Some(("1", 0, 0)),
+            72.0,
+        );
+        let highlights = find_highlight_rects(&shapes);
+        assert!(!highlights.is_empty(), "the code line is highlighted");
+        let ones: Vec<Rect> = shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(shape) if shape.galley.text() == "1" => {
+                    Some(Rect::from_min_size(shape.pos, shape.galley.size()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ones.len(), 2, "one gutter number and one code line: {ones:?}");
+        let number = ones.iter().min_by(|a, b| a.min.x.total_cmp(&b.min.x)).copied().unwrap();
+        let code = ones.iter().max_by(|a, b| a.min.x.total_cmp(&b.min.x)).copied().unwrap();
+        assert!(highlights.iter().any(|rect| rect.intersects(code)), "{highlights:?}");
+        assert!(
+            highlights.iter().all(|rect| !rect.intersects(number)),
+            "the gutter number is not the matched code: {highlights:?}"
+        );
+        assert!(
+            state
+                .find_target_rect
+                .is_some_and(|rect| rect.intersects(code) && !rect.intersects(number)),
+            "{:?}",
+            state.find_target_rect
+        );
+    }
+
+    #[test]
+    fn find_highlight_skips_the_folded_turn_header_duration() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, false);
+        let items = vec![
+            text_user("question", 0),
+            ConvItem::Reasoning {
+                text: "reasoning".into(),
+                summary: true,
+                ts: 0.0,
+            },
+            ConvItem::Assistant {
+                text: "step 3".into(),
+                ts: 1.0,
+                final_reply: false,
+            },
+            ConvItem::Assistant {
+                text: "done".into(),
+                ts: 3.0,
+                final_reply: true,
+            },
+        ];
+        let mut state = ConversationUiState::default();
+        let turn = folded_turns(&items).remove(0);
+        assert_eq!(folded_label(&turn, Language::English), "Worked for 3s");
+        state.open_work.insert(turn.key);
+        let (_, _, shapes) = render_with_menu_and_find(
+            &ctx,
+            &items,
+            &mut state,
+            500.0,
+            0.0,
+            None,
+            Vec::new(),
+            Some(("3", 2, 0)),
+            72.0,
+        );
+        let highlights = find_highlight_rects(&shapes);
+        let header = text_shape_rect(&shapes, "Worked for 3s");
+        let content = text_shape_rect(&shapes, "step 3");
+        assert!(highlights.iter().any(|rect| rect.intersects(content)), "{highlights:?}");
+        assert!(
+            highlights.iter().all(|rect| !rect.intersects(header)),
+            "the Worked duration is chrome, not a reply match: {highlights:?}"
+        );
+    }
+
     #[test]
     fn find_reveal_opens_the_folded_turn_and_the_tool_card() {
         let items = vec![
@@ -6379,6 +7046,132 @@ mod tests {
         reveal_find_target(&items, 2, &mut state);
         assert!(state.open_work.contains("turn-1-3"));
         assert!(state.open_tools.contains(&test_symbol("t1")));
+    }
+
+    #[test]
+    fn revealing_a_collapsed_tool_or_reasoning_requests_a_layout_remeasure() {
+        let items = vec![
+            text_user("question", 0),
+            ConvItem::Reasoning {
+                text: "needle in thought".into(),
+                summary: false,
+                ts: 1.0,
+            },
+            tool(
+                "t-tool",
+                2.0,
+                Some(ToolResultInfo {
+                    result: "needle in output".into(),
+                    ..Default::default()
+                }),
+            ),
+            ConvItem::Assistant {
+                text: "final".into(),
+                ts: 3.0,
+                final_reply: true,
+            },
+        ];
+        let mut state = ConversationUiState::default();
+        reveal_find_target(&items, 1, &mut state);
+        assert!(
+            state.layout.disclosures_changed,
+            "expanding reasoning must trigger relayout"
+        );
+        state.layout.disclosures_changed = false;
+        reveal_find_target(&items, 2, &mut state);
+        assert!(
+            state.layout.disclosures_changed,
+            "expanding a tool card must trigger relayout"
+        );
+    }
+
+    #[test]
+    fn widening_scope_to_a_folded_tool_unfolds_it_and_reveals_exact_match_after_motion() {
+        use super::super::find::State as FindState;
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, true);
+        let items = vec![
+            text_user("please check the release", 0),
+            ConvItem::Reasoning {
+                text: "let me inspect".into(),
+                summary: false,
+                ts: 1.0,
+            },
+            tool(
+                "t-tool",
+                2.0,
+                Some(ToolResultInfo {
+                    result: "the output has needleunique inside".into(),
+                    ..Default::default()
+                }),
+            ),
+            turn_end("released"),
+            ConvItem::Assistant {
+                text: "All set for release.".into(),
+                ts: 4.0,
+                final_reply: true,
+            },
+        ];
+        let mut find = FindState {
+            open: true,
+            query: "needleunique".into(),
+            focus: true,
+            ..Default::default()
+        };
+        find.refresh_budgeted(&items, usize::MAX);
+        assert_eq!(find.hit(), None, "work-only match is hidden in default scope");
+        assert!(find.scope_matches_work(&items));
+        find.set_include_work(true);
+        assert!(find.scanning && find.scroll_to.is_none());
+        while find.refresh_budgeted(&items, 1) {}
+        let (target, ordinal) = find.hit().expect("work scope finds the tool output");
+        assert_eq!(target, 2, "the needle lives on the tool item");
+        assert_eq!(find.scroll_to, Some(target), "scope change asks for a fresh jump");
+        find.scroll_to = None;
+
+        let mut state = ConversationUiState::default();
+        let mut early_exact = None;
+        let mut final_exact = None;
+        let mut last_shapes = Vec::new();
+        for frame in 0..36 {
+            let time = 0.02 + frame as f64 * 0.016;
+            if find.last_revealed != Some((target, ordinal)) {
+                reveal_find_target(&items, target, &mut state);
+                find.last_revealed = Some((target, ordinal));
+            }
+            let (_, _, shapes) = render_with_menu_and_find_at(
+                &ctx,
+                Some(time),
+                &items,
+                &mut state,
+                500.0,
+                0.0,
+                None,
+                Vec::new(),
+                Some(("needleunique", target, ordinal)),
+                72.0,
+            );
+            if frame == 1 {
+                early_exact = state.find_target_rect;
+            }
+            final_exact = state.find_target_rect;
+            last_shapes = shapes;
+        }
+        assert!(state.open_tools.contains(&test_symbol("t-tool")));
+        let exact = final_exact.expect("settled match resolves an exact text rectangle");
+        let needle_pos = text_shape_rect(&last_shapes, "the output has needleunique inside");
+        assert!(
+            exact.intersects(needle_pos),
+            "target rectangle {exact:?} must land on the tool output text {needle_pos:?}"
+        );
+        if let Some(early) = early_exact {
+            assert!(
+                (early.center().y - exact.center().y).abs() < 24.0,
+                "early target {early:?} should not jump wildly to {exact:?}"
+            );
+        }
+        barehand_ui::motion::set_enabled(&ctx, false);
     }
 
     #[test]
@@ -6881,34 +7674,65 @@ mod tests {
             );
         });
         output.textures_delta.clear();
-        probe.copied = output.platform_output.commands.iter().find_map(|command| match command {
-            egui::OutputCommand::CopyText(text) => Some(text.clone()),
-            _ => None,
-        });
-        probe.settled = output.platform_output.commands.iter().find_map(|command| match command {
-            egui::OutputCommand::TextSelectionSettled(text) => Some(text.clone()),
-            _ => None,
-        });
+        probe.copied = output
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            });
+        probe.settled = output
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                egui::OutputCommand::TextSelectionSettled(text) => Some(text.clone()),
+                _ => None,
+            });
         probe.selection_line = output.shapes.iter().find_map(|cl| {
-            let egui::Shape::Text(text) = &cl.shape else { return None };
-            let start = text.galley.text().find("queryword")?;
-            let point = |byte| text.pos + text.galley.pos_from_cursor(egui::text::CCursor::new(
-                text.galley.text()[..byte].chars().count()
-            )).center().to_vec2();
-            let from = point(start);
-            cl.clip_rect.contains(from).then(|| (from, point(start + "queryword".len())))
-        });
-        probe.output_rows = output.shapes.iter().filter(|cl| {
-            matches!(&cl.shape, egui::Shape::Text(t) if t.galley.text().starts_with("line "))
-        }).count();
-        probe.painted_answers = output.shapes.iter().filter_map(|cl| {
-            let egui::Shape::Text(text) = &cl.shape else { return None };
-            let pos = text.pos + cl.transform_after_tessellation.translation;
-            if !cl.clip_rect.intersects(Rect::from_min_size(pos, text.galley.size())) {
+            let egui::Shape::Text(text) = &cl.shape else {
                 return None;
-            }
-            text.galley.text().strip_prefix("Answer ")?.split_once(':')?.0.parse().ok()
-        }).collect();
+            };
+            let start = text.galley.text().find("queryword")?;
+            let point = |byte| {
+                text.pos
+                    + text
+                        .galley
+                        .pos_from_cursor(egui::text::CCursor::new(text.galley.text()[..byte].chars().count()))
+                        .center()
+                        .to_vec2()
+            };
+            let from = point(start);
+            cl.clip_rect
+                .contains(from)
+                .then(|| (from, point(start + "queryword".len())))
+        });
+        probe.output_rows = output
+            .shapes
+            .iter()
+            .filter(|cl| matches!(&cl.shape, egui::Shape::Text(t) if t.galley.text().starts_with("line ")))
+            .count();
+        probe.painted_answers = output
+            .shapes
+            .iter()
+            .filter_map(|cl| {
+                let egui::Shape::Text(text) = &cl.shape else {
+                    return None;
+                };
+                let pos = text.pos + cl.transform_after_tessellation.translation;
+                if !cl.clip_rect.intersects(Rect::from_min_size(pos, text.galley.size())) {
+                    return None;
+                }
+                text.galley
+                    .text()
+                    .strip_prefix("Answer ")?
+                    .split_once(':')?
+                    .0
+                    .parse()
+                    .ok()
+            })
+            .collect();
         probe.measured_total = measured_total;
         probe.passes = output.platform_output.num_completed_passes;
         probe.repaint_requested = output
@@ -6922,11 +7746,18 @@ mod tests {
     fn session_log_first_mouse_gesture_selects_the_same_word_in_either_direction() {
         use egui::{Event, PointerButton, TouchPhase};
         let button = |pos, pressed| Event::PointerButton {
-            pos, pressed, button: PointerButton::Primary, modifiers: Default::default(),
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Default::default(),
         };
         let mut failures = Vec::new();
         for layout in ["short", "scrolled", "markdown", "fence", "touch-then-mouse"] {
-            let mut items = if layout == "scrolled" { work_history(110) } else { Vec::new() };
+            let mut items = if layout == "scrolled" {
+                work_history(110)
+            } else {
+                Vec::new()
+            };
             let prefix = match layout {
                 "markdown" => "Paragraph **before**.\n\n".repeat(52),
                 "fence" => format!("{}\n```rust\n{}", "prose\n\n".repeat(16), "let n = 42;\n".repeat(60)),
@@ -6934,10 +7765,22 @@ mod tests {
             };
             let suffix = if layout == "fence" { "\n```" } else { "" };
             items.push(ConvItem::Assistant {
-                text: format!("{prefix}before queryword after{suffix}"), ts: 0.0, final_reply: true,
+                text: format!("{prefix}before queryword after{suffix}"),
+                ts: 0.0,
+                final_reply: true,
             });
-            for mode in ["forward", "reverse", "double", "batch-move", "batch-all", "batch-clicks",
-                "reverse-batch", "up-then-hover", "click-elsewhere-then-double", "down-up-only"] {
+            for mode in [
+                "forward",
+                "reverse",
+                "double",
+                "batch-move",
+                "batch-all",
+                "batch-clicks",
+                "reverse-batch",
+                "up-then-hover",
+                "click-elsewhere-then-double",
+                "down-up-only",
+            ] {
                 let ctx = egui::Context::default();
                 fonts::install(&ctx);
                 let mut state = ConversationUiState::default();
@@ -6949,8 +7792,13 @@ mod tests {
                 };
                 if layout == "touch-then-mouse" {
                     for phase in [TouchPhase::Start, TouchPhase::End] {
-                        run(vec![Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1),
-                            phase, pos: Pos2::new(4.0, 4.0), force: None }]);
+                        run(vec![Event::Touch {
+                            device_id: egui::TouchDeviceId(1),
+                            id: egui::TouchId(1),
+                            phase,
+                            pos: Pos2::new(4.0, 4.0),
+                            force: None,
+                        }]);
                     }
                 }
                 run(vec![]);
@@ -6959,16 +7807,45 @@ mod tests {
                 let (from, to) = if mode.starts_with("reverse") { (b, a) } else { (a, b) };
                 let mid = from.lerp(to, 0.5);
                 let events = match mode {
-                    "double" => vec![vec![button(mid, true)], vec![button(mid, false)],
-                        vec![button(mid, true)], vec![button(mid, false)]],
-                    "batch-clicks" => vec![vec![button(mid,true), button(mid,false), button(mid,true), button(mid,false)]],
-                    "batch-move" => vec![vec![button(from, true), Event::PointerMoved(mid)], vec![Event::PointerMoved(to)], vec![button(to, false)]],
-                    "batch-all" | "reverse-batch" => vec![vec![button(from, true), Event::PointerMoved(to), button(to, false)]],
+                    "double" => vec![
+                        vec![button(mid, true)],
+                        vec![button(mid, false)],
+                        vec![button(mid, true)],
+                        vec![button(mid, false)],
+                    ],
+                    "batch-clicks" => vec![vec![
+                        button(mid, true),
+                        button(mid, false),
+                        button(mid, true),
+                        button(mid, false),
+                    ]],
+                    "batch-move" => vec![
+                        vec![button(from, true), Event::PointerMoved(mid)],
+                        vec![Event::PointerMoved(to)],
+                        vec![button(to, false)],
+                    ],
+                    "batch-all" | "reverse-batch" => {
+                        vec![vec![button(from, true), Event::PointerMoved(to), button(to, false)]]
+                    }
                     "down-up-only" => vec![vec![button(from, true), button(to, false)]],
-                    "up-then-hover" => vec![vec![button(from, true)], vec![Event::PointerMoved(mid), button(to, false), Event::PointerMoved(Pos2::ZERO)]],
-                    "click-elsewhere-then-double" => vec![vec![button(Pos2::ZERO, true), button(Pos2::ZERO, false)],
-                        vec![button(mid, true), button(mid, false)], vec![button(mid, true), button(mid, false)]],
-                    _ => vec![vec![button(from, true)], vec![Event::PointerMoved(to)], vec![button(to, false)]],
+                    "up-then-hover" => vec![
+                        vec![button(from, true)],
+                        vec![
+                            Event::PointerMoved(mid),
+                            button(to, false),
+                            Event::PointerMoved(Pos2::ZERO),
+                        ],
+                    ],
+                    "click-elsewhere-then-double" => vec![
+                        vec![button(Pos2::ZERO, true), button(Pos2::ZERO, false)],
+                        vec![button(mid, true), button(mid, false)],
+                        vec![button(mid, true), button(mid, false)],
+                    ],
+                    _ => vec![
+                        vec![button(from, true)],
+                        vec![Event::PointerMoved(to)],
+                        vec![button(to, false)],
+                    ],
                 };
                 let old_id = ctx.widget_hits_at(from).click.map(|w| w.id);
                 let mut ids = Vec::new();
@@ -6980,11 +7857,18 @@ mod tests {
                 run(vec![]);
                 let copied = run(vec![Event::Copy]).copied;
                 if copied.as_deref() != Some("queryword") || settled != copied || ids.iter().any(|id| *id != old_id) {
-                    failures.push(format!("{layout}/{mode}: copied {copied:?}, settled={settled:?}, before={old_id:?}, ids={ids:?}"));
+                    failures.push(format!(
+                        "{layout}/{mode}: copied {copied:?}, settled={settled:?}, before={old_id:?}, ids={ids:?}"
+                    ));
                 }
             }
         }
-        assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+        assert!(
+            failures.is_empty(),
+            "{} failures:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
     }
 
     #[test]
@@ -6993,7 +7877,9 @@ mod tests {
         let ctx = egui::Context::default();
         fonts::install(&ctx);
         let items = vec![ConvItem::Assistant {
-            text: "before queryword after\n\n".repeat(70), ts: 0.0, final_reply: true,
+            text: "before queryword after\n\n".repeat(70),
+            ts: 0.0,
+            final_reply: true,
         }];
         let mut state = ConversationUiState::default();
         let mut t = 0.0;
@@ -7002,16 +7888,36 @@ mod tests {
         tick(vec![]);
         let initial = tick(vec![]);
         let p = initial.selection_line.unwrap().0;
-        let touch = |pos, phase| Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos, force: None };
-        let button = |pos, pressed| Event::PointerButton { pos, pressed, button: PointerButton::Primary, modifiers: Default::default() };
-        tick(vec![touch(p, TouchPhase::Start), Event::PointerMoved(p), button(p, true)]);
+        let touch = |pos, phase| Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(1),
+            phase,
+            pos,
+            force: None,
+        };
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Default::default(),
+        };
+        tick(vec![
+            touch(p, TouchPhase::Start),
+            Event::PointerMoved(p),
+            button(p, true),
+        ]);
         let mut q = p;
         for _ in 0..3 {
             q.y += 20.0;
             tick(vec![touch(q, TouchPhase::Move), Event::PointerMoved(q)]);
         }
         let released = tick(vec![touch(q, TouchPhase::End), button(q, false), Event::PointerGone]);
-        assert!(released.offset < initial.offset - 25.0, "{} vs {}", released.offset, initial.offset);
+        assert!(
+            released.offset < initial.offset - 25.0,
+            "{} vs {}",
+            released.offset,
+            initial.offset
+        );
         assert!(released.settled.is_none());
         let (a, b) = released.selection_line.unwrap();
         tick(vec![button(b, true)]);
@@ -7027,7 +7933,11 @@ mod tests {
         let ctx = egui::Context::default();
         fonts::install(&ctx);
         let mut items = work_history(1000);
-        items.push(ConvItem::Assistant { text: "before queryword after".into(), ts: 0.0, final_reply: true });
+        items.push(ConvItem::Assistant {
+            text: "before queryword after".into(),
+            ts: 0.0,
+            final_reply: true,
+        });
         let mut state = ConversationUiState::default();
         let mut t = 0.0;
         let mut tick = |events, offset| {
@@ -7039,7 +7949,10 @@ mod tests {
         tick(vec![], None);
         let (a, b) = tick(vec![], None).0.selection_line.unwrap();
         let button = |pos, pressed| Event::PointerButton {
-            pos, pressed, button: PointerButton::Primary, modifiers: Default::default(),
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Default::default(),
         };
         let (selected, visited) = tick(vec![button(b, true), button(a, false)], None);
         assert_eq!(selected.settled.as_deref(), Some("queryword"));
@@ -7212,10 +8125,14 @@ mod tests {
     #[test]
     fn native_edge_unwind_keeps_the_same_answer_on_screen_through_idle() {
         use egui::MouseWheelSource::{Momentum, NativeTrackpad};
-        use egui::TouchPhase::{Start, Move, End};
+        use egui::TouchPhase::{End, Move, Start};
         let packet = |source, phase, dy| egui::Event::MouseWheel {
-            time: None, unit: egui::MouseWheelUnit::Point, delta: Vec2::new(0.0, dy),
-            phase, source, modifiers: egui::Modifiers::NONE,
+            time: None,
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, dy),
+            phase,
+            source,
+            modifiers: egui::Modifiers::NONE,
         };
         for sign in [-1.0, 1.0] {
             let ctx = egui::Context::default();
@@ -7229,14 +8146,32 @@ mod tests {
             let max = frame(0.0, vec![log_pointer()], None).max;
             let (edge, expected, forbidden) = if sign > 0.0 { (0.0, 0, 3) } else { (max, 3, 0) };
             frame(0.1, vec![], Some(edge));
-            let pulled = frame(0.2, vec![packet(NativeTrackpad, Start, 0.0), packet(NativeTrackpad, Move, sign * 100.0)], None);
+            let pulled = frame(
+                0.2,
+                vec![
+                    packet(NativeTrackpad, Start, 0.0),
+                    packet(NativeTrackpad, Move, sign * 100.0),
+                ],
+                None,
+            );
             let back = pulled.raw_offset - edge + -sign * 0.125;
-            let released = frame(0.216, vec![packet(NativeTrackpad, Move, back), packet(NativeTrackpad, End, 0.0)], None);
+            let released = frame(
+                0.216,
+                vec![packet(NativeTrackpad, Move, back), packet(NativeTrackpad, End, 0.0)],
+                None,
+            );
             assert!(!released.following, "{released:?}");
             for i in 1..=80 {
-                let events = if i < 20 { vec![packet(Momentum, Move, -sign * 48.0)] } else { vec![] };
+                let events = if i < 20 {
+                    vec![packet(Momentum, Move, -sign * 48.0)]
+                } else {
+                    vec![]
+                };
                 let probe = frame(0.216 + i as f64 * 0.016, events, None);
-                assert!(probe.painted_answers.contains(&expected) && !probe.painted_answers.contains(&forbidden), "{probe:?}");
+                assert!(
+                    probe.painted_answers.contains(&expected) && !probe.painted_answers.contains(&forbidden),
+                    "{probe:?}"
+                );
                 assert!((probe.raw_offset - edge).abs() < 0.25 && !probe.following, "{probe:?}");
             }
         }
@@ -7245,10 +8180,14 @@ mod tests {
     #[test]
     fn both_poles_paint_the_correct_answer_when_a_late_tail_shares_release() {
         use egui::MouseWheelSource::{Momentum, Trackpad};
-        use egui::TouchPhase::{Start, Move, End};
+        use egui::TouchPhase::{End, Move, Start};
         let packet = |source, phase, dy, time| egui::Event::MouseWheel {
-            time: Some(time), unit: egui::MouseWheelUnit::Point, delta: Vec2::new(0.0, dy),
-            phase, source, modifiers: egui::Modifiers::NONE,
+            time: Some(time),
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, dy),
+            phase,
+            source,
+            modifiers: egui::Modifiers::NONE,
         };
         for sign in [-1.0, 1.0] {
             let ctx = egui::Context::default();
@@ -7282,8 +8221,14 @@ mod tests {
                 }
                 last = spring.raw_offset;
             }
-            let next = frame(t + 0.008, vec![packet(Trackpad, Start, 0.0, t + 0.001),
-                packet(Trackpad, Move, -sign * 130.0, t + 0.008)], None);
+            let next = frame(
+                t + 0.008,
+                vec![
+                    packet(Trackpad, Start, 0.0, t + 0.001),
+                    packet(Trackpad, Move, -sign * 130.0, t + 0.008),
+                ],
+                None,
+            );
             assert!((next.raw_offset - last - sign * 130.0).abs() < 0.1, "{next:?}");
         }
     }
@@ -7621,7 +8566,10 @@ mod tests {
             settled.measured_last < cacheable,
             "the second frame reuses the new measurements"
         );
-        assert_eq!(state.item_tops, tops, "row positions did not move again in content space");
+        assert_eq!(
+            state.item_tops, tops,
+            "row positions did not move again in content space"
+        );
         assert_eq!(settled.content_height, narrow.content_height);
         assert_eq!(settled.offset, settled.max);
         assert!(settled.following);
@@ -8136,7 +9084,9 @@ mod tests {
                         install_log_scroll_style(ui);
                         let log_rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(570.0, 600.0));
                         ui.scope_builder(
-                            egui::UiBuilder::new().max_rect(log_rect).layout(egui::Layout::top_down(egui::Align::Min)),
+                            egui::UiBuilder::new()
+                                .max_rect(log_rect)
+                                .layout(egui::Layout::top_down(egui::Align::Min)),
                             |ui| {
                                 ui.set_clip_rect(log_rect);
                                 install_log_scroll_style(ui);
@@ -8152,11 +9102,30 @@ mod tests {
                                     ui.vertical(|ui| {
                                         ui.set_width(500.0);
                                         render(
-                                            ui, items, None, 500.0, 0.0, Palette::light(), Language::English,
-                                            FontChoice::System, 14.0, Density::Comfortable,
-                                            &mut icons, Id::unique(30001), state, &mut images,
-                                            &PathBuf::new(), &mut None, &mut None, &mut None,
-                                            &mut None, &mut None, &mut None, None, &mut None, None,
+                                            ui,
+                                            items,
+                                            None,
+                                            500.0,
+                                            0.0,
+                                            Palette::light(),
+                                            Language::English,
+                                            FontChoice::System,
+                                            14.0,
+                                            Density::Comfortable,
+                                            &mut icons,
+                                            Id::unique(30001),
+                                            state,
+                                            &mut images,
+                                            &PathBuf::new(),
+                                            &mut None,
+                                            &mut None,
+                                            &mut None,
+                                            &mut None,
+                                            &mut None,
+                                            &mut None,
+                                            None,
+                                            &mut None,
+                                            None,
                                         );
                                     });
                                     ui.add_space(36.0);
@@ -8216,13 +9185,25 @@ mod tests {
         for i in 0..45 {
             t += 1.0 / 60.0;
             let evs = match i {
-                0 => vec![log_pointer(), tp(egui::TouchPhase::Start, 0.0), tp(egui::TouchPhase::Move, 170.0)],
+                0 => vec![
+                    log_pointer(),
+                    tp(egui::TouchPhase::Start, 0.0),
+                    tp(egui::TouchPhase::Move, 170.0),
+                ],
                 1 => vec![log_pointer(), tp(egui::TouchPhase::Move, 140.0)],
                 2 => vec![log_pointer(), tp(egui::TouchPhase::End, 0.0)],
                 // Finger still on pad when a late OS coast lump arrives: must be ignored by finger stream!
                 5 => vec![log_pointer(), mom(-420.0)],
-                6 => vec![log_pointer(), tp(egui::TouchPhase::Move, -30.0), tp(egui::TouchPhase::End, 0.0)],
-                15 => vec![log_pointer(), tp(egui::TouchPhase::Start, 0.0), tp(egui::TouchPhase::Move, 160.0)],
+                6 => vec![
+                    log_pointer(),
+                    tp(egui::TouchPhase::Move, -30.0),
+                    tp(egui::TouchPhase::End, 0.0),
+                ],
+                15 => vec![
+                    log_pointer(),
+                    tp(egui::TouchPhase::Start, 0.0),
+                    tp(egui::TouchPhase::Move, 160.0),
+                ],
                 16 => vec![log_pointer(), tp(egui::TouchPhase::End, 0.0)],
                 21 => vec![log_pointer(), mom(380.0)],
                 _ => vec![log_pointer()],
@@ -8249,14 +9230,20 @@ mod tests {
         let items = vec![
             text_user("Inspect output", 0),
             ConvItem::Tool {
-                id, name: "shell".into(), ts: 1.0,
+                id,
+                name: "shell".into(),
+                ts: 1.0,
                 args: serde_json::json!({"command":"example"}),
                 result: Some(ToolResultInfo {
                     result: (0..20_001).map(|i| format!("line {i} 中文\r\n")).collect(),
                     ..Default::default()
                 }),
             },
-            ConvItem::Assistant { text: "done".into(), final_reply: true, ts: 2.0 },
+            ConvItem::Assistant {
+                text: "done".into(),
+                final_reply: true,
+                ts: 2.0,
+            },
         ];
         let mut state = ConversationUiState::default();
         state.open_work.insert(folded_turns(&items).remove(0).key);
@@ -8264,7 +9251,16 @@ mod tests {
         let mut height = None;
         for (i, offset) in [0.0, 198_765.0, 397_000.0, 30_000.0, 0.0].into_iter().enumerate() {
             state.note_items_revision(1);
-            let frame = log_frame(&ctx, &mut state, &items, None, 500.0, i as f64 * 0.02, vec![], Some(offset));
+            let frame = log_frame(
+                &ctx,
+                &mut state,
+                &items,
+                None,
+                500.0,
+                i as f64 * 0.02,
+                vec![],
+                Some(offset),
+            );
             assert!((10..=46).contains(&frame.output_rows), "{frame:?}");
             assert!(frame.content_height > 400_000.0);
             assert_eq!(frame.content_height, *height.get_or_insert(frame.content_height));
@@ -8285,13 +9281,22 @@ mod tests {
                 name: "run_command".into(),
                 args: serde_json::json!({"command": format!("cargo test -p crate-{k}")}),
                 result: Some(ToolResultInfo {
-                    exit_code: Some(0), killed: false, cancelled: false,
-                    result: (0..30).map(|i| format!("line {i} of tool {k} output text")).collect::<Vec<_>>().join("\n"),
+                    exit_code: Some(0),
+                    killed: false,
+                    cancelled: false,
+                    result: (0..30)
+                        .map(|i| format!("line {i} of tool {k} output text"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
                 }),
                 ts: 1.0 + k as f64,
             });
         }
-        items.push(ConvItem::Assistant { text: "final answer".into(), ts: 3.0, final_reply: true });
+        items.push(ConvItem::Assistant {
+            text: "final answer".into(),
+            ts: 3.0,
+            final_reply: true,
+        });
         items.push(turn_end("replied"));
         let mut state = ConversationUiState::default();
         for t in folded_turns(&items) {
@@ -8318,13 +9323,29 @@ mod tests {
             let off = 500.0 + step as f32 * 180.0;
             state.note_items_revision(1);
             let p = log_frame(&ctx, &mut state, &items, None, 500.0, t, vec![log_pointer()], Some(off));
-            assert!((10..=50).contains(&p.output_rows), "{} submitted rows at {off}", p.output_rows);
+            assert!(
+                (10..=50).contains(&p.output_rows),
+                "{} submitted rows at {off}",
+                p.output_rows
+            );
             baseline_height.get_or_insert(p.content_height);
-            assert!((p.content_height - baseline_height.unwrap()).abs() < 0.05,
-                "content height drifted with culling at offset {off}: {} vs {}", p.content_height, baseline_height.unwrap());
+            assert!(
+                (p.content_height - baseline_height.unwrap()).abs() < 0.05,
+                "content height drifted with culling at offset {off}: {} vs {}",
+                p.content_height,
+                baseline_height.unwrap()
+            );
         }
-        assert_eq!(TOOL_CARD_LAYOUTS.with(std::cell::Cell::get), 0, "scrolling must reuse layouts");
-        assert_eq!(state.gutter_numbers.slots.iter().flatten().count(), 30, "all 40 cards share the gutter");
+        assert_eq!(
+            TOOL_CARD_LAYOUTS.with(std::cell::Cell::get),
+            0,
+            "scrolling must reuse layouts"
+        );
+        assert_eq!(
+            state.gutter_numbers.slots.iter().flatten().count(),
+            30,
+            "all 40 cards share the gutter"
+        );
     }
 
     #[test]
@@ -8352,9 +9373,27 @@ mod tests {
             modifiers: egui::Modifiers::default(),
         };
         // Park at the top.
-        log_frame(&ctx, &mut state, &items, None, 500.0, time, vec![log_pointer()], Some(0.0));
+        log_frame(
+            &ctx,
+            &mut state,
+            &items,
+            None,
+            500.0,
+            time,
+            vec![log_pointer()],
+            Some(0.0),
+        );
         time += 1.0 / 60.0;
-        log_frame(&ctx, &mut state, &items, None, 500.0, time, vec![log_pointer(), log_wheel(200.0)], None);
+        log_frame(
+            &ctx,
+            &mut state,
+            &items,
+            None,
+            500.0,
+            time,
+            vec![log_pointer(), log_wheel(200.0)],
+            None,
+        );
 
         let mut previous = 0.0_f32;
         for cycle in 0..10 {

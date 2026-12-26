@@ -18,11 +18,13 @@ use crate::gui::i18n::t;
 
 pub(crate) struct RewindState {
     pub session_id: String,
+    pub ts: f64,
     pub user_index: u32,
     pub text: String,
     pub images: Vec<String>,
     pub audio: Vec<String>,
     pub turn: Option<u32>,
+    pub boundary: Option<(barehand_snapshot::SnapshotId, barehand_snapshot::SnapshotId)>,
     pub files: Vec<crate::rewind::FileLine>,
     pub conflicts: usize,
     pub restore_files: bool,
@@ -57,11 +59,13 @@ impl RewindState {
         };
         Self {
             session_id,
+            ts,
             user_index,
             text,
             images,
             audio,
             turn: None,
+            boundary: None,
             files: Vec::new(),
             conflicts: 0,
             restore_files: false,
@@ -79,6 +83,7 @@ impl RewindState {
         match worker.try_recv() {
             Ok(Ok(Some(preview))) => {
                 self.turn = Some(preview.turn);
+                self.boundary = Some(preview.boundary);
                 self.files = preview.files;
                 self.conflicts = preview.conflicts;
                 self.restore_files = true;
@@ -145,7 +150,7 @@ fn contents(ctx: &Context, state: &RewindState, language: Language, palette: Pal
         let height = text.size().y.max(if toggle { 34.0 } else { 0.0 }) + 8.0;
         parts.push(Part { text, toggle, height });
     };
-    add(t(language, "Confirm Undo", "确认撤销"), 15.5, palette.ink, true, false);
+    add(t(language, "Confirm undo", "确认撤销"), 15.5, palette.ink, true, false);
     add(
         t(
             language,
@@ -213,7 +218,7 @@ fn contents(ctx: &Context, state: &RewindState, language: Language, palette: Pal
             add(&label, 11.5, palette.faint, false, false);
         }
     }
-    if state.conflicts > 0 {
+    if state.restore_files && state.conflicts > 0 {
         let count = state.conflicts;
         let warning = match language {
             Language::English => format!("{count} conflicting hand edit(s): Confirm overwrites them."),
@@ -250,12 +255,9 @@ fn draw_state(
     } else {
         t(language, "Rewind", "撤回")
     };
-    let labels: Vec<&str> = if state.previewing {
-        vec![cancel_label]
-    } else {
-        vec![cancel_label, confirm_label]
-    };
-    let layout = SheetLayout::new(ctx, screen, 560.0, height, &labels);
+    let labels = [cancel_label, confirm_label];
+    let labels = &labels[..if state.previewing { 1 } else { 2 }];
+    let layout = SheetLayout::new(ctx, screen, 560.0, height, labels);
     let mut outcome = Outcome::default();
     egui::Area::new(identity.with("area"))
         .fade_in(false)
@@ -369,6 +371,18 @@ fn draw_state(
 }
 
 pub(crate) fn draw(app: &mut App, ctx: &Context, screen: Rect) {
+    if app.rewinding.is_some() {
+        egui::Modal::new(Id::unique("rewind-in-progress")).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(t(app.cfg.language, "Rewinding conversation…", "正在回退对话…"));
+            });
+        });
+        return;
+    }
+    if app.rewind_dialog.is_none() {
+        return;
+    }
     if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
         app.rewind_dialog = None;
         return;
@@ -401,11 +415,13 @@ mod tests {
     fn fixture() -> RewindState {
         RewindState {
             session_id: "authored-fixture".into(),
+            ts: 1.0,
             user_index: 3,
             text: "Public fixture message".into(),
             images: vec![],
             audio: vec![],
             turn: Some(2),
+            boundary: None,
             files: vec![],
             conflicts: 0,
             restore_files: true,
@@ -662,11 +678,11 @@ mod tests {
         );
         output.textures_delta.clear();
         let parts = contents(&ctx, &state, Language::English, Palette::dark(), 400.0);
-        assert!(parts
-            .iter()
-            .any(|part| part.text.text().contains("Checking the files this turn changed")));
-        assert!(!parts
-            .iter()
-            .any(|part| part.text.text() == "Revert file changes"));
+        assert!(
+            parts
+                .iter()
+                .any(|part| part.text.text().contains("Checking the files this turn changed"))
+        );
+        assert!(!parts.iter().any(|part| part.text.text() == "Revert file changes"));
     }
 }

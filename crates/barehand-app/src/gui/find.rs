@@ -36,10 +36,20 @@ pub struct State {
     pub(super) jump_on_finish: bool,
     /// Whether a scan is still under way, so the counter can say so instead of showing a stale count.
     pub scanning: bool,
+    /// Whether the rows scanned so far for `built_for` contain the query in work items (tools,
+    /// reasoning, notes and intermediate text). The find bar asks for this hint every frame, so
+    /// it is recorded by the budgeted scan instead of rescanning the whole history per frame.
+    pub(super) work_matches: bool,
     /// A message index to scroll to on the next frame.
     pub scroll_to: Option<usize>,
     /// Ask the text field for keyboard focus on the next frame.
     pub focus: bool,
+    /// The `(item, occurrence)` last explicitly unfolded for find. Kept here so a query or scope
+    /// change resets it while a user's manual fold afterwards is not fought every frame.
+    pub last_revealed: Option<(usize, usize)>,
+    /// Whether "include work" is on: search tool calls, reasoning, notes and intermediate model
+    /// text as well as the person's messages and the final replies. Off by default.
+    pub include_work: bool,
 }
 
 impl State {
@@ -58,8 +68,40 @@ impl State {
         self.scroll_to = None;
         self.focus = false;
         self.jump_on_finish = false;
+        self.include_work = false;
         self.matches = Vec::new();
         self.scanning = false;
+        self.work_matches = false;
+        self.last_revealed = None;
+    }
+
+    /// Flip the search scope; the next refresh rescans from the top.
+    pub fn set_include_work(&mut self, include_work: bool) {
+        if self.include_work != include_work {
+            self.include_work = include_work;
+            // A new scope is a fresh search: jump to its first match once the scan completes.
+            self.current = 0;
+            self.jump_on_finish = true;
+            self.invalidate();
+        }
+    }
+    /// Whether the current query has at least one match in work items (anything outside the
+    /// person's messages and the model's final replies). Lets the bar hint that widening the
+    /// scope would reveal matches.
+    pub fn scope_matches_work(&self, items: &[ConvItem]) -> bool {
+        if self.query.trim().is_empty() {
+            return false;
+        }
+        if self.built_for == self.query {
+            // The budgeted scan saw this query. It may still be running, in which case the hint
+            // covers the rows examined so far and becomes true when it reaches a matching row.
+            return self.work_matches;
+        }
+        // One-shot callers that never ran `refresh_budgeted` keep the full answer.
+        let query = Query::new(&self.query);
+        items
+            .iter()
+            .any(|item| !in_conversation(item) && item_occurrences(item, &query, true) > 0)
     }
 
     pub fn invalidate(&mut self) {
@@ -67,15 +109,23 @@ impl State {
         self.matches.clear();
         self.scroll_to = None;
         self.scanning = true;
+        self.work_matches = false;
+        self.last_revealed = None;
     }
 
     fn total(&self) -> usize {
-        if self.scanning { 0 } else { self.matches.last().map_or(0, |hit| hit.end) }
+        if self.scanning {
+            0
+        } else {
+            self.matches.last().map_or(0, |hit| hit.end)
+        }
     }
 
     /// Resolve one occurrence, including its ordinal within the matching item.
     pub fn hit(&self) -> Option<(usize, usize)> {
-        if self.scanning { return None; }
+        if self.scanning {
+            return None;
+        }
         let row = self.matches.partition_point(|hit| hit.end <= self.current);
         let hit = self.matches.get(row)?;
         let start = if row == 0 { 0 } else { self.matches[row - 1].end };
@@ -92,7 +142,9 @@ impl State {
             self.jump_on_finish = true;
             self.invalidate();
         }
-        if !self.scanning { return false; }
+        if !self.scanning {
+            return false;
+        }
         let end = if self.compiled.text.is_empty() {
             self.scanned = items.len();
             items.len()
@@ -101,10 +153,29 @@ impl State {
         };
         let mut total = self.matches.last().map_or(0, |hit| hit.end);
         for (index, item) in items.iter().enumerate().take(end).skip(self.scanned) {
-            let count = item_occurrences(item, &self.compiled);
+            let work = !in_conversation(item);
+            if work && !self.include_work {
+                // Work rows never contribute to the default match list, but the bar hints when
+                // widening the scope would find something. Skip them entirely once found, and
+                // never search row payloads for an empty query.
+                if !self.work_matches
+                    && !self.compiled.text.is_empty()
+                    && item_occurrences(item, &self.compiled, true) > 0
+                {
+                    self.work_matches = true;
+                }
+                continue;
+            }
+            let count = item_occurrences(item, &self.compiled, self.include_work);
+            if work && count > 0 {
+                self.work_matches = true;
+            }
             if count > 0 {
                 total += count;
-                self.matches.push(HitRow { item: index, end: total });
+                self.matches.push(HitRow {
+                    item: index,
+                    end: total,
+                });
             }
         }
         self.scanned = end;
@@ -112,7 +183,9 @@ impl State {
         if self.scanning {
             return true;
         }
-        if self.current >= total { self.current = 0; }
+        if self.current >= total {
+            self.current = 0;
+        }
         if std::mem::take(&mut self.jump_on_finish) {
             self.scroll_to = self.hit().map(|hit| hit.0);
         }
@@ -161,7 +234,7 @@ fn find_matches(items: &[ConvItem], query: &str) -> Vec<usize> {
     items
         .iter()
         .enumerate()
-        .flat_map(|(index, item)| std::iter::repeat_n(index, item_occurrences(item, &query)))
+        .flat_map(|(index, item)| std::iter::repeat_n(index, item_occurrences(item, &query, true)))
         .collect()
 }
 
@@ -230,7 +303,9 @@ impl Query {
     /// Project matches onto original character indices as they arrive. Walk the
     /// source once, without two offsets per character or a Vec per occurrence.
     pub(super) fn for_each_range(&self, text: &str, mut emit: impl FnMut(Range<usize>)) {
-        if self.text.is_empty() { return; }
+        if self.text.is_empty() {
+            return;
+        }
         if self.text.is_ascii() && text.is_ascii() {
             self.ascii_matches(text).for_each(emit);
             return;
@@ -238,13 +313,20 @@ impl Query {
         // Whole-string conversion preserves contextual case (e.g. final sigma).
         // Repeating the source index handles expansions such as Turkish İ.
         let folded = text.to_lowercase();
-        let mut origin = text.chars().enumerate().flat_map(|(i, c)| c.to_lowercase().map(move |_| i));
+        let mut origin = text
+            .chars()
+            .enumerate()
+            .flat_map(|(i, c)| c.to_lowercase().map(move |_| i));
         let width = self.text.chars().count();
         let mut previous = 0;
         for (start, hit) in folded.match_indices(&self.text) {
             let gap = folded[previous..start].chars().count();
             let Some(first) = origin.nth(gap) else { break };
-            let last = if width == 1 { first } else { origin.nth(width - 2).unwrap_or(first) };
+            let last = if width == 1 {
+                first
+            } else {
+                origin.nth(width - 2).unwrap_or(first)
+            };
             emit(first..last + 1);
             previous = start + hit.len();
         }
@@ -258,7 +340,20 @@ impl Query {
     }
 }
 
-fn item_occurrences(item: &ConvItem, query: &Query) -> usize {
+/// Whether an item is part of the person's conversation: their messages, steering and the model's
+/// final reply. Everything else (reasoning, notes, tools, turn ends, intermediate model text) is
+/// "work" and only searched when the scope includes it.
+fn in_conversation(item: &ConvItem) -> bool {
+    matches!(
+        item,
+        ConvItem::User { .. } | ConvItem::Steer { .. } | ConvItem::Assistant { final_reply: true, .. }
+    )
+}
+
+fn item_occurrences(item: &ConvItem, query: &Query, include_work: bool) -> usize {
+    if !include_work && !in_conversation(item) {
+        return 0;
+    }
     // Fields are joined with newlines for search. An ordinary single-line query cannot cross
     // those joins: borrow even very large tool output instead of copying it into a temporary
     // message-sized haystack. Keep the exact joined form for multiline queries.
@@ -267,6 +362,7 @@ fn item_occurrences(item: &ConvItem, query: &Query) -> usize {
     }
     match item {
         ConvItem::User { text, .. }
+        | ConvItem::Steer { text, .. }
         | ConvItem::Reasoning { text, .. }
         | ConvItem::Note { text, .. } => query.count(text),
         ConvItem::Assistant { text, .. } => query.count(&markdown::searchable_text(text)),
@@ -282,7 +378,7 @@ fn item_occurrences(item: &ConvItem, query: &Query) -> usize {
 /// The text a find query searches for one message.
 fn searchable_text(item: &ConvItem) -> Cow<'_, str> {
     match item {
-        ConvItem::User { text, .. } => Cow::Borrowed(text),
+        ConvItem::User { text, .. } | ConvItem::Steer { text, .. } => Cow::Borrowed(text),
         ConvItem::Assistant { text, .. } => Cow::Owned(markdown::searchable_text(text)),
         ConvItem::Reasoning { text, .. } => Cow::Borrowed(text),
         ConvItem::Note { text, .. } => Cow::Borrowed(text),
@@ -452,7 +548,10 @@ mod tests {
     #[test]
     fn a_million_matches_use_one_slot_and_manual_scroll_cancels_the_delayed_jump() {
         let items = [user(&"A".repeat(1_000_000)), user("miss")];
-        let mut state = State { query: "a".into(), ..Default::default() };
+        let mut state = State {
+            query: "a".into(),
+            ..Default::default()
+        };
         assert!(state.refresh_budgeted(&items, 1));
         assert_eq!(state.hit(), None);
         state.jump_on_finish = false;
@@ -592,5 +691,209 @@ mod tests {
             .map(|range| text.chars().skip(range.start).take(range.end - range.start).collect())
             .collect();
         assert_eq!(matched, ["finalmark"]);
+    }
+
+    fn final_assistant(text: &str) -> ConvItem {
+        ConvItem::Assistant {
+            text: text.to_owned(),
+            ts: 0.0,
+            final_reply: true,
+        }
+    }
+
+    fn intermediate(text: &str) -> ConvItem {
+        ConvItem::Assistant {
+            text: text.to_owned(),
+            ts: 0.0,
+            final_reply: false,
+        }
+    }
+
+    fn reasoning(text: &str) -> ConvItem {
+        ConvItem::Reasoning {
+            text: text.to_owned(),
+            summary: false,
+            ts: 0.0,
+        }
+    }
+
+    fn note(text: &str) -> ConvItem {
+        ConvItem::Note {
+            text: text.to_owned(),
+            ts: 0.0,
+        }
+    }
+
+    fn turn_end(status: &str, summary: &str) -> ConvItem {
+        ConvItem::TurnEnd {
+            status: status.to_owned(),
+            summary: summary.to_owned(),
+            ts: 0.0,
+        }
+    }
+
+    #[test]
+    fn default_scope_searches_user_and_final_replies_only() {
+        let items = vec![
+            user("needle in user"),
+            reasoning("needle in reasoning"),
+            note("needle in note"),
+            tool("shell", "greeep needle", "needle in output"),
+            intermediate("needle in intermediate"),
+            final_assistant("needle in final"),
+            turn_end("replied", "needle in turn end"),
+        ];
+        let mut state = State {
+            query: "needle".into(),
+            ..State::default()
+        };
+        assert!(!state.include_work);
+        state.refresh_budgeted(&items, usize::MAX);
+        let hit_items: Vec<usize> = state.matches.iter().map(|hit| hit.item).collect();
+        assert_eq!(hit_items, vec![0, 5], "only the user message and the final reply");
+        assert_eq!(state.total(), 2);
+    }
+
+    #[test]
+    fn include_work_scope_searches_reasoning_tools_and_intermediate_text() {
+        let items = vec![
+            user("needle in user"),
+            reasoning("needle in reasoning"),
+            tool("shell", "greeep needle", "needle in output"),
+            intermediate("needle in intermediate"),
+            final_assistant("needle in final"),
+        ];
+        let mut state = State {
+            query: "needle".into(),
+            include_work: true,
+            ..State::default()
+        };
+        state.refresh_budgeted(&items, usize::MAX);
+        // user + reasoning + tool(name, args, output) + intermediate + final
+        let hit_items: Vec<usize> = state.matches.iter().map(|hit| hit.item).collect();
+        assert_eq!(hit_items, vec![0, 1, 2, 3, 4]);
+        assert_eq!(state.total(), 6);
+    }
+
+    #[test]
+    fn scope_matches_work_reports_matches_only_in_work_items() {
+        let items = vec![
+            user("question"),
+            reasoning("hidden answer"),
+            tool("shell", "echo hi", "hidden answer"),
+            final_assistant("visible reply"),
+        ];
+        let mut state = State {
+            query: "hidden".into(),
+            ..State::default()
+        };
+        assert!(state.scope_matches_work(&items), "hidden matches live in work items");
+        // A budgeted default-scope scan records the same hint without rescanning every frame.
+        state.refresh_budgeted(&items, 1);
+        while state.scanning {
+            state.refresh_budgeted(&items, 1);
+        }
+        assert!(
+            state.scope_matches_work(&items),
+            "the completed scan found the tool output"
+        );
+        let state = State {
+            query: "visible".into(),
+            ..State::default()
+        };
+        assert!(!state.scope_matches_work(&items), "a visible match is not work");
+        let state = State {
+            query: "   ".into(),
+            ..State::default()
+        };
+        assert!(!state.scope_matches_work(&items));
+    }
+
+    #[test]
+    fn work_scope_hint_is_recorded_by_the_budgeted_scan_and_never_rescanned_per_frame() {
+        let items = vec![user("question"), tool("shell", "echo hi", "hidden answer")];
+        let mut state = State {
+            query: "hidden".into(),
+            ..State::default()
+        };
+        // The first budget only examines the user message, so the work answer is not known yet.
+        assert!(state.refresh_budgeted(&items, 1));
+        assert!(
+            !state.scope_matches_work(&items),
+            "the published prefix has no work match yet"
+        );
+        assert!(
+            !state.refresh_budgeted(&items, 1),
+            "the second budget finishes the scan"
+        );
+        assert!(!state.scanning);
+        assert!(
+            state.scope_matches_work(&items),
+            "the tool output is the recorded work match"
+        );
+        // Changing the query drops the old hint until the next scan reaches the same row.
+        state.query = "question".into();
+        assert!(!state.scope_matches_work(&items));
+        while state.refresh_budgeted(&items, 1) {}
+        assert!(!state.scope_matches_work(&items));
+        // Widening the scope also records the hint for a work-matching query.
+        state.query = "hidden".into();
+        state.set_include_work(true);
+        while state.refresh_budgeted(&items, 1) {}
+        assert!(state.scope_matches_work(&items));
+        state.set_include_work(false);
+        assert!(!state.scope_matches_work(&items));
+    }
+
+    #[test]
+    fn toggling_scope_invalidates_and_rescans() {
+        let items = vec![user("alpha"), tool("shell", "alpha", "alpha")];
+        let mut state = State {
+            query: "alpha".into(),
+            ..State::default()
+        };
+        state.refresh_budgeted(&items, usize::MAX);
+        assert_eq!(state.matches.iter().map(|hit| hit.item).collect::<Vec<_>>(), vec![0]);
+        state.set_include_work(true);
+        assert!(state.scanning, "a scope change drops the previous scan");
+        assert!(state.matches.is_empty());
+        assert!(!state.refresh_budgeted(&items, usize::MAX));
+        assert_eq!(state.matches.iter().map(|hit| hit.item).collect::<Vec<_>>(), vec![0, 1]);
+        assert!(state.scope_matches_work(&items));
+        // Same scope again is a no-op and does not rescan.
+        state.set_include_work(true);
+        assert!(!state.scanning);
+        state.set_include_work(false);
+        assert!(state.scanning);
+        state.refresh_budgeted(&items, usize::MAX);
+        assert_eq!(state.matches.iter().map(|hit| hit.item).collect::<Vec<_>>(), vec![0]);
+        // Closing the bar resets the scope to the default conversation-only search.
+        state.set_include_work(true);
+        state.close();
+        assert!(!state.include_work);
+        assert_eq!(state.last_revealed, None);
+        assert!(!state.jump_on_finish);
+    }
+
+    #[test]
+    fn toggling_scope_asks_for_a_fresh_jump_to_the_first_match_and_clears_reveal_memory() {
+        let items = vec![user("alpha alpha"), tool("shell", "alpha", "alpha")];
+        let mut state = State {
+            query: "alpha".into(),
+            ..Default::default()
+        };
+        state.refresh_budgeted(&items, usize::MAX);
+        state.next();
+        state.last_revealed = Some((0, 1));
+        state.jump_on_finish = false;
+        assert_eq!(state.hit(), Some((0, 1)));
+        // Widen scope: must land on the new scope's first hit even though jump_on_finish was false.
+        state.set_include_work(true);
+        assert_eq!(state.current, 0);
+        assert!(state.jump_on_finish, "a scope change requests a fresh first-match jump");
+        assert_eq!(state.last_revealed, None, "folds closed earlier must be revealed again");
+        assert!(!state.refresh_budgeted(&items, usize::MAX));
+        assert_eq!(state.scroll_to, Some(0), "scroll target published once the wider scan finishes");
+        assert_eq!(state.counter(), "1/4", "2 in user + 2 in tool args/result");
     }
 }

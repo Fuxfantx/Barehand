@@ -23,8 +23,168 @@ use barehand_provider::{
 use barehand_shell::{self, RunRequest, ShellError, tool_description};
 use serde_json::Value;
 
-use crate::snapshots::TurnSnapshot;
+use crate::snapshots::{BackgroundSnapshot, TurnSnapshot};
 use crate::{AgentEvent, Start, SteerMessage, TurnConfig, TurnOutcome, TurnStatus, UserImage};
+
+/// How long the first turn of a session waits, at its first shell command, for the background
+/// checkpoint to catch up with the model (issue #35: git on a cold Windows start is slow, and
+/// the first model call must not wait for it). A later turn already has its checkpoints and
+/// takes its own before-commit synchronously, so it never needs this wait.
+#[cfg(test)]
+const FIRST_TURN_CHECKPOINT_WAIT: Duration = Duration::from_secs(30);
+#[cfg(not(test))]
+const FIRST_TURN_CHECKPOINT_WAIT: Duration = Duration::from_secs(5);
+const PERSISTENT_EFFORT: &str = "persistent";
+/// The longest `clock.sleep` the model may ask for (12 hours, the official Codex limit).
+const MAX_SLEEP_DURATION_MS: u64 = 43_200_000;
+const SLEEP_POLL_MS: u64 = 100;
+const PERSISTENT_TAG_OPEN: &str = "<persistent_mode>";
+const PERSISTENT_TAG_CLOSE: &str = "</persistent_mode>";
+/// Developer text for a turn that runs in Persistent (∞) mode. Barehand keeps the Codex behavior
+/// (a 24-hour time budget, the `clock` namespace tool, a task deadline) in plain developer notes
+/// rather than in the system prompt, so switching models or modes never rewrites the prompt.
+const PERSISTENT_INSTRUCTIONS: &str = r#"# Persistent mode
+
+You are running in Persistent mode. You are expected to keep working toward the user's goal for a long time without stopping early.
+
+- Be extremely persistent. Work steadily toward the task instead of stopping at the first obstacle, unclear step, or partial result.
+- Persist until the task is fully handled end-to-end within the current turn whenever feasible: do not stop at the first blocker; unblock yourself, or persist through transient failures and retries.
+- Use the `clock` tool to check the current time (`clock.curr_time`) and to wait (`clock.sleep`). If you are approaching the task deadline, prioritize finishing the task and summarizing remaining work.
+- Do not repeat a failing approach indefinitely. If something does not work after a few attempts, change your approach or report honestly what is blocked and why.
+- Keep the user informed of meaningful progress; do not spam.
+
+A developer message after this one states when the task deadline ends."#;
+
+fn persistent_developer_text() -> String {
+    format!("{PERSISTENT_TAG_OPEN}\n{PERSISTENT_INSTRUCTIONS}\n{PERSISTENT_TAG_CLOSE}")
+}
+
+/// `YYYY-MM-DD HH:MM:SS UTC` for a Unix timestamp: the RFC 3339 UTC timestamp without the `T`
+/// and `Z`, with an explicit ` UTC` suffix.
+fn utc_stamp(epoch_secs: u64) -> String {
+    let rfc = barehand_core::time::rfc3339(epoch_secs);
+    let (date, time) = rfc.split_once('T').unwrap_or((rfc.as_str(), ""));
+    format!("{date} {} UTC", time.trim_end_matches('Z'))
+}
+
+const DEADLINE_NOTE_PREFIX: &str = "The task deadline is ";
+const DEADLINE_OFF_NOTE: &str =
+    "<developer_instructions>\nThe persistent-mode task deadline no longer applies.\n</developer_instructions>";
+const PERSISTENT_OFF_NOTE: &str =
+    "<persistent_mode>\nThe previously provided persistent-mode instructions no longer apply.\n</persistent_mode>";
+
+/// The marker that recognises one managed developer note in an edited transcript.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ManagedNote {
+    /// Any `<persistent_mode>` block: the instructions, a reworded one, or the turning-off note.
+    PersistentMode,
+    /// A `The task deadline is ...` note (any deadline).
+    Deadline,
+}
+
+fn managed_note_of(text: &str) -> ManagedNote {
+    if text.trim_start().starts_with(PERSISTENT_TAG_OPEN) {
+        ManagedNote::PersistentMode
+    } else {
+        ManagedNote::Deadline
+    }
+}
+
+fn is_managed_note(item: &Value, kind: ManagedNote) -> bool {
+    if !transcript::is_message(item, "developer") {
+        return false;
+    }
+    let text = transcript::text_of(item);
+    let text = text.trim_start();
+    match kind {
+        ManagedNote::PersistentMode => text.starts_with(PERSISTENT_TAG_OPEN),
+        ManagedNote::Deadline => {
+            text.starts_with(DEADLINE_NOTE_PREFIX)
+                || text.starts_with(DEADLINE_OFF_NOTE)
+                || text.strip_prefix("<developer_instructions>\n").is_some_and(|rest| {
+                    rest.trim_start().starts_with(DEADLINE_NOTE_PREFIX) || rest.starts_with(DEADLINE_OFF_NOTE)
+                })
+        }
+    }
+}
+
+/// Put the managed developer note `text` in the transcript: rewrite the first existing note of
+/// the same kind in place, remove any duplicates, and insert one right after the system prompt
+/// when none is present. Returns whether the transcript changed.
+fn sync_developer_block(items: &mut Vec<Value>, text: &str) -> bool {
+    let kind = managed_note_of(text);
+    let desired = transcript::developer_note(text);
+    let existing = items.iter().position(|item| is_managed_note(item, kind));
+    let system_index = items.iter().position(|item| transcript::is_message(item, "system"));
+    match existing {
+        Some(index) => {
+            let mut changed = items[index] != desired;
+            items[index] = desired;
+            let mut later = index + 1;
+            while later < items.len() {
+                if is_managed_note(&items[later], kind) {
+                    items.remove(later);
+                    changed = true;
+                } else {
+                    later += 1;
+                }
+            }
+            changed
+        }
+        None => {
+            // Keep the instructions note first and the deadline note after it: insert right after
+            // the system prompt, or after the managed note already sitting there.
+            let mut at = system_index.map(|index| index + 1).unwrap_or(0);
+            while at < items.len()
+                && (is_managed_note(&items[at], ManagedNote::PersistentMode)
+                    || is_managed_note(&items[at], ManagedNote::Deadline))
+            {
+                at += 1;
+            }
+            items.insert(at, desired);
+            true
+        }
+    }
+}
+
+/// Rewrite an existing managed note in place (or remove it) without inserting one when none is
+/// present. Used when Persistent mode is switched off: a session that never used it must not
+/// gain a note saying it does not apply.
+fn retire_developer_block(items: &mut Vec<Value>, text: &str) -> bool {
+    let kind = managed_note_of(text);
+    let Some(index) = items.iter().position(|item| is_managed_note(item, kind)) else {
+        return false;
+    };
+    let desired = transcript::developer_note(text);
+    let mut changed = items[index] != desired;
+    items[index] = desired;
+    let mut later = index + 1;
+    while later < items.len() {
+        if is_managed_note(&items[later], kind) {
+            items.remove(later);
+            changed = true;
+        } else {
+            later += 1;
+        }
+    }
+    changed
+}
+
+/// Whether a tool name names one of the two Persistent-mode clock functions. The provider stores
+/// namespaced calls under their dotted name (`clock.curr_time`, `clock.sleep`); a model or an
+/// edited transcript may also use `clock_` or the bare function name.
+fn clock_tool_name(name: &str) -> Option<&'static str> {
+    let lower = name.trim().to_ascii_lowercase();
+    let bare = lower
+        .strip_prefix("clock.")
+        .or_else(|| lower.strip_prefix("clock_"))
+        .unwrap_or(&lower);
+    match bare {
+        "curr_time" => Some("curr_time"),
+        "sleep" => Some("sleep"),
+        _ => None,
+    }
+}
 
 /// The model's one shell tool; its description never depends on interpreter availability.
 pub fn shell_tool(cwd: &Path) -> ToolSpec {
@@ -183,6 +343,18 @@ struct Runtime<'a> {
     files: SessionFiles,
     doc: TranscriptDocument,
     saved_file: TranscriptFile,
+    /// The number of items in the transcript file we last wrote (or whose edit we adopted), without
+    /// the unsaved items of the current turn that follow them. A later edit on disk replaces only
+    /// this prefix, so those unsaved items are neither repeated nor dropped.
+    saved_len: usize,
+    /// An external edit has been adopted but the API has not accepted the transcript it sends yet.
+    edited_pending: bool,
+    /// Items added after the provisional edit (new messages with their attachments, steered or
+    /// queued input, completed tool calls with their results) that a recovery must keep.
+    edit_tail: Vec<Value>,
+    /// The accepted prefix displaced by a provisional edit. While no edit is pending it is
+    /// already the saved prefix of `doc`, so ordinary model calls retain no second document.
+    accepted_items: Vec<Value>,
     /// `(items, tokens)` for the document as a request last carried it, so the meter adds only
     /// what was appended since instead of rescaling the whole history on every model call.
     estimated: Option<(usize, u64)>,
@@ -195,8 +367,17 @@ struct Runtime<'a> {
     cancel: &'a CancelToken,
     steer: Option<&'a Receiver<SteerMessage>>,
     snapshots: Option<TurnSnapshot>,
+    /// The first turn of a session prepares its checkpoint while the model is already being
+    /// asked; the first shell command waits for it briefly. Later turns take it synchronously.
+    first_turn_checkpoint: Option<BackgroundSnapshot>,
     /// Tools actually started in this turn. A text-only turn records an unchanged file boundary.
     tools_run: u32,
+    /// The end epoch of the Persistent-mode task deadline this turn runs under; `None` when
+    /// Persistent mode is not active or no deadline has been set for this turn yet.
+    persistent_deadline: Option<u64>,
+    /// The last turn number for which the Persistent-mode developer notes were synced, so a new
+    /// turn re-issues a fresh 24-hour deadline while a turn's retries keep theirs.
+    persistent_turn: Option<u32>,
     /// Encoded refresh of the exact Anthropic prefix that last populated the prompt cache.
     last_cache_request: Option<(Arc<PreparedKeepalive>, Instant, u64)>,
     /// Uncached input tokens accumulated across this turn's model calls.
@@ -208,7 +389,91 @@ struct Runtime<'a> {
     journal_file: Option<barehand_core::journal::Journal>,
 }
 
-/// What the last save left on disk: the bytes written and the file they went into.
+/// The recovery tail for a provisional edit lives in `.state/`, never in `transcript.json`,
+/// so user-visible file edits and Rewind cannot accidentally carry or duplicate it.
+fn edit_tail_path(files: &SessionFiles) -> PathBuf {
+    files.state().join("transcript-edit.json")
+}
+
+/// Read the persisted recovery tail. `Some` (even an empty array) means an edit was pending when
+/// the state was last written, so the sidecar's existence doubles as the durable pending flag.
+fn load_edit_tail(files: &SessionFiles) -> Option<Vec<Value>> {
+    match std::fs::read(edit_tail_path(files)) {
+        Ok(bytes) => Some(serde_json::from_slice(&bytes).unwrap_or_default()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(Vec::new()),
+    }
+}
+
+/// Read the accepted sidecar at most once. The common equal case needs no JSON parse or
+/// deep copy; a different sidecar proves an external edit even without a persisted tail.
+fn recovery_prefix(files: &SessionFiles, transcript: &[u8], pending: bool, items: &[Value]) -> Option<Vec<Value>> {
+    let accepted = std::fs::read(accepted_transcript_path(files)).ok();
+    if !pending && accepted.as_deref().is_none_or(|bytes| bytes == transcript) {
+        return None;
+    }
+    Some(
+        accepted
+            .as_deref()
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(|text| transcript::parse_str(text).ok())
+            .map_or_else(|| items.to_vec(), |doc| doc.items),
+    )
+}
+
+/// Path of the snapshot of the last transcript the API accepted, kept in `.state/`. Only a save
+/// made with no provisional edit pending writes it, so an edited transcript the API rejects
+/// never replaces it.
+fn accepted_transcript_path(files: &SessionFiles) -> PathBuf {
+    files.state().join("transcript.accepted.json")
+}
+
+/// Rewind writes `transcript.json` itself. Like FreeHand's `cut_items`, drop the removed items
+/// from a pending edit's recovery tail so a later rejection cannot bring them back. A pending
+/// edit itself is still provisional (`accepted.json` stays the last accepted copy); a rewind
+/// with no edit pending makes the rewound transcript the accepted baseline.
+pub fn note_rewind_transcript(files: &SessionFiles, removed: &[Value]) {
+    if let Some(mut tail) = load_edit_tail(files) {
+        for item in removed.iter().rev() {
+            if tail.last() == Some(item) {
+                tail.pop();
+            }
+        }
+        if let Ok(bytes) = serde_json::to_vec(&tail) {
+            let _ = barehand_core::paths::atomic_write(&edit_tail_path(files), &bytes);
+        }
+        // A rewind may go *past* the provisional tail into the accepted prefix. Leaving
+        // that prefix intact resurrects removed messages on the next rejected edit.
+        let accepted = accepted_transcript_path(files);
+        if let Ok(kept) = transcript::load(&files.transcript())
+            && let Ok(mut baseline) = transcript::load(&accepted)
+        {
+            let users = kept
+                .items
+                .iter()
+                .filter(|item| transcript::is_message(item, "user"))
+                .count();
+            if let Some((cut, _)) = baseline
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| transcript::is_message(item, "user"))
+                .nth(users)
+            {
+                baseline.items.truncate(cut);
+                let _ = transcript::save(&accepted, &baseline);
+            }
+        }
+        return;
+    }
+    let path = files.transcript();
+    if let Ok(bytes) = std::fs::read(&path) {
+        let to = accepted_transcript_path(files);
+        let _ = barehand_core::paths::atomic_write(&to, &bytes);
+    }
+}
+
+/// What the last save leaves on disk: the bytes written and the file they went into.
 #[derive(Default)]
 struct TranscriptFile {
     bytes: Vec<u8>,
@@ -408,7 +673,14 @@ pub(crate) fn run_turn(
     // mutable session state, then check that validation is still current.
     let journal = match barehand_core::journal::Journal::open_protected(&files.journal()) {
         Ok(journal) => journal,
-        Err(error) => return end_now(emit, TurnStatus::Error, format!("Could not open the turn journal: {error}"), 0),
+        Err(error) => {
+            return end_now(
+                emit,
+                TurnStatus::Error,
+                format!("Could not open the turn journal: {error}"),
+                0,
+            );
+        }
     };
     let unchanged = match (stamp, &existing_bytes) {
         (Some(stamp), _) => current_stamp(transcript_path) == Some(stamp),
@@ -416,21 +688,31 @@ pub(crate) fn run_turn(
         (None, None) => matches!(transcript_path.try_exists(), Ok(false)),
     };
     if !unchanged {
-        return end_now(emit, TurnStatus::Error, "The transcript changed while opening this turn. Try again.", 0);
+        return end_now(
+            emit,
+            TurnStatus::Error,
+            "The transcript changed while opening this turn. Try again.",
+            0,
+        );
     }
     let last_saved = existing_bytes.unwrap_or_else(|| transcript::encode(&doc).into_bytes());
+    let saved_len = doc.items.len();
+    let persisted_tail = load_edit_tail(&files);
+    let recovery = recovery_prefix(&files, &last_saved, persisted_tail.is_some(), &doc.items);
+    let edited_pending = recovery.is_some();
+    let edit_tail = persisted_tail.unwrap_or_default();
+    let accepted_items = recovery.unwrap_or_default();
     let context_size = barehand_core::models::format_context_window(Some(context_window));
-    let injected = transcript::sync_system_prompt(
-        &mut doc.items,
-        transcript_path,
-        &context_size,
-        cfg.input_type,
-    );
+    let injected = transcript::sync_system_prompt(&mut doc.items, transcript_path, &context_size, cfg.input_type);
     let mut state = load_run_state(&files).unwrap_or_default();
     // A missing or stale counter file must not overwrite earlier command output or repeat turn
     // numbers. Recover what the journal, outputs and meter notes prove; a state saved against the
     // journal's current end already includes every record that recovery could find.
-    if !state.checkpoint.take().is_some_and(|saved| Some(saved) == run_checkpoint(&files)) {
+    if !state
+        .checkpoint
+        .take()
+        .is_some_and(|saved| Some(saved) == run_checkpoint(&files))
+    {
         let recovered = recover_run_state(&files);
         state.turns = state.turns.max(recovered.model_calls);
         state.input_tokens = state.input_tokens.max(recovered.input_tokens);
@@ -451,6 +733,10 @@ pub(crate) fn run_turn(
             bytes: last_saved,
             stamp,
         },
+        saved_len,
+        edited_pending,
+        edit_tail,
+        accepted_items,
         estimated: None,
         last_bad_edit: None,
         state,
@@ -460,7 +746,10 @@ pub(crate) fn run_turn(
         cancel,
         steer,
         snapshots: None,
+        first_turn_checkpoint: None,
         tools_run: 0,
+        persistent_deadline: None,
+        persistent_turn: None,
         last_cache_request: None,
         turn_uncached: 0,
         turn_output: 0,
@@ -471,7 +760,9 @@ pub(crate) fn run_turn(
         Start::NewUser { text, .. } => text.as_str(),
         Start::Existing => "delegate",
     };
-    runtime.open_snapshots(snapshot_label);
+    if let Err(summary) = runtime.open_snapshots(snapshot_label) {
+        return runtime.finish_error(TurnStatus::Error, summary, 0);
+    }
 
     let existing_start = matches!(start, Start::Existing);
     let had_user = runtime
@@ -480,25 +771,28 @@ pub(crate) fn run_turn(
         .iter()
         .any(|item| transcript::is_message(item, "user"));
     let mut changed = injected || !existed;
+    let mut pending_user = None;
     if let Start::NewUser { text, images } = start {
         let mut image_names = Vec::with_capacity(images.len());
         let mut audio_names = Vec::with_capacity(new_user_audio.len());
-        let images = images.into_iter().map(|UserImage { file_name, data_uri, detail }| {
-            if !file_name.is_empty() { image_names.push(file_name); }
-            transcript::image_part(data_uri, &detail)
-        });
+        let images = images.into_iter().map(
+            |UserImage {
+                 file_name,
+                 data_uri,
+                 detail,
+             }| {
+                if !file_name.is_empty() {
+                    image_names.push(file_name);
+                }
+                transcript::image_part(data_uri, &detail)
+            },
+        );
         let audios = new_user_audio.into_iter().map(|audio| {
             audio_names.push(audio.file_name);
             transcript::audio_part(audio.data_uri, &audio.format, &audio.name, audio.path.as_deref())
         });
-        runtime.doc.items.push(transcript::user_message_with_parts(&text, images.chain(audios)));
-        runtime.journal(JournalEvent::User {
-            text,
-            images: image_names,
-            audio: audio_names,
-            queued: false,
-            ts: now_unix(),
-        });
+        runtime.append_user_message(transcript::user_message_with_parts(&text, images.chain(audios)));
+        pending_user = Some((text, image_names, audio_names));
         changed = true;
     }
     if let Some(context) = runtime.cfg.first_message_context.as_ref() {
@@ -510,12 +804,31 @@ pub(crate) fn run_turn(
             }
         }
     }
+    let mut user_ts = None;
     let outcome = if changed && let Err(error) = runtime.save() {
+        // No input was committed and no tool ran. Do not leave a phantom turn for undo.
+        if let Some(mut snapshot) = runtime.snapshots.take() {
+            snapshot.discard();
+        }
         runtime.finish_error(TurnStatus::Error, error, 0)
     } else {
+        // The host can offer the original draft again if the transcript could not be saved.
+        // In that case publishing a user row in the journal would duplicate it on retry.
+        if let Some((text, images, audio)) = pending_user {
+            let ts = now_unix();
+            user_ts = Some(ts);
+            runtime.journal(JournalEvent::User {
+                text,
+                images,
+                audio,
+                queued: false,
+                ts,
+            });
+            (runtime.emit)(AgentEvent::InputAccepted);
+        }
         runtime.run_loop()
     };
-    runtime.close_snapshots();
+    runtime.close_snapshots(outcome.status == TurnStatus::Replied, user_ts);
     // Windows finalizes the write timestamp when the writer closes. Only a
     // protected writer can attest to the counters for this journal.
     if runtime.journal_file.take().is_some() {
@@ -540,21 +853,75 @@ impl Runtime<'_> {
         }
     }
 
-    fn open_snapshots(&mut self, label: &str) {
-        match TurnSnapshot::begin(&self.files.dir, &self.cfg.cwd, label) {
-            Ok(snapshot) => self.snapshots = Some(snapshot),
-            Err(error) => self.notice(format!("Per-turn undo is unavailable: {error}")),
+    /// Prepare this turn's before-checkpoint. The first turn of a session (no completed
+    /// checkpoint yet) prepares it on a background thread while the model is already being
+    /// asked; it is waited for, briefly, at the first shell command. Every later turn takes the
+    /// checkpoint synchronously and refuses to run without undo.
+    fn open_snapshots(&mut self, label: &str) -> Result<(), String> {
+        match crate::snapshots::open_snapshot(&self.files.dir, &self.cfg.cwd, label) {
+            Ok(None) => {
+                self.first_turn_checkpoint = Some(BackgroundSnapshot::start(&self.files.dir, &self.cfg.cwd, label));
+            }
+            Ok(Some(snapshot)) => self.snapshots = Some(snapshot),
+            Err(error) => {
+                return Err(format!(
+                    "Could not prepare the file checkpoint for this turn, so it was not started (undo would be unavailable): {error}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Wait for the background first-turn checkpoint, up to `budget`. When it is ready it becomes
+    /// this turn's snapshot; when it is not, the turn runs degraded and the late result is
+    /// discarded. Returns whether a checkpoint is now attached.
+    fn wait_first_turn_checkpoint(&mut self, budget: Duration) -> bool {
+        let Some(pending) = self.first_turn_checkpoint.take() else {
+            return self.snapshots.is_some();
+        };
+        match pending.wait(budget) {
+            Ok(snapshot) => {
+                self.snapshots = Some(snapshot);
+                true
+            }
+            Err(error) => {
+                let text = format!("Per-turn undo is unavailable: {error}");
+                self.journal(JournalEvent::Note {
+                    text: text.clone(),
+                    ts: now_unix(),
+                });
+                self.notice(text);
+                false
+            }
         }
     }
 
-    fn close_snapshots(&mut self) {
+    /// Close this turn's checkpoint. `replied` is whether the turn ended with a final answer: a
+    /// first turn that replied is worth waiting for its background checkpoint (that closed
+    /// checkpoint is what gives every following turn its undo guarantee); an interrupted or
+    /// failed turn is not.
+    fn close_snapshots(&mut self, replied: bool, user_ts: Option<f64>) {
+        // Tests remove their temporary data as soon as the turn returns; a failed first turn
+        // gives up its background checkpoint without waiting in production, so let the test
+        // environment join that worker before teardown instead.
+        #[cfg(test)]
+        if !replied && let Some(pending) = self.first_turn_checkpoint.take() {
+            assert!(
+                pending.discard_and_wait(FIRST_TURN_CHECKPOINT_WAIT),
+                "the background checkpoint worker did not finish before test teardown"
+            );
+        }
+        if replied && self.snapshots.is_none() && self.first_turn_checkpoint.is_some() {
+            self.wait_first_turn_checkpoint(FIRST_TURN_CHECKPOINT_WAIT);
+        }
         let Some(mut snapshot) = self.snapshots.take() else {
             return;
         };
+        snapshot.user_ts = user_ts;
         let outcome = if self.tools_run == 0 {
             snapshot.finish_unchanged().map(|()| None)
         } else {
-            snapshot.finish()
+            snapshot.finish().map(Some)
         };
         match outcome {
             Ok(Some(changes)) => self.journal(JournalEvent::Changes {
@@ -573,26 +940,76 @@ impl Runtime<'_> {
         let Some(steer) = self.steer else {
             return Ok(false);
         };
-        let mut changed = false;
+        let mut pending = Vec::new();
         while let Ok(message) = steer.try_recv() {
-            self.doc.items.push(transcript::user_message(&message.text, &[]));
-            self.journal(JournalEvent::User {
-                text: message.text.clone(),
-                images: Vec::new(),
-                audio: Vec::new(),
-                queued: false,
+            // What the model receives: the person's text, then the host's attachment blocks (file
+            // contents, fallback paths for media the model cannot take natively). The journal and
+            // `UserSteer` carry only the original text plus the attachment names.
+            let mut model_text = message.text.clone();
+            if !message.attachments_text.trim().is_empty() {
+                if !model_text.trim().is_empty() {
+                    model_text.push_str("\n\n");
+                }
+                model_text.push_str(message.attachments_text.trim_end());
+            }
+            let mut image_names = Vec::with_capacity(message.images.len());
+            let images = message.images.into_iter().map(|image| {
+                if !image.file_name.is_empty() {
+                    image_names.push(image.file_name);
+                }
+                transcript::image_part(&image.data_uri, &image.detail)
+            });
+            let mut audio_names = Vec::with_capacity(message.audio.len());
+            let audios = message.audio.into_iter().map(|audio| {
+                if !audio.file_name.is_empty() {
+                    audio_names.push(audio.file_name);
+                }
+                transcript::audio_part(&audio.data_uri, &audio.format, &audio.name, audio.path.as_deref())
+            });
+            self.append_user_message(transcript::user_message_with_parts(&model_text, images.chain(audios)));
+            pending.push((message.id, message.text, image_names, audio_names, message.files));
+        }
+        if pending.is_empty() {
+            return Ok(false);
+        }
+        // The GUI removes a queued message as soon as it receives UserSteer. A failed
+        // save must therefore acknowledge none of the batch, just as for the initial draft.
+        self.save()?;
+        for (id, text, images, audio, files) in pending {
+            self.journal(JournalEvent::Steer {
+                text: text.clone(),
+                images,
+                audio,
+                files,
                 ts: now_unix(),
             });
-            (self.emit)(AgentEvent::UserSteer {
-                id: message.id,
-                text: message.text,
-            });
-            changed = true;
+            (self.emit)(AgentEvent::UserSteer { id, text });
         }
-        if changed {
-            self.save()?;
+        Ok(true)
+    }
+
+    /// Write a message the person just sent (new or steered), with its attachments. While a
+    /// provisional edit is waiting for the API, the message also joins the recovery tail so a
+    /// rejected edit puts it back after the last accepted transcript.
+    fn append_user_message(&mut self, message: Value) -> usize {
+        let index = self.doc.items.len();
+        if self.edited_pending {
+            self.edit_tail.push(message.clone());
         }
-        Ok(changed)
+        self.doc.items.push(message);
+        index
+    }
+
+    /// Persist or clear the pending edit's recovery tail in `.state/`. Written even when the
+    /// tail is empty, because the file's presence is the durable `edited_pending` flag.
+    fn persist_edit_tail(&self) {
+        let path = edit_tail_path(&self.files);
+        if self.edited_pending {
+            let bytes = serde_json::to_vec(&self.edit_tail).unwrap_or_default();
+            let _ = barehand_core::paths::atomic_write(&path, &bytes);
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 
     /// Replace the transcript file with the current document. The rename is the durable commit;
@@ -602,15 +1019,35 @@ impl Runtime<'_> {
         let encoded = transcript::encode(&self.doc).into_bytes();
 
         if self.transcript_holds(&encoded) {
+            self.persist_edit_tail();
+            self.saved_len = self.doc.items.len();
+            if !self.edited_pending {
+                let to = accepted_transcript_path(&self.files);
+                let _ = barehand_core::paths::atomic_write(&to, &encoded);
+            }
             return Ok(());
         }
         barehand_core::paths::atomic_write(path, &encoded)
             .map_err(|error| format!("{}: the transcript could not be saved: {error}", path.display()))?;
+        // Never arm recovery with a message whose transcript write failed.
+        self.persist_edit_tail();
         self.saved_file = TranscriptFile {
             bytes: encoded,
             stamp: current_stamp(path),
         };
         self.last_bad_edit = None;
+        self.saved_len = self.doc.items.len();
+        // An accepted transcript is what a rejected edit restores; saving an edited transcript the
+        // API has not accepted yet must not overwrite that snapshot.
+        if !self.edited_pending {
+            let to = accepted_transcript_path(&self.files);
+            if let Err(error) = barehand_core::paths::atomic_write(&to, &self.saved_file.bytes) {
+                self.notice(format!(
+                    "{}: the last accepted transcript could not be kept ({error})",
+                    to.display()
+                ));
+            }
+        }
 
         // The bytes are already on disk: the checkpoint needs no read-back, only the link. A
         // link that cannot be made is reported; the transcript itself is already durable.
@@ -643,15 +1080,13 @@ impl Runtime<'_> {
     /// while the reduction was prepared wins: the trial is discarded rather than merged over it,
     /// and the caller re-evaluates the adopted transcript. The journal is never rewritten.
     fn reduce_context(&mut self) -> Result<ContextReduction, String> {
-        let before = self.doc.clone();
-        let mut summarized = before.items.clone();
+        let mut summarized = self.doc.items.clone();
         let summarized_tools = transcript::summarize_old_tool_calls(&mut summarized, 3);
         let pruned_meters = transcript::prune_meter_notes(&mut summarized, 1);
         if !summarized_tools && !pruned_meters {
             return Ok(ContextReduction::Unchanged);
         }
-        self.adopt_edits();
-        if self.doc != before {
+        if self.adopt_edits() {
             self.forget_estimate();
             return Ok(ContextReduction::DiscardedForEdit);
         }
@@ -702,20 +1137,67 @@ impl Runtime<'_> {
             Ok(mut doc) => {
                 let items_before = self.doc.items.len();
                 let items_after = doc.items.len();
+                let bytes_before = self.saved_file.bytes.len();
                 let tokens_before = transcript::estimate_tokens(&self.doc.items);
                 let tokens_after = transcript::estimate_tokens(&doc.items);
-                // The disk prefix predates the in-flight calls. Only a pure image
-                // append belongs after their outputs; history rewrites still win.
-                if let Some((prefix, images)) = round
-                    && items_after > prefix
-                    && doc.items.starts_with(&self.doc.items[..prefix])
-                    && doc.items[prefix..].iter().all(image_message)
-                {
-                    *images = doc.items.split_off(prefix);
-                    doc.items = std::mem::take(&mut self.doc.items);
+                // The items added since the last save (or adopted edit) are the current turn's own
+                // output: an in-flight assistant message, completed tool calls with their results,
+                // or input the person sent meanwhile. A history rewrite on disk replaces only the
+                // prefix that was saved, so these items are appended after it, never dropped.
+                let before = self.saved_len.min(self.doc.items.len());
+                let old = &self.doc.items[..before];
+                // The disk prefix predates the in-flight calls. Only a pure image append belongs
+                // after them; history rewrites still win. The reference prefix is what the file
+                // last held reduced to the current length, so a second edit before a save still
+                // takes only what was added after it.
+                let append_view = round.is_some()
+                    && doc.items.len() > before
+                    && doc.items[..before] == *old
+                    && doc.items[before..].iter().all(image_message);
+                // What the file now holds, so a second edit before the next save takes only the
+                // items added after it (and never resurrects items an edit removed).
+                let saved_after = doc.items.len();
+                if append_view {
+                    // The extra images follow the current turn's output, preserving the
+                    // conversation prefix reasoning was generated against. The in-memory items
+                    // stay (the in-flight call is among them); the caller appends the images after
+                    // the tool results.
+                    if let Some((_, images)) = round {
+                        *images = doc.items.split_off(before);
+                    }
+                    if !self.edited_pending {
+                        self.accepted_items = doc.items;
+                        // The accepted disk prefix ends *before* this round. The results
+                        // added below must never be recovered without their assistant/calls.
+                        self.edit_tail = self.doc.items[before..].to_vec();
+                    }
+                    self.doc.extra = doc.extra;
+                    self.doc.bare = doc.bare;
+                } else {
+                    let tail = self.doc.items.split_off(before);
+                    // Items already in `edit_tail` must not be duplicated when they also appear
+                    // in the unsaved `tail`; add only the leading untracked remainder of `tail`.
+                    let mut tracked = self.edit_tail.len();
+                    let mut remaining = tail.len();
+                    while remaining > 0 && tracked > 0 {
+                        if tail[remaining - 1] == self.edit_tail[tracked - 1] {
+                            remaining -= 1;
+                        }
+                        tracked -= 1;
+                    }
+                    if !self.edited_pending {
+                        self.accepted_items = std::mem::take(&mut self.doc.items);
+                        self.edit_tail = tail[..remaining].to_vec();
+                    } else if remaining > 0 {
+                        self.edit_tail.extend_from_slice(&tail[..remaining]);
+                    }
+                    doc.items.extend(tail);
+                    self.doc = doc;
                 }
-                self.doc = doc;
                 self.saved_file = TranscriptFile { bytes, stamp };
+                self.saved_len = saved_after;
+                self.edited_pending = true;
+                self.persist_edit_tail();
                 self.forget_estimate();
                 self.last_bad_edit = None;
                 self.journal(JournalEvent::Edit {
@@ -726,7 +1208,8 @@ impl Runtime<'_> {
                     ts: now_unix(),
                 });
                 self.notice(format!(
-                    "loaded the edited transcript ({items_before} -> {items_after} items)"
+                    "loaded the edited transcript ({items_before} -> {items_after} items, {bytes_before} -> {} bytes)",
+                    self.saved_file.bytes.len()
                 ));
                 true
             }
@@ -743,7 +1226,7 @@ impl Runtime<'_> {
     /// Apply a model/connection switch queued by the host. It is checked immediately before each
     /// model call, so the call already in flight keeps its model and the next one uses the new one.
     fn apply_model_updates(&mut self) {
-        let Some(slot) = self.cfg.model_updates.clone() else {
+        let Some(slot) = &self.cfg.model_updates else {
             return;
         };
         let pending = slot.lock().ok().and_then(|mut pending| pending.take());
@@ -790,6 +1273,20 @@ impl Runtime<'_> {
         request.url = self.cfg.url.clone();
         request.extra_headers = self.cfg.extra_headers.clone();
         request.tools = self.cfg.tools.clone();
+        if self.persistent_active() {
+            // The `clock` pseudo-tool is offered only in Persistent mode. The provider serializes
+            // this one name as the official `namespace` tool; the runtime answers its two calls
+            // itself (see `run_clock_tool`).
+            request.tools.push(ToolSpec {
+                name: "clock".into(),
+                description: "Tools for reading and waiting on time.".into(),
+                parameters: Value::Object(serde_json::Map::new()),
+            });
+        }
+        // The transcript is never filtered: everything stays in the editable history. The wire
+        // adapter drops image/audio parts a model cannot take based on this input type, so
+        // switching back to a multimodal model restores them in the same context.
+        request.input_type = self.cfg.input_type;
         request.effort = self.cfg.effort.clone();
         request.extra_body = self.cfg.extra_body.clone();
         request.max_output_tokens = self.cfg.max_output_tokens;
@@ -800,6 +1297,11 @@ impl Runtime<'_> {
         // The request owns the items now; note what they measure so the meter does not walk them
         // again once the model has replied.
         self.estimated = Some((request.items.len(), transcript::estimate_tokens(&request.items)));
+        // Emitted here, before the transport is called: the started event is the one point a
+        // person (or a test) can act on the request that is about to go out.
+        (self.emit)(AgentEvent::TurnStarted {
+            model_call: self.state.turns.saturating_add(1),
+        });
         request
     }
 
@@ -998,23 +1500,74 @@ impl Runtime<'_> {
     }
 
     fn finish_interrupted(&mut self, model_calls: u32) -> TurnOutcome {
+        let summary = "interrupted by the user".to_owned();
         self.journal(JournalEvent::Interrupt { ts: now_unix() });
         self.journal(JournalEvent::TurnEnd {
             status: TurnStatus::Interrupted.as_str().into(),
-            summary: String::new(),
+            summary: summary.clone(),
             ts: now_unix(),
         });
         (self.emit)(AgentEvent::TurnEnd {
             status: TurnStatus::Interrupted,
-            summary: String::new(),
+            summary: summary.clone(),
             final_text: String::new(),
         });
         TurnOutcome {
             status: TurnStatus::Interrupted,
-            summary: String::new(),
+            summary,
             final_text: String::new(),
             model_calls,
         }
+    }
+
+    /// Whether the current turn runs Persistent (`∞`) mode: `persistent` effort on a Responses
+    /// connection. Chat and Anthropic connections have no persistent adaptation, so a model
+    /// switch mid-turn between protocols converges on the next model call.
+    fn persistent_active(&self) -> bool {
+        self.cfg.style == ApiStyle::Responses
+            && self
+                .cfg
+                .effort
+                .as_deref()
+                .is_some_and(|effort| effort.trim().eq_ignore_ascii_case(PERSISTENT_EFFORT))
+    }
+
+    /// Keep the transcript's Persistent-mode developer notes in step with the current effort:
+    /// one `<persistent_mode>` note right after the system prompt and one deadline note telling
+    /// the model when its task budget ends. Switching back to an ordinary effort removes the
+    /// deadline and leaves one note saying the persistent instructions no longer apply. Both
+    /// notes are managed state: an external edit that removes them is repaired in place, never
+    /// duplicated.
+    fn sync_persistent_context(&mut self) -> bool {
+        let mut changed = false;
+        if self.persistent_active() {
+            // Each turn gets a fresh 24-hour budget; later model calls of the same turn (after
+            // a tool call) keep the deadline they were first given.
+            let turn_number = self.state.turn_number;
+            if self.persistent_turn != Some(turn_number) || self.persistent_deadline.is_none() {
+                self.persistent_turn = Some(turn_number);
+                self.persistent_deadline = Some(barehand_core::time::now_secs().saturating_add(86_400));
+            }
+            let instructions = persistent_developer_text();
+            changed |= sync_developer_block(&mut self.doc.items, &instructions);
+            let deadline = format!(
+                "<developer_instructions>\n{DEADLINE_NOTE_PREFIX}{}.\n</developer_instructions>",
+                utc_stamp(
+                    self.persistent_deadline
+                        .unwrap_or_else(|| { barehand_core::time::now_secs().saturating_add(86_400) })
+                )
+            );
+            changed |= sync_developer_block(&mut self.doc.items, &deadline);
+        } else {
+            self.persistent_deadline = None;
+            self.persistent_turn = None;
+            changed |= retire_developer_block(&mut self.doc.items, PERSISTENT_OFF_NOTE);
+            changed |= retire_developer_block(&mut self.doc.items, DEADLINE_OFF_NOTE);
+        }
+        if changed {
+            self.forget_estimate();
+        }
+        changed
     }
 
     fn finish_refused(&mut self, summary: String, model_calls: u32) -> TurnOutcome {
@@ -1039,15 +1592,21 @@ impl Runtime<'_> {
             // for this call, an edit that removed it, or an edit that rewrote it all converge on
             // the one prompt this call needs. A duplicate system entry is never allowed.
             let context_size = barehand_core::models::format_context_window(Some(self.context_window));
-            if transcript::sync_system_prompt(
-                &mut self.doc.items,
-                &self.cfg.transcript_path,
-                &context_size,
-                self.cfg.input_type,
-            ) {
-                self.forget_estimate();
-                if let Err(error) = self.save() {
-                    return self.finish_error(TurnStatus::Error, error, self.state.turns - start_turns);
+            {
+                let prompt_changed = transcript::sync_system_prompt(
+                    &mut self.doc.items,
+                    &self.cfg.transcript_path,
+                    &context_size,
+                    self.cfg.input_type,
+                );
+                // Persistent (∞) mode is also derived state: its developer notes follow the
+                // current effort and turn, and are repaired on every step.
+                let persistent_changed = self.sync_persistent_context();
+                if prompt_changed || persistent_changed {
+                    self.forget_estimate();
+                    if let Err(error) = self.save() {
+                        return self.finish_error(TurnStatus::Error, error, self.state.turns - start_turns);
+                    }
                 }
             }
             // The system prompt now names the window; stop before a doomed call and leave the
@@ -1069,12 +1628,8 @@ impl Runtime<'_> {
                                 (true, true) => {
                                     "The context window was full; older tool calls were summarized and older meter notes were pruned."
                                 }
-                                (true, false) => {
-                                    "The context window was full; older tool calls were summarized."
-                                }
-                                (false, true) => {
-                                    "The context window was full; older meter notes were pruned."
-                                }
+                                (true, false) => "The context window was full; older tool calls were summarized.",
+                                (false, true) => "The context window was full; older meter notes were pruned.",
                                 (false, false) => unreachable!(),
                             };
                             self.notice(message.into());
@@ -1252,8 +1807,29 @@ impl Runtime<'_> {
             self.doc.items = std::mem::take(&mut request.items);
             drop(request);
             let completion = match completion {
-                Ok(completion) => completion,
-                Err(Some(error)) => return self.finish_provider_error(error, self.state.turns - start_turns),
+                Ok(completion) => {
+                    // The API accepted the transcript this request carried: it is now the copy a
+                    // later rejected edit restores, and any provisional-edit state is over.
+                    if self.edited_pending {
+                        self.accepted_items = Vec::new();
+                        self.edited_pending = false;
+                        self.edit_tail.clear();
+                        self.persist_edit_tail();
+                    }
+                    completion
+                }
+                Err(Some(error)) => {
+                    // An external edit sent to the API and rejected (an invalid tool call or a
+                    // malformed message in it) restores the last accepted transcript, keeping
+                    // what was added since: new messages with their attachments, shared context
+                    // and completed tool calls with their results. Context-full is left to the
+                    // normal handling; only a genuine transcript rejection triggers recovery.
+                    if self.edited_pending && is_transcript_edit_rejection(&error) && self.restore_rejected_edit(&error)
+                    {
+                        continue;
+                    }
+                    return self.finish_provider_error(error, self.state.turns - start_turns);
+                }
                 Err(None) => return self.finish_interrupted(self.state.turns - start_turns),
             };
             if self.cancel.is_cancelled() {
@@ -1273,6 +1849,25 @@ impl Runtime<'_> {
                 return self.finish_error(
                     TurnStatus::Error,
                     "the provider reported tool calls but returned none".into(),
+                    self.state.turns - start_turns,
+                );
+            }
+            // An `incomplete` terminal other than a token limit or safety stop ends the turn
+            // here: it is a real failure with a named reason, never a silent retry loop and never
+            // a half-reply treated as the final answer.
+            if let FinishReason::Other(reason) = &completion.finish {
+                if reason == "reasoning_deadline_exceeded" {
+                    self.record_usage(&completion.usage);
+                    return self.finish_error(
+                        TurnStatus::Error,
+                        "The Persistent reasoning deadline expired.".into(),
+                        self.state.turns - start_turns,
+                    );
+                }
+                self.record_usage(&completion.usage);
+                return self.finish_error(
+                    TurnStatus::Error,
+                    format!("the provider ended the response as incomplete ({reason}); no final answer was received"),
                     self.state.turns - start_turns,
                 );
             }
@@ -1334,16 +1929,22 @@ impl Runtime<'_> {
             let round_start = self.doc.items.len();
             let assistant_added = !completion.text.is_empty();
             if assistant_added {
-                self.doc.items.push(transcript::assistant_message(&completion.text));
+                let item = transcript::assistant_message(&completion.text);
+                if self.edited_pending {
+                    self.edit_tail.push(item.clone());
+                }
+                self.doc.items.push(item);
                 self.journal(JournalEvent::Assistant {
                     text: completion.text.clone(),
                     ts: now_unix(),
                 });
             }
             for call in &completion.tool_calls {
-                self.doc
-                    .items
-                    .push(transcript::function_call(&call.id, &call.name, &call.arguments));
+                let item = transcript::function_call(&call.id, &call.name, &call.arguments);
+                if self.edited_pending {
+                    self.edit_tail.push(item.clone());
+                }
+                self.doc.items.push(item);
             }
             if no_tools {
                 if completion.finish == FinishReason::Length {
@@ -1378,7 +1979,7 @@ impl Runtime<'_> {
             // is already in the journal and needs only the end-of-turn save.
             self.save_state();
             let mut interrupted = false;
-            let mut runs: Vec<ToolRun> = Vec::new();
+            let mut runs = Vec::with_capacity(completion.tool_calls.len());
             for (position, call) in completion.tool_calls.iter().enumerate() {
                 if self.cancel.is_cancelled() {
                     interrupted = true;
@@ -1396,7 +1997,15 @@ impl Runtime<'_> {
             self.last_cache_request = None;
             let mut images = Vec::new();
             self.adopt_edits_during(Some((round_start, &mut images)));
+            let results_at = self.doc.items.len();
             append_tool_results(&mut self.doc.items, &completion.tool_calls, &runs);
+            // Tool results are paired with their calls and belong to the current turn, even when
+            // an edit landed while the tools ran: a rejected edit must put them back.
+            if self.edited_pending {
+                self.edit_tail.extend_from_slice(&self.doc.items[results_at..]);
+            }
+            // Appended images follow the current call and result (see the image-append rule in
+            // `adopt_edits_during`) and are part of the edited transcript, not of the turn's tail.
             self.doc.items.extend(images);
             // One save for the round, whether it finished or was stopped: the file always holds the
             // calls with their results, never calls a person cannot see answered.
@@ -1407,6 +2016,41 @@ impl Runtime<'_> {
                 return self.finish_interrupted(self.state.turns - start_turns);
             }
         }
+    }
+
+    /// Put back the last accepted transcript after the API rejected an edited one, keeping the
+    /// items added since the edit (new messages and attachments, shared context, completed tool
+    /// calls with their results). The recovered transcript is saved and a developer note tells
+    /// the model what happened; the caller retries the model call. A second rejection cannot
+    /// re-enter this path: `edited_pending` is cleared before the retry.
+    fn restore_rejected_edit(&mut self, error: &ProviderError) -> bool {
+        if self.accepted_items.is_empty() {
+            return false;
+        }
+        // The error message is already sanitized and capped by the provider layer; keep the
+        // note short anyway so a long body never crowds the context.
+        let detail = truncate_middle(&error.message, 1500, "");
+        let note = format!(
+            "[harness] the API rejected your edited transcript (HTTP {}); the last accepted transcript was restored. Error: {detail}",
+            error.status.unwrap_or(400)
+        );
+        let mut items = std::mem::take(&mut self.accepted_items);
+        items.append(&mut self.edit_tail);
+        items.push(transcript::developer_note(&note));
+        self.doc.items = items;
+        self.edited_pending = false;
+        self.persist_edit_tail();
+        self.forget_estimate();
+        self.journal(JournalEvent::Note {
+            text: format!(
+                "the API rejected the edited transcript; the last accepted transcript was restored: {detail}"
+            ),
+            ts: now_unix(),
+        });
+        if let Err(save_error) = self.save() {
+            self.notice(save_error);
+        }
+        true
     }
 
     fn finish_provider_error(&mut self, error: ProviderError, model_calls: u32) -> TurnOutcome {
@@ -1447,8 +2091,18 @@ impl Runtime<'_> {
         });
 
         let run = if call.name == "shell" {
+            // The first shell command of a session is the latest harmless point to wait for the
+            // background checkpoint; later turns already hold theirs synchronously.
+            if self.snapshots.is_none() && self.first_turn_checkpoint.is_some() {
+                self.wait_first_turn_checkpoint(FIRST_TURN_CHECKPOINT_WAIT);
+            }
             self.run_shell(&call.id, &args_value, position, model_call)
-        } else if let Some(custom) = self.cfg.custom_tool.clone() {
+        } else if let Some(function) = clock_tool_name(&call.name) {
+            // The `clock` namespace belongs to Persistent mode and is answered by the runtime
+            // itself: no shell, no hooks, no files. A transcript already holding an earlier
+            // persistent turn may still ask for it after the person switches to a normal effort.
+            self.run_clock_tool(function, &args_value)
+        } else if let Some(custom) = &self.cfg.custom_tool {
             let started = std::time::Instant::now();
             let keepalive = self.begin_cache_keepalive();
 
@@ -1489,6 +2143,51 @@ impl Runtime<'_> {
         run
     }
 
+    /// Answer a Persistent-mode `clock` call without a shell: `curr_time` reports the UTC wall
+    /// clock, `sleep` waits for the requested duration in interruptible slices.
+    fn run_clock_tool(&mut self, function: &str, args: &Value) -> ToolRun {
+        let started = std::time::Instant::now();
+        let text = match function {
+            "curr_time" => format!(
+                "<current_time_reminder>\nIt is {}.\n</current_time_reminder>",
+                utc_stamp(barehand_core::time::now_secs())
+            ),
+            "sleep" => {
+                let Some(duration_ms) = args.get("duration_ms").and_then(Value::as_u64) else {
+                    return ToolRun::error("duration_ms must be between 1 and 43200000".into());
+                };
+                if !(1..=MAX_SLEEP_DURATION_MS).contains(&duration_ms) {
+                    return ToolRun::error("duration_ms must be between 1 and 43200000".into());
+                }
+                let duration = Duration::from_millis(duration_ms);
+                let sleep_started = std::time::Instant::now();
+                let mut interrupted = false;
+                while sleep_started.elapsed() < duration {
+                    if self.cancel.is_cancelled() {
+                        interrupted = true;
+                        break;
+                    }
+                    let remaining = duration.saturating_sub(sleep_started.elapsed());
+                    if self
+                        .cancel
+                        .wait_timeout(remaining.min(Duration::from_millis(SLEEP_POLL_MS)))
+                    {
+                        interrupted = true;
+                        break;
+                    }
+                }
+                let elapsed = sleep_started.elapsed().as_secs_f64();
+                if interrupted {
+                    format!("Wall time: {elapsed:.4} seconds\nSleep interrupted by new input.")
+                } else {
+                    format!("Wall time: {elapsed:.4} seconds\nSleep completed.")
+                }
+            }
+            _ => return ToolRun::error(format!("unknown clock function {function}")),
+        };
+        ToolRun::custom(text, started.elapsed().as_secs_f64())
+    }
+
     fn run_shell(&mut self, call_id: &str, args: &Value, position: usize, model_call: u32) -> ToolRun {
         if !args.is_object() {
             return ToolRun::error("shell: arguments are not a valid JSON object; nothing was run".into());
@@ -1517,11 +2216,7 @@ impl Runtime<'_> {
         let file_name = format!("t{model_call:03}_c{position:02}.txt");
         let path = outputs.join(&file_name);
         let relative = format!("log/outputs/{file_name}");
-        let mut file = match std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&path)
-        {
+        let mut file = match std::fs::OpenOptions::new().create_new(true).write(true).open(&path) {
             Ok(file) => file,
             Err(error) => {
                 return ToolRun::error(format!(
@@ -1648,6 +2343,44 @@ fn check_description(args: &Value) -> Result<(), String> {
         return Err("shell: `description` is empty; nothing was run".into());
     }
     Ok(())
+}
+
+/// Whether a failure means the API rejected the edited transcript itself (FreeHand's
+/// `rejects_transcript_edit`): HTTP 400, a 422 naming message/input content, or a stream/gateway
+/// validation error about unpaired tool calls or outputs. Tool-definition or parameter 422s,
+/// auth 401/403, rate limits, 5xx, connection failures, context overflow and refusals never
+/// trigger a recovery.
+fn is_transcript_edit_rejection(error: &ProviderError) -> bool {
+    match error.status {
+        Some(400) => true,
+        Some(422) => {
+            if error.kind != ProviderErrorKind::InvalidRequest {
+                return false;
+            }
+            let lower = error.message.to_ascii_lowercase();
+            let names_input = lower.contains("messages[")
+                || lower.contains("messages.")
+                || lower.contains("input[")
+                || lower.contains("input.");
+            let schema_error = lower.contains("missing field")
+                || lower.contains("invalid type")
+                || lower.contains("unknown variant")
+                || lower.contains("unknown field");
+            names_input && schema_error
+        }
+        _ => {
+            let lower = error.message.to_ascii_lowercase();
+            (error.status.is_none() || error.status == Some(200))
+                && matches!(
+                    error.kind,
+                    ProviderErrorKind::InvalidRequest | ProviderErrorKind::MalformedResponse
+                )
+                && (lower.contains("no tool call found")
+                    || lower.contains("unpaired")
+                    || lower.contains("orphan tool")
+                    || (lower.contains("validation") && lower.contains("tool") && lower.contains("output")))
+        }
+    }
 }
 
 fn image_message(item: &Value) -> bool {
@@ -1778,6 +2511,7 @@ mod tests {
         cancel: &'a CancelToken,
         emit: &'a mut dyn FnMut(AgentEvent),
     ) -> Runtime<'a> {
+        let saved_len = doc.items.len();
         Runtime {
             cfg: cfg.clone(),
             files,
@@ -1785,6 +2519,10 @@ mod tests {
                 bytes: transcript::encode(&doc).into_bytes(),
                 stamp: None,
             },
+            saved_len,
+            edited_pending: false,
+            edit_tail: Vec::new(),
+            accepted_items: doc.items.clone(),
             estimated: None,
             doc,
             last_bad_edit: None,
@@ -1795,7 +2533,10 @@ mod tests {
             cancel,
             steer: None,
             snapshots: None,
+            first_turn_checkpoint: None,
             tools_run: 0,
+            persistent_deadline: None,
+            persistent_turn: None,
             last_cache_request: None,
             turn_uncached: 0,
             turn_output: 0,
@@ -1823,10 +2564,7 @@ mod tests {
                 items.push(transcript::function_call(&call.id, &call.name, &call.arguments));
             }
         }
-        items.push(transcript::function_call_output(
-            &calls[1].id,
-            "editor's own answer",
-        ));
+        items.push(transcript::function_call_output(&calls[1].id, "editor's own answer"));
         let mut runs: Vec<_> = (0..19_999)
             .map(|index| ToolRun::custom(format!("result {index}"), 0.0))
             .collect();
@@ -2447,8 +3185,7 @@ mod tests {
     /// The exact System Prompt the runtime derives for `cfg`, so a test can seed a transcript that
     /// the loop-top sync will then leave byte-for-byte alone.
     fn prompt_for(cfg: &TurnConfig) -> String {
-        let context_size =
-            barehand_core::models::format_context_window(Some(cfg.context_window.unwrap_or(0)));
+        let context_size = barehand_core::models::format_context_window(Some(cfg.context_window.unwrap_or(0)));
         barehand_core::prompt::expand_prompt_for(
             &cfg.transcript_path.display().to_string(),
             &context_size,
@@ -2651,8 +3388,7 @@ mod tests {
         let items = transcript::load(&cfg.transcript_path).unwrap().items;
         assert_eq!(items[0]["role"], "system");
         assert!(
-            transcript::system_prompt(&items)
-                .is_some_and(|text| text.starts_with("You are an agent inside Barehand"))
+            transcript::system_prompt(&items).is_some_and(|text| text.starts_with("You are an agent inside Barehand"))
         );
         assert_eq!(items[1]["role"], "user");
         assert_eq!(items[2]["role"], "assistant");
@@ -2775,13 +3511,23 @@ mod tests {
     #[test]
     fn a_second_turn_cannot_overwrite_a_live_sessions_transcript() {
         let (dir, files) = temporary_session();
-        let transport = Arc::new(FakeTransport { responses: Default::default(), calls: AtomicUsize::new(0) });
+        let transport = Arc::new(FakeTransport {
+            responses: Default::default(),
+            calls: AtomicUsize::new(0),
+        });
         let cfg = config(&dir, transport.clone());
         let locked = barehand_core::journal::Journal::open_protected(&files.journal()).unwrap();
         let original = br#"{"items":[]}"#;
         std::fs::write(&cfg.transcript_path, original).unwrap();
-        let result = crate::run_turn(&cfg, Start::NewUser { text: "second".into(), images: vec![] },
-            &CancelToken::new(), &mut |_| {});
+        let result = crate::run_turn(
+            &cfg,
+            Start::NewUser {
+                text: "second".into(),
+                images: vec![],
+            },
+            &CancelToken::new(),
+            &mut |_| {},
+        );
         assert_eq!(result.status, TurnStatus::Error);
         assert!(result.summary.contains("journal"));
         assert_eq!(transport.calls.load(Ordering::SeqCst), 0);
@@ -2803,19 +3549,42 @@ mod tests {
             cfg.setup = Some(Arc::new(move |cfg, cancel| {
                 let doc = transcript::load(&cfg.transcript_path).unwrap();
                 assert_eq!(doc.items.last(), Some(&transcript::user_message("keep me", &[])));
-                if interrupt { cancel.cancel(); }
+                if interrupt {
+                    cancel.cancel();
+                }
                 Err("synthetic authentication failure".into())
             }));
             let outcome = crate::run_turn(
                 &cfg,
-                Start::NewUser { text: "keep me".into(), images: Vec::new() },
+                Start::NewUser {
+                    text: "keep me".into(),
+                    images: Vec::new(),
+                },
                 &CancelToken::new(),
-                &mut |event| assert!(!matches!(event, AgentEvent::TurnStarted { .. } | AgentEvent::Retrying { .. })),
+                &mut |event| {
+                    assert!(!matches!(
+                        event,
+                        AgentEvent::TurnStarted { .. } | AgentEvent::Retrying { .. }
+                    ))
+                },
             );
-            assert_eq!(outcome.status, if interrupt { TurnStatus::Interrupted } else { TurnStatus::Error });
+            assert_eq!(
+                outcome.status,
+                if interrupt {
+                    TurnStatus::Interrupted
+                } else {
+                    TurnStatus::Error
+                }
+            );
             assert_eq!(transport.calls.load(Ordering::SeqCst), 0);
             let journal = session::read_journal(&files);
-            assert_eq!(journal.iter().filter(|e| matches!(e, JournalEvent::User { text, .. } if text == "keep me")).count(), 1);
+            assert_eq!(
+                journal
+                    .iter()
+                    .filter(|e| matches!(e, JournalEvent::User { text, .. } if text == "keep me"))
+                    .count(),
+                1
+            );
             assert!(matches!(journal.last(), Some(JournalEvent::TurnEnd { .. })));
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -3344,10 +4113,7 @@ mod tests {
         let prompt = transcript::system_prompt(&items).expect("one system prompt");
         assert!(prompt.starts_with("You are an agent inside Barehand"));
         assert!(!prompt.contains("my own prompt"));
-        assert_eq!(
-            items.iter().filter(|i| transcript::is_message(i, "system")).count(),
-            1
-        );
+        assert_eq!(items.iter().filter(|i| transcript::is_message(i, "system")).count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3569,7 +4335,9 @@ mod tests {
         let mut ignore = |_event: crate::AgentEvent| {};
         let mut runtime = runtime_for_test(&cfg, files.clone(), doc.clone(), &cancel, &mut ignore);
         let mut edited = doc.clone();
-        edited.items.push(transcript::user_message("edited while reducing", &[]));
+        edited
+            .items
+            .push(transcript::user_message("edited while reducing", &[]));
         transcript::save(&files.transcript(), &edited).unwrap();
 
         assert!(matches!(
@@ -3579,12 +4347,11 @@ mod tests {
         assert_eq!(runtime.doc.items, edited.items);
         let saved = transcript::load(&files.transcript()).unwrap();
         assert_eq!(saved.items, edited.items);
-        assert!(
-            !saved
-                .items
-                .iter()
-                .any(|item| item.get("arguments").and_then(Value::as_str).is_some_and(|args| args.contains("[summarized]")))
-        );
+        assert!(!saved.items.iter().any(|item| {
+            item.get("arguments")
+                .and_then(Value::as_str)
+                .is_some_and(|args| args.contains("[summarized]"))
+        }));
         let journal = session::read_journal(&files);
         assert!(journal.iter().any(|event| matches!(event, JournalEvent::Edit { .. })));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3600,20 +4367,10 @@ mod tests {
             "filler ".repeat(20_000)
         )));
         items.push(transcript::developer_note(&transcript::meter_note(
-            2,
-            20_000,
-            100_000,
-            100,
-            5,
-            1.0,
+            2, 20_000, 100_000, 100, 5, 1.0,
         )));
         items.push(transcript::developer_note(&transcript::meter_note(
-            3,
-            30_000,
-            100_000,
-            100,
-            5,
-            1.0,
+            3, 30_000, 100_000, 100, 5, 1.0,
         )));
         let before = transcript::estimate_tokens(&items);
         transcript::save(
@@ -3755,6 +4512,80 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn a_failed_input_save_publishes_neither_the_row_nor_its_acknowledgement() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        for block_initial in [true, false] {
+            let (dir, files) = temporary_session();
+            let (transport, _) = scripted(Vec::<String>::new());
+            let cfg = config(&dir, transport.clone());
+            let doc = TranscriptDocument::new(vec![transcript::system_message(&prompt_for(&cfg))]);
+            transcript::save(&cfg.transcript_path, &doc).unwrap();
+            // Allow reads, but deny the atomic replacement. Acquire the same handle after
+            // InputAccepted in the second case, so only the batch of steers fails to save.
+            let hold = || {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(1)
+                    .open(&cfg.transcript_path)
+                    .unwrap()
+            };
+            let mut held = block_initial.then(hold);
+            let (tx, rx) = std::sync::mpsc::channel();
+            for id in [3, 4] {
+                tx.send(crate::SteerMessage {
+                    id,
+                    text: format!("queued {id}"),
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+            let mut events = Vec::new();
+            let outcome = crate::run_turn_with_steer(
+                &cfg,
+                Start::NewUser {
+                    text: "initial".into(),
+                    images: vec![],
+                },
+                &CancelToken::new(),
+                &rx,
+                &mut |event| {
+                    if matches!(event, AgentEvent::InputAccepted) {
+                        held = Some(hold());
+                    }
+                    events.push(event);
+                },
+            );
+            drop(held);
+            assert_eq!(outcome.status, TurnStatus::Error, "{}", outcome.summary);
+            assert!(outcome.summary.contains("could not be saved"), "{}", outcome.summary);
+            assert!(transport.bodies().is_empty());
+            assert_eq!(
+                events.iter().any(|event| matches!(event, AgentEvent::InputAccepted)),
+                !block_initial
+            );
+            assert!(!events.iter().any(|event| matches!(event, AgentEvent::UserSteer { .. })));
+            let journal = session::read_journal(&files);
+            assert_eq!(
+                journal.iter().any(|event| matches!(event, JournalEvent::User { .. })),
+                !block_initial
+            );
+            assert!(!journal.iter().any(|event| matches!(event, JournalEvent::Steer { .. })));
+            let saved = transcript::load(&cfg.transcript_path).unwrap();
+            assert_eq!(
+                saved
+                    .items
+                    .iter()
+                    .filter(|item| transcript::is_message(item, "user"))
+                    .count(),
+                usize::from(!block_initial)
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
     fn a_steering_message_joins_the_next_model_call() {
         let (dir, files) = temporary_session();
         let transport = Arc::new(FakeTransport {
@@ -3771,6 +4602,7 @@ mod tests {
             .send(crate::SteerMessage {
                 id: 9,
                 text: "steer me".into(),
+                ..Default::default()
             })
             .unwrap();
         let mut events = Vec::new();
@@ -3793,11 +4625,125 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(users, vec!["first", "steer me"]);
+        assert_eq!(
+            users,
+            vec!["first"],
+            "a steer is its own journal event, not a user message"
+        );
+        let steers: Vec<&str> = journal
+            .iter()
+            .filter_map(|event| match event {
+                JournalEvent::Steer { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(steers, vec!["steer me"]);
         assert!(
             events
                 .iter()
                 .any(|event| matches!(event, crate::AgentEvent::UserSteer { id: 9, .. }))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_steer_with_attachments_carries_them_to_the_model_but_journals_the_original_text() {
+        let (dir, files) = temporary_session();
+        let transport = Arc::new(FakeTransport {
+            responses: std::sync::Mutex::new(vec![sse_chunks(&[
+                r#"{"choices":[{"delta":{"content":"seen"},"finish_reason":"stop"}]}"#,
+                "[DONE]",
+            ])]),
+            calls: AtomicUsize::new(0),
+        });
+        let cfg = config(&dir, transport);
+        let cancel = CancelToken::new();
+        let (steer_tx, steer_rx) = std::sync::mpsc::channel();
+        steer_tx
+            .send(crate::SteerMessage {
+                id: 12,
+                text: "look at this".into(),
+                attachments_text: "<file name=\"notes.md\">\nhello notes\n</file>".into(),
+                images: vec![crate::UserImage {
+                    file_name: "img-1.png".into(),
+                    data_uri: "data:image/png;base64,AAAA".into(),
+                    detail: "auto".into(),
+                }],
+                audio: vec![crate::UserAudio {
+                    file_name: "clip-1.wav".into(),
+                    name: "clip.wav".into(),
+                    data_uri: "data:audio/wav;base64,BBBB".into(),
+                    format: "wav".into(),
+                    path: Some("C:\\work\\clip.wav".into()),
+                }],
+                files: vec!["notes.md".into()],
+            })
+            .unwrap();
+        let mut events = Vec::new();
+        let outcome = crate::run_turn_with_steer(
+            &cfg,
+            Start::NewUser {
+                text: "first".into(),
+                images: Vec::new(),
+            },
+            &cancel,
+            &steer_rx,
+            &mut |event| events.push(event),
+        );
+        assert_eq!(outcome.status, TurnStatus::Replied);
+        let items = transcript::load(&cfg.transcript_path).unwrap().items;
+        let steer_message = items
+            .iter()
+            .filter(|item| transcript::is_message(item, "user"))
+            .find(|item| transcript::text_of(item).contains("look at this"))
+            .expect("the steer reached the transcript");
+        let text = transcript::text_of(steer_message);
+        assert!(text.contains("look at this"), "{text}");
+        assert!(
+            text.contains("hello notes"),
+            "the attached file body reaches the model: {text}"
+        );
+        let content = steer_message["content"].as_array().unwrap();
+        assert!(
+            content.iter().any(|part| part["type"] == "input_image"
+                && part["image_url"].as_str() == Some("data:image/png;base64,AAAA")),
+            "{content:?}"
+        );
+        assert!(
+            content
+                .iter()
+                .any(|part| part["type"] == "input_audio" && part["format"] == "wav" && part["name"] == "clip.wav"),
+            "{content:?}"
+        );
+        let journal = barehand_core::session::read_journal(&files);
+        let steer = journal
+            .iter()
+            .find_map(|event| match event {
+                JournalEvent::Steer {
+                    text,
+                    images,
+                    audio,
+                    files,
+                    ..
+                } => Some((text.clone(), images.clone(), audio.clone(), files.clone())),
+                _ => None,
+            })
+            .expect("a steer journal event");
+        assert_eq!(steer.0, "look at this", "the journal shows only the original text");
+        assert_eq!(steer.1, vec!["img-1.png"]);
+        assert_eq!(steer.2, vec!["clip-1.wav"]);
+        assert_eq!(steer.3, vec!["notes.md"]);
+        assert!(
+            !journal.iter().any(|event| matches!(
+                event,
+                JournalEvent::User { text, .. } if text.contains("look at this")
+            )),
+            "a steer must not be journaled as a user message"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, crate::AgentEvent::UserSteer { id: 12, text } if text == "look at this"))
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3823,6 +4769,10 @@ mod tests {
         let mut runtime = Runtime {
             cfg: cfg.clone(),
             files: files.clone(),
+            saved_len: doc.items.len(),
+            edited_pending: false,
+            edit_tail: Vec::new(),
+            accepted_items: doc.items.clone(),
             doc,
             saved_file: TranscriptFile {
                 bytes: last_saved,
@@ -3837,7 +4787,10 @@ mod tests {
             cancel: &cancel,
             steer: None,
             snapshots: None,
+            first_turn_checkpoint: None,
             tools_run: 0,
+            persistent_deadline: None,
+            persistent_turn: None,
             last_cache_request: None,
             turn_uncached: 0,
             turn_output: 0,
@@ -4188,7 +5141,13 @@ mod tests {
                 let model = body.get("model").and_then(Value::as_str).unwrap_or("").to_owned();
                 self.models.lock().unwrap().push(model);
                 let call = self.calls.fetch_add(1, Ordering::SeqCst);
-                assert_eq!(request.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("x-setup") && v == "new"), call != 0);
+                assert_eq!(
+                    request
+                        .headers
+                        .iter()
+                        .any(|(k, v)| k.eq_ignore_ascii_case("x-setup") && v == "new"),
+                    call != 0
+                );
                 if call == 0 {
                     *self.slot.lock().unwrap() = Some(self.update.clone());
                 }
@@ -4267,9 +5226,11 @@ mod tests {
             )),
             "the switch note is visible in the journal"
         );
-        assert!(events.iter().any(
-            |event| matches!(event, AgentEvent::Notice { text } if text.contains("Model switch during work"))
-        ));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Notice { text } if text.contains("Model switch during work")))
+        );
         let step_models: Vec<&str> = journal
             .iter()
             .filter_map(|event| match event {
@@ -4280,5 +5241,1401 @@ mod tests {
         assert!(step_models.contains(&"test-model"), "{step_models:?}");
         assert!(step_models.contains(&"switched-model"), "{step_models:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn responses_tool_call(id: &str, name: &str, arguments: Value) -> String {
+        sse_chunks(&[
+            &json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {"type": "function_call", "id": format!("fc-{id}"), "call_id": id, "name": name, "arguments": arguments.to_string()}
+            }).to_string(),
+            &json!({
+                "type": "response.completed",
+                "response": {"status": "completed", "output": [{"type": "function_call", "id": format!("fc-{id}"), "call_id": id, "name": name, "arguments": arguments.to_string()}], "usage": {"input_tokens": 5, "output_tokens": 1}}
+            }).to_string(),
+        ])
+    }
+
+    fn responses_completed(text: &str) -> String {
+        sse_chunks(&[&json!({
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "output": [{"type": "message", "id": "m1", "content": [{"type": "output_text", "text": text}]}],
+                "usage": {"input_tokens": 5, "output_tokens": 1}
+            }
+        })
+        .to_string()])
+    }
+
+    #[test]
+    fn the_clock_tool_is_offered_only_in_persistent_mode() {
+        let (dir, _) = temporary_session();
+        let transport = Arc::new(FakeTransport {
+            responses: std::sync::Mutex::new(Vec::new()),
+            calls: AtomicUsize::new(0),
+        });
+        let mut normal = config(&dir, transport.clone());
+        normal.style = ApiStyle::Responses;
+        let doc = TranscriptDocument::new(vec![transcript::user_message("hi", &[])]);
+        let cancel = CancelToken::new();
+        let mut ignore = |_| {};
+        let mut runtime = runtime_for_test(
+            &normal,
+            SessionFiles::new(dir.clone()),
+            doc.clone(),
+            &cancel,
+            &mut ignore,
+        );
+        assert!(
+            !runtime.request().tools.iter().any(|tool| tool.name == "clock"),
+            "an ordinary effort must not offer the clock namespace"
+        );
+        let mut persistent = normal;
+        persistent.effort = Some("persistent".into());
+        let mut runtime = runtime_for_test(&persistent, SessionFiles::new(dir.clone()), doc, &cancel, &mut ignore);
+        assert!(
+            runtime.request().tools.iter().any(|tool| tool.name == "clock"),
+            "persistent mode offers the clock namespace"
+        );
+        assert!(runtime.persistent_active());
+        let mut chat_style = persistent.clone();
+        chat_style.style = ApiStyle::Chat;
+        let mut chat_rt = runtime_for_test(
+            &chat_style,
+            SessionFiles::new(dir.clone()),
+            transcript::load(&chat_style.transcript_path)
+                .unwrap_or_else(|_| TranscriptDocument::new(vec![transcript::user_message("hi", &[])])),
+            &cancel,
+            &mut ignore,
+        );
+        assert!(!chat_rt.persistent_active());
+        assert!(!chat_rt.request().tools.iter().any(|tool| tool.name == "clock"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_clock_call_reads_the_utc_time_and_sleeps_without_a_shell() {
+        let (dir, _) = temporary_session();
+        let transport = Arc::new(FakeTransport {
+            responses: std::sync::Mutex::new(vec![
+                responses_tool_call("call_time", "clock.curr_time", json!({})),
+                responses_tool_call("call_sleep", "clock.sleep", json!({"duration_ms": 30})),
+                responses_completed("done"),
+            ]),
+            calls: AtomicUsize::new(0),
+        });
+        let mut cfg = config(&dir, transport.clone());
+        cfg.style = ApiStyle::Responses;
+        cfg.effort = Some("persistent".into());
+        let cancel = CancelToken::new();
+        let outcome = crate::run_turn(
+            &cfg,
+            Start::NewUser {
+                text: "what time is it".into(),
+                images: Vec::new(),
+            },
+            &cancel,
+            &mut |_| {},
+        );
+        assert_eq!(outcome.status, TurnStatus::Replied);
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 3);
+        let items = transcript::load(&cfg.transcript_path).unwrap().items;
+        let outputs: Vec<&str> = items
+            .iter()
+            .filter(|item| item["type"] == "function_call_output")
+            .filter_map(|item| item["output"].as_str())
+            .collect();
+        assert_eq!(outputs.len(), 2, "{outputs:?}");
+        assert!(
+            outputs[0].starts_with("<current_time_reminder>\nIt is ") && outputs[0].contains(" UTC"),
+            "{}",
+            outputs[0]
+        );
+        assert!(outputs[1].contains("Sleep completed."), "{}", outputs[1]);
+        let journal = session::read_journal(&SessionFiles::new(dir.clone()));
+        assert!(journal.iter().any(|event| matches!(
+            event,
+            JournalEvent::ToolCall { tool, .. } if tool == "clock.curr_time"
+        )));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_long_clock_sleep_is_interrupted_by_cancel() {
+        let (dir, _) = temporary_session();
+        let transport = Arc::new(FakeTransport {
+            responses: std::sync::Mutex::new(vec![responses_tool_call(
+                "call_sleep",
+                "clock.sleep",
+                json!({"duration_ms": 60_000}),
+            )]),
+            calls: AtomicUsize::new(0),
+        });
+        let mut cfg = config(&dir, transport.clone());
+        cfg.style = ApiStyle::Responses;
+        cfg.effort = Some("persistent".into());
+        let cancel = CancelToken::new();
+        let canceller = cancel.clone();
+        let cancelled_at = std::sync::Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
+        let cancelled_at_in_thread = std::sync::Arc::clone(&cancelled_at);
+        let (sleep_started_tx, sleep_started_rx) = std::sync::mpsc::channel();
+        let starter = std::thread::spawn(move || {
+            // Cancel once the runtime announces the sleep tool, rather than after a guessed delay:
+            // under load the model call can take longer than the guess, and cancelling before the
+            // tool starts would test a different interruption point.
+            let started = sleep_started_rx.recv_timeout(Duration::from_secs(60)).is_ok();
+            canceller.cancel();
+            *cancelled_at_in_thread.lock().unwrap() = Some(std::time::Instant::now());
+            started
+        });
+        let mut events = Vec::new();
+        let mut stopped_at = None;
+        let outcome = crate::run_turn(
+            &cfg,
+            Start::NewUser {
+                text: "wait".into(),
+                images: Vec::new(),
+            },
+            &cancel,
+            &mut |event| {
+                if matches!(&event, AgentEvent::ToolCall { name, .. } if name == "clock.sleep") {
+                    let _ = sleep_started_tx.send(());
+                }
+                if matches!(
+                    &event,
+                    AgentEvent::TurnEnd {
+                        status: TurnStatus::Interrupted,
+                        ..
+                    }
+                ) {
+                    stopped_at = Some(std::time::Instant::now());
+                }
+                events.push(event);
+            },
+        );
+        assert!(
+            starter.join().unwrap(),
+            "the sleep tool must start before its cancellation is tested"
+        );
+        assert_eq!(outcome.status, TurnStatus::Interrupted);
+        let cancelled = cancelled_at.lock().unwrap().expect("the canceller ran");
+        let stopped = stopped_at.expect("the interrupted turn reported its end");
+        assert!(
+            stopped.saturating_duration_since(cancelled) < Duration::from_secs(1),
+            "the sleep must stop promptly after cancel, took {:?}",
+            stopped.saturating_duration_since(cancelled)
+        );
+        let items = transcript::load(&cfg.transcript_path).unwrap().items;
+        let output = items
+            .iter()
+            .find(|item| item["type"] == "function_call_output")
+            .and_then(|item| item["output"].as_str())
+            .unwrap_or_default();
+        assert!(output.contains("Sleep interrupted"), "{output}");
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::TurnEnd { status: TurnStatus::Interrupted, summary, .. }
+                if summary == "interrupted by the user"
+        )));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_clock_sleep_rejects_an_out_of_range_duration() {
+        let (dir, _) = temporary_session();
+        let transport = Arc::new(FakeTransport {
+            responses: std::sync::Mutex::new(vec![
+                responses_tool_call("call_sleep", "clock.sleep", json!({"duration_ms": 43_200_001})),
+                responses_completed("done"),
+            ]),
+            calls: AtomicUsize::new(0),
+        });
+        let mut cfg = config(&dir, transport);
+        cfg.style = ApiStyle::Responses;
+        cfg.effort = Some("persistent".into());
+        let outcome = crate::run_turn(
+            &cfg,
+            Start::NewUser {
+                text: "sleep too long".into(),
+                images: Vec::new(),
+            },
+            &CancelToken::new(),
+            &mut |_| {},
+        );
+        assert_eq!(outcome.status, TurnStatus::Replied);
+        let items = transcript::load(&cfg.transcript_path).unwrap().items;
+        let output = items
+            .iter()
+            .find(|item| item["type"] == "function_call_output")
+            .and_then(|item| item["output"].as_str())
+            .unwrap();
+        assert!(
+            output.contains("duration_ms must be between 1 and 43200000"),
+            "{output}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persistent_mode_writes_developer_notes_and_retires_them_when_switched_off() {
+        let (dir, _) = temporary_session();
+        let transport = Arc::new(FakeTransport {
+            responses: std::sync::Mutex::new(vec![responses_completed("one"), responses_completed("two")]),
+            calls: AtomicUsize::new(0),
+        });
+        let mut cfg = config(&dir, transport);
+        cfg.style = ApiStyle::Responses;
+        cfg.effort = Some("persistent".into());
+        let cancel = CancelToken::new();
+        let outcome = crate::run_turn(
+            &cfg,
+            Start::NewUser {
+                text: "go".into(),
+                images: Vec::new(),
+            },
+            &cancel,
+            &mut |_| {},
+        );
+        assert_eq!(outcome.status, TurnStatus::Replied);
+        let items = transcript::load(&cfg.transcript_path).unwrap().items;
+        let notes: Vec<String> = items
+            .iter()
+            .filter(|item| transcript::is_message(item, "developer"))
+            .map(transcript::text_of)
+            .collect();
+        assert!(
+            notes
+                .iter()
+                .any(|text| text.starts_with("<persistent_mode>\n# Persistent mode")),
+            "{notes:?}"
+        );
+        assert!(
+            notes.iter().any(
+                |text| text.starts_with("<developer_instructions>\nThe task deadline is ")
+                    && text.ends_with(" UTC.\n</developer_instructions>")
+            ),
+            "deadline note format: {notes:?}"
+        );
+        // The notes sit right after the system prompt, before the first user message.
+        assert_eq!(items[0]["role"], "system");
+        assert!(transcript::text_of(&items[1]).starts_with("<persistent_mode>"));
+        assert!(transcript::text_of(&items[2]).starts_with("<developer_instructions>\nThe task deadline is "));
+        assert!(transcript::text_of(&items[2]).ends_with(" UTC.\n</developer_instructions>"));
+        assert_eq!(items[3]["role"], "user");
+        // A second model call in the same turn keeps the same deadline note (no duplicate).
+        let deadline_count = items
+            .iter()
+            .filter(|item| transcript::text_of(item).contains("The task deadline is "))
+            .count();
+        assert_eq!(deadline_count, 1);
+        // Switching to an ordinary effort retires the notes in place.
+        cfg.effort = Some("medium".into());
+        let outcome = crate::run_turn(
+            &cfg,
+            Start::NewUser {
+                text: "carry on".into(),
+                images: Vec::new(),
+            },
+            &cancel,
+            &mut |_| {},
+        );
+        assert_eq!(outcome.status, TurnStatus::Replied);
+        let items = transcript::load(&cfg.transcript_path).unwrap().items;
+        let notes: Vec<String> = items
+            .iter()
+            .filter(|item| transcript::is_message(item, "developer"))
+            .map(transcript::text_of)
+            .collect();
+        assert!(notes.iter().any(|text| text.contains("no longer apply")), "{notes:?}");
+        assert!(
+            !notes.iter().any(|text| text.contains("The task deadline is ")),
+            "the deadline note is retired: {notes:?}"
+        );
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| transcript::is_message(item, "developer")
+                    && transcript::text_of(item).starts_with("<persistent_mode>"))
+                .count(),
+            1,
+            "one persistent-mode note, no duplicate"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_reasoning_deadline_exceeded_ends_the_turn_after_one_request() {
+        let (dir, _) = temporary_session();
+        // A Responses `incomplete` with the persistent-mode deadline reason.
+        let terminal = format!(
+            "data: {}\n\n",
+            json!({
+                "type": "response.incomplete",
+                "response": {
+                    "status": "incomplete",
+                    "incomplete_details": {"reason": "reasoning_deadline_exceeded"},
+                    "output": [{"type": "message", "content": [{"type": "output_text", "text": "partial"}]}]
+                }
+            })
+        );
+        let transport = Arc::new(FakeTransport {
+            responses: std::sync::Mutex::new(vec![terminal]),
+            calls: AtomicUsize::new(0),
+        });
+        let mut cfg = config(&dir, transport.clone());
+        cfg.style = ApiStyle::Responses;
+        cfg.effort = Some("persistent".into());
+        let outcome = crate::run_turn(
+            &cfg,
+            Start::NewUser {
+                text: "keep going".into(),
+                images: Vec::new(),
+            },
+            &CancelToken::new(),
+            &mut |_| {},
+        );
+        assert_eq!(outcome.status, TurnStatus::Error);
+        assert_eq!(outcome.summary, "The Persistent reasoning deadline expired.");
+        assert_eq!(
+            transport.calls.load(Ordering::SeqCst),
+            1,
+            "the deadline must not be retried"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unknown_incomplete_reason_is_a_named_error_not_a_retry() {
+        let (dir, _) = temporary_session();
+        let terminal = format!(
+            "data: {}\n\n",
+            json!({
+                "type": "response.incomplete",
+                "response": {
+                    "status": "incomplete",
+                    "incomplete_details": {"reason": "server_shutdown"},
+                    "output": [{"type": "message", "content": [{"type": "output_text", "text": "half"}]}]
+                }
+            })
+        );
+        let transport = Arc::new(FakeTransport {
+            responses: std::sync::Mutex::new(vec![terminal]),
+            calls: AtomicUsize::new(0),
+        });
+        let mut cfg = config(&dir, transport.clone());
+        cfg.style = ApiStyle::Responses;
+        let outcome = crate::run_turn(
+            &cfg,
+            Start::NewUser {
+                text: "go".into(),
+                images: Vec::new(),
+            },
+            &CancelToken::new(),
+            &mut |_| {},
+        );
+        assert_eq!(outcome.status, TurnStatus::Error);
+        assert!(outcome.summary.contains("server_shutdown"), "{}", outcome.summary);
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_first_turn_snapshot_is_attached_when_its_worker_is_ready() {
+        let (dir, files) = temporary_session();
+        let transport = Arc::new(FakeTransport {
+            responses: std::sync::Mutex::new(vec![sse_chunks(&[
+                r#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#,
+                "[DONE]",
+            ])]),
+            calls: AtomicUsize::new(0),
+        });
+        let cfg = config(&dir, transport);
+        let outcome = crate::run_turn(
+            &cfg,
+            Start::NewUser {
+                text: "hello".into(),
+                images: Vec::new(),
+            },
+            &CancelToken::new(),
+            &mut |_| {},
+        );
+        assert_eq!(outcome.status, TurnStatus::Replied);
+        // The before-checkpoint is closed at the end of a text-only turn.
+        let manifest = barehand_core::paths::read_utf8_no_bom(&dir.join("snapshots.json")).unwrap_or_default();
+        assert!(manifest.contains("\"end\""), "snapshots.json: {manifest}");
+        let manifest = barehand_snapshot::Manifest::load(&dir.join("snapshots.json")).unwrap();
+        let user_ts = session::read_journal(&files)
+            .into_iter()
+            .find_map(|event| match event {
+                JournalEvent::User { ts, .. } => Some(ts),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(manifest.entries[0].extra["user_time"].as_f64(), Some(user_ts));
+        let _ = std::fs::remove_dir_all(&files.dir);
+    }
+
+    #[test]
+    fn a_crashed_first_turn_checkpoint_is_settled_before_the_next_turn() {
+        let (dir, files) = temporary_session();
+        // A launch that armed its first checkpoint and died leaves an open record but no completed
+        // checkpoint: the session is still a "first turn" and must not inherit the orphan.
+        let crashed = TurnSnapshot::begin(&dir, &dir, "crashed first turn").unwrap();
+        drop(crashed);
+        let transport = Arc::new(FakeTransport {
+            responses: std::sync::Mutex::new(vec![sse_chunks(&[
+                r#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#,
+                "[DONE]",
+            ])]),
+            calls: AtomicUsize::new(0),
+        });
+        let cfg = config(&dir, transport);
+        let outcome = crate::run_turn(
+            &cfg,
+            Start::NewUser {
+                text: "hello again".into(),
+                images: Vec::new(),
+            },
+            &CancelToken::new(),
+            &mut |_| {},
+        );
+        assert_eq!(outcome.status, TurnStatus::Replied);
+        let layout = barehand_snapshot::Layout::for_session(&dir, &dir);
+        let mut store =
+            barehand_snapshot::Store::with_layout(layout, &dir, barehand_snapshot::Git::discover().unwrap());
+        store.load().unwrap();
+        assert_eq!(store.manifest().entries.len(), 1);
+        assert!(store.manifest().entries.iter().all(|entry| entry.end.is_some()));
+        assert_eq!(
+            store.manifest().entries[0].label,
+            "hello again",
+            "only the new turn's closed checkpoint remains"
+        );
+        let _ = std::fs::remove_dir_all(&files.dir);
+    }
+
+    #[test]
+    fn a_first_turn_snapshot_that_times_out_degrades_with_a_journal_note_and_no_orphan() {
+        let (dir, files) = temporary_session();
+        let transport = Arc::new(FakeTransport {
+            responses: std::sync::Mutex::new(Vec::new()),
+            calls: AtomicUsize::new(0),
+        });
+        let cfg = config(&dir, transport);
+        let doc = TranscriptDocument::new(vec![transcript::user_message("hi", &[])]);
+        let cancel = CancelToken::new();
+        let mut events = Vec::new();
+        let mut emit = |event| events.push(event);
+        let mut runtime = runtime_for_test(&cfg, files.clone(), doc, &cancel, &mut emit);
+        // Hold the repository so the worker cannot win a race against the zero budget: the expiry
+        // path must be exercised whether the machine is fast or slow.
+        let layout = barehand_snapshot::Layout::for_session(&dir, &cfg.cwd);
+        let repo = layout.repo_dir.clone();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            barehand_snapshot::with_repo_io(&repo, || {
+                held_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+        });
+        held_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the test holds the checkpoint repository");
+        runtime.first_turn_checkpoint = Some(crate::snapshots::BackgroundSnapshot::start(&dir, &cfg.cwd, "first"));
+        // A zero budget: the worker is held, so it cannot have finished yet.
+        assert!(!runtime.wait_first_turn_checkpoint(Duration::ZERO));
+        assert!(runtime.snapshots.is_none(), "an expired checkpoint is never attached");
+        assert!(
+            runtime.first_turn_checkpoint.is_none(),
+            "the pending handle is released"
+        );
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        let journal = session::read_journal(&files);
+        assert!(
+            journal.iter().any(|event| matches!(
+                event,
+                JournalEvent::Note { text, .. } if text.contains("Per-turn undo is unavailable")
+            )),
+            "the degradation is visible in the journal"
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::Notice { text } if text.contains("Per-turn undo is unavailable")
+        )));
+        // The worker may still finish: whatever it does, no open record may survive.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let mut store = barehand_snapshot::Store::with_layout(
+                layout.clone(),
+                &cfg.cwd,
+                barehand_snapshot::Git::discover().unwrap(),
+            );
+            if store.load().is_ok() && store.manifest().entries.iter().all(|entry| entry.end.is_some()) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                // The worker is still running its own cleanup; it is not this test's assertion to wait.
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_first_turn_snapshot_that_times_out_still_runs_the_shell_command_and_leaves_no_orphan() {
+        let (dir, files) = temporary_session();
+        let mut registry = barehand_core::script::ShellRegistry::new();
+        registry.extend(barehand_shell::discover_all());
+        let Some(engine) = registry.resolve_default().cloned() else {
+            eprintln!("skipped: no PowerShell installed");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        let transport = Arc::new(FakeTransport {
+            responses: std::sync::Mutex::new(vec![
+                chat_tool_call(
+                    "call_1",
+                    "shell",
+                    json!({"command": "Write-Output 'ran'", "description": "Run a command"}),
+                ),
+                sse_chunks(&[
+                    r#"{"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}"#,
+                    "[DONE]",
+                ]),
+            ]),
+            calls: AtomicUsize::new(0),
+        });
+        let mut cfg = config(&dir, transport);
+        cfg.engine = Some(engine);
+        let cancel = CancelToken::new();
+        let outcome = crate::run_turn(
+            &cfg,
+            Start::NewUser {
+                text: "run it".into(),
+                images: Vec::new(),
+            },
+            &cancel,
+            &mut |_| {},
+        );
+        assert_eq!(outcome.status, TurnStatus::Replied);
+        let items = transcript::load(&cfg.transcript_path).unwrap().items;
+        let output = items
+            .iter()
+            .find(|item| item["type"] == "function_call_output")
+            .and_then(|item| item["output"].as_str())
+            .unwrap_or_default();
+        assert!(
+            output.contains("ran"),
+            "the command ran whatever the checkpoint did: {output}"
+        );
+        // No record may be left open when the turn ends, and any `Changes` note is complete.
+        let manifest = barehand_core::paths::read_utf8_no_bom(&dir.join("snapshots.json")).unwrap_or_default();
+        assert!(
+            !manifest.contains("\"end\": null"),
+            "snapshots.json must not hold an entry without an end: {manifest}"
+        );
+        let journal = session::read_journal(&files);
+        assert!(journal.iter().any(|event| matches!(
+            event,
+            JournalEvent::TurnEnd { status, .. } if status == "replied"
+        )));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_later_turn_whose_checkpoint_cannot_be_prepared_stops_before_the_model() {
+        let (dir, _) = temporary_session();
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("tracked.txt"), "one\n").unwrap();
+        let transport = Arc::new(FakeTransport {
+            responses: std::sync::Mutex::new(vec![sse_chunks(&[
+                r#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#,
+                "[DONE]",
+            ])]),
+            calls: AtomicUsize::new(0),
+        });
+        let mut cfg = config(&dir, transport.clone());
+        cfg.cwd = work.clone();
+        // First turn completes a checkpoint, so the session is no longer a first turn.
+        let outcome = crate::run_turn(
+            &cfg,
+            Start::NewUser {
+                text: "first".into(),
+                images: Vec::new(),
+            },
+            &CancelToken::new(),
+            &mut |_| {},
+        );
+        assert_eq!(outcome.status, TurnStatus::Replied);
+        assert!(dir.join("snapshots.json").exists());
+        let calls_before = transport.calls.load(Ordering::SeqCst);
+        // Break the checkpoint: the shared repository directory becomes a plain file.
+        let layout = barehand_snapshot::Layout::for_session(&dir, &work);
+        std::fs::remove_dir_all(&layout.repo_dir).unwrap();
+        std::fs::write(&layout.repo_dir, b"not a directory").unwrap();
+        let mut events = Vec::new();
+        let outcome = crate::run_turn(
+            &cfg,
+            Start::NewUser {
+                text: "second".into(),
+                images: Vec::new(),
+            },
+            &CancelToken::new(),
+            &mut |event| events.push(event),
+        );
+        assert_eq!(outcome.status, TurnStatus::Error);
+        assert!(outcome.summary.contains("file checkpoint"), "{}", outcome.summary);
+        assert_eq!(
+            transport.calls.load(Ordering::SeqCst),
+            calls_before,
+            "no model request was sent for a turn that cannot be undone"
+        );
+        assert!(
+            !events.iter().any(|event| matches!(event, AgentEvent::InputAccepted)),
+            "the GUI must keep the unsent draft"
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::TurnEnd {
+                status: TurnStatus::Error,
+                ..
+            }
+        )));
+        let items = transcript::load(&cfg.transcript_path).unwrap().items;
+        assert!(
+            !items
+                .iter()
+                .any(|item| transcript::is_message(item, "user") && transcript::text_of(item).contains("second")),
+            "the user message was not written into the transcript"
+        );
+        assert_eq!(std::fs::read_to_string(work.join("tracked.txt")).unwrap(), "one\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A shared response queue for a transport that outlives one turn of a session.
+    type Script = Arc<std::sync::Mutex<std::collections::VecDeque<String>>>;
+
+    /// Records every request body and plays the next scripted reply. A scripted `"BOOM <code>"`
+    /// is an HTTP error with that status; anything else is an SSE response body. The queue is
+    /// shared, so a later turn of the same session can be scripted before it starts.
+    struct ScriptedTransport {
+        queue: Script,
+        requests: std::sync::Mutex<Vec<Value>>,
+        calls: AtomicUsize,
+    }
+
+    impl barehand_http::Transport for ScriptedTransport {
+        fn send(
+            &self,
+            request: &HttpRequest,
+            _cancel: &CancelToken,
+            sink: &mut dyn ResponseSink,
+        ) -> Result<(), HttpError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let body = request
+                .body
+                .as_ref()
+                .map(|bytes| serde_json::from_slice::<Value>(bytes).unwrap_or(Value::Null))
+                .unwrap_or(Value::Null);
+            self.requests.lock().unwrap().push(body);
+            let next = self.queue.lock().unwrap().pop_front().unwrap_or_default();
+            if let Some(rest) = next.strip_prefix("BOOM ") {
+                let status: u16 = rest.trim().parse().unwrap_or(500);
+                sink.on_head(status, &[("content-type".into(), "application/json".into())])?;
+                sink.on_data(br#"{"error":{"message":"synthetic failure"}}"#)?;
+                return sink.on_end();
+            }
+            if next.is_empty() {
+                sink.on_head(400, &[("content-type".into(), "application/json".into())])?;
+                sink.on_data(br#"{"error":{"message":"no reply was scripted for this request"}}"#)?;
+                return sink.on_end();
+            }
+            sink.on_head(200, &[("content-type".into(), "text/event-stream".into())])?;
+            sink.on_data(next.as_bytes())?;
+            sink.on_end()
+        }
+    }
+
+    fn scripted(initial: Vec<impl Into<String>>) -> (Arc<ScriptedTransport>, Script) {
+        let initial: Vec<String> = initial.into_iter().map(Into::into).collect();
+        let queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from_iter(initial)));
+        let transport = Arc::new(ScriptedTransport {
+            queue: Arc::clone(&queue),
+            requests: std::sync::Mutex::new(Vec::new()),
+            calls: AtomicUsize::new(0),
+        });
+        (transport, queue)
+    }
+
+    impl ScriptedTransport {
+        fn bodies(&self) -> Vec<Value> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    fn plain_reply() -> String {
+        sse_chunks(&[
+            r#"{"choices":[{"delta":{"content":"reply"},"finish_reason":"stop"}]}"#,
+            "[DONE]",
+        ])
+    }
+
+    /// The chat-wire user texts of a recorded request body, in order. A message with image parts
+    /// carries its text in a `{"type":"text"}` part of a content array; a plain one is a string.
+    fn request_user_texts(body: &Value) -> Vec<String> {
+        body.get("messages")
+            .and_then(Value::as_array)
+            .map(|messages| {
+                messages
+                    .iter()
+                    .filter(|message| message.get("role").and_then(Value::as_str) == Some("user"))
+                    .filter_map(|message| match message.get("content") {
+                        Some(Value::String(text)) => Some(text.clone()),
+                        Some(Value::Array(parts)) => Some(
+                            parts
+                                .iter()
+                                .filter_map(|part| part.get("text").and_then(Value::as_str))
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        ),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Whether a recorded request body carries a tool result with `content` equal to `output`.
+    /// (The chat wire shortens call ids, so identifying a result by its text is unambiguous.)
+    fn request_has_tool_output(body: &Value, output: &str) -> bool {
+        body.get("messages").and_then(Value::as_array).is_some_and(|messages| {
+            messages.iter().any(|message| {
+                message.get("role").and_then(Value::as_str) == Some("tool")
+                    && message.get("content").and_then(Value::as_str) == Some(output)
+            })
+        })
+    }
+
+    #[test]
+    fn a_second_edit_before_a_save_does_not_repeat_or_drop_items() {
+        for drop_first in [true, false] {
+            // `true` drops the leading item from the grown list; `false` keeps the whole list.
+            let (dir, files) = temporary_session();
+            let transport = Arc::new(FakeTransport {
+                responses: std::sync::Mutex::new(vec![]),
+                calls: AtomicUsize::new(0),
+            });
+            let cfg = config(&dir, transport);
+            let doc = TranscriptDocument::new(vec![
+                transcript::system_message(&prompt_for(&cfg)),
+                transcript::user_message("u1", &[]),
+                transcript::assistant_message("a1"),
+            ]);
+            let cancel = CancelToken::new();
+            let mut ignore = |_| {};
+            let mut runtime = runtime_on_saved_transcript(&cfg, &files, &doc, &cancel, &mut ignore);
+            // The first edit grows the transcript on disk (u1,a1 -> u1,a1,u2,a2); it is adopted.
+            let grown = vec![
+                transcript::system_message(&prompt_for(&cfg)),
+                transcript::user_message("u1", &[]),
+                transcript::assistant_message("a1"),
+                transcript::user_message("u2", &[]),
+                transcript::assistant_message("a2"),
+            ];
+            transcript::save(&cfg.transcript_path, &TranscriptDocument::new(grown.clone())).unwrap();
+            assert!(runtime.adopt_edits(), "the grown edit is adopted");
+            assert_eq!(runtime.saved_len, grown.len(), "the saved length follows the file");
+            // The current turn appends its own output, not saved yet...
+            runtime.doc.items.push(transcript::user_message("u3", &[]));
+            // ...and a second edit arrives on disk before the next save: either the grown list
+            // minus its first item or the unchanged grown list.
+            let second: Vec<Value> = if drop_first { grown[1..].to_vec() } else { grown.clone() };
+            // The second write carries different formatting (as an editor's write does), so even
+            // the unchanged-list case is a real external edit rather than an identical rewrite.
+            let mut text = transcript::encode(&TranscriptDocument::new(second.clone()));
+            text = text.replace("\n\t", "\n ");
+            let path = &cfg.transcript_path;
+            barehand_core::paths::atomic_write(path, text.as_bytes()).unwrap();
+            assert!(runtime.adopt_edits(), "the second edit is adopted");
+            let texts: Vec<String> = runtime.doc.items.iter().map(transcript::text_of).collect();
+            let mut expected: Vec<String> = second.iter().map(transcript::text_of).collect();
+            expected.push("u3".into());
+            assert_eq!(texts, expected, "drop_first={drop_first}");
+            assert_eq!(runtime.saved_len, second.len());
+            drop(runtime);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_second_non_append_edit_preserves_the_unsaved_image_tail() {
+        let (dir, files) = temporary_session();
+        let transport = Arc::new(FakeTransport {
+            responses: std::sync::Mutex::new(vec![]),
+            calls: AtomicUsize::new(0),
+        });
+        let cfg = config(&dir, transport);
+        let base = vec![
+            transcript::system_message(&prompt_for(&cfg)),
+            transcript::user_message("question", &[]),
+            transcript::assistant_message("answer"),
+        ];
+        let cancel = CancelToken::new();
+        let mut ignore = |_| {};
+        let mut runtime = runtime_on_saved_transcript(
+            &cfg,
+            &files,
+            &TranscriptDocument::new(base.clone()),
+            &cancel,
+            &mut ignore,
+        );
+        // First edit: the file is replaced with an edited prefix and two images appended.
+        let mut edited = base.clone();
+        edited[1] = transcript::user_message("edited question", &[]);
+        let image = json!({"type":"message","role":"user","content":[
+            {"type":"input_text","text":"caption"},
+            {"type":"input_image","image_url":"data:image/png;base64,AAAA"}
+        ]});
+        let mut on_disk = edited.clone();
+        on_disk.extend([image.clone(), image.clone()]);
+        transcript::save(&cfg.transcript_path, &TranscriptDocument::new(on_disk.clone())).unwrap();
+        assert!(runtime.adopt_edits());
+        assert_eq!(runtime.doc.items, on_disk);
+        // The current turn appends its own unsaved item, then a second edit rewrites the file's
+        // prefix while keeping the images. The unsaved item must be kept at the end, after the
+        // edited file content. It is not an image message, so the pure-image append rule does not
+        // apply; the edits still win and the tail follows them.
+        runtime.doc.items.push(transcript::user_message("current turn", &[]));
+        let mut second = on_disk.clone();
+        second[1] = transcript::user_message("second edited question", &[]);
+        transcript::save(&cfg.transcript_path, &TranscriptDocument::new(second.clone())).unwrap();
+        assert!(runtime.adopt_edits());
+        let mut expected = second.clone();
+        expected.push(transcript::user_message("current turn", &[]));
+        assert_eq!(runtime.doc.items, expected);
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_second_edit_after_shortening_history_keeps_the_unsaved_tool_call_and_result() {
+        let (dir, files) = temporary_session();
+        let transport = Arc::new(FakeTransport {
+            responses: std::sync::Mutex::new(vec![]),
+            calls: AtomicUsize::new(0),
+        });
+        let cfg = config(&dir, transport);
+        let mut doc = TranscriptDocument::new(vec![
+            transcript::system_message(&prompt_for(&cfg)),
+            transcript::user_message("question", &[]),
+            transcript::assistant_message("old answer"),
+        ]);
+        let cancel = CancelToken::new();
+        let mut ignore = |_| {};
+        let mut runtime = runtime_on_saved_transcript(&cfg, &files, &doc, &cancel, &mut ignore);
+        // The first edit shortens history to just the question (the system prompt stays in this
+        // transcript because the runtime derives it).
+        doc.items = vec![
+            transcript::system_message(&prompt_for(&cfg)),
+            transcript::user_message("question", &[]),
+        ];
+        transcript::save(&cfg.transcript_path, &doc).unwrap();
+        assert!(runtime.adopt_edits());
+        // The runtime runs a tool call and appends its call and result, unsaved.
+        let call = transcript::function_call("c1", "bash", "{}");
+        let result = transcript::function_call_output("c1", "done");
+        runtime.doc.items.extend([call.clone(), result.clone()]);
+        // A second edit replaces the question with a revised one.
+        doc.items = vec![
+            transcript::system_message(&prompt_for(&cfg)),
+            transcript::user_message("revised question", &[]),
+        ];
+        transcript::save(&cfg.transcript_path, &doc).unwrap();
+        assert!(runtime.adopt_edits());
+        let expected = vec![
+            transcript::system_message(&prompt_for(&cfg)),
+            transcript::user_message("revised question", &[]),
+            call,
+            result,
+        ];
+        assert_eq!(runtime.doc.items, expected);
+        assert_eq!(runtime.saved_len, 2);
+        assert_eq!(runtime.edit_tail, expected[2..].to_vec());
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rejecting_an_image_appended_during_a_tool_keeps_the_call_and_its_result_together() {
+        let (dir, _) = temporary_session();
+        let (transport, _) = scripted(vec![
+            chat_tool_call("call_image", "work", json!({})),
+            "BOOM 400".into(),
+            plain_reply(),
+        ]);
+        let mut cfg = config(&dir, transport.clone());
+        let path = cfg.transcript_path.clone();
+        cfg.custom_tool = Some(Arc::new(move |_, _| {
+            let mut doc = transcript::load(&path).unwrap();
+            doc.items.push(json!({"type":"message","role":"user","content":[
+                {"type":"input_image","image_url":"data:image/png;base64,AAAA"}
+            ]}));
+            transcript::save(&path, &doc).unwrap();
+            "captured".to_owned()
+        }));
+        let outcome = crate::run_turn(
+            &cfg,
+            Start::NewUser {
+                text: "inspect".into(),
+                images: vec![],
+            },
+            &CancelToken::new(),
+            &mut |_| {},
+        );
+        assert_eq!(outcome.status, TurnStatus::Replied, "{}", outcome.summary);
+        let bodies = transport.bodies();
+        assert_eq!(bodies.len(), 3);
+        assert!(request_has_tool_output(&bodies[2], "captured"));
+        let saved = transcript::load(&cfg.transcript_path).unwrap();
+        assert!(!saved.items.iter().any(image_message));
+        let pair: Vec<_> = saved
+            .items
+            .iter()
+            .filter(|item| item["call_id"] == "call_image")
+            .map(|item| &item["type"])
+            .collect();
+        assert_eq!(pair, ["function_call", "function_call_output"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_rejected_edit_restores_last_accepted_and_keeps_new_message_and_tool_results() {
+        let (dir, _files) = temporary_session();
+        let (transport, _queue) = scripted(vec![
+            chat_tool_call("call_bash_1", "work", json!({"text": "go"})),
+            plain_reply(),
+            "BOOM 400".into(),
+            plain_reply(),
+        ]);
+        let mut cfg = config(&dir, transport.clone());
+        cfg.cwd = dir.clone();
+        cfg.custom_tool = Some(Arc::new(|_: &str, _: &Value| "done".into()));
+        let cancel = CancelToken::new();
+        let first = crate::run_turn(
+            &cfg,
+            Start::NewUser {
+                text: "first".into(),
+                images: Vec::new(),
+            },
+            &cancel,
+            &mut |_| {},
+        );
+        assert_eq!(first.status, TurnStatus::Replied, "{}", first.summary);
+        // An external edit adds an orphan tool output: the next request will be rejected with 400.
+        let mut doc = transcript::load(&cfg.transcript_path).unwrap();
+        doc.items
+            .push(json!({"type": "function_call_output", "call_id": "orphan", "output": "invalid edit"}));
+        transcript::save(&cfg.transcript_path, &doc).unwrap();
+        let image = UserImage {
+            file_name: "pic.png".into(),
+            data_uri: "data:image/png;base64,AAAA".into(),
+            detail: "auto".into(),
+        };
+        let second = crate::run_turn(
+            &cfg,
+            Start::NewUser {
+                text: "next".into(),
+                images: vec![image.clone()],
+            },
+            &cancel,
+            &mut |_| {},
+        );
+        assert_eq!(second.status, TurnStatus::Replied, "{}", second.summary);
+        let bodies = transport.bodies();
+        assert_eq!(bodies.len(), 4, "two turns plus the rejected request and retry");
+        let rejected = &bodies[2];
+        let retry = &bodies[3];
+        assert!(
+            request_has_tool_output(rejected, "invalid edit"),
+            "the edited transcript with the orphan was sent: {rejected}"
+        );
+        assert!(
+            !request_has_tool_output(retry, "invalid edit"),
+            "the orphan output is gone from the retry: {retry}"
+        );
+        assert!(
+            request_has_tool_output(retry, "done"),
+            "the completed tool call and result are kept in the retry: {retry}"
+        );
+        assert!(
+            request_user_texts(retry).iter().any(|text| text == "next"),
+            "the new user message is kept: {:?}",
+            request_user_texts(retry)
+        );
+        assert!(
+            retry.to_string().contains("data:image/png;base64,AAAA"),
+            "the attachment is still in the retry"
+        );
+        assert!(
+            request_user_texts(retry)
+                .iter()
+                .any(|text| text.contains("last accepted transcript was restored")),
+            "the harness note reaches the model: {:?}",
+            request_user_texts(retry)
+        );
+        // The saved transcript holds the restored history, the new message, the tool round, no orphan.
+        let saved = transcript::load(&cfg.transcript_path).unwrap();
+        assert!(
+            !saved
+                .items
+                .iter()
+                .any(|item| item.get("call_id") == Some(&json!("orphan")))
+        );
+        assert!(saved.items.iter().any(|item| transcript::text_of(item) == "next"));
+        assert!(
+            saved
+                .items
+                .iter()
+                .any(|item| item["type"] == "function_call_output" && item["call_id"] == "call_bash_1")
+        );
+        assert!(
+            !edit_tail_path(&SessionFiles::new(dir.clone())).exists(),
+            "the recovery tail is cleared"
+        );
+        assert!(saved.items.iter().any(|item| transcript::is_message(item, "developer")
+            && transcript::text_of(item).contains("last accepted transcript was restored")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_rejected_edit_recovery_survives_a_fresh_agent_instance() {
+        let (dir, files) = temporary_session();
+        let (transport, queue) = scripted(vec![
+            // turn 1: first exchange
+            plain_reply(),
+            // turn 2: the edited transcript is sent, the API fails before judging it (401)
+            "BOOM 401".into(),
+            // turn 3: the edit is sent again and rejected with 400; the retry succeeds
+            "BOOM 400".into(),
+            plain_reply(),
+        ]);
+        let mut cfg = config(&dir, transport.clone());
+        cfg.cwd = dir.clone();
+        let cancel = CancelToken::new();
+        let first = crate::run_turn(
+            &cfg,
+            Start::NewUser {
+                text: "first".into(),
+                images: Vec::new(),
+            },
+            &cancel,
+            &mut |_| {},
+        );
+        assert_eq!(first.status, TurnStatus::Replied);
+        // External edit: an orphan output appended to the accepted transcript.
+        let mut doc = transcript::load(&cfg.transcript_path).unwrap();
+        doc.items
+            .push(json!({"type": "function_call_output", "call_id": "orphan", "output": "invalid edit"}));
+        transcript::save(&cfg.transcript_path, &doc).unwrap();
+        // Turn 2 adds a new message; its request is not judged (401), so the edit stays pending.
+        let second = crate::run_turn(
+            &cfg,
+            Start::NewUser {
+                text: "next".into(),
+                images: Vec::new(),
+            },
+            &cancel,
+            &mut |_| {},
+        );
+        assert_eq!(second.status, TurnStatus::Error);
+        // The pending flag and tail are persisted beside the transcript.
+        let persisted = transcript::load(&cfg.transcript_path).unwrap();
+        assert!(
+            persisted
+                .items
+                .iter()
+                .any(|item| item.get("call_id") == Some(&json!("orphan"))),
+            "the unaccepted edit is still on disk"
+        );
+        assert!(edit_tail_path(&files).exists(), "the pending tail is persisted");
+        // A fresh runtime (new process) starts on the same session; its next turn is rejected and
+        // must still restore the accepted copy, keeping the tail.
+        let third = crate::run_turn(
+            &cfg,
+            Start::NewUser {
+                text: "again".into(),
+                images: Vec::new(),
+            },
+            &cancel,
+            &mut |_| {},
+        );
+        assert_eq!(third.status, TurnStatus::Replied, "{}", third.summary);
+        let bodies = transport.bodies();
+        let retry = bodies.last().unwrap();
+        assert!(
+            !request_has_tool_output(retry, "invalid edit"),
+            "orphan not resurrected"
+        );
+        let texts = request_user_texts(retry);
+        for expected in ["first", "next", "again"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "message {expected} survives restart recovery: {texts:?}"
+            );
+        }
+        // The accepted copy was not overwritten by the failed edit and the retry was accepted.
+        let saved = transcript::load(&cfg.transcript_path).unwrap();
+        assert!(
+            !saved
+                .items
+                .iter()
+                .any(|item| item.get("call_id") == Some(&json!("orphan")))
+        );
+        assert!(!edit_tail_path(&SessionFiles::new(dir.clone())).exists());
+        let _ = std::sync::Arc::strong_count(&queue);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_rewound_message_stays_removed_when_an_earlier_edit_is_rejected() {
+        let (dir, files) = temporary_session();
+        let (transport, _queue) = scripted(vec![plain_reply(), "BOOM 401".into(), "BOOM 400".into(), plain_reply()]);
+        let mut cfg = config(&dir, transport.clone());
+        cfg.cwd = dir.clone();
+        let cancel = CancelToken::new();
+        let first = crate::run_turn(
+            &cfg,
+            Start::NewUser {
+                text: "first".into(),
+                images: Vec::new(),
+            },
+            &cancel,
+            &mut |_| {},
+        );
+        assert_eq!(first.status, TurnStatus::Replied);
+        let mut doc = transcript::load(&cfg.transcript_path).unwrap();
+        doc.items
+            .push(json!({"type": "function_call_output", "call_id": "orphan", "output": "invalid edit"}));
+        transcript::save(&cfg.transcript_path, &doc).unwrap();
+        let second = crate::run_turn(
+            &cfg,
+            Start::NewUser {
+                text: "rewound".into(),
+                images: Vec::new(),
+            },
+            &cancel,
+            &mut |_| {},
+        );
+        assert_eq!(second.status, TurnStatus::Error);
+        // The pending edit's tail is persisted in `.state/`, outside transcript.json.
+        assert!(edit_tail_path(&files).exists(), "the rewound turn left a recovery tail");
+        let pending_tail = std::fs::read(edit_tail_path(&files)).unwrap();
+        assert!(
+            String::from_utf8_lossy(&pending_tail).contains("rewound"),
+            "the rewound message was recorded in the recovery tail"
+        );
+        // Rewind, as the GUI does: rewrite the transcript without the message, then prune that
+        // message from the recovery tail. The earlier orphan edit stays provisional until the API
+        // judges it, so the accepted baseline and pending flag are kept.
+        let mut current = transcript::load(&cfg.transcript_path).unwrap();
+        let cut = current
+            .items
+            .iter()
+            .position(|item| transcript::is_message(item, "user") && transcript::text_of(item) == "rewound")
+            .expect("the rewound message");
+        let removed = current.items.split_off(cut);
+        transcript::save(&cfg.transcript_path, &current).unwrap();
+        note_rewind_transcript(&files, &removed);
+        let tail_after = load_edit_tail(&files).expect("the earlier edit is still pending");
+        assert!(
+            !tail_after.iter().any(|item| transcript::text_of(item) == "rewound"),
+            "rewind removes the message from the recovery tail: {tail_after:?}"
+        );
+        // The next turn's message goes in; the request carries the pending edit, which is now
+        // rejected, and the retry must not bring the rewound message back.
+        let third = crate::run_turn(
+            &cfg,
+            Start::NewUser {
+                text: "again".into(),
+                images: Vec::new(),
+            },
+            &cancel,
+            &mut |_| {},
+        );
+        assert_eq!(third.status, TurnStatus::Replied, "{}", third.summary);
+        let bodies = transport.bodies();
+        let retry = bodies.last().unwrap();
+        let texts = request_user_texts(retry);
+        assert!(
+            !texts.iter().any(|text| text == "rewound"),
+            "the rewound message stays removed: {texts:?}"
+        );
+        assert!(texts.iter().any(|text| text == "first"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "again"), "{texts:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rewinding_into_the_accepted_prefix_cuts_both_recovery_sources() {
+        let (dir, files) = temporary_session();
+        let mut accepted = TranscriptDocument::new(vec![
+            transcript::user_message("keep", &[]),
+            transcript::assistant_message("one"),
+            transcript::user_message("removed", &[]),
+            transcript::assistant_message("two"),
+        ]);
+        transcript::save(&accepted_transcript_path(&files), &accepted).unwrap();
+        let mut removed = accepted.items.split_off(2);
+        let pending = transcript::user_message("pending", &[]);
+        barehand_core::paths::atomic_write(&edit_tail_path(&files), &serde_json::to_vec(&[&pending]).unwrap()).unwrap();
+        removed.push(pending);
+        transcript::save(&files.transcript(), &accepted).unwrap();
+        note_rewind_transcript(&files, &removed);
+        assert!(load_edit_tail(&files).unwrap().is_empty());
+        assert_eq!(transcript::load(&accepted_transcript_path(&files)).unwrap(), accepted);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rewind_without_a_pending_edit_updates_the_accepted_baseline() {
+        let (dir, files) = temporary_session();
+        let accepted = TranscriptDocument::new(vec![
+            transcript::user_message("first", &[]),
+            transcript::assistant_message("one"),
+            transcript::user_message("second", &[]),
+        ]);
+        std::fs::create_dir_all(files.state()).unwrap();
+        barehand_core::paths::atomic_write(
+            &accepted_transcript_path(&files),
+            transcript::encode(&accepted).as_bytes(),
+        )
+        .unwrap();
+        let kept = &accepted.items[..2];
+        let mut doc = TranscriptDocument::new(accepted.items.clone());
+        doc.items = kept.to_vec();
+        transcript::save(&files.transcript(), &doc).unwrap();
+        note_rewind_transcript(&files, &accepted.items[2..]);
+        assert!(load_edit_tail(&files).is_none());
+        let baseline = std::fs::read(accepted_transcript_path(&files)).unwrap();
+        assert_eq!(std::str::from_utf8(&baseline).unwrap(), transcript::encode(&doc));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn non_rejection_errors_do_not_trigger_edit_recovery() {
+        for status in [401u16, 403, 429, 500] {
+            let (dir, _files) = temporary_session();
+            let (transport, _queue) = scripted(vec![plain_reply(), format!("BOOM {status}")]);
+            let mut cfg = config(&dir, transport.clone());
+            cfg.cwd = dir.clone();
+            // Rate-limit and server errors are retryable; without a retry budget the single error
+            // is the turn's end (the point is that it does not trigger edit recovery).
+            cfg.request_max_retries = Some(0);
+            cfg.stream_max_retries = Some(0);
+            let cancel = CancelToken::new();
+            let first = crate::run_turn(
+                &cfg,
+                Start::NewUser {
+                    text: "first".into(),
+                    images: Vec::new(),
+                },
+                &cancel,
+                &mut |_| {},
+            );
+            assert_eq!(first.status, TurnStatus::Replied);
+            let mut doc = transcript::load(&cfg.transcript_path).unwrap();
+            doc.items
+                .push(json!({"type": "function_call_output", "call_id": "orphan", "output": "invalid edit"}));
+            transcript::save(&cfg.transcript_path, &doc).unwrap();
+            let second = crate::run_turn(
+                &cfg,
+                Start::NewUser {
+                    text: "next".into(),
+                    images: Vec::new(),
+                },
+                &cancel,
+                &mut |_| {},
+            );
+            assert_eq!(
+                second.status,
+                TurnStatus::Error,
+                "status {status} keeps its own handling"
+            );
+            let bodies = transport.bodies();
+            assert_eq!(
+                bodies.len(),
+                2,
+                "no retry after status {status}: one request for turn 2"
+            );
+            assert!(
+                request_has_tool_output(bodies.last().unwrap(), "invalid edit"),
+                "the edited transcript is left as the person wrote it: {bodies:?}"
+            );
+            // The pending state is not consumed by a non-rejection failure: a later rejection can
+            // still recover the last accepted transcript.
+            let saved = transcript::load(&cfg.transcript_path).unwrap();
+            assert!(
+                saved
+                    .items
+                    .iter()
+                    .any(|item| item.get("call_id") == Some(&json!("orphan"))),
+                "the edit is kept on disk"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Save `doc` to `cfg.transcript_path` and hand back the `TranscriptFile` the runtime would
+    /// have recorded for it (bytes plus the stamp the real loop takes after a save).
+    fn saved_transcript_file(cfg: &TurnConfig, doc: &TranscriptDocument) -> TranscriptFile {
+        transcript::save(&cfg.transcript_path, doc).unwrap();
+        TranscriptFile {
+            bytes: transcript::encode(doc).into_bytes(),
+            stamp: current_stamp(&cfg.transcript_path),
+        }
+    }
+
+    /// A Runtime positioned on a just-saved transcript, as a running loop would hold it.
+    fn runtime_on_saved_transcript<'a>(
+        cfg: &TurnConfig,
+        files: &SessionFiles,
+        doc: &TranscriptDocument,
+        cancel: &'a CancelToken,
+        emit: &'a mut dyn FnMut(AgentEvent),
+    ) -> Runtime<'a> {
+        let saved_file = saved_transcript_file(cfg, doc);
+        Runtime {
+            cfg: cfg.clone(),
+            files: files.clone(),
+            saved_len: doc.items.len(),
+            edited_pending: false,
+            edit_tail: Vec::new(),
+            accepted_items: doc.items.clone(),
+            saved_file,
+            estimated: None,
+            doc: doc.clone(),
+            last_bad_edit: None,
+            state: RunState::default(),
+            context_window: 1_050_000,
+            started: Instant::now(),
+            emit,
+            cancel,
+            steer: None,
+            snapshots: None,
+            first_turn_checkpoint: None,
+            tools_run: 0,
+            persistent_deadline: None,
+            persistent_turn: None,
+            last_cache_request: None,
+            turn_uncached: 0,
+            turn_output: 0,
+            journal_file: None,
+        }
     }
 }

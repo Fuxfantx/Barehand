@@ -81,8 +81,6 @@ pub struct SessionMeta {
     /// snapshots the live profile.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connection: Option<SessionConnection>,
-    /// Next-question suggestions for this conversation.
-    pub suggestions: bool,
 }
 
 impl Default for SessionMeta {
@@ -103,7 +101,6 @@ impl Default for SessionMeta {
             model: None,
             effort: None,
             connection: None,
-            suggestions: false,
         }
     }
 }
@@ -159,6 +156,22 @@ pub enum JournalEvent {
     Note {
         /// Text shown in the work block.
         text: String,
+        /// Unix seconds.
+        ts: f64,
+    },
+    /// A message the person sent into a running turn (steering).
+    Steer {
+        /// Message text.
+        text: String,
+        /// Stored image file names.
+        #[serde(default)]
+        images: Vec<String>,
+        /// Stored audio file names.
+        #[serde(default)]
+        audio: Vec<String>,
+        /// Display names of attached files.
+        #[serde(default)]
+        files: Vec<String>,
         /// Unix seconds.
         ts: f64,
     },
@@ -268,6 +281,7 @@ impl JournalEvent {
     pub fn ts(&self) -> Option<f64> {
         match self {
             Self::User { ts, .. }
+            | Self::Steer { ts, .. }
             | Self::Assistant { ts, .. }
             | Self::Reasoning { ts, .. }
             | Self::Note { ts, .. }
@@ -511,9 +525,14 @@ pub fn load_meta(dir: &Path) -> Result<SessionMeta> {
     let mut meta: SessionMeta = serde_json::from_str(&text).map_err(|e| Error::json(&path, e))?;
     // The directory is authoritative. A restored or renamed folder must
     // not point a later save, branch or delete at another conversation.
-    let id = dir.file_name().and_then(|n| n.to_str()).filter(|id| is_safe_component(id))
+    let id = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|id| is_safe_component(id))
         .ok_or_else(|| Error::invalid("Invalid session folder name."))?;
-    if meta.id != id { meta.id = id.to_owned(); }
+    if meta.id != id {
+        meta.id = id.to_owned();
+    }
     if meta.title.trim().is_empty() {
         meta.title = "New conversation".into();
     }
@@ -607,7 +626,9 @@ pub fn title_from_message(text: &str) -> String {
     let mut space = false;
     let mut count = 0;
     for ch in text.chars() {
-        if ch == '\n' && count > 0 { break; }
+        if ch == '\n' && count > 0 {
+            break;
+        }
         if ch.is_whitespace() {
             space = count > 0;
             continue;
@@ -624,7 +645,11 @@ pub fn title_from_message(text: &str) -> String {
         title.push(ch);
         count += 1;
     }
-    if title.is_empty() { "New conversation".into() } else { title }
+    if title.is_empty() {
+        "New conversation".into()
+    } else {
+        title
+    }
 }
 
 /// Totals kept in `.state/meta.json`.
@@ -706,9 +731,7 @@ pub fn recover_run_state(files: &SessionFiles) -> RecoveredRunState {
             ..
         } => {
             recovered.model_calls = recovered.model_calls.saturating_add(1);
-            recovered.input_tokens = recovered
-                .input_tokens
-                .saturating_add(input_tokens.unwrap_or_default());
+            recovered.input_tokens = recovered.input_tokens.saturating_add(input_tokens.unwrap_or_default());
             recovered.cached_tokens = recovered
                 .cached_tokens
                 .saturating_add(cached_tokens.unwrap_or_default());
@@ -886,7 +909,10 @@ mod tests {
         // A writer that replaces the transcript (the agent's own atomic write) leaves the checkpoint
         // exactly as it was.
         atomic_write(&files.transcript(), b"replaced later").unwrap();
-        assert_eq!(std::fs::read(files.last_good_transcript()).unwrap(), b"{\"items\":[]}\n");
+        assert_eq!(
+            std::fs::read(files.last_good_transcript()).unwrap(),
+            b"{\"items\":[]}\n"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -957,24 +983,20 @@ mod tests {
     }
 
     #[test]
-    fn suggestion_scope_defaults_off_and_round_trips() {
+    fn a_retired_suggestions_flag_in_old_metadata_is_ignored_and_not_saved_back() {
         let root = std::env::temp_dir().join(format!("barehand-suggestion-flag-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let old = root.join("old");
         std::fs::create_dir_all(&old).unwrap();
-        std::fs::write(old.join("session.json"), br#"{"id":"old","title":"Old"}"#).unwrap();
-        assert!(!load_meta(&old).unwrap().suggestions);
-
-        let new = root.join("new");
-        std::fs::create_dir_all(&new).unwrap();
-        let mut meta = SessionMeta {
-            id: "new".into(),
-            suggestions: false,
-            ..SessionMeta::default()
-        };
-        save_meta(&new, &meta).unwrap();
-        meta = load_meta(&new).unwrap();
-        assert!(!meta.suggestions);
+        std::fs::write(
+            old.join("session.json"),
+            br#"{"id":"old","title":"Old","suggestions":true}"#,
+        )
+        .unwrap();
+        let meta = load_meta(&old).unwrap();
+        save_meta(&old, &meta).unwrap();
+        let raw = std::fs::read_to_string(old.join("session.json")).unwrap();
+        assert!(!raw.contains("suggestions"), "retired flag must not be written back: {raw}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

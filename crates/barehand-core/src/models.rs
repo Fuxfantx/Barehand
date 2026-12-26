@@ -48,10 +48,7 @@ impl InputType {
     pub fn from_modalities(modalities: &[String]) -> Self {
         if modalities.iter().any(|modality| modality.eq_ignore_ascii_case("audio")) {
             Self::Full
-        } else if modalities
-            .iter()
-            .any(|modality| modality.eq_ignore_ascii_case("image"))
-        {
+        } else if modalities.iter().any(|modality| modality.eq_ignore_ascii_case("image")) {
             Self::TextImages
         } else {
             Self::Text
@@ -210,9 +207,12 @@ pub fn format_context_window(window: Option<u32>) -> String {
         let text = if (millions - millions.round()).abs() < 0.005 {
             format!("{millions:.0}")
         } else {
-            format!("{millions:.2}")
+            // Only the fraction is trimmed. A whole number of millions is written as it is, so
+            // that a ten-million-token window reports `10M` rather than a tenth of itself.
+            let two_decimals = format!("{millions:.2}");
+            two_decimals.trim_end_matches('0').trim_end_matches('.').to_owned()
         };
-        format!("{}M", text.trim_end_matches('0').trim_end_matches('.'))
+        format!("{text}M")
     } else if tokens >= 1_000 {
         format!("{:.0}K", tokens as f64 / 1_000.0)
     } else {
@@ -1010,12 +1010,140 @@ pub fn service(id: &str) -> Option<&'static ServiceDef> {
 
 /// The API-key environment variable for a service, with an optional override.
 pub fn key_env_for(service_id: &str, connection: Option<&ConnectionConfig>) -> Option<String> {
-    service(service_id).and_then(|s| s.key_env(connection)).map(str::to_owned)
+    service(service_id)
+        .and_then(|s| s.key_env(connection))
+        .map(str::to_owned)
 }
 
 /// True when a connection requires an API key before it can be used.
 pub fn requires_key(service_id: &str) -> bool {
     matches!(service(service_id).map(|s| s.auth), Some(ServiceAuth::ApiKey))
+}
+
+/// The local reasoning level Codex displays as `∞` and stores as `persistent` in its config and
+/// transcripts. It is never a built-in catalogue entry: only the model and the connection decide
+/// whether it is offered.
+pub const EFFORT_PERSISTENT: &str = "persistent";
+
+/// The levels a fixed (non-persistent) choice is fitted against. `persistent` and `none` are
+/// deliberately absent: neither is a level to "step down" to when a model stops accepting it.
+const FIXED_EFFORTS: [&str; 8] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+
+/// Whether a model supports Persistent mode (`∞`): its reasoning-effort list includes
+/// `persistent`. Nothing is inferred from the model name, connection id or host — a provider
+/// (or the person in a model's settings) enables it by listing `persistent` in `efforts`.
+pub fn model_offers_persistent(listed_efforts: &[String]) -> bool {
+    listed_efforts
+        .iter()
+        .any(|effort| effort.trim().eq_ignore_ascii_case(EFFORT_PERSISTENT))
+}
+
+/// The effort levels offered for a model, normalized for pickers: the fixed levels in their
+/// listed order, followed by `persistent` (`∞`) once at the end when `persistent` is listed.
+/// An empty list stays empty (no effort picker). Only Responses connections pass their effort
+/// lists through here; Chat and Anthropic connections keep `persistent` out of their sliders.
+pub fn efforts_for_model(style: ApiStyle, listed: &[String]) -> Vec<String> {
+    let has_persistent = style == ApiStyle::Responses && model_offers_persistent(listed);
+    let mut efforts: Vec<String> = listed
+        .iter()
+        .filter(|effort| !effort.trim().eq_ignore_ascii_case(EFFORT_PERSISTENT))
+        .cloned()
+        .collect();
+    if has_persistent {
+        efforts.push(EFFORT_PERSISTENT.to_owned());
+    }
+    efforts
+}
+
+/// Fit a chosen effort to the levels a model offers, shared by the window, ACP and delegate
+/// paths. The same rule as the window's old `fit_effort`, with the persistent level handled:
+///
+/// * an empty offered list returns the choice unchanged;
+/// * a choice the model offers is kept (including an explicit `persistent`);
+/// * a `persistent` choice the model no longer offers falls back to the closest fixed level
+///   (as if `max` had been chosen);
+/// * any other choice maps to the closest offered fixed level, preferring the higher level on
+///   a tie; `none` is avoided unless it is the only offered level.
+pub fn fit_effort_choice(current: Option<&str>, offered: &[String]) -> Option<String> {
+    let current = current?;
+    if offered.is_empty() || offered.iter().any(|effort| effort == current) {
+        return Some(current.to_owned());
+    }
+    let target = if current == EFFORT_PERSISTENT {
+        "max"
+    } else if FIXED_EFFORTS.contains(&current) {
+        current
+    } else {
+        "high"
+    };
+    let target_index = FIXED_EFFORTS.iter().position(|level| *level == target).unwrap_or(5) as isize;
+    // `persistent` is never a fitting target; `none` is avoided while another level is offered.
+    let candidates: Vec<&String> = offered
+        .iter()
+        .filter(|effort| effort.as_str() != EFFORT_PERSISTENT)
+        .collect();
+    let candidates = if candidates.is_empty() {
+        offered.iter().collect()
+    } else {
+        candidates
+    };
+    let on: Vec<&String> = candidates
+        .iter()
+        .copied()
+        .filter(|effort| effort.as_str() != "none")
+        .collect();
+    let choices: Vec<&String> = if on.is_empty() { candidates } else { on };
+    let distance = |effort: &str| -> isize {
+        let index = FIXED_EFFORTS
+            .iter()
+            .position(|level| *level == effort)
+            .map(|index| index as isize)
+            .unwrap_or(-1000);
+        (index - target_index).abs()
+    };
+    choices
+        .into_iter()
+        .min_by(|a, b| {
+            distance(a.as_str()).cmp(&distance(b.as_str())).then_with(|| {
+                let left = FIXED_EFFORTS.iter().position(|level| *level == a.as_str()).unwrap_or(0);
+                let right = FIXED_EFFORTS.iter().position(|level| *level == b.as_str()).unwrap_or(0);
+                right.cmp(&left)
+            })
+        })
+        .cloned()
+}
+
+/// The lowest reasoning effort a model offers, or `None` when it offers no fixed level.
+///
+/// Fixed levels are ranked by [`FIXED_EFFORTS`] (lowest first), so `none` wins over `minimal`,
+/// which wins over `low`. `persistent` (`∞`) is never a level to pick: an auxiliary call must not
+/// turn it on. A level the catalogue does not rank is only used when nothing else is offered, and
+/// then the first one the provider listed. This is the one rule every "cheapest call" path shares
+/// (automatic conversation titles today), so no caller has to hard-code a level a model may not
+/// even accept.
+pub fn lowest_effort(offered: &[String]) -> Option<String> {
+    let mut best: Option<(usize, &str)> = None;
+    let mut unranked: Option<&str> = None;
+    for effort in offered {
+        let level = effort.trim();
+        if level.is_empty() || level.eq_ignore_ascii_case(EFFORT_PERSISTENT) {
+            continue;
+        }
+        match FIXED_EFFORTS.iter().position(|known| known.eq_ignore_ascii_case(level)) {
+            Some(rank) => {
+                if best.is_none_or(|(best_rank, _)| rank < best_rank) {
+                    best = Some((rank, level));
+                }
+            }
+            None => {
+                if unranked.is_none() {
+                    unranked = Some(level);
+                }
+            }
+        }
+    }
+    best.map(|(_, level)| level.to_owned())
+        .or_else(|| unranked.map(str::to_owned))
 }
 
 #[cfg(test)]
@@ -1034,6 +1162,120 @@ mod tests {
     }
 
     #[test]
+    fn persistent_is_offered_only_when_listed_and_only_on_responses() {
+        let strings = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        // No implicit model-name or host inference: omitted persistent is not offered.
+        assert!(!model_offers_persistent(&strings(&["low", "high", "max"])));
+        assert!(model_offers_persistent(&strings(&["low", "persistent"])));
+        assert!(model_offers_persistent(&strings(&["Persistent"])));
+
+        // Responses: listed persistent moves to the end once, never invented on an empty list.
+        let with_persistent = strings(&["persistent", "low", "medium", "high"]);
+        assert_eq!(
+            efforts_for_model(ApiStyle::Responses, &with_persistent),
+            strings(&["low", "medium", "high", "persistent"])
+        );
+        assert_eq!(
+            efforts_for_model(ApiStyle::Responses, &strings(&["low", "high", "max"])),
+            strings(&["low", "high", "max"])
+        );
+        assert!(efforts_for_model(ApiStyle::Responses, &[]).is_empty());
+
+        // Chat and Anthropic have no persistent adaptation: it never appears on their sliders.
+        assert_eq!(
+            efforts_for_model(ApiStyle::Chat, &with_persistent),
+            strings(&["low", "medium", "high"])
+        );
+        assert_eq!(
+            efforts_for_model(ApiStyle::Anthropic, &with_persistent),
+            strings(&["low", "medium", "high"])
+        );
+    }
+
+    #[test]
+    fn lowest_effort_ranks_by_the_fixed_ladder_and_never_picks_persistent() {
+        let strings = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            lowest_effort(&strings(&["low", "medium", "high"])),
+            Some("low".to_owned())
+        );
+        assert_eq!(
+            lowest_effort(&strings(&["none", "low", "high"])),
+            Some("none".to_owned())
+        );
+        assert_eq!(
+            lowest_effort(&strings(&["high", "minimal", "medium"])),
+            Some("minimal".to_owned())
+        );
+        // The order a provider lists its levels in does not matter.
+        assert_eq!(
+            lowest_effort(&strings(&["max", "xhigh", "low"])),
+            Some("low".to_owned())
+        );
+        // ∞ is never the cheapest call, and a model that offers only it leaves the level to it.
+        assert_eq!(
+            lowest_effort(&strings(&["persistent", "high"])),
+            Some("high".to_owned())
+        );
+        assert_eq!(lowest_effort(&strings(&["persistent"])), None);
+        // Nothing offered at all: the provider decides.
+        assert_eq!(lowest_effort(&[]), None);
+        // A level this build does not rank is only used when nothing else is offered.
+        assert_eq!(
+            lowest_effort(&strings(&["turbo", "low"])),
+            Some("low".to_owned())
+        );
+        assert_eq!(lowest_effort(&strings(&["turbo"])), Some("turbo".to_owned()));
+        // Case and padding never change the ranking.
+        assert_eq!(
+            lowest_effort(&strings(&[" HIGH ", "Low"])),
+            Some("Low".to_owned())
+        );
+        assert_eq!(lowest_effort(&strings(&["", "  "])), None);
+    }
+
+    #[test]
+    fn fit_effort_choice_keeps_explicit_persistent_and_falls_back_to_max_closest() {
+        let with_persistent: Vec<String> = ["low", "high", "max", "persistent"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let fixed: Vec<String> = ["none", "low", "medium", "high", "xhigh", "max"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        // An explicit persistent is kept when offered, and falls back to a fixed level when not.
+        assert_eq!(
+            fit_effort_choice(Some("persistent"), &with_persistent),
+            Some("persistent".into())
+        );
+        assert_eq!(fit_effort_choice(Some("persistent"), &fixed), Some("max".into()));
+        // Valid choices stay; an empty offered list keeps the choice as typed.
+        assert_eq!(fit_effort_choice(Some("high"), &fixed), Some("high".into()));
+        assert_eq!(fit_effort_choice(Some("xhigh"), &[]), Some("xhigh".into()));
+        // Closest fixed level, preferring the higher level on a tie.
+        assert_eq!(
+            fit_effort_choice(Some("medium"), &["low".into(), "high".into()]),
+            Some("high".into())
+        );
+        assert_eq!(fit_effort_choice(Some("none"), &fixed), Some("none".into()));
+        // `none` is avoided unless it is the only level; `persistent` is never a fitting target.
+        assert_eq!(
+            fit_effort_choice(Some("medium"), &["none".into(), "low".into()]),
+            Some("low".into())
+        );
+        assert_eq!(
+            fit_effort_choice(Some("medium"), &["none".into(), "persistent".into()]),
+            Some("none".into())
+        );
+        assert_eq!(
+            fit_effort_choice(Some("high"), &["low".into(), "medium".into(), "persistent".into()]),
+            Some("medium".into())
+        );
+        assert_eq!(fit_effort_choice(None, &fixed), None);
+    }
+
+    #[test]
     fn context_windows_are_short_labels() {
         assert_eq!(format_context_window(Some(128_000)), "128K");
         assert_eq!(format_context_window(Some(1_000_000)), "1M");
@@ -1041,6 +1283,19 @@ mod tests {
         assert_eq!(format_context_window(Some(262_144)), "262K");
         assert_eq!(format_context_window(Some(200_000)), "200K");
         assert_eq!(format_context_window(None), "unknown");
+    }
+
+    #[test]
+    fn a_whole_number_of_millions_keeps_every_digit() {
+        // A ten-million-token window is `10M`; trimming the trailing zero of the whole number
+        // reported a tenth of the window to the model.
+        assert_eq!(format_context_window(Some(10_000_000)), "10M");
+        assert_eq!(format_context_window(Some(20_000_000)), "20M");
+        assert_eq!(format_context_window(Some(100_000_000)), "100M");
+        // A fraction is still trimmed down to its significant digits.
+        assert_eq!(format_context_window(Some(1_500_000)), "1.5M");
+        assert_eq!(format_context_window(Some(1_250_000)), "1.25M");
+        assert_eq!(format_context_window(Some(10_500_000)), "10.5M");
     }
 
     #[test]
@@ -1052,10 +1307,10 @@ mod tests {
         let back: ConnectionConfig = serde_json::from_str(&text).unwrap();
         assert_eq!(back, profile);
         assert_eq!(back.service_id("anthropic-work"), "anthropic");
-    // A profile without a `service` field belongs to the service named by its key.
-    let base: ConnectionConfig = serde_json::from_str("{\"enabled\":true}").unwrap();
-    assert_eq!(base.service_id("xai"), "xai");
-    assert_eq!(base.label, None);
+        // A profile without a `service` field belongs to the service named by its key.
+        let base: ConnectionConfig = serde_json::from_str("{\"enabled\":true}").unwrap();
+        assert_eq!(base.service_id("xai"), "xai");
+        assert_eq!(base.label, None);
     }
 
     #[test]
@@ -1172,10 +1427,7 @@ mod tests {
 
         let azure_claude = service("azure-claude").unwrap();
         assert_eq!(azure_claude.style(None), ApiStyle::Anthropic);
-        assert_eq!(
-            azure_claude.key_env(None),
-            Some("ANTHROPIC_FOUNDRY_API_KEY")
-        );
+        assert_eq!(azure_claude.key_env(None), Some("ANTHROPIC_FOUNDRY_API_KEY"));
         assert_eq!(azure_claude.default_model(None), None);
     }
 }

@@ -43,6 +43,8 @@ Barehand's agent contract differs from traditional tool-calling harnesses:
   `transcript.json` to keep the context compact and relevant. Each model call reloads the transcript and
   merges external/model edits. The GUI never displays `transcript.json` directly; it renders the append-only
   journal (`log/journal.jsonl`), so your visible chat history stays complete even when the model trims its context.
+  - Unsaved tool calls and results produced after the last saved transcript are preserved when a second external edit arrives before the next save.
+  - If the API rejects an edited transcript (HTTP 400/422 for an invalid structure, such as an orphaned tool output), Barehand restores the last API-accepted transcript and re-appends what was added after the edit (new messages with attachments and completed tool calls/results), keeping this pending-edit tail across restarts until an edit is accepted. Messages removed by a Rewind stay removed.
 - **One shell tool.** The model is given a single `shell` tool with a required `description` argument. It runs
   PowerShell 7 if installed, otherwise Windows PowerShell 5.1, in the conversation's working folder.
 - **First-message `<context>` block.** Once per conversation, the first user message carries environment facts
@@ -57,8 +59,11 @@ Barehand's agent contract differs from traditional tool-calling harnesses:
 ### Sending, queueing and stopping
 
 - **Enter** sends when idle and **queues** while a turn is running. **Shift+Enter** inserts a newline. **Esc** stops a running reply.
-- The queue card lets you take a queued message back for editing. A text-only queued message also offers **Send now**, which inserts it into the running turn before its next model call. A queued message that never got injected is offered as a follow-up rather than dropped.
-- Automatic retries are configurable under **Settings → General → Task Execution** (request retries, empty-stream retries, stream silence timeout, retry budget and **Wait for the network**). Once any reply text, reasoning, summary or tool call has started streaming, automatic replay stops to avoid mixed or duplicated actions.
+- The queue card lets you take a queued message back for editing. A queued message offers **Send now** (including with attachments), which steers it into the running turn before its next model call. A steered message appears in the timeline as an amber **Steer** node (like a model-switch mark): collapsed to its title by default, expandable to show the full message text and attachment links (`Image 1`, `Image 2`, `Audio Clip 1`, file name — one per line). A queued message that never got injected is offered as a follow-up rather than dropped.
+- **Model changes while queued:** if you pick another model, effort or connection while a turn is running, queued follow-ups use the new model, effort and connection before they are sent. If that new connection cannot be used (disconnected, missing API key, missing context window), the queued message is **returned unsent to the composer** with an explanation rather than being sent to the previous model.
+- **Steer with Undo guarantee:** the first turn of a new session starts its file checkpoint in the background and waits at most 5 seconds at its first shell command (a turn that cannot get a checkpoint in time runs with a notice that this turn cannot be undone). Every later turn prepares its checkpoint before the model starts; if that checkpoint cannot be prepared, the turn stops before your message is sent rather than running without undo.
+- Automatic retries are configurable under **Settings → General → Task Execution** (request retries, empty-stream retries, stream silence timeout, retry budget and **Wait for the network**). Once any reply text, reasoning, summary or tool call has started streaming, automatic replay stops to avoid mixed or duplicated actions. While a retry is in flight, an amber-tinted notice with a warning mark shows its countdown; a failed turn shows a red warning mark beside ordinary readable text and a quiet **Try again** button.
+- **Leave mode** (first row under **Settings → General → Task Execution**) keeps Windows awake while tasks are running: **Off** (normal power policy), **Prevent sleep** (system stays awake, screen may turn off) or **Keep awake** (system and display stay on). It applies while GUI turns are running or while any headless `barehand -d` instance is active.
 - If the model's context window fills up, Barehand first tries reducing the *transcript* (keeping the latest three tool-call groups verbatim and shortening older commands to `[summarized] <description>` plus a pointer to `journal.jsonl`, and pruning old meter notes). Your visible journal and UI keep the full commands and outputs. If the context still does not fit, the turn ends with a Context Full error.
 
 ### Side Chat (`Ctrl+Enter`)
@@ -73,13 +78,15 @@ session in the sidebar and never writes into the main transcript or main journal
 
 ### Attachments, slash commands and find
 
-- **Attachments:** paste images with `Ctrl+V`, drag files onto the composer, or attach files through the picker.
-  - For Text-only models, attached images/audio are given as local file paths. Text+Images models receive image data; Full-modality models can also receive audio inline on protocols that support audio (`wav`/`mp3`).
+- **Attachments:** paste with `Ctrl+V` (or the right-click Paste menu), drag files onto the composer, or attach files through the picker. Pasting checks the clipboard in priority order: files copied in Explorer (`CF_HDROP`, native audio/image files attach directly as media and other files attach as ordinary file attachments), then a native clipboard image or audio clip (`CF_WAVE`), then plain text insertion.
+  - `Shift+Insert` also pastes. Use `Ctrl+Shift+V` for **text only**. Files and images are prepared in the background; the Send button shows progress. You can switch conversations while they load. They stay with the draft that requested them.
+  - For Text-only models, attached images/audio are omitted from native media parts on the wire and given as local file paths where applicable. Text+Images models receive image data; Full-modality models can also receive audio inline on protocols that support audio (`wav`/`mp3`). Switching to a narrower-modality model omits unsupported image/audio parts only from outgoing model requests — they stay in `transcript.json` and are automatically included again when you switch back to a model that supports them.
   - Typing `@` at the start of a word suggests files in the current working folder (bounded listing; hidden and build folders skipped).
 - **Slash commands:** `/new`, `/add-dir`, `/remove-dir`, `/model`, `/effort`, `/diff`, `/undo`, `/rewind`, `/context`, `/rename`, `/export`, `/copy`, `/pin`, `/archive`, `/mcp`, `/settings`, `/help` (`Ctrl+/`) and more are built in. Press `/` in the composer to browse them.
   - `/init` and `/review` are message commands, and you can add your own Markdown files to `<Barehand home>\commands\` (by default `%USERPROFILE%\.barehand\commands`). File names become command names (use simple names without spaces). Project-level `.barehand/commands` or `.freehand/commands` folders are **not** scanned, and personal commands never replace built-in app slash commands.
   - `!` shell-prefixed chat commands are not supported; run shell commands in the Workbench Terminal.
-- **Find (`Ctrl+F`):** searches visible transcript occurrences, unfolds work that hides the current match and highlights the matched glyphs. Occurrences can be stepped through with the find bar.
+- **Find (`Ctrl+F`):** by default searches user messages, steered messages and final replies; click the bubble icon on the left of the find bar (it switches to a list icon) to search the whole journal including reasoning, tool calls, notes and intermediate steps. Closing and reopening find resets to the default scope. Matches unfold work that hides the current match and highlight the matched glyphs.
+- **Reasoning effort `∞` and Persistent (Responses API):** the effort slider keeps its normal fixed levels (`Low`, `Medium`, `High`, `Xhigh`, `Max`, etc.). `∞` denotes Persistent mode, shown as a narrow symbol segment at the end of the slider. It is offered **only on Responses API connections whose model reasoning-efforts list includes `persistent`** — OpenAI's official API and third-party Responses providers alike (nothing is inferred from the model name or host; in Settings → model editor you can also type `persistent` into a model's reasoning efforts list manually). Chat Completions and Anthropic connections do not offer `∞` and have no Persistent adaptation. Selecting `∞` on Responses follows Codex's Persistent mode identically for every Responses endpoint: local setting `persistent`, wire `reasoning.effort: "disabled"`, Codex's `clock` namespace tool (`curr_time` and `sleep`), persistent-mode instructions and a 24-hour task deadline per turn, ending cleanly with a named error if the deadline expires.
 
 ## Checkpoints, file undo, Rewind and Branch
 
@@ -91,23 +98,24 @@ Barehand separates **conversation history** from **file changes**.
 - In **Workbench → Changes** you can inspect a turn's diff and undo its file edits:
   - **Keep my later edits** (default merge policy): uses a three-way merge between the files before the turn, after the turn, and right now. Overlapping edits leave conflict markers rather than silently discarding your hand edits.
   - **Overwrite**: replaces files with the checkpoint state, after first committing the current state as a backup inside the private snapshot repository.
-  - Undo can remove files created during the turn. Files over 1 MiB, generated folders such as `node_modules/` and `.venv/`, and nested Git repositories are excluded from checkpoints. Keep separate backups of important files.
+  - Undo can remove files created during the turn. Files over 1 MiB, generated folders such as `node_modules/` and `.venv/`, and nested Git repositories are excluded from checkpoints. Keep separate backups of important files. If a file was removed in the turn and a path now holds an excluded, unbacked-up file (or a link/junction) that snapshots could not back up, undo is blocked rather than overwriting it without a recovery copy.
   - Changes undo is for files only. It does not rewind the conversation transcript.
 
 ### Rewind, Try again and Branch
 
-- **Rewind** (on a user message): truncates the conversation's journal and transcript back to that message, puts the message text and images back into the composer for editing, and can optionally restore the turn's before-checkpoint and drop later checkpoints.
+- **Rewind** (on a user message): truncates the conversation's journal and transcript back to that message, puts the message text and attachments back into the composer for editing, and can optionally restore the turn's before-checkpoint and drop later checkpoints. Barehand checks that the message and its attachments are still available before rewinding. If an external edit changed the message, review the current context instead of retrying the stale selection.
 - **Try again** (on a failed turn): rewinds the conversation back to before its last user message and resends the same text and images. It does **not** restore files or checkpoints.
 - **Branch in a new conversation** starts a new history through the selected reply. It keeps the connection settings and copies stored images, audio, command outputs, run state and checkpoint list. It does **not** create a separate working folder or restore project files to their state at that reply.
 
 ## Workbench tabs
 
-The right-side Workbench has a single selector at the top: **Changes**, **Context**, **Files**, **Git**, **Shell**, plus any open browser tabs and **New tab**.
+The right-side Workbench has a single selector at the top: **Changes**, **Context**, **Files**, **Git**, **Shell**, plus any open browser tabs and **New tab**. When the panel fills a narrow window, use the arrow next to Minimize to return to the conversation.
 
 - **Changes** — per-turn diffs and file undo.
 - **Context** — a read-only view of `transcript.json` with item kinds, estimated token counts and previews. Choose **Copy path**, then paste the path into an external editor's Open dialog.
 - **Files** — lazy folder tree of the working folder and session data, name filtering, Open / Open in editor / Save a copy / Show in Explorer / Copy path, and explicit `package.json` script launching in the terminal. Double-clicking a file opens it in its Windows default application. Barehand does not render local HTML/PDF files inside Files; only HTTP(S) browser tabs use WebView2.
 - **Git** — stage/unstage, diffs, commit, branch switch/create/delete, fetch/pull/push, stash/pop, discard, remotes and worktrees. Pull requests use the GitHub CLI (`gh`) when installed, otherwise offer to open GitHub's compare page.
+  - Git actions run in the background against the folder where you started them. Switching tabs or conversations does not redirect an action to a different repository. Wait for a running file operation to finish before starting another one.
   - Barehand invokes the system `git` on `PATH`. Your Git configuration, hooks, content filters and signing settings still apply.
   - Push targets the displayed branch. Review unfamiliar repositories before using Git actions because hooks and filters can execute code.
 - **Shell (Terminal)** — a ConPTY PowerShell terminal with an in-process Rust VT renderer. By default it shares one PowerShell session with the shell tool: model commands run in the terminal you see and you can type alongside them. If you configure `shell_environment_policy` in `config.json`, model commands run in separate filtered processes instead of the shared terminal (the Terminal keeps its own environment).
@@ -120,6 +128,7 @@ The right-side Workbench has a single selector at the top: **Changes**, **Contex
 
 - **Moving the window:** drag an empty part of the title bar to move the window, or double-click it to maximize or restore the window.
 - **Closing while work is running:** if a turn or Side Chat is running, closing the window (title bar Close, Alt+F4, taskbar, etc.) arms a **5-second confirmation** showing `Click Close Again to Exit`. Close again within that window to exit and cancel running work.
+- **Closing during a file operation:** wait for a workspace transfer, file restore, branch switch, conversation copy, export or rewind to finish. You can close Settings during a folder operation without interrupting it.
 - **Notifications:** reply toasts are **in-app** toasts (clickable to open their conversation), not Windows Action Center notifications. The taskbar button can flash and a system notice sound can play when enabled (sound is off by default).
 
 ## Keyboard shortcuts

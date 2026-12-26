@@ -8,11 +8,14 @@
 //! A stdio server is started for each helper call and spoken to over JSON-RPC lines; an HTTP
 //! server is reached with one POST per message, accepting JSON or an event stream. Both
 //! transports implement the same [`Transport`] trait, so the [`Client`] protocol is shared.
+//! An HTTP server that answers 401 can sign the person in through OAuth ([`oauth`]).
 
 #![forbid(unsafe_code)]
 
+mod auth;
 mod client;
 mod http;
+pub mod oauth;
 mod result;
 mod spec;
 mod stdio;

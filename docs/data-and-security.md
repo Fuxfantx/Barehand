@@ -24,6 +24,7 @@ Directory layout (paths relative to `<Barehand home>`):
 |---|---|
 | `config.json` | Preferences, model connections, shortcuts, MCP servers, hooks and shell environment policy. Provider keys use Credential Manager or environment variables. Literal MCP headers, custom fields and commands can still contain secrets. |
 | `config.backup.json` | Last known-readable `config.json`, refreshed after a readable load and after successful saves. |
+| `mcp-oauth.json` / `mcp-oauth.lock` | OAuth access/refresh tokens and dynamic client credentials for signed-in remote HTTP MCP servers, plus the cross-process renewal lock. Protected by your Windows user profile ACL, not Windows Credential Manager. Delete entries via `barehand -u <SERVER> bu-logout` or **Settings → Tools → MCP Servers → Sign out** to forget them. |
 | `config.invalid-<timestamp>.json` | Unreadable `config.json` preserved at startup before recovery is attempted. |
 | `ui.json` | Last open conversation / project UI state. |
 | `drafts.json` | Per-conversation composer text and file attachments. Image drafts are memory-only and do not survive restarts. |
@@ -34,7 +35,7 @@ Directory layout (paths relative to `<Barehand home>`):
 | `sessions\<id>\log\outputs\` | Captured shell outputs referenced by tool results. |
 | `sessions\<id>\.state\` | Run state (`meta.json` counters) and `transcript.last_good.json` (a restore checkpoint hard-linked to the last transcript Barehand itself saved). |
 | `sessions\<id>\images\`, `audio\` | Stored attachments by content-safe names. |
-| `sessions\<id>\snapshots.json` | This session's list of before/end checkpoint commits (the commit objects themselves are in `snapshots\`). |
+| `sessions\<id>\snapshots.json` | This session's list of before/end checkpoint commits (the commit objects themselves are in `snapshots\`). New interactive checkpoints include `user_time`, the journal message timestamp, because the first background checkpoint can finish after the user message. Older entries remain readable. |
 | `conversations\<id>\` | Managed working folders for non-project conversations. Project conversations work directly inside your project folders instead. |
 | `snapshots\<name>-<key>\` | Barehand's private Git checkpoint repository shared by all sessions with the same normalized working folder. |
 | `trash\<id>\` | Conversations deleted from the sidebar (moved here intact, restorable in **Settings → Trash**). |
@@ -97,7 +98,7 @@ shell tool), but **PowerShell is not a sandbox**. Understanding the boundaries b
 
 ### Credentials and network
 
-- **Credentials:** model credentials use Windows Credential Manager or a configured environment variable. A non-empty API-key environment variable takes precedence over the stored key. ChatGPT token rotation is serialized per profile within the running process.
+- **Credentials:** model credentials use Windows Credential Manager or a configured environment variable. A non-empty API-key environment variable takes precedence over the stored key. ChatGPT token rotation is serialized per profile within the running process. Remote MCP OAuth tokens live in `<Barehand home>\mcp-oauth.json` (protected by the Windows user profile ACL) and their refresh is serialized across processes by `mcp-oauth.lock`.
 - **What can leave the computer:** the selected provider receives the model context and supported attachments. Tool output can include file contents or credentials. Configured MCP servers, Git remotes, sign-in services and browser tabs can also use the network. Treat transcripts, journals, exports, custom configuration and backups as sensitive. Inspect them before sharing.
 - **Transport and certificates:** `barehand-http` uses Windows **WinHTTP** (the OS TLS stack and Windows certificate store, with system proxy settings). Barehand ships no OpenSSL/rustls TLS stack. Standard Windows CA trust applies — Barehand **never** asks you to install a root certificate to connect to model APIs, and you should not install any certificate to use Barehand itself.
 - **Redirects are not followed:** Model calls, model-list fetches, OAuth sign-in/token exchanges and MCP HTTP requests do **not** follow HTTP redirects. A redirect is reported with a message asking you to configure the final API URL, preventing a compromised endpoint from redirecting your `Authorization` header to another host.

@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 struct Inner {
@@ -11,6 +11,7 @@ struct Inner {
     lock: Mutex<()>,
     wake: Condvar,
     parent: Option<Arc<Inner>>,
+    deadline: Option<Instant>,
 }
 
 /// A cheap clone that signals the same cancellation flag.
@@ -25,12 +26,42 @@ impl CancelToken {
         Self::default()
     }
 
+    /// A single monotonic budget shared by this operation and all its children. No timer
+    /// thread is needed: both polling and blocking waits observe the same deadline.
+    pub fn with_timeout(timeout: Duration) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                deadline: Instant::now().checked_add(timeout),
+                ..Inner::default()
+            }),
+        }
+    }
+
+    /// Limit a blocking wait to the remaining operation budget, if any.
+    pub fn limit_wait(&self, wait: Duration) -> Duration {
+        self.inner
+            .deadline
+            .map_or(wait, |end| wait.min(end.saturating_duration_since(Instant::now())))
+    }
+
     /// A separately stoppable operation which also observes this token's cancellation.
     /// No subscriber list is retained on the parent, so repeated operations do not grow it.
     pub fn child_token(&self) -> Self {
+        self.child_with_deadline(self.inner.deadline)
+    }
+
+    /// Bound one attempt without spending its parent's cancellation token. A child can only
+    /// shorten a deadline, never revive an expired or explicitly cancelled operation.
+    pub fn child_with_timeout(&self, timeout: Duration) -> Self {
+        let attempt = Instant::now().checked_add(timeout);
+        self.child_with_deadline(self.inner.deadline.into_iter().chain(attempt).min())
+    }
+
+    fn child_with_deadline(&self, deadline: Option<Instant>) -> Self {
         Self {
             inner: Arc::new(Inner {
                 parent: Some(Arc::clone(&self.inner)),
+                deadline,
                 ..Inner::default()
             }),
         }
@@ -43,8 +74,11 @@ impl CancelToken {
         self.inner.wake.notify_all();
     }
 
-    /// True once [`CancelToken::cancel`] was called.
+    /// True once cancelled explicitly or the operation's deadline has passed.
     pub fn is_cancelled(&self) -> bool {
+        if self.inner.deadline.is_some_and(|end| Instant::now() >= end) {
+            return true;
+        }
         let mut inner = self.inner.as_ref();
         loop {
             if inner.cancelled.load(Ordering::SeqCst) {
@@ -62,15 +96,15 @@ impl CancelToken {
         if self.is_cancelled() {
             return true;
         }
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let mut guard = self.inner.lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if self.is_cancelled() {
                 return true;
             }
-            let remaining = timeout.saturating_sub(started.elapsed());
+            let remaining = self.limit_wait(timeout.saturating_sub(started.elapsed()));
             if remaining.is_zero() {
-                return false;
+                return self.is_cancelled();
             }
             // A child has its own condvar (so it can be stopped independently). Poll its parent
             // at a bounded interval instead of registering callbacks/children that need pruning.
@@ -100,7 +134,31 @@ impl std::fmt::Debug for CancelToken {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
+
+    #[test]
+    fn timing_out_an_attempt_does_not_cancel_the_next_one() {
+        let parent = CancelToken::new();
+        assert!(parent.child_with_timeout(Duration::ZERO).is_cancelled());
+        let next = parent.child_with_timeout(Duration::from_secs(60));
+        assert!(!next.is_cancelled());
+        parent.cancel();
+        assert!(next.is_cancelled());
+        let expired = CancelToken::with_timeout(Duration::ZERO);
+        assert!(expired.child_with_timeout(Duration::from_secs(60)).is_cancelled());
+    }
+
+    #[test]
+    fn deadline_bounds_waits_and_is_inherited_not_restarted() {
+        let token = CancelToken::with_timeout(Duration::from_millis(20));
+        let child = token.child_token();
+        assert!(token.limit_wait(Duration::from_secs(5)) <= Duration::from_millis(20));
+        assert!(child.wait_timeout(Duration::from_secs(2)));
+        assert!(token.is_cancelled());
+        assert!(token.child_token().is_cancelled());
+        assert!(CancelToken::with_timeout(Duration::ZERO).is_cancelled());
+        let plain = CancelToken::new();
+        assert_eq!(plain.limit_wait(Duration::MAX), Duration::MAX);
+    }
 
     #[test]
     fn child_cancellation_is_one_way_and_observes_parent_during_wait() {

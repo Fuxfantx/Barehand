@@ -1,9 +1,10 @@
 //! The welcome page's project picker: a searchable list of configured folders, "Conversation",
 //! and "Add a project…".
 
-use std::path::Path;
+use std::collections::HashSet;
 
-use barehand_core::config::Project;
+use crate::gui::i18n::t;
+use barehand_core::config::{Language, Project};
 use barehand_ui::fonts;
 use barehand_ui::icons::IconCache;
 use barehand_ui::theme::Palette;
@@ -26,10 +27,36 @@ pub struct State {
     pub focus: bool,
     pub just_opened: bool,
     pub selected: usize,
+    /// The raw search text the visible list was filtered for. Comparing raw text avoids
+    /// allocating a lowercased query on every hover/pointer frame.
+    last_search: String,
     last_query: String,
     source: Vec<Project>,
     available: Vec<bool>,
+    catalogue_changed: bool,
+    language: Language,
     visible: Vec<Item>,
+}
+
+impl State {
+    /// Consume the same background availability data as the sidebar. A slow network drive
+    /// must not hold up opening the picker. Until checked, a project remains selectable.
+    pub(super) fn update_catalogue(
+        &mut self,
+        projects: &[Project],
+        missing: Option<&HashSet<String>>,
+        language: Language,
+    ) {
+        self.language = language;
+        let available = |project: &Project| missing.is_none_or(|paths| !paths.contains(&project.path));
+        if self.source == projects && self.available.iter().copied().eq(projects.iter().map(available)) {
+            return;
+        }
+        projects.clone_into(&mut self.source);
+        self.available.clear();
+        self.available.extend(projects.iter().map(available));
+        self.catalogue_changed = true;
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -63,28 +90,24 @@ pub fn show(
 ) -> Outcome {
     let first_frame = state.just_opened;
     state.just_opened = false;
-    let query = state.search.trim().to_lowercase();
-    let source_changed = first_frame || state.source != projects;
-    if source_changed {
-        state.source = projects.to_vec();
-        // Availability is checked once per open/configuration change, not every hover frame.
-        state.available = projects
-            .iter()
-            .map(|project| Path::new(&project.path).is_dir())
-            .collect();
-    }
-    if source_changed || state.last_query != query {
-        state.visible = visible_items(projects, &state.available, &query);
-        state.selected = if first_frame {
-            state
-                .visible
-                .iter()
-                .position(|item| item_is_current(*item, current, projects))
-                .unwrap_or(0)
-        } else {
-            0
-        };
+    let source_changed = std::mem::take(&mut state.catalogue_changed) || first_frame;
+    let language = state.language;
+    if source_changed || state.last_search != state.search {
+        let query = state.search.trim().to_lowercase();
+        if source_changed || state.last_query != query {
+            state.visible = visible_items(projects, &state.available, &query);
+            state.selected = if first_frame {
+                state
+                    .visible
+                    .iter()
+                    .position(|item| item_is_current(*item, current, projects))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+        }
         state.last_query = query;
+        state.last_search.clone_from(&state.search);
     }
     let visible = &state.visible;
     let count = visible.len() + 1; // Add a project participates in the same keyboard navigation.
@@ -138,7 +161,7 @@ pub fn show(
                         [ui.available_width(), 36.0],
                         TextEdit::singleline(&mut state.search)
                             .id(search_id)
-                            .hint_text("Search projects")
+                            .hint_text(t(language, "Search projects", "搜索项目"))
                             .font(FontId::new(13.0, fonts::regular()))
                             .text_color(palette.ink)
                             .frame(
@@ -163,7 +186,7 @@ pub fn show(
                                     ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_HEIGHT), Sense::hover());
                                 let text = line(
                                     ui.ctx(),
-                                    "No project matches",
+                                    t(language, "No project matches", "没有匹配的项目"),
                                     FontId::new(13.0, fonts::regular()),
                                     palette.muted,
                                 );
@@ -193,7 +216,10 @@ pub fn show(
                                     palette.hover.gamma_multiply(emphasis),
                                 );
                                 let (name, hint) = match item {
-                                    Item::Conversation => ("Conversation", "Its own folder"),
+                                    Item::Conversation => (
+                                        t(language, "Conversation", "对话"),
+                                        t(language, "Its own folder", "独立工作文件夹"),
+                                    ),
                                     Item::Project(index) => {
                                         let project = &projects[*index];
                                         (project.name.as_str(), project.path.as_str())
@@ -276,7 +302,7 @@ pub fn show(
                     );
                     let add = line(
                         ui.ctx(),
-                        "Add a project\u{2026}",
+                        t(language, "Add a project…", "添加项目…"),
                         FontId::new(13.0, fonts::regular()),
                         palette.ink,
                     );
@@ -319,7 +345,7 @@ fn item_is_current(item: Item, current: Option<&str>, projects: &[Project]) -> b
 
 fn visible_items(projects: &[Project], available: &[bool], query: &str) -> Vec<Item> {
     let mut visible = Vec::new();
-    if query.is_empty() || "conversation".contains(query) {
+    if query.is_empty() || "conversation".contains(query) || "对话".contains(query) {
         visible.push(Item::Conversation);
     }
     for (index, project) in projects.iter().enumerate() {
@@ -491,6 +517,55 @@ mod tests {
         assert!(item_is_current(Item::Conversation, None, &projects));
         assert!(item_is_current(Item::Project(1), Some("Beta"), &projects));
         assert!(!item_is_current(Item::Project(0), Some("Beta"), &projects));
+
+        // The raw search text is what drives the cache: trim/case folding may change, and
+        // repeated frames with an unchanged box must keep the same visible list and selection.
+        let ctx = Context::default();
+        barehand_ui::install(&ctx, false);
+        motion::set_enabled(&ctx, false);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 600.0));
+        let anchor = Rect::from_min_size(Pos2::new(120.0, 130.0), Vec2::new(150.0, 30.0));
+        let mut state = State {
+            just_opened: true,
+            search: " ALP ".to_owned(),
+            ..Default::default()
+        };
+        let mut icons = IconCache::new();
+        let mut frame = |state: &mut State| {
+            state.update_catalogue(
+                &projects,
+                Some(&HashSet::from([projects[2].path.clone()])),
+                Language::English,
+            );
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |_| {
+                    let _ = show(&ctx, anchor, &projects, None, state, &mut icons, Palette::light());
+                },
+            );
+            output.textures_delta.clear();
+        };
+        frame(&mut state);
+        assert_eq!(state.last_search, " ALP ");
+        assert_eq!(state.visible, vec![Item::Project(0)]);
+        assert_eq!(state.selected, 0);
+        frame(&mut state);
+        assert_eq!(state.visible, vec![Item::Project(0)]);
+        state.search = "BETA".to_owned();
+        frame(&mut state);
+        assert_eq!(state.last_search, "BETA");
+        assert_eq!(state.visible, vec![Item::Project(1)]);
+        assert_eq!(state.selected, 0);
+        state.update_catalogue(
+            &projects,
+            Some(&HashSet::from([projects[1].path.clone()])),
+            Language::Chinese,
+        );
+        assert_eq!(state.available, [true, false, true]);
+        assert!(state.catalogue_changed);
         let _ = std::fs::remove_dir_all(root);
     }
 }

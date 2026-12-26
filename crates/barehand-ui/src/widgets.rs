@@ -7,6 +7,7 @@ use egui::scroll_area::ScrollBarVisibility;
 use egui::{Color32, Context, FontId, Galley, Id, Painter, Pos2, Rect, Response, Stroke, StrokeKind, Ui, Vec2};
 
 use crate::{
+    icons::IconCache,
     motion,
     theme::{self, Palette},
 };
@@ -45,10 +46,11 @@ pub fn paint_galley(painter: &Painter, pos: Pos2, galley: Arc<Galley>) {
     painter.galley(pos, galley, Color32::PLACEHOLDER);
 }
 
-/// The visual top and bottom edges of a one-line label's ink. The green guides in the design
-/// review are the cap top and the baseline; descenders are allowed to hang below them. Centring
-/// this band (not the full ink box) keeps every label on the same optical axis regardless of
-/// whether it contains `g`, `p` or `y`.
+/// The optical band of a one-line label. The lower guide is the baseline; the upper guide is
+/// placed so the band's centre is the centre of the font's logical line box. The top is therefore
+/// independent of which glyphs the label happens to contain: measuring the rendered ink top made
+/// a lowercase-only label such as `ace` sit visibly lower than `Typing`, and made the axis move
+/// with pixel rounding at fractional scaling. Descenders still hang below the baseline.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TextBand {
     pub top: f32,
@@ -61,27 +63,34 @@ impl TextBand {
     }
 }
 
-/// Measure the cap-top-to-baseline band of the first row. `y` is relative to the galley top.
+/// Measure the line-box band of the first row. `y` is relative to the galley top.
 pub fn text_band(galley: &Galley) -> Option<TextBand> {
     let row = galley.rows.first()?;
-    let baseline = row
-        .glyphs
-        .first()
+    let first = row.glyphs.first();
+    let baseline = first
         .map(|glyph| row.pos.y + glyph.pos.y)
         .unwrap_or(row.pos.y + row.size.y * 0.7);
-    let ink = row.visuals.mesh_bounds;
-    let top = if ink.is_positive() {
-        row.pos.y + ink.top()
-    } else if let Some(glyph) = row.glyphs.first() {
-        row.pos.y + glyph.pos.y - glyph.font_ascent
+    // Use the font's logical line height, not the pixel-rounded row bounds or the glyph ink:
+    // both change with the label's characters and with the current pixels-per-point.
+    let line_height = if row.glyphs.is_empty() {
+        row.size.y
     } else {
-        baseline - row.size.y * 0.7
+        row.glyphs
+            .iter()
+            .map(|glyph| glyph.line_height)
+            .fold(galley.job.first_row_min_height, f32::max)
     };
+    let center = row.pos.y + line_height * 0.5;
+    let top = 2.0 * center - baseline;
     Some(TextBand { top, bottom: baseline })
 }
 
-/// Top-left that puts a label's cap-top-to-baseline band on `center_y`.
+/// A one-line label uses the shared logical axis. A wrapped label must center its entire
+/// measured block; centering just the first row puts the last lines outside the control.
 pub fn text_band_centered_top(galley: &Galley, x: f32, center_y: f32) -> Pos2 {
+    if galley.rows.len() > 1 {
+        return Pos2::new(x, center_y - galley.size().y * 0.5);
+    }
     let band = text_band(galley).unwrap_or_else(|| {
         let ink = ink_bounds(galley);
         TextBand { top: ink.top(), bottom: ink.bottom() }
@@ -89,8 +98,8 @@ pub fn text_band_centered_top(galley: &Galley, x: f32, center_y: f32) -> Pos2 {
     Pos2::new(x, center_y - band.center())
 }
 
-/// Paint a one-line label by its cap-top-to-baseline band, the shared vertical axis of labels,
-/// chips and segmented controls.
+/// Paint a one-line label by its line-box band, the shared vertical axis of labels, chips and
+/// segmented controls.
 pub fn paint_galley_text_band_centered(painter: &Painter, x: f32, center_y: f32, galley: Arc<Galley>) {
     painter.galley(text_band_centered_top(&galley, x, center_y), galley, Color32::PLACEHOLDER);
 }
@@ -155,6 +164,203 @@ pub fn button_colors(palette: Palette, kind: ButtonKind, emphasis: f32) -> (Colo
             false,
         ),
     }
+}
+
+/// The shared segmented pill grammar: one outer pill track, one sliding inner plate and
+/// optically centered labels. Used by Settings, Usage and the model picker's effort control.
+#[derive(Clone, Copy, Debug)]
+pub struct SegMetrics {
+    pub font_size: f32,
+    pub padding_x: f32,
+    pub gap: f32,
+    pub outer_padding: f32,
+    pub border: f32,
+}
+
+impl SegMetrics {
+    pub fn settings() -> Self {
+        Self {
+            font_size: 13.5,
+            padding_x: 9.0,
+            gap: 1.0,
+            outer_padding: 3.0,
+            border: 1.0,
+        }
+    }
+
+    pub fn usage() -> Self {
+        Self {
+            font_size: 12.5,
+            padding_x: 9.0,
+            gap: 1.0,
+            outer_padding: 2.0,
+            border: 1.0,
+        }
+    }
+
+    /// Compact pill for narrow popovers such as the model picker's effort bar.
+    pub fn compact() -> Self {
+        Self {
+            font_size: 12.0,
+            padding_x: 8.0,
+            gap: 1.0,
+            outer_padding: 2.0,
+            border: 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SegOption<'a> {
+    pub label: &'a str,
+    pub glyph: Option<&'a str>,
+}
+
+/// How a segmented pill uses the rect it is given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SegFit {
+    /// Keep the measured label widths and hug the rect's right edge, as Settings rows do.
+    Natural,
+    /// Stretch the segments across the whole rect, so the pill reads as one full-width control
+    /// (the model picker's reasoning-effort bar).
+    Fill,
+}
+
+pub fn segment_width(ui: &Ui, option: &SegOption, metrics: SegMetrics) -> f32 {
+    if option.glyph.is_some() {
+        return 38.0;
+    }
+    layout_text(
+        ui.ctx(),
+        option.label,
+        FontId::new(metrics.font_size, crate::fonts::named(crate::fonts::SEMIBOLD)),
+        Color32::WHITE,
+        f32::INFINITY,
+        None,
+    )
+    .size()
+    .x + metrics.padding_x * 2.0
+}
+
+pub fn seg_width(ui: &Ui, options: &[SegOption], metrics: SegMetrics) -> f32 {
+    options
+        .iter()
+        .map(|option| segment_width(ui, option, metrics))
+        .sum::<f32>()
+        + options.len().saturating_sub(1) as f32 * metrics.gap
+        + (metrics.outer_padding + metrics.border) * 2.0
+}
+
+pub fn seg_thumb_color(palette: Palette) -> Color32 {
+    if palette.dark {
+        Color32::from_rgb(0x3b, 0x3b, 0x42)
+    } else {
+        Color32::WHITE
+    }
+}
+
+/// Paint the segmented pill and return a newly clicked option's index. With [`SegFit::Natural`] a
+/// pill narrower than `rect` hugs the caller's right edge, matching Settings rows; with
+/// [`SegFit::Fill`] it spans the rect and every segment takes an equal share.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_segmented(
+    ui: &Ui,
+    rect: Rect,
+    options: &[SegOption],
+    selected: usize,
+    metrics: SegMetrics,
+    palette: Palette,
+    id: Id,
+    mut icons: Option<&mut IconCache>,
+    fit: SegFit,
+) -> Option<usize> {
+    if options.is_empty() {
+        return None;
+    }
+    let painter = ui.painter().clone();
+    let natural = seg_width(ui, options, metrics);
+    let rect = if fit == SegFit::Natural && natural < rect.width() {
+        Rect::from_min_size(
+            Pos2::new(rect.right() - natural.max(0.0), rect.top()),
+            Vec2::new(natural.max(0.0), rect.height()),
+        )
+    } else {
+        rect
+    };
+    let radius = rect.height() * 0.5;
+    painter.rect_filled(rect, radius, palette.fill);
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(metrics.border, palette.hair),
+        StrokeKind::Inside,
+    );
+    let inner = rect.shrink(metrics.outer_padding + metrics.border);
+    let widths: Vec<f32> = options
+        .iter()
+        .map(|option| segment_width(ui, option, metrics))
+        .collect();
+    let columns = match fit {
+        SegFit::Natural => natural_columns(inner, &widths, metrics.gap),
+        SegFit::Fill => filled_columns(inner, metrics.gap, options.len()),
+    };
+    if let Some(target) = columns.get(selected) {
+        let plate = motion::selection_rect(ui.ctx(), id.with("seg-plate"), *target);
+        painter.rect_filled(plate.intersect(inner), inner.height() * 0.5, seg_thumb_color(palette));
+    }
+    let mut clicked = None;
+    for (index, (option, button)) in options.iter().zip(columns).enumerate() {
+        let response = ui
+            .interact(button, id.with(("seg", index)), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if response.has_focus() {
+            painter.rect_stroke(
+                button,
+                button.height() * 0.5,
+                Stroke::new(1.0, palette.accent),
+                StrokeKind::Inside,
+            );
+        }
+        let color = if index == selected || response.hovered() {
+            palette.ink
+        } else {
+            palette.muted
+        };
+        if let Some(glyph) = option.glyph {
+            if let Some(icons) = icons.as_deref_mut() {
+                icons.paint(
+                    ui.ctx(),
+                    &painter,
+                    glyph,
+                    Rect::from_center_size(button.center(), Vec2::new(17.0, 17.0)),
+                    color,
+                );
+            }
+        } else {
+            let family = if index == selected {
+                crate::fonts::named(crate::fonts::SEMIBOLD)
+            } else {
+                crate::fonts::regular()
+            };
+            let text = truncated_line(
+                ui.ctx(),
+                option.label,
+                FontId::new(metrics.font_size, family),
+                color,
+                (button.width() - 8.0).max(0.0),
+            );
+            paint_galley_text_band_centered(
+                &painter.with_clip_rect(button.intersect(ui.clip_rect())),
+                button.center().x - text.size().x * 0.5,
+                button.center().y,
+                text,
+            );
+        }
+        if response.clicked() {
+            clicked = Some(index);
+        }
+    }
+    clicked
 }
 
 /// Paint the surface and return its text/icon colour. Focus, hover, press, disabled and radius
@@ -339,6 +545,33 @@ pub fn card(painter: &Painter, rect: Rect, radius: f32, fill: Color32, border: C
     }
 }
 
+/// Split `rect` into `count` equal columns that span it exactly, separated by `gap`.
+///
+/// The final edge is exact, including at fractional DPI and with very narrow containers, so a
+/// full-width segmented control never leaves a sliver on either side.
+pub fn filled_columns(rect: Rect, gap: f32, count: usize) -> Vec<Rect> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let gap = gap
+        .max(0.0)
+        .min(rect.width().max(0.0) / count.saturating_sub(1).max(1) as f32);
+    let width = ((rect.width() - gap * count.saturating_sub(1) as f32) / count as f32).max(0.0);
+    let mut x = rect.left();
+    (0..count)
+        .map(|index| {
+            let right = if index + 1 == count {
+                rect.right().max(x)
+            } else {
+                (x + width).min(rect.right())
+            };
+            let column = Rect::from_min_max(Pos2::new(x, rect.top()), Pos2::new(right, rect.bottom()));
+            x = right + gap;
+            column
+        })
+        .collect()
+}
+
 /// A translucent hover wash. Returns nothing; the caller controls when a row is hovered.
 pub fn wash(painter: &Painter, rect: Rect, radius: f32, color: Color32) {
     if color.a() > 0 {
@@ -478,9 +711,8 @@ pub fn ink_centered_top(galley: &Galley, x: f32, center_y: f32) -> Pos2 {
     Pos2::new(x, center_y - ink.center().y)
 }
 
-/// Vertical center of a row's main body: from the top of its ink to the baseline. Descenders
-/// (`g`, `p`, `y`, commas) hang below that band and must not lift the whole label away from the
-/// icon or control it shares a row with.
+/// Vertical center of a row's logical line box. Descenders (`g`, `p`, `y`, commas) hang below the
+/// baseline and must not lift the whole label away from the icon or control it shares a row with.
 pub fn midline_center(galley: &Galley) -> f32 {
     text_band(galley)
         .map_or_else(|| galley.size().y * 0.5, |band| band.center())
@@ -974,5 +1206,56 @@ mod tests {
             assert_eq!(midline_centered_top(&galley, 0.0, 22.0).y, 22.0 - midline);
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn wrapped_label_uses_the_whole_block_for_vertical_alignment() {
+        let ctx = Context::default();
+        crate::fonts::install(&ctx);
+        let mut frame = ctx.run_ui(Default::default(), |_| {
+            let galley = layout_text(
+                &ctx,
+                "An error with a long path\nC:\\files\\nested\\sample\\file.txt\nTry again.",
+                FontId::new(13.0, crate::fonts::regular()),
+                Color32::WHITE,
+                136.0,
+                Some(19.0),
+            );
+            assert!(galley.rows.len() > 2);
+            let top = text_band_centered_top(&galley, 15.0, 120.0);
+            assert!((top.y + galley.size().y * 0.5 - 120.0).abs() < 0.01);
+        });
+        frame.textures_delta.clear();
+    }
+
+    #[test]
+    fn optical_band_is_independent_of_glyphs_and_scaling() {
+        for dpi in [1.0, 1.25, 1.5, 2.0] {
+            let ctx = Context::default();
+            crate::fonts::install(&ctx);
+            ctx.set_pixels_per_point(dpi);
+            let mut centers = Vec::new();
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                let font = FontId::new(13.0, crate::fonts::regular());
+                for text in ["Typing", "ace", "aceg", "Settings", "O", "x", "123", "中文"] {
+                    let galley = line(ui.ctx(), text, font.clone(), Color32::WHITE);
+                    centers.push((text, text_band(&galley).expect("one label row").center()));
+                }
+                // An explicit line height still centres the band on that line box.
+                for text in ["Typing", "ace"] {
+                    let galley = layout_text(ui.ctx(), text, font.clone(), Color32::WHITE, f32::INFINITY, Some(20.0));
+                    let center = text_band(&galley).expect("one label row").center();
+                    assert!((center - 10.0).abs() < 0.01, "dpi {dpi} {text}: {center}");
+                }
+            });
+            output.textures_delta.clear();
+            let first = centers[0].1;
+            for (text, center) in centers {
+                assert!(
+                    (center - first).abs() < 0.01,
+                    "dpi {dpi}: {text} axis {center} differs from {first}"
+                );
+            }
+        }
     }
 }

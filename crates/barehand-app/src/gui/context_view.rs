@@ -139,11 +139,13 @@ impl ContextState {
     }
 
     /// Point the viewer at this conversation. Only a real change resets it.
-    fn set_context(&mut self, session: Option<&Path>) {
+    pub(crate) fn set_context(&mut self, session: Option<&Path>) {
         if session == self.session.as_deref() {
             return;
         }
         self.session = session.map(Path::to_path_buf);
+        self.slot = background::Slot::empty();
+        self.full_slot = background::Slot::empty();
         self.items.clear();
         self.expanded.clear();
         self.full.clear();
@@ -168,10 +170,8 @@ impl ContextState {
             return;
         };
         let land = self.slot.fill();
-        let wake = queue.waker();
         queue.push(Box::new(move || {
             land(Ok(read_transcript(session, language)));
-            wake();
         }));
     }
 
@@ -196,14 +196,12 @@ impl ContextState {
         };
         let generation = self.generation;
         let land = self.full_slot.fill();
-        let wake = queue.waker();
         queue.push(Box::new(move || {
             let path = session.join("transcript.json");
             let text = transcript::load(&path)
                 .ok()
                 .and_then(|document| document.items.get(index).map(item_text));
             land((generation, index, text));
-            wake();
         }));
         self.full.loading = Some(index);
     }

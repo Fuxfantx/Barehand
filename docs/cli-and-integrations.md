@@ -66,6 +66,11 @@ The instruction not to change files is a request to the model, not an access res
 | `6` | `EXIT_LIMIT` | Headless instance cap reached or lease registry could not be updated. Transcript untouched. |
 | `130` | `EXIT_INTERRUPTED` | Run interrupted by a person (console Ctrl+C / cancel handler). Exit code `1` is deliberately unused by `-d`. |
 
+When `-d`, `-u` or `-a` fails and exits non-zero, Barehand still keeps its full diagnostic on **stderr** and also writes
+one short flattened plain-text line to **stdout** immediately before reporting the exit code, so callers that only read
+stdout (or discard stderr) get a brief reason. Success (`0`) never writes that failure line: `-d` keeps stdout empty on
+success and `-a` never writes non-protocol bytes to stdout while serving JSON-RPC.
+
 ### Transcript format and live external edits
 
 A transcript is UTF-8 JSON **without a BOM**, either an object containing an `items` array or a bare array of items.
@@ -104,7 +109,9 @@ trial copy first; if an external edit lands while that trial is prepared, the ex
 ## ACP agent: `barehand --acp`
 
 `barehand --acp` (or `-a`) serves **Agent Client Protocol** version `1` as newline-delimited JSON-RPC 2.0
-over stdin/stdout. stdout carries **only** protocol frames; diagnostics go to stderr. Configure your
+over stdin/stdout. While serving, stdout carries **only** protocol frames; diagnostics go to stderr. Only if startup or
+the server loop fails before returning a non-zero exit code does it write one short plain error line to stdout as well.
+Configure your
 editor's ACP command to point to `barehand.exe` with argument `--acp` (optionally `-m connection/model` and `-e effort`).
 
 Credentials come from Barehand's own `config.json` and Windows Credential Manager (`authenticate` is
@@ -116,16 +123,16 @@ Supported client → agent methods:
 |---|---|
 | `initialize` | Protocol version `1`, `loadSession: true`, image & embedded-context prompt capabilities (`audio: false`), session `list`/`resume`/`close` capabilities, streamable HTTP MCP (SSE off). |
 | `authenticate` | Returns `{}`. |
-| `session/new` | Creates a session with `cwd`. `mcpServers` passed in the request are probed for tools, which are added to that session as `mcp_<server>_<tool>` (each call reopens the server; a failing server is reported on stderr and skipped). Returns `modes` (`agent` only) and `configOptions` (`model`, `effort`). |
-| `session/prompt` | Accepts text, embedded text resources, resource links and base64 image blocks (`mimeType`); images are saved under the session's `images/` folder and sent as data URLs. Returns a stop reason. |
+| `session/new` | Creates a session with `cwd` (honours optional `model`/`effort` parameters). `mcpServers` passed in the request are probed for tools, which are added to that session as `mcp_<server>_<tool>` (each call reopens the server; a failing server is reported on stderr and skipped). Returns `modes` (`agent` only) and `configOptions` (`model`, `effort`). |
+| `session/prompt` | Accepts text, embedded text resources, resource links and base64 image blocks (`mimeType`); images are saved under the session's `images/` folder and sent as data URLs. Uses the session's saved model/effort and saved connection snapshot (re-snapshotted on model switch, like the GUI). Returns a stop reason. |
 | `session/cancel` | Notification; cancels the running turn (`stopReason: "cancelled"`). |
 | `session/list` | Newest first, requires absolute `cwd`, 50 per page with opaque `nextCursor`. |
-| `session/resume` / `session/load` | Reopens a session (checking `cwd` matches). `load` also replays user/assistant messages as chunk notifications. |
+| `session/resume` / `session/load` | Reopens a session (checking `cwd` matches) and restores its saved model and effort. MCP servers are restored from `params.mcpServers` when supplied, otherwise reused from the live session in this process. `load` also replays user text and image chunks (`image` blocks with `mimeType`/`data`) and assistant messages. |
 | `session/close` | Cancels session work and forgets the in-memory handle (session stays on disk). |
 | `session/set_title` | Stores a trimmed whitespace-collapsed title (max 120 chars), disables auto-title, returns `session_info_update` if active. |
 | `session/delete` | Moves the session to Barehand's Trash (recoverable in the GUI). Unknown session IDs succeed silently. |
 | `session/set_mode` | Accepts only `agent`. |
-| `session/set_config_option` | `model` (`<connection>/<model>`) switches model and clears effort; `effort` sets a level, `default` clears it. |
+| `session/set_config_option` | `model` (`<connection>/<model>`) switches model between turns with the GUI's rules (persists to `session.json` with a fresh connection snapshot, keeps a compatible effort or fits it to the new model's offered levels), and emits `config_option_update`. `effort` sets an offered level (`default` clears to the connection/model default); Responses models whose reasoning efforts include `persistent` also offer `persistent` (shown as `∞`; Chat/Anthropic models do not). |
 
 Agent → client traffic:
 
@@ -156,11 +163,41 @@ barehand -u files read_file '{"path":"README.md"}' -t 30
 
 # Pipe JSON arguments from stdin (use `-` in place of JSON)
 '{"path":"README.md"}' | barehand -u files read_file -
+
+# Sign in to / sign out of a remote MCP server that requires OAuth
+barehand -u docs bu-login
+barehand -u docs bu-login '{"port":8484,"no_browser":false}'   # pin callback port and do not open a browser
+barehand -u docs bu-logout
 ```
+
+### Remote MCP OAuth sign-in and renewal
+
+A streamable-HTTP MCP server that answers `401` with `WWW-Authenticate: Bearer resource_metadata=...` can be used without
+any token header: the first call that gets that `401` opens your browser (and prints the sign-in link on **stderr**, so
+a command run by the model still shows it) to complete OAuth Authorization Code + PKCE (S256) over a loopback callback.
+Barehand follows RFC 9728 (protected-resource metadata), RFC 8414 / OIDC discovery, RFC 7591 dynamic client registration,
+and RFC 7636 PKCE. Tokens are stored in `<Barehand home>\mcp-oauth.json` (e.g. `%USERPROFILE%\.barehand\mcp-oauth.json`) and
+renewed automatically from the refresh token before expiry or after a `401` (concurrent renewals share one refresh via a
+cross-process lock; a still-unexpired token is kept if a proactive refresh fails). Sign-in links and progress go to stderr.
+
+- **Settings → Tools → MCP Servers** also offers **Sign in** / **Sign out** buttons on HTTP servers (and shows the live
+  sign-in link while waiting). Removing a server from Settings forgets its saved OAuth tokens too.
+- `bu-login` and `bu-logout` are built-in Barehand tools of `barehand -u`, handled locally (never sent to the MCP server,
+  and shadowing any server tool with the same name). They are listed alongside the server's tools when `-u <server>` runs
+  on an OAuth-eligible HTTP server.
+  - `barehand -u <server> bu-login [JSON]` signs in on request (e.g. to switch accounts). `JSON` is an optional object with
+    `"port"` (integer `0..=65535`, default `0` = pick any free port) and `"no_browser"` (boolean, default `false`; `true` only
+    prints the link on stderr). Login waits 300 seconds for the browser by default (`-t` overrides it, same 1–86400 second range).
+  - `barehand -u <server> bu-logout` forgets the saved login (takes no arguments; omit JSON or pass `{}`).
+- Set `BAREHAND_MCP_AUTOLOGIN=0` to disable automatic browser sign-in on a `401` — calls then ask you to run `barehand -u <server> bu-login`.
+- For a server that disallows dynamic client registration, add `"oauth": {"client_id": "...", "client_secret": "${SECRET}", "scope": "..."}`
+  under its `mcp_servers` entry in `config.json`. OAuth URLs must be HTTPS except on `127.0.0.1` / `[::1]`, and no redirect
+  responses are followed.
+- A server with your own `Authorization` header configured never uses OAuth — your header wins. stdio MCP servers do not use OAuth.
 
 - `barehand -u <server>` prints each tool's name, description and pretty-printed `inputSchema`, or `<server> offers no tools.`
 - `barehand -u <server> <tool>` defaults arguments to `{}` when JSON is omitted.
-- Exit codes for `-u`: `0` on success, `2` for argument/JSON/server errors (including `-h`), `1` when opening the client, listing tools or calling the tool fails.
+- Exit codes for `-u`: `0` on success, `2` for argument/JSON/server errors (including `-h`), `1` when opening the client, listing tools or calling the tool fails. Failures write a short plain summary to stdout in addition to stderr.
 
 **How MCP reaches models in normal conversations:**
 The GUI and headless `-d` agent loop gives the model **only the `shell` tool** and does **not** put MCP

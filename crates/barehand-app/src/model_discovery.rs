@@ -7,10 +7,10 @@
 use std::collections::BTreeSet;
 
 use barehand_core::CancelToken;
-use barehand_core::models::{ApiStyle, ModelEntry, ServiceAuth, ServiceDef};
-use barehand_http::{HttpError, HttpErrorKind, HttpRequest, HttpTimeouts, Transport, WinHttpTransport};
+use barehand_core::models::{ApiStyle, EFFORT_PERSISTENT, ModelEntry, ServiceAuth, ServiceDef};
 #[cfg(test)]
 use barehand_http::ResponseSink;
+use barehand_http::{HttpError, HttpErrorKind, HttpRequest, HttpTimeouts, Transport, WinHttpTransport};
 use serde_json::Value;
 
 use crate::connections::ResolvedConnection;
@@ -153,7 +153,9 @@ fn send_models_request(
     cancel: &CancelToken,
     request: HttpRequest,
 ) -> Result<Vec<ModelEntry>, String> {
-    let (status, body) = request.read_body(transport, cancel, MAX_BODY).map_err(|error| transport_message(&error))?;
+    let (status, body) = request
+        .read_body(transport, cancel, MAX_BODY)
+        .map_err(|error| transport_message(&error))?;
     if !(200..300).contains(&status) {
         return Err(status_message(status));
     }
@@ -247,7 +249,13 @@ fn parse_models(value: Value) -> Result<Vec<ModelEntry>, String> {
         let prompt_window = limits.and_then(|limits| positive_field(limits, &["max_prompt_tokens", "max_prompt"]));
         let context_window = positive_field(
             object,
-            &["context_window", "context_length", "max_input_tokens", "input_token_limit", "max_model_len"],
+            &[
+                "context_window",
+                "context_length",
+                "max_input_tokens",
+                "input_token_limit",
+                "max_model_len",
+            ],
         )
         .or_else(|| {
             limits.and_then(|limits| {
@@ -262,6 +270,10 @@ fn parse_models(value: Value) -> Result<Vec<ModelEntry>, String> {
         };
         let efforts = reasoning_efforts(object);
         let modalities = input_modalities(object);
+        let has_efforts = !efforts.is_empty()
+            || object
+                .get("supported_reasoning_levels")
+                .is_some_and(|levels| levels.as_array().is_some_and(|levels| !levels.is_empty()));
         models.push(ModelEntry {
             id: id.to_owned(),
             label: label.chars().filter(|c| !c.is_control()).take(200).collect(),
@@ -274,9 +286,7 @@ fn parse_models(value: Value) -> Result<Vec<ModelEntry>, String> {
             } else {
                 modalities
             },
-            reasoning: object
-                .get("supported_reasoning_levels")
-                .is_some_and(|levels| levels.as_array().is_some_and(|levels| !levels.is_empty())),
+            reasoning: has_efforts,
         });
     }
     Ok(models)
@@ -304,6 +314,19 @@ pub(crate) fn merge_models(saved: &mut Vec<ModelEntry>, discovered: &[ModelEntry
             }
             if existing.efforts.is_empty() {
                 existing.efforts = model.efforts.clone();
+            } else if !existing
+                .efforts
+                .iter()
+                .any(|effort| effort.trim().eq_ignore_ascii_case(EFFORT_PERSISTENT))
+                && model
+                    .efforts
+                    .iter()
+                    .any(|effort| effort.trim().eq_ignore_ascii_case(EFFORT_PERSISTENT))
+            {
+                // A saved entry from before the catalogue learned about persistent still keeps
+                // its person-edited levels. Persistent is only appended at the end, so an
+                // existing upgrade shows the infinity level without replacing anything else.
+                existing.efforts.push(EFFORT_PERSISTENT.to_owned());
             }
             if existing.label.trim().is_empty() {
                 existing.label = model.label.clone();
@@ -335,14 +358,32 @@ pub(crate) fn merge_models(saved: &mut Vec<ModelEntry>, discovered: &[ModelEntry
     added
 }
 
-/// Reasonings the service reports for one model, in its order. Codex sends objects with an
-/// `effort` field; other compatible services use bare strings.
+/// Reasoning levels the service reports for one model, in its order. Codex sends objects with an
+/// `effort` field; other compatible services use bare strings. Third-party gateways use a mix of
+/// `supported_reasoning_levels`, `reasoning_levels`, `reasoning_efforts`, `efforts` or a nested
+/// `capabilities.reasoning` block, so all of those spellings count — and a model listing
+/// `persistent` is thereby marked as supporting persistent mode.
 fn reasoning_efforts(object: &serde_json::Map<String, Value>) -> Vec<String> {
-    let Some(levels) = object
-        .get("supported_reasoning_levels")
-        .or_else(|| object.get("reasoning_levels"))
-        .and_then(Value::as_array)
-    else {
+    let capabilities = object.get("capabilities").and_then(Value::as_object);
+    let reasoning = object.get("reasoning").and_then(Value::as_object).or_else(|| {
+        capabilities
+            .and_then(|caps| caps.get("reasoning"))
+            .and_then(Value::as_object)
+    });
+    let levels = [
+        object.get("supported_reasoning_levels"),
+        object.get("reasoning_levels"),
+        object.get("reasoning_efforts"),
+        object.get("efforts"),
+        reasoning.and_then(|r| r.get("supported_efforts")),
+        reasoning.and_then(|r| r.get("efforts")),
+        reasoning.and_then(|r| r.get("supported_reasoning_levels")),
+        reasoning.and_then(|r| r.get("levels")),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(Value::as_array);
+    let Some(levels) = levels else {
         return Vec::new();
     };
     let mut efforts = Vec::new();
@@ -350,6 +391,8 @@ fn reasoning_efforts(object: &serde_json::Map<String, Value>) -> Vec<String> {
         let Some(effort) = level
             .as_str()
             .or_else(|| level.get("effort").and_then(Value::as_str))
+            .or_else(|| level.get("id").and_then(Value::as_str))
+            .or_else(|| level.get("name").and_then(Value::as_str))
             .map(str::trim)
         else {
             continue;
@@ -626,10 +669,7 @@ mod tests {
 
     #[test]
     fn anthropic_listing_at_another_address_never_inherits_an_environment_key() {
-        let transport = FakeTransport::new(
-            200,
-            r#"{"data":[{"id":"claude-sonnet-5","max_input_tokens":200000}]}"#,
-        );
+        let transport = FakeTransport::new(200, r#"{"data":[{"id":"claude-sonnet-5","max_input_tokens":200000}]}"#);
         // Barehand writes this request itself and reads only the connection's resolved target.
         // There is no Anthropic SDK below it that could fall back to ANTHROPIC_API_KEY or
         // ANTHROPIC_AUTH_TOKEN when the selected address has no key.
@@ -876,5 +916,152 @@ mod tests {
         assert_eq!(saved[0].input_modalities, ["text", "image", "audio"]);
         assert_eq!(saved[1].id, "gpt-6.2-sol");
         assert!(!saved.iter().any(|model| model.id == "no-window"));
+    }
+
+    #[test]
+    fn chatgpt_catalog_keeps_listed_persistent_only_and_parses_the_listed_level() {
+        let transport = FakeTransport::new(
+            200,
+            r#"{"models":[
+                {"slug":"gpt-6.3-astra","display_name":"GPT-6.3 Astra","visibility":"list","context_window":1050000,
+                 "supported_reasoning_levels":[
+                     {"effort":"low","description":"Light"},{"effort":"medium","description":"Balance"},
+                     {"effort":"high","description":"Deep"},{"effort":"xhigh","description":"Extra"},
+                     {"effort":"max","description":"Maximum"},{"effort":"ultra","description":"Ultra"},
+                     {"effort":"persistent","description":"Keep working on long-running tasks"}
+                 ]},
+                {"slug":"gpt-6.3-astra-2026-12-10","display_name":"GPT-6.3 Astra snapshot","visibility":"list","context_window":1050000,
+                 "supported_reasoning_levels":[{"effort":"low"},{"effort":"high"},{"effort":"max"}]},
+                {"slug":"gpt-6.3-sol","display_name":"GPT-6.3 Sol","visibility":"list","context_window":500000,
+                 "supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}]}
+            ]}"#,
+        );
+        let tokens = crate::chatgpt::Tokens {
+            access_token: "at".into(),
+            refresh_token: None,
+            expires_at: 0,
+            account_id: None,
+        };
+        let models = fetch_chatgpt_models_with(&tokens, &transport, &CancelToken::new()).unwrap();
+        let astra = models.iter().find(|model| model.id == "gpt-6.3-astra").unwrap();
+        // The listed `persistent` level is kept (not filtered out) and appears after the others.
+        assert_eq!(
+            astra.efforts,
+            ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+        );
+        assert!(astra.reasoning);
+        // Nothing is appended when the listing omits persistent, even for an Astra model.
+        let snapshot = models
+            .iter()
+            .find(|model| model.id == "gpt-6.3-astra-2026-12-10")
+            .unwrap();
+        assert_eq!(snapshot.efforts, ["low", "high", "max"]);
+        let sol = models.iter().find(|model| model.id == "gpt-6.3-sol").unwrap();
+        assert_eq!(sol.efforts, ["low", "high"]);
+    }
+
+    #[test]
+    fn discovery_only_offers_persistent_on_official_hosts_or_when_listed() {
+        // A third-party relay listing an Astra model without persistent does not gain it.
+        let transport = FakeTransport::new(
+            200,
+            r#"{"data":[{"id":"gpt-6.3-astra","context_length":1050000,
+                "supported_reasoning_levels":["low","high","max"]}]}"#,
+        );
+        let target = DiscoveryTarget {
+            style: ApiStyle::Chat,
+            base_url: "https://relay.example/v1".to_owned(),
+            api_key: Some("k".into()),
+            extra_headers: Vec::new(),
+        };
+        let models = fetch_models_with(&target, &transport, &CancelToken::new()).unwrap();
+        assert_eq!(models[0].efforts, ["low", "high", "max"]);
+
+        // Even the official OpenAI host does not gain persistent when the listing omits it.
+        let transport = FakeTransport::new(
+            200,
+            r#"{"data":[{"id":"gpt-6.3-astra","context_length":1050000,
+                "supported_reasoning_levels":["low","high","max"]}]}"#,
+        );
+        let target = DiscoveryTarget {
+            style: ApiStyle::Responses,
+            base_url: "https://api.openai.com/v1".to_owned(),
+            api_key: Some("k".into()),
+            extra_headers: Vec::new(),
+        };
+        let models = fetch_models_with(&target, &transport, &CancelToken::new()).unwrap();
+        assert_eq!(models[0].efforts, ["low", "high", "max"]);
+
+        // Discovery stores what the catalogue actually listed; picker normalization
+        // (efforts_for_model with the connection's ApiStyle) orders and scopes `persistent`.
+        let transport = FakeTransport::new(
+            200,
+            r#"{"data":[{"id":"vendor-astra","context_length":1050000,
+                "supported_reasoning_levels":["persistent","low","high","max"]}]}"#,
+        );
+        let target = DiscoveryTarget {
+            style: ApiStyle::Responses,
+            base_url: "https://relay.example/v1".to_owned(),
+            api_key: Some("k".into()),
+            extra_headers: Vec::new(),
+        };
+        let models = fetch_models_with(&target, &transport, &CancelToken::new()).unwrap();
+        assert_eq!(models[0].efforts, ["persistent", "low", "high", "max"]);
+
+        // Copilot on its own host does not gain persistent from the model name alone.
+        let transport = FakeTransport::new(
+            200,
+            r#"{"data":[{"id":"gpt-6.3-astra","limits":{"max_context_window_tokens":1050000}}]}"#,
+        );
+        let target = DiscoveryTarget {
+            style: ApiStyle::Chat,
+            base_url: "https://api.githubcopilot.com".to_owned(),
+            api_key: Some("k".into()),
+            extra_headers: Vec::new(),
+        };
+        let models = fetch_models_with(&target, &transport, &CancelToken::new()).unwrap();
+        assert!(models[0].efforts.is_empty());
+    }
+
+    #[test]
+    fn merge_models_appends_persistent_to_an_old_saved_entry_without_touching_its_choices() {
+        let mut saved = vec![ModelEntry {
+            id: "gpt-6.3-astra".into(),
+            label: "My name".into(),
+            context_window: Some(1_050_000),
+            max_output: Some(128_000),
+            efforts: vec!["low".into(), "ultra".into()],
+            input_modalities: vec!["text".into(), "image".into()],
+            reasoning: true,
+        }];
+        let added = merge_models(
+            &mut saved,
+            &[ModelEntry {
+                id: "gpt-6.3-astra".into(),
+                label: "Fetched name".into(),
+                context_window: Some(1_050_000),
+                max_output: Some(128_000),
+                efforts: vec!["low".into(), "high".into(), "max".into(), "persistent".into()],
+                input_modalities: vec!["text".into(), "image".into(), "audio".into()],
+                reasoning: true,
+            }],
+        );
+        assert_eq!(added, 0);
+        // The person's own levels survive; persistent is only appended at the end.
+        assert_eq!(saved[0].efforts, ["low", "ultra", "persistent"]);
+        // A second merge does not duplicate it.
+        merge_models(
+            &mut saved,
+            &[ModelEntry {
+                id: "gpt-6.3-astra".into(),
+                label: "Fetched name".into(),
+                context_window: Some(1_050_000),
+                max_output: Some(128_000),
+                efforts: vec!["low".into(), "persistent".into()],
+                input_modalities: vec!["text".into()],
+                reasoning: true,
+            }],
+        );
+        assert_eq!(saved[0].efforts, ["low", "ultra", "persistent"]);
     }
 }

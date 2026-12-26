@@ -76,6 +76,9 @@ pub fn set_enabled(ctx: &Context, enabled: bool) {
         if !enabled {
             data.remove::<MotionCache>(cache_id());
             data.remove::<DepartureCache>(departure_cache_id());
+            // Shape mirrors hold cloned painted shapes with their galleys and meshes. They are
+            // only useful while motion is enabled; release them with the transition caches.
+            data.remove::<PresenceCache>(presence_id());
         }
         true
     });
@@ -693,11 +696,20 @@ struct PresenceCache {
     reused: u64,
     /// Individual shapes copied into the mirror (the cost the comparison avoids).
     cloned_shapes: u64,
+    /// Slide shape lists copied into the mirror because they were new or had changed.
+    slide_captured: u64,
+    /// Passes in which a remembered slide matched the mirror and was not copied.
+    slide_reused: u64,
+    /// Individual shapes copied for slide exits.
+    slide_cloned_shapes: u64,
 }
 
 #[derive(Clone)]
 struct SlideEntry {
-    shapes: Vec<ClippedShape>,
+    /// Layer-local shapes exactly as painted.
+    source: Vec<ClippedShape>,
+    /// The layer's local-to-screen transform when `source` was captured.
+    to_global: TSTransform,
     last_seen: u64,
     exit_started: Option<f64>,
     offset: Vec2,
@@ -855,25 +867,35 @@ pub fn remember_slide_in(
         return;
     }
     let pass = ctx.cumulative_pass_nr();
-    let shapes = ctx.graphics(|graphics| {
-        graphics.get(layer).map(|list| {
+    let to_global = ctx.layer_transform_to_global(layer).unwrap_or(TSTransform::IDENTITY);
+    // Move the mirror out while the graphics store is read: both stores sit behind the
+    // context's lock. Compare the live range with the retained one and only clone when it
+    // changed, so a settled sidebar or drawer does not copy its shapes every pass.
+    let mut cache = ctx.data_mut(|data| std::mem::take(data.get_temp_mut_or_default::<PresenceCache>(presence_id())));
+    let mut captured = None;
+    let mut reused = false;
+    ctx.graphics(|graphics| {
+        let Some(list) = graphics.get(layer) else {
+            return;
+        };
+        let live = || {
             list.all_entries()
                 .skip(range.start)
                 .take(range.end.saturating_sub(range.start).min(MAX_EXIT_SHAPES))
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-    });
-    let Some(mut shapes) = shapes.filter(|shapes| !shapes.is_empty()) else {
-        return;
-    };
-    if let Some(to_global) = ctx.layer_transform_to_global(layer) {
-        for shape in &mut shapes {
-            shape.transform(to_global);
+        };
+        if let Some(entry) = cache.slides.get(&key)
+            && entry.to_global == to_global
+            && same_shapes(&entry.source, live())
+        {
+            reused = true;
+            return;
         }
-    }
-    ctx.data_mut(|data| {
-        let cache = data.get_temp_mut_or_default::<PresenceCache>(presence_id());
+        let shapes = live().cloned().collect::<Vec<_>>();
+        if !shapes.is_empty() {
+            captured = Some(shapes);
+        }
+    });
+    if let Some(shapes) = captured {
         if cache.slides.len() >= MAX_EXIT_LAYERS
             && !cache.slides.contains_key(&key)
             && let Some(oldest) = cache
@@ -884,10 +906,13 @@ pub fn remember_slide_in(
         {
             cache.slides.remove(&oldest);
         }
+        cache.slide_captured += 1;
+        cache.slide_cloned_shapes += shapes.len() as u64;
         cache.slides.insert(
             key,
             SlideEntry {
-                shapes,
+                source: shapes,
+                to_global,
                 last_seen: pass,
                 exit_started: None,
                 offset,
@@ -895,6 +920,21 @@ pub fn remember_slide_in(
                 group,
             },
         );
+    } else if reused {
+        if let Some(entry) = cache.slides.get_mut(&key) {
+            entry.last_seen = pass;
+            entry.exit_started = None;
+            entry.offset = offset;
+            entry.seconds = seconds.max(f32::EPSILON);
+            entry.group = group;
+        }
+        cache.slide_reused += 1;
+    } else {
+        // The live range is empty or its layer disappeared. Leave any retained snapshot's
+        // `last_seen` untouched so the sweep starts its exit like before.
+    }
+    ctx.data_mut(|data| {
+        *data.get_temp_mut_or_default::<PresenceCache>(presence_id()) = cache;
     });
 }
 
@@ -902,7 +942,9 @@ pub fn remember_slide_in(
 /// is next absent. Use this when the container those slides belong to is itself leaving.
 pub fn cancel_slides(ctx: &Context, group: Id) {
     ctx.data_mut(|data| {
-        if let Some(mut cache) = data.get_temp::<PresenceCache>(presence_id()) {
+        // Move the mirror instead of cloning it: it holds every retained surface's shapes, and
+        // this runs every pass while the sidebar is hidden.
+        if let Some(mut cache) = data.remove_temp::<PresenceCache>(presence_id()) {
             cache.slides.retain(|_, entry| entry.group != group);
             data.insert_temp(presence_id(), cache);
         }
@@ -1123,7 +1165,7 @@ pub fn paint_departure(ctx: &Context, key: Id, layer: LayerId) -> bool {
 /// Drop a pending departure without painting it (for example when its screen is left).
 pub fn cancel_departure(ctx: &Context, key: Id) {
     ctx.data_mut(|data| {
-        if let Some(mut cache) = data.get_temp::<DepartureCache>(departure_cache_id()) {
+        if let Some(mut cache) = data.remove_temp::<DepartureCache>(departure_cache_id()) {
             cache.entries.remove(&key);
             data.insert_temp(departure_cache_id(), cache);
         }
@@ -1362,9 +1404,13 @@ pub fn sweep_foreground(ctx: &Context, screen: Rect) {
         let ghost = LayerId::new(egui::Order::Foreground, Id::unique(("slide-ghost", key)));
         let mut painter = ctx.layer_painter(ghost);
         painter.set_opacity(1.0 - progress);
-        for clipped in &entry.shapes {
-            painter.set_clip_rect(clipped.clip_rect);
-            painter.add(clipped.shape.clone());
+        for clipped in &entry.source {
+            let mut shape = clipped.clone();
+            if entry.to_global != TSTransform::IDENTITY {
+                shape.transform(entry.to_global);
+            }
+            painter.set_clip_rect(shape.clip_rect);
+            painter.add(shape.shape);
         }
         let end = mark(ctx, ghost);
         transform_range(
@@ -1633,9 +1679,11 @@ mod tests {
             let cache = data.get_temp_mut_or_default::<MotionCache>(cache_id());
             cache.toggle(Id::unique("open"), false, Clock::new(0.0, 0.016, 0), false);
             cache.toggle(Id::unique("open"), true, Clock::new(0.016, 0.016, 1), false);
+            data.insert_temp(presence_id(), PresenceCache::default());
         });
         set_enabled(&ctx, false);
         assert!(ctx.data(|data| data.get_temp::<MotionCache>(cache_id()).is_none()));
+        assert!(ctx.data(|data| data.get_temp::<PresenceCache>(presence_id()).is_none()));
         set_enabled(&ctx, true);
         assert_eq!(toggle(&ctx, Id::unique("open"), true), 1.0);
     }
@@ -2398,6 +2446,129 @@ mod tests {
         assert!(
             cache.slides.get(&other_key).unwrap().exit_started.is_some(),
             "the uncancelled slide starts its exit replay"
+        );
+    }
+
+    #[test]
+    fn unchanged_slide_content_is_compared_without_copying() {
+        let ctx = Context::default();
+        set_enabled(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 200.0));
+        let layer = egui::LayerId::new(egui::Order::Background, Id::unique("slide-cache-layer"));
+        let key = Id::unique("slide-cache");
+        let panel = Rect::from_min_size(pos2(20.0, 30.0), vec2(180.0, 50.0));
+        let frame = |time: f64| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| {
+                    let painter = ui.painter().clone().with_layer_id(layer);
+                    let start = mark(ui.ctx(), layer);
+                    painter.rect_filled(panel, 0.0, Color32::WHITE);
+                    painter.text(
+                        panel.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Settled slide",
+                        egui::FontId::proportional(14.0),
+                        Color32::BLACK,
+                    );
+                    let end = mark(ui.ctx(), layer);
+                    remember_slide(ui.ctx(), key, layer, start..end, vec2(0.0, -6.0), SLIDE_SECONDS);
+                    sweep_foreground(ui.ctx(), screen);
+                },
+            );
+            output.textures_delta.clear();
+        };
+        frame(0.0);
+        frame(0.02);
+        let before = presence(&ctx);
+        assert_eq!(before.slides.len(), 1);
+        assert_eq!(before.slide_captured, 1, "the first slide is copied");
+        assert!(before.slide_cloned_shapes > 0);
+        for step in 1..=4 {
+            frame(0.02 + step as f64 * 0.02);
+            let after = presence(&ctx);
+            assert_eq!(
+                after.slide_captured, before.slide_captured,
+                "an unchanged slide must not be copied again"
+            );
+            assert_eq!(
+                after.slide_cloned_shapes, before.slide_cloned_shapes,
+                "no shape clones for unchanged slide rectangles or text"
+            );
+            assert!(
+                after.slide_reused >= before.slide_reused + step,
+                "the remembered slide was compared and reused each pass"
+            );
+        }
+    }
+
+    #[test]
+    fn changed_slide_content_replays_the_latest_shapes_at_the_layer_transform() {
+        let ctx = Context::default();
+        set_enabled(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 200.0));
+        let layer = egui::LayerId::new(egui::Order::Background, Id::unique("slide-transform-layer"));
+        let key = Id::unique("slide-transform");
+        let old = Rect::from_min_size(pos2(20.0, 30.0), vec2(120.0, 40.0));
+        let new = old.translate(vec2(40.0, 0.0));
+        let layer_transform = TSTransform::from_translation(vec2(10.0, 5.0));
+        let frame = |time: f64, draw: bool, panel: Rect| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.ctx().set_transform_layer(layer, layer_transform);
+                    if draw {
+                        let painter = ui.painter().clone().with_layer_id(layer);
+                        let start = mark(ui.ctx(), layer);
+                        painter.rect_filled(panel, 0.0, Color32::WHITE);
+                        let end = mark(ui.ctx(), layer);
+                        remember_slide(ui.ctx(), key, layer, start..end, vec2(0.0, -6.0), SLIDE_SECONDS);
+                    }
+                    sweep_foreground(ui.ctx(), screen);
+                },
+            );
+            let shapes = output.shapes.clone();
+            output.textures_delta.clear();
+            shapes
+        };
+        let _ = frame(0.0, true, old);
+        let _ = frame(0.02, true, old);
+        let cached = presence(&ctx);
+        let entry = cached.slides.get(&key).expect("the slide is mirrored");
+        assert_eq!(entry.to_global, layer_transform);
+        assert!(
+            entry
+                .source
+                .iter()
+                .any(|clipped| { matches!(&clipped.shape, Shape::Rect(rect) if rect.rect == old) })
+        );
+
+        // A changed range replaces the mirror with the new local shapes.
+        let _ = frame(0.04, true, new);
+        let cached = presence(&ctx);
+        assert_eq!(cached.slide_captured, 2);
+        let entry = cached.slides.get(&key).expect("the changed slide is mirrored");
+        assert!(
+            entry
+                .source
+                .iter()
+                .any(|clipped| { matches!(&clipped.shape, Shape::Rect(rect) if rect.rect == new) })
+        );
+
+        // The exit ghost is replayed in screen coordinates, not the layer's local space.
+        let closed = frame(0.06, false, new);
+        let expected = new.translate(layer_transform.translation);
+        assert!(
+            closed
+                .iter()
+                .any(|clipped| matches!(&clipped.shape, Shape::Rect(rect) if rect.rect == expected)),
+            "the closing slide must apply its capture-time layer transform"
         );
     }
 }

@@ -5,7 +5,7 @@
 use barehand_core::CancelToken;
 use egui::Context;
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, Sender, TryRecvError},
 };
@@ -21,7 +21,7 @@ pub(super) type Wake = Arc<dyn Fn() + Send + Sync>;
 pub(super) struct Request {
     job: Compute,
     /// True when the job was replaced or its owner moved on: the result is pointless now.
-    pub(super) stale: Arc<AtomicBool>,
+    stale: Option<Arc<AtomicBool>>,
 }
 
 /// The process's one background worker. A view queues a job; the worker runs it, then wakes the
@@ -43,29 +43,24 @@ impl Queue {
         Ok(Self { jobs, wake })
     }
 
-    /// The host's wake, for a view that lands its result itself.
-    pub(super) fn waker(&self) -> Wake {
-        Arc::clone(&self.wake)
-    }
-
     /// Queue a job that ends by writing its view's slot; the worker then wakes the window.
     pub(super) fn push(&mut self, job: Compute) {
-        self.push_cancellable(job);
+        self.enqueue(Request { job, stale: None });
+    }
+
+    fn enqueue(&self, request: Request) {
+        if self.jobs.send(request).is_err() {
+            (self.wake)();
+        }
     }
 
     /// Queue a job whose owner can cancel it before it starts (a view that moved on).
     pub(super) fn push_cancellable(&mut self, job: Compute) -> Arc<AtomicBool> {
         let stale = Arc::new(AtomicBool::new(false));
-        if self
-            .jobs
-            .send(Request {
-                job,
-                stale: Arc::clone(&stale),
-            })
-            .is_err()
-        {
-            (self.wake)();
-        }
+        self.enqueue(Request {
+            job,
+            stale: Some(Arc::clone(&stale)),
+        });
         stale
     }
 }
@@ -74,48 +69,53 @@ impl Queue {
 /// the owner keeps drawing what it had and never waits on a job that will not arrive.
 fn serve(requests: Receiver<Request>, wake: Wake) {
     while let Ok(request) = requests.recv() {
-        if !request.stale.load(Ordering::Relaxed) {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(request.job));
+        if request.stale.is_some_and(|stale| stale.load(Ordering::Relaxed)) {
+            continue;
         }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(request.job));
         wake();
     }
 }
 
 /// Where a queued job's value lands.
 ///
-/// The owner keeps drawing its own value; a job's run stores its result in the slot and wakes
-/// the window, and the owner takes it before drawing the next frame. A job whose owner moved on
-/// still stores its result, and the owner simply never asks for it.
-pub(super) struct Slot<T>(Arc<Mutex<Option<T>>>);
+/// Each request has a single producer. Replacing the receiver detaches even a running job:
+/// a late result from the previous directory cannot become the answer to the new request.
+pub(super) struct Slot<T>(Option<Receiver<T>>);
 
 impl<T> Default for Slot<T> {
     fn default() -> Self {
-        Self(Arc::new(Mutex::new(None)))
+        Self(None)
     }
 }
 
 impl<T: Send + 'static> Slot<T> {
     /// An empty slot: nothing has landed.
     pub(super) fn empty() -> Self {
-        Self(Arc::new(Mutex::new(None)))
+        Self::default()
     }
 
-    /// Empty the slot and hand the job the box its result is stored in.
-    pub(super) fn fill(&self) -> Box<dyn FnOnce(T) + Send> {
-        let boxed = Arc::clone(&self.0);
-        if let Ok(mut held) = boxed.lock() {
-            *held = None;
+    pub(super) fn pending(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// The only send always fits. The closure lives inline in the queued job.
+    pub(super) fn fill(&mut self) -> impl FnOnce(T) + Send + use<T> {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        self.0 = Some(receiver);
+        move |value| {
+            let _ = sender.send(value);
         }
-        Box::new(move |value| {
-            if let Ok(mut held) = boxed.lock() {
-                *held = Some(value);
-            }
-        })
     }
 
     /// The landed value, if any. The owner replaces its own state with it.
-    pub(super) fn take(&self) -> Option<T> {
-        self.0.lock().ok().and_then(|mut slot| slot.take())
+    pub(super) fn take(&mut self) -> Option<T> {
+        let result = self.0.as_ref()?.try_recv();
+        if matches!(result, Err(TryRecvError::Empty)) {
+            return None;
+        }
+        self.0 = None;
+        result.ok()
     }
 }
 
@@ -179,6 +179,12 @@ impl<T> Worker<T> {
     pub fn cancelled(&self) -> bool {
         self.cancel.is_cancelled()
     }
+
+    /// Shutdown barrier for a single-result writer. Never use this on a live frame or
+    /// for jobs that can require an answer from the host.
+    pub fn finish_writer(self) {
+        let _ = self.result.recv();
+    }
 }
 
 impl<T> Drop for Worker<T> {
@@ -190,6 +196,8 @@ impl<T> Drop for Worker<T> {
 pub(super) struct Snapshot<T> {
     pub value: Option<Arc<T>>,
     pub error: Option<String>,
+    /// A displayed value may still be useful while a replacement is due or in flight.
+    dirty: bool,
     job: Option<Worker<std::io::Result<T>>>,
 }
 
@@ -198,6 +206,7 @@ impl<T> Default for Snapshot<T> {
         Self {
             value: None,
             error: None,
+            dirty: true,
             job: None,
         }
     }
@@ -208,6 +217,8 @@ impl<T: Send + 'static> Snapshot<T> {
     /// that refreshes still paints its rows instead of a placeholder. A cancelled reader stays
     /// owned until it exits, including across closing and reopening its view.
     pub fn invalidate(&mut self) {
+        self.dirty = true;
+        self.error = None;
         if let Some(job) = &self.job {
             job.cancel();
         }
@@ -218,7 +229,6 @@ impl<T: Send + 'static> Snapshot<T> {
     pub fn clear(&mut self) {
         self.invalidate();
         self.value = None;
-        self.error = None;
     }
 
     fn poll(&mut self) {
@@ -233,14 +243,26 @@ impl<T: Send + 'static> Snapshot<T> {
         if !job.cancelled() {
             match result {
                 Ok(value) => self.value = Some(Arc::new(value)),
-                Err(error) => self.error = Some(error.to_string()),
+                Err(error) => self.fail(error),
             }
         }
         self.job = None;
     }
 
-    pub fn ready(&self) -> bool {
-        self.value.is_some() || self.error.is_some()
+    fn fail(&mut self, error: std::io::Error) {
+        // Do not leave stale actions visible in place of the refresh error.
+        self.value = None;
+        self.error = Some(error.to_string());
+    }
+
+    /// Poll before preparing potentially expensive inputs for the next read.
+    pub fn needs_load(&mut self) -> bool {
+        self.poll();
+        self.dirty && self.job.is_none()
+    }
+
+    pub fn pending(&self) -> bool {
+        self.dirty || self.job.is_some()
     }
 
     /// Start a read unless one is already running or its result is known. The read receives the
@@ -252,10 +274,10 @@ impl<T: Send + 'static> Snapshot<T> {
     ) where
         T: Sync + 'static,
     {
-        self.poll();
-        if self.job.is_some() || self.value.is_some() || self.error.is_some() {
+        if !self.needs_load() {
             return;
         }
+        self.dirty = false;
         let previous = self.value.clone();
         match Worker::spawn(ctx, "barehand-snapshot", move |cancel, sender| {
             let result = load(previous.as_deref(), cancel);
@@ -264,7 +286,7 @@ impl<T: Send + 'static> Snapshot<T> {
             }
         }) {
             Ok(job) => self.job = Some(job),
-            Err(error) => self.error = Some(error.to_string()),
+            Err(error) => self.fail(error),
         }
     }
 }
@@ -328,27 +350,68 @@ mod tests {
     }
 
     #[test]
+    fn replacing_a_slot_rejects_old_results_even_if_the_old_job_is_running() {
+        let mut slot = Slot::empty();
+        let old = slot.fill();
+        let new = slot.fill();
+        old(1);
+        assert_eq!(slot.take(), None);
+        new(2);
+        assert_eq!(slot.take(), Some(2));
+        assert_eq!(slot.take(), None);
+    }
+
+    #[test]
     fn invalidation_keeps_the_rows_visible_until_the_refresh_lands() {
         let ctx = Context::default();
         let mut state: Snapshot<Vec<u32>> = Snapshot::default();
         state.update(&ctx, |_, _| Ok(vec![1]));
         until(|| {
             state.poll();
-            state.ready()
+            state.value.is_some()
         });
-        // A ready snapshot starts no reader, and its rows stay readable.
-        state.invalidate();
         state.update(&ctx, |_, _| panic!("a ready snapshot re-read itself"));
+        state.invalidate();
+        assert!(state.needs_load());
+        state.update(&ctx, |previous, _| Ok(vec![previous.unwrap()[0] + 1]));
         assert_eq!(state.value.as_deref().map(Vec::as_slice), Some(&[1][..]));
-        // A refresh computes against the rows it was given.
-        state.clear();
-        state.update(&ctx, |previous, _| {
-            Ok(vec![previous.map_or(0, |rows| rows.len()) as u32 + 2])
-        });
         until(|| {
             state.poll();
             state.value.as_deref().map(Vec::as_slice) == Some(&[2][..])
         });
+        assert!(!state.needs_load());
+    }
+
+    #[test]
+    fn cancelled_snapshot_does_not_publish_or_swallow_the_next_refresh() {
+        let ctx = Context::default();
+        let mut state = Snapshot::default();
+        let (release, blocked) = mpsc::channel();
+        state.update(&ctx, move |_, _| {
+            blocked.recv().unwrap();
+            Ok(1)
+        });
+        state.invalidate();
+        assert!(!state.needs_load());
+        release.send(()).unwrap();
+        until(|| state.needs_load());
+        assert!(state.value.is_none());
+        state.update(&ctx, |_, _| Ok(2));
+        until(|| {
+            state.poll();
+            state.value.as_deref() == Some(&2)
+        });
+        state.invalidate();
+        state.update(&ctx, |_, _| Err(std::io::Error::other("gone")));
+        until(|| {
+            state.poll();
+            state.error.is_some()
+        });
+        assert!(state.value.is_none());
+        assert!(!state.needs_load());
+        state.invalidate();
+        assert!(state.needs_load());
+        assert!(state.error.is_none());
     }
 
     #[test]

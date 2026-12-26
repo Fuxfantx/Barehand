@@ -608,6 +608,7 @@ pub fn render(
             link_base,
             images,
             text_override: None,
+            chrome: false,
             local_open: RefCell::new(None),
         };
         renderer.top_blocks(ui, &blocks, width);
@@ -631,6 +632,7 @@ pub(super) fn render_summary(ui: &mut Ui, text: &str, width: f32, palette: Palet
             link_base: None,
             images: None,
             text_override: Some(palette.muted),
+            chrome: false,
             local_open: RefCell::new(None),
         };
         renderer.top_blocks(ui, &blocks, width);
@@ -1755,6 +1757,9 @@ struct Renderer<'a> {
     link_base: Option<&'a Path>,
     images: Option<&'a mut AttachmentImages>,
     text_override: Option<Color32>,
+    /// Fallback text for images and unsupported math is chrome, not reply content: find does not
+    /// count it, so its glyph matches must not enter the highlight occurrence order.
+    chrome: bool,
     local_open: RefCell<Option<MarkdownOpen>>,
 }
 
@@ -1868,13 +1873,31 @@ impl Renderer<'_> {
         }
     }
 
+    /// A paragraph whose text is a fallback for something find does not search (an image's alt
+    /// source, unsupported math). It stays selectable and painted, but not counted by find.
+    #[allow(clippy::too_many_arguments)]
+    fn chrome_paragraph(
+        &mut self,
+        ui: &mut Ui,
+        spans: &[Span],
+        width: f32,
+        size: f32,
+        face: ReadingFace,
+        color: Color32,
+        line_height: f32,
+    ) {
+        let previous = std::mem::replace(&mut self.chrome, true);
+        self.paragraph(ui, spans, width, size, face, color, line_height);
+        self.chrome = previous;
+    }
+
     fn image(&mut self, ui: &mut Ui, alt: &str, src: &str, width: f32) {
         if let Some(url) = web_link(src) {
             let label = if alt.trim().is_empty() { src } else { alt };
             let mut span = Span::plain(label);
             span.link = true;
             span.link_url = Some(url.to_owned());
-            self.paragraph(
+            self.chrome_paragraph(
                 ui,
                 &[span],
                 width,
@@ -1933,7 +1956,7 @@ impl Renderer<'_> {
 
     fn image_text(&mut self, ui: &mut Ui, alt: &str, src: &str, width: f32) {
         let label = if alt.trim().is_empty() { src } else { alt };
-        self.paragraph(
+        self.chrome_paragraph(
             ui,
             &[Span::plain(label)],
             width,
@@ -1947,7 +1970,7 @@ impl Renderer<'_> {
     fn image_error(&mut self, ui: &mut Ui, src: &str, width: f32) {
         let mut span = Span::plain(src);
         span.code = true;
-        self.paragraph(
+        self.chrome_paragraph(
             ui,
             &[span],
             width,
@@ -1982,7 +2005,7 @@ impl Renderer<'_> {
         }
         let mut span = Span::plain(source.trim());
         span.code = true;
-        self.paragraph(
+        self.chrome_paragraph(
             ui,
             &[span],
             width,
@@ -2040,7 +2063,13 @@ impl Renderer<'_> {
             return;
         }
         self.paint_inline_code_backgrounds(ui.painter(), rect, galley, &layout.runs);
+        let chrome = if self.chrome {
+            super::selectable::chrome_cursor(ui)
+        } else {
+            None
+        };
         let response = super::selectable::galley(ui, rect, galley.clone());
+        super::selectable::mark_chrome(ui, chrome);
         if let Some(prepared) = &prepared {
             paint_math_images(ui.painter(), rect, galley, spans, prepared);
         }
@@ -2412,6 +2441,8 @@ impl Renderer<'_> {
                 f32::INFINITY,
                 egui::TextStyle::Body,
             );
+            // The fence language label is chrome; only the code lines are reply text for find.
+            let chrome = super::selectable::chrome_cursor(ui);
             painter.galley(
                 Pos2::new(
                     rect.left() + border + bar_pad_left,
@@ -2420,6 +2451,7 @@ impl Renderer<'_> {
                 text,
                 Color32::PLACEHOLDER,
             );
+            super::selectable::mark_chrome(ui, chrome);
         }
 
         let copy_rect = Rect::from_min_size(
@@ -2478,6 +2510,7 @@ impl Renderer<'_> {
             let number_galley = painter.layout_no_wrap((index + 1).to_string(), number_font.clone(), self.palette.faint);
             // Line numbers share the first visual row's baseline, including wrapped code.
             let number_top = widgets::gutter_number_top(galley.as_deref(), &number_galley, y, line_height);
+            let chrome = super::selectable::chrome_cursor(ui);
             painter.galley(
                 Pos2::new(
                     rect.left() + border + pre_left + gutter - number_galley.size().x,
@@ -2486,6 +2519,7 @@ impl Renderer<'_> {
                 number_galley,
                 Color32::PLACEHOLDER,
             );
+            super::selectable::mark_chrome(ui, chrome);
             if let Some(galley) = galley {
                 // A glyph wider than the block (an indivisible run, a wide CJK glyph in a narrow
                 // column) is not clipped by the galley's own wrap. Clip its paint, hit area and
@@ -2540,6 +2574,8 @@ impl Renderer<'_> {
                     let galley = ui
                         .painter()
                         .layout_no_wrap(label, FontId::new(self.size, family), self.text_color());
+                    // Ordered markers are generated from the list position, not reply text.
+                    let chrome = super::selectable::chrome_cursor(ui);
                     ui.painter().galley(
                         Pos2::new(
                             marker_rect.right() - 4.0 - galley.size().x,
@@ -2548,6 +2584,7 @@ impl Renderer<'_> {
                         galley,
                         Color32::PLACEHOLDER,
                     );
+                    super::selectable::mark_chrome(ui, chrome);
                 } else {
                     ui.painter().circle_filled(
                         Pos2::new(marker_rect.left() + 9.0, marker_rect.top() + line_height * 0.5),
@@ -3086,6 +3123,7 @@ mod tests {
             link_base: None,
             images: None,
             text_override: None,
+            chrome: false,
             local_open: RefCell::new(None),
         };
         // A plain line, painted straight from the block source. A narrow block leaves this
@@ -3450,9 +3488,18 @@ mod tests {
         fonts::install(&ctx);
         let mut icons = IconCache::default();
         let renderer = Renderer {
-            palette: Palette::light(), font: FontChoice::System, size: 14.0,
-            base_id: Id::unique("baseline"), code_blocks: 0, tokens: &RefCell::new(TokenCache::default()),
-            icons: &mut icons, link_base: None, images: None, text_override: None, local_open: RefCell::new(None),
+            palette: Palette::light(),
+            font: FontChoice::System,
+            size: 14.0,
+            base_id: Id::unique("baseline"),
+            code_blocks: 0,
+            tokens: &RefCell::new(TokenCache::default()),
+            icons: &mut icons,
+            link_base: None,
+            images: None,
+            text_override: None,
+            chrome: false,
+            local_open: RefCell::new(None),
         };
         for dpi in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25] {
             ctx.set_pixels_per_point(dpi);
@@ -3550,6 +3597,7 @@ mod tests {
             link_base: Some(&root),
             images: Some(&mut images),
             text_override: None,
+            chrome: false,
             local_open: RefCell::new(None),
         };
         let mut first_id = None;
@@ -3593,6 +3641,7 @@ mod tests {
             link_base: None,
             images: None,
             text_override: None,
+            chrome: false,
             local_open: RefCell::new(None),
         };
         for width in [96.0, 180.0, 360.0] {
@@ -3850,6 +3899,7 @@ mod tests {
             link_base: None,
             images: None,
             text_override: None,
+            chrome: false,
             local_open: RefCell::new(None),
         };
         for dpi in [1.0, 1.25, 2.0] {
@@ -3904,6 +3954,7 @@ mod tests {
             link_base: None,
             images: None,
             text_override: None,
+            chrome: false,
             local_open: RefCell::new(None),
         };
         let blocks = parse("| A | B | C | D |\n|---|---|---|---|\n| `MMMM` | `MMMM` | `MMMM` | `MMMM` |");
@@ -3954,6 +4005,7 @@ mod tests {
             link_base: None,
             images: None,
             text_override: None,
+            chrome: false,
             local_open: RefCell::new(None),
         };
         let url = "https://example.invalid/";

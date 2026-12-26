@@ -1,6 +1,9 @@
-//! Read-only Settings inventories. The UI retains snapshots, never directory scans.
+//! Settings inventories and serialized folder operations. Directory walks run off the UI thread.
 
-use super::{background::Snapshot, i18n::t};
+use super::{
+    background::{Snapshot, Worker},
+    i18n::t,
+};
 use barehand_core::{
     CancelToken,
     config::Language,
@@ -14,9 +17,67 @@ use std::path::{Path, PathBuf};
 pub(super) struct Storage {
     pub workspaces: Snapshot<WorkspaceListing>,
     pub trash: Snapshot<Vec<TrashItem>>,
+    pending: Option<Worker<Result<Change, String>>>,
+    transferring: Option<PathBuf>,
+}
+
+pub(super) enum Change {
+    MoveReady { source: PathBuf, target: PathBuf },
+    Project(PathBuf),
+    Cleaned(bool),
+    Deleted(Option<String>),
 }
 
 impl Storage {
+    pub fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub fn transferring(&self, cwd: &Path) -> bool {
+        self.transferring
+            .as_deref()
+            .is_some_and(|path| crate::same_file_path(path, cwd))
+    }
+
+    /// The operation belongs to the window, not the current settings tab. Once a mutation
+    /// starts, closing the sheet must neither interrupt it nor lose the completion notice.
+    pub fn start(
+        &mut self,
+        ctx: &egui::Context,
+        source: Option<&Path>,
+        work: impl FnOnce() -> Result<Change, String> + Send + 'static,
+    ) -> std::io::Result<()> {
+        if self.busy() {
+            return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+        }
+        self.pending = Some(Worker::spawn(ctx, "barehand-folders", move |_, tx| {
+            let _ = tx.send(work());
+        })?);
+        self.transferring = source.map(Path::to_path_buf);
+        self.invalidate();
+        ctx.request_repaint();
+        Ok(())
+    }
+
+    pub fn poll(&mut self) -> Option<Result<Change, String>> {
+        use std::sync::mpsc::TryRecvError;
+        let result = match self.pending.as_ref()?.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err("Folder operation stopped unexpectedly.".into()),
+        };
+        self.pending = None;
+        self.transferring = None;
+        // After a write the old rows may offer a destructive action against a retired ID.
+        if matches!(result, Ok(Change::Project(_) | Change::Cleaned(_) | Change::Deleted(_))) {
+            self.workspaces.clear();
+            self.trash.clear();
+        } else {
+            self.invalidate();
+        }
+        Some(result)
+    }
+
     /// Re-read both inventories; the old rows stay visible until the new ones land.
     pub fn invalidate(&mut self) {
         self.workspaces.invalidate();
@@ -27,8 +88,6 @@ impl Storage {
 pub(super) struct WorkspaceListing {
     pub items: Vec<WorkspaceItem>,
     pub free: Option<u64>,
-    /// The owners the items were matched against, so a refresh only re-resolves changed paths.
-    resolved: Vec<(String, Option<PathBuf>)>,
 }
 
 pub(super) struct TrashItem {
@@ -76,12 +135,16 @@ pub(super) fn collect_trash(store: &SessionStore, cancel: &CancelToken) -> std::
             break;
         }
         let entry = entry?;
-        let id = entry.file_name().to_string_lossy().into_owned();
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let Ok(id) = entry.file_name().into_string() else {
+            continue;
+        };
         if !barehand_core::paths::is_safe_component(&id) {
             continue;
         }
         let meta = load_meta(&entry.path()).ok();
-        let title = meta.as_ref().map(|m| m.title.clone()).unwrap_or_default();
         let detail = meta
             .as_ref()
             .and_then(|m| {
@@ -91,6 +154,7 @@ pub(super) fn collect_trash(store: &SessionStore, cancel: &CancelToken) -> std::
                 })
             })
             .unwrap_or_default();
+        let title = meta.map(|m| m.title).unwrap_or_default();
         items.push(TrashItem { id, title, detail });
     }
     Ok(items)
@@ -175,18 +239,12 @@ pub(super) struct WorkspaceItem {
     pub can_promote: bool,
 }
 
-pub(super) fn collect_workspaces(
-    store: &SessionStore,
-    previous: Option<&WorkspaceListing>,
-    cancel: &CancelToken,
-) -> std::io::Result<WorkspaceListing> {
+pub(super) fn collect_workspaces(store: &SessionStore, cancel: &CancelToken) -> std::io::Result<WorkspaceListing> {
     let root = store.paths().root();
     let workspace_root = root.join("conversations");
-    // Canonicalising an owner's folder is the expensive call, so it is kept when the folder is
-    // unchanged and never repeated for a workspace that no owner points at.
-    let mut resolved: HashMap<String, Option<PathBuf>> = previous
-        .map(|listing| listing.resolved.iter().cloned().collect())
-        .unwrap_or_default();
+    // Resolve each distinct folder once per scan. A failed resolution or a redirected folder
+    // must not survive a refresh and silently remove an owner from the next listing.
+    let mut resolved: HashMap<String, Option<PathBuf>> = HashMap::new();
     let mut owners: Vec<WorkspaceOwner> = Vec::new();
     for meta in store.list_cancellable(cancel) {
         if cancel.is_cancelled() {
@@ -223,10 +281,6 @@ pub(super) fn collect_workspaces(
             project: meta.project,
         });
     }
-    let canonical: Vec<Option<PathBuf>> = owners
-        .iter()
-        .map(|owner| resolved.get(&owner.cwd).cloned().flatten())
-        .collect();
     let mut items = Vec::new();
     for entry in entries(&workspace_root)?.into_iter().flatten() {
         if cancel.is_cancelled() {
@@ -239,32 +293,37 @@ pub(super) fn collect_workspaces(
         if !file_type.is_dir() {
             continue;
         }
-        let id = entry.file_name().to_string_lossy().into_owned();
+        let Ok(id) = entry.file_name().into_string() else {
+            continue;
+        };
         if !barehand_core::paths::is_safe_component(&id) {
             continue;
         }
         let path = entry.path();
         let own_canonical = path.canonicalize().ok();
-        let matched: Vec<usize> = owners
+        let matched: Vec<_> = owners
             .iter()
-            .enumerate()
-            .filter(|(index, owner)| owner_matches(owner, canonical[*index].as_deref(), &id, own_canonical.as_deref()))
-            .map(|(index, _)| index)
+            .filter(|owner| {
+                owner_matches(
+                    &owner.cwd,
+                    resolved[&owner.cwd].as_deref(),
+                    &id,
+                    own_canonical.as_deref(),
+                )
+            })
             .collect();
-        let live: Vec<&WorkspaceOwner> = matched
-            .iter()
-            .map(|&index| &owners[index])
-            .filter(|owner| !owner.trashed)
-            .collect();
-        let open = (live.len() == 1).then(|| WorkspaceOpen {
-            id: live[0].id.clone(),
-            archived: live[0].archived,
-        });
-        let can_promote = live.iter().any(|owner| owner.project.is_none());
+        let mut live = matched.iter().filter(|owner| !owner.trashed);
+        let open = live
+            .next()
+            .filter(|_| live.next().is_none())
+            .map(|owner| WorkspaceOpen {
+                id: owner.id.clone(),
+                archived: owner.archived,
+            });
+        let can_promote = matched.iter().any(|owner| !owner.trashed && owner.project.is_none());
         let labels = matched
             .iter()
-            .map(|&index| {
-                let owner = &owners[index];
+            .map(|owner| {
                 if owner.title.trim().is_empty() {
                     owner.id.clone()
                 } else {
@@ -299,54 +358,43 @@ pub(super) fn collect_workspaces(
     } else {
         free_space(&workspace_root).or_else(|| free_space(root))
     };
-    Ok(WorkspaceListing {
-        items,
-        free,
-        resolved: resolved.into_iter().collect(),
-    })
+    Ok(WorkspaceListing { items, free })
 }
 
 /// Same-file ownership: the folder itself, or the same canonical folder. Canonical paths are
 /// what the settings inventory compares; without one only the workspace id identifies a folder
 /// created by this application, so unrelated user folders are never treated as owned.
-fn owner_matches(
-    owner: &WorkspaceOwner,
-    owner_canonical: Option<&Path>,
-    id: &str,
-    workspace_canonical: Option<&Path>,
-) -> bool {
+fn owner_matches(cwd: &str, owner_canonical: Option<&Path>, id: &str, workspace_canonical: Option<&Path>) -> bool {
     match (owner_canonical, workspace_canonical) {
         (Some(a), Some(b)) => a == b,
-        _ => Path::new(&owner.cwd).file_name().and_then(|name| name.to_str()) == Some(id),
+        _ => Path::new(cwd)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case(id)),
     }
 }
 
 /// A destructive action rechecks ownership instead of trusting its earlier UI inventory.
 /// Unreadable metadata is not evidence that a workspace is unowned.
-pub(super) fn workspace_has_owner(store: &SessionStore, workspace: &Path) -> std::io::Result<bool> {
+pub(super) fn workspace_has_other_owner(
+    store: &SessionStore,
+    workspace: &Path,
+    except_live: Option<&str>,
+) -> std::io::Result<bool> {
     let canonical = workspace.canonicalize().ok();
     let id = workspace.file_name().and_then(|name| name.to_str()).unwrap_or_default();
-    for root in [store.paths().sessions_dir(), trash_dir(store)] {
+    for (root, live) in [(store.paths().sessions_dir(), true), (trash_dir(store), false)] {
         for entry in entries(&root)?.into_iter().flatten() {
             let entry = entry?;
             if !entry.file_type()?.is_dir() {
                 continue;
             }
             let meta = load_meta(&entry.path()).map_err(std::io::Error::other)?;
+            if live && except_live == Some(meta.id.as_str()) {
+                continue;
+            }
             let owner_canonical = Path::new(&meta.cwd).canonicalize().ok();
-            if owner_matches(
-                &WorkspaceOwner {
-                    id: String::new(),
-                    title: String::new(),
-                    cwd: meta.cwd,
-                    archived: false,
-                    trashed: false,
-                    project: None,
-                },
-                owner_canonical.as_deref(),
-                id,
-                canonical.as_deref(),
-            ) {
+            if owner_matches(&meta.cwd, owner_canonical.as_deref(), id, canonical.as_deref()) {
                 return Ok(true);
             }
         }
@@ -387,7 +435,7 @@ pub(super) fn remove_unowned_workspace(
     if projects.iter().any(|project| {
         let project = Path::new(&project.path);
         crate::folder_is_inside_or_equal(project, &workspace) || crate::folder_is_inside_or_equal(&workspace, project)
-    }) || workspace_has_owner(store, &workspace)?
+    }) || workspace_has_other_owner(store, &workspace, None)?
     {
         return Ok(false);
     }
@@ -425,6 +473,36 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn folder_jobs_are_serialized_and_committed_rows_cannot_be_reused() {
+        let ctx = egui::Context::default();
+        let mut storage = Storage::default();
+        storage.trash.value = Some(Default::default());
+        let (release, wait) = std::sync::mpsc::channel();
+        storage
+            .start(&ctx, None, move || {
+                wait.recv().unwrap();
+                Ok(Change::Deleted(None))
+            })
+            .unwrap();
+        assert!(storage.busy());
+        assert!(storage.poll().is_none());
+        assert!(
+            storage
+                .start(&ctx, None, || panic!("another mutation overlapped"))
+                .is_err()
+        );
+        assert!(storage.trash.value.is_some());
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while storage.poll().is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(!storage.busy() && storage.trash.value.is_none());
+        assert!(storage.trash.needs_load());
     }
 
     #[test]
@@ -517,15 +595,16 @@ mod tests {
             )
             .unwrap();
         }
-        let listing = collect_workspaces(&store, None, &CancelToken::new()).unwrap();
+        let listing = collect_workspaces(&store, &CancelToken::new()).unwrap();
         let item = &listing.items[0];
         assert_eq!((item.owners, item.bytes, item.files), (2, 5, 1));
         assert_eq!(item.open.as_ref().unwrap().id, "live");
-        // A refresh reuses the owners it already resolved and matches the same workspace.
-        let again = collect_workspaces(&store, Some(&listing), &CancelToken::new()).unwrap();
+        assert!(workspace_has_other_owner(&store, &workspace, Some("live")).unwrap());
+        let again = collect_workspaces(&store, &CancelToken::new()).unwrap();
         assert_eq!(again.items[0].owners, 2);
         assert_eq!(again.items[0].labels, item.labels);
         remove_trashed(&store, "deleted").unwrap();
+        assert!(!workspace_has_other_owner(&store, &workspace, Some("live")).unwrap());
         assert!(!remove_unowned_workspace(&store, &[], "shared").unwrap());
         assert_eq!(collect_trash(&store, &CancelToken::new()).unwrap().len(), 0);
     }

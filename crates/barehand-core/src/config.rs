@@ -26,6 +26,19 @@ pub enum ThemeMode {
     Dark,
 }
 
+/// Power behavior while tasks are running and the user is away.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum LeaveMode {
+    /// Normal Windows sleep and display timeout behavior.
+    #[default]
+    Off,
+    /// Keep the system awake; the display may turn off.
+    PreventSleep,
+    /// Keep both the system and the display on.
+    KeepAwake,
+}
+
 /// Reading typeface preference.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
@@ -182,12 +195,8 @@ fn parse_hook(value: &Value) -> Option<HookSpec> {
             let command = object.get("command").and_then(Value::as_str)?;
             let timeout_s = match object.get("timeout_s") {
                 None | Some(Value::Null) => HOOK_DEFAULT_TIMEOUT_S,
-                Some(Value::Number(number)) => {
-                    number.as_f64().unwrap_or(HOOK_DEFAULT_TIMEOUT_S)
-                }
-                Some(Value::String(text)) => {
-                    text.trim().parse::<f64>().unwrap_or(HOOK_DEFAULT_TIMEOUT_S)
-                }
+                Some(Value::Number(number)) => number.as_f64().unwrap_or(HOOK_DEFAULT_TIMEOUT_S),
+                Some(Value::String(text)) => text.trim().parse::<f64>().unwrap_or(HOOK_DEFAULT_TIMEOUT_S),
                 Some(_) => HOOK_DEFAULT_TIMEOUT_S,
             };
             normalize_hook(command, timeout_s)
@@ -314,11 +323,7 @@ impl ShellEnvironmentPolicy {
         if !inherited {
             return false;
         }
-        if !self.ignore_default_excludes
-            && DEFAULT_ENV_EXCLUDES
-                .iter()
-                .any(|pattern| glob_match(pattern, &name))
-        {
+        if !self.ignore_default_excludes && DEFAULT_ENV_EXCLUDES.iter().any(|pattern| glob_match(pattern, &name)) {
             return false;
         }
         if self
@@ -364,8 +369,7 @@ fn glob_match(pattern: &str, text: &str) -> bool {
             '[' => {
                 if let Some((token, end)) = character_class(&pattern, index) {
                     for position in 1..=text.len() {
-                        next[position] =
-                            states[position - 1] && token.matches(text[position - 1]);
+                        next[position] = states[position - 1] && token.matches(text[position - 1]);
                     }
                     states = next;
                     index = end + 1;
@@ -508,6 +512,22 @@ impl WindowState {
     }
 }
 
+/// Sign-in settings for an HTTP MCP server that uses OAuth.
+///
+/// `client_id` is only needed when the server does not let clients register themselves (RFC 7591).
+/// `client_secret` may name an environment variable, like the server's headers. A server that has
+/// an `Authorization` header of its own never uses this.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct McpOAuthConfig {
+    /// The OAuth client identifier to use instead of registering one.
+    pub client_id: Option<String>,
+    /// The client secret, or `${NAME}` for one kept in the environment.
+    pub client_secret: Option<String>,
+    /// The OAuth scopes to ask for; the server's own list when left out.
+    pub scope: Option<String>,
+}
+
 /// One MCP server the person has set up. Servers live in the global config only; a project's
 /// files can never add one.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -525,6 +545,8 @@ pub struct McpServerConfig {
     pub url: Option<String>,
     /// Extra request headers for an HTTP server. `${NAME}` reads the parent environment.
     pub headers: BTreeMap<String, String>,
+    /// Optional OAuth sign-in settings for an HTTP server.
+    pub oauth: Option<McpOAuthConfig>,
 }
 
 impl McpServerConfig {
@@ -571,6 +593,8 @@ pub struct Config {
     pub density: Density,
     /// Maximum simultaneously running `barehand -d` instances. Non-headless instances do not count.
     pub headless_max_instances: u32,
+    /// Power behavior while GUI or headless tasks are running.
+    pub leave_mode: LeaveMode,
     /// HTTP request retries for one model call, 0–100.
     pub request_max_retries: u32,
     /// Stream retries after response output has started (or a truncated stream), 0–100.
@@ -605,8 +629,6 @@ pub struct Config {
     pub window: WindowState,
     /// Last opened session id.
     pub last_session: Option<String>,
-    /// Request and show an optional next-question hint after a reply.
-    pub suggestions: bool,
     /// Prompt sent by Ctrl+Enter when the composer is empty and the Side Chat lane is idle.
     /// `None` uses the built-in memory-consolidation ("dreaming") pass; an empty string disables it.
     pub side_chat_default_prompt: Option<String>,
@@ -637,6 +659,7 @@ impl Default for Config {
             font_size: 14.0,
             density: Density::Comfortable,
             headless_max_instances: 8,
+            leave_mode: LeaveMode::Off,
             request_max_retries: 4,
             stream_max_retries: 5,
             cache_keepalive_s: 240,
@@ -653,7 +676,6 @@ impl Default for Config {
             completion_folders: BTreeMap::new(),
             window: WindowState::default(),
             last_session: None,
-            suggestions: false,
             side_chat_default_prompt: None,
             auto_titles: true,
             progress_updates: true,
@@ -789,6 +811,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.headless_max_instances, 8);
+        // Retired Next-question flag in an existing config is ignored on load and never written back.
+        let with_old: Config = serde_json::from_str(r#"{"suggestions":true}"#).unwrap();
+        let saved = serde_json::to_string(&with_old).unwrap();
+        assert!(!saved.contains("suggestions"), "retired flag must not be serialized: {saved}");
     }
 
     #[test]
@@ -806,12 +832,8 @@ mod tests {
 
     #[test]
     fn shortcut_overrides_serialize_with_the_config() {
-        let c: Config =
-            serde_json::from_str(r#"{"shortcuts":{"files":"Alt+F"}}"#).unwrap();
-        assert_eq!(
-            c.shortcuts.get("files").map(String::as_str),
-            Some("Alt+F")
-        );
+        let c: Config = serde_json::from_str(r#"{"shortcuts":{"files":"Alt+F"}}"#).unwrap();
+        assert_eq!(c.shortcuts.get("files").map(String::as_str), Some("Alt+F"));
         let saved = serde_json::to_string(&c).unwrap();
         assert!(saved.contains(r#""shortcuts":{"files":"Alt+F"}"#));
     }
@@ -871,8 +893,7 @@ mod tests {
         assert_eq!(c.hooks.post_bash.len(), 1);
         assert_eq!(c.hooks.post_bash[0].timeout_s, 1.0);
         assert_eq!(c.hooks.post_turn[0].command, "notify.sh");
-        let back: HooksConfig =
-            serde_json::from_value(serde_json::to_value(&c.hooks).unwrap()).unwrap();
+        let back: HooksConfig = serde_json::from_value(serde_json::to_value(&c.hooks).unwrap()).unwrap();
         assert_eq!(back, c.hooks);
     }
 
@@ -930,14 +951,10 @@ mod tests {
         assert!(!policy.ignore_default_excludes);
         assert_eq!(policy.exclude, vec!["AWS_*".to_owned()]);
         assert_eq!(policy.include_only, vec!["PATH".to_owned(), "HOME".to_owned()]);
-        assert_eq!(
-            policy.set.get("BAREHAND_TEST").map(String::as_str),
-            Some("yes")
-        );
+        assert_eq!(policy.set.get("BAREHAND_TEST").map(String::as_str), Some("yes"));
         let defaults: ShellEnvironmentPolicy = serde_json::from_str("{}").unwrap();
         assert_eq!(defaults, ShellEnvironmentPolicy::default());
-        let back: ShellEnvironmentPolicy =
-            serde_json::from_value(serde_json::to_value(&policy).unwrap()).unwrap();
+        let back: ShellEnvironmentPolicy = serde_json::from_value(serde_json::to_value(&policy).unwrap()).unwrap();
         assert_eq!(back, policy);
     }
 }

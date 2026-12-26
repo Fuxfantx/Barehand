@@ -1,6 +1,7 @@
 //! Shared, debounced history search. One in-flight disk reader per surface, even while typing.
 
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::borrow::Cow;
+use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
 use barehand_core::{
@@ -9,6 +10,8 @@ use barehand_core::{
     session::{SessionMeta, SessionStore},
 };
 use egui::Context;
+
+use super::background::Worker;
 
 const DEBOUNCE: Duration = Duration::from_millis(150);
 
@@ -28,22 +31,11 @@ struct SearchKey {
     projects: Vec<Project>,
 }
 
-struct SearchJob {
-    cancel: CancelToken,
-    result: Receiver<SearchResult>,
-}
-
-impl Drop for SearchJob {
-    fn drop(&mut self) {
-        self.cancel.cancel();
-    }
-}
-
 #[derive(Default)]
 pub(super) struct HistorySearch {
     key: Option<SearchKey>,
     due: Option<Instant>,
-    job: Option<SearchJob>,
+    job: Option<Worker<SearchResult>>,
     pub result: Option<SearchResult>,
     pub error: Option<String>,
 }
@@ -53,8 +45,8 @@ impl HistorySearch {
     /// replacing its receiver immediately would allow rapid input to accumulate disk readers.
     pub fn invalidate(&mut self) {
         if let Some(job) = &self.job {
-            job.cancel.cancel();
-            if !matches!(job.result.try_recv(), Err(TryRecvError::Empty)) {
+            job.cancel();
+            if !matches!(job.try_recv(), Err(TryRecvError::Empty)) {
                 self.job = None;
             }
         }
@@ -71,23 +63,23 @@ impl HistorySearch {
     /// Returns true only when a current result is published. Matching keys reuse the snapshot
     /// without filesystem work, including an empty-query catalogue for archived counts.
     pub fn update(&mut self, ctx: &Context, store: &SessionStore, query: &str, projects: &[Project]) -> bool {
-        let query = query.trim().to_lowercase();
+        let query = query.trim();
         if !self
             .key
             .as_ref()
-            .is_some_and(|key| key.query == query && key.projects == projects)
+            .is_some_and(|key| key.query.eq_ignore_ascii_case(query) && key.projects == projects)
         {
             self.invalidate();
             self.due = Some(Instant::now() + if query.is_empty() { Duration::ZERO } else { DEBOUNCE });
             self.key = Some(SearchKey {
-                query,
+                query: query.to_owned(),
                 projects: projects.to_vec(),
             });
         }
         if let Some(job) = &self.job {
-            match job.result.try_recv() {
+            match job.try_recv() {
                 Ok(result) => {
-                    let current = !job.cancel.is_cancelled();
+                    let current = !job.cancelled();
                     self.job = None;
                     if current {
                         self.result = Some(result);
@@ -95,15 +87,12 @@ impl HistorySearch {
                     }
                 }
                 Err(TryRecvError::Disconnected) => {
-                    if !job.cancel.is_cancelled() {
+                    if !job.cancelled() {
                         self.error = Some("the search worker stopped".into());
                     }
                     self.job = None;
                 }
-                Err(TryRecvError::Empty) => {
-                    ctx.request_repaint_after(Duration::from_millis(100));
-                    return false;
-                }
+                Err(TryRecvError::Empty) => return false,
             }
         }
         let Some(due) = self.due else {
@@ -119,30 +108,23 @@ impl HistorySearch {
         let query = key.query.clone();
         let projects = key.projects.clone();
         let store = store.clone();
-        let cancel = CancelToken::new();
-        let worker_cancel = cancel.clone();
-        let repaint = ctx.clone();
-        let (tx, result) = mpsc::sync_channel(1);
-        match std::thread::Builder::new()
-            .name("barehand-history-search".into())
-            .spawn(move || {
-                let sessions = store.list_cancellable(&worker_cancel);
-                let projects = projects
-                    .into_iter()
-                    .take_while(|_| !worker_cancel.is_cancelled())
-                    .filter(|project| std::path::Path::new(&project.path).is_dir())
-                    .collect();
-                let hits = search_sessions_cancellable(&store, &sessions, &query, &worker_cancel);
-                if !worker_cancel.is_cancelled() {
-                    let _ = tx.send(SearchResult {
-                        sessions,
-                        projects,
-                        hits,
-                    });
-                }
-                repaint.request_repaint();
-            }) {
-            Ok(_) => self.job = Some(SearchJob { cancel, result }),
+        match Worker::spawn(ctx, "barehand-history-search", move |cancel, tx| {
+            let sessions = store.list_cancellable(cancel);
+            let projects = projects
+                .into_iter()
+                .take_while(|_| !cancel.is_cancelled())
+                .filter(|project| std::path::Path::new(&project.path).is_dir())
+                .collect();
+            let hits = search_sessions_cancellable(&store, &sessions, &query, cancel);
+            if !cancel.is_cancelled() {
+                let _ = tx.send(SearchResult {
+                    sessions,
+                    projects,
+                    hits,
+                });
+            }
+        }) {
+            Ok(job) => self.job = Some(job),
             Err(error) => self.error = Some(error.to_string()),
         }
         false
@@ -161,7 +143,7 @@ fn search_sessions_cancellable(
     cancel: &CancelToken,
 ) -> Vec<ContentHit> {
     let query = query.trim().to_lowercase();
-    if query.is_empty() {
+    if query.is_empty() || cancel.is_cancelled() {
         return Vec::new();
     }
     let mut sessions: Vec<_> = sessions.iter().collect();
@@ -183,29 +165,34 @@ fn search_sessions_cancellable(
             if cancel.is_cancelled() {
                 return hits;
             }
-            line.clear();
             match read_search_line(&mut reader, &mut line, cancel) {
                 Ok(Some(true)) => {}
                 Ok(Some(false)) => continue,
                 Ok(None) | Err(_) => break,
             }
             #[derive(serde::Deserialize)]
-            struct SearchLine {
-                kind: String,
-                #[serde(default)]
-                text: String,
+            struct SearchLine<'a> {
+                #[serde(borrow)]
+                kind: Cow<'a, str>,
+                #[serde(default, borrow)]
+                text: Cow<'a, str>,
             }
-            let Ok(event) = serde_json::from_slice::<SearchLine>(&line) else {
-                continue;
-            };
-            if !matches!(event.kind.as_str(), "user" | "assistant") {
-                continue;
-            }
-            if let Some(line) = first_match_line(&event.text, &query) {
-                hits.push(ContentHit {
-                    session_id: session.id.clone(),
-                    line,
-                });
+            let keep_reading = barehand_core::journal::visit_line_as(&line, |event: SearchLine<'_>| {
+                if cancel.is_cancelled() {
+                    return false;
+                }
+                if matches!(event.kind.as_ref(), "user" | "steer" | "assistant")
+                    && let Some(line) = first_match_line(&event.text, &query)
+                {
+                    hits.push(ContentHit {
+                        session_id: session.id.clone(),
+                        line,
+                    });
+                    return false;
+                }
+                true
+            });
+            if !keep_reading {
                 break;
             }
         }
@@ -250,7 +237,11 @@ fn first_match_line(text: &str, query: &str) -> Option<String> {
     const CONTEXT: usize = 12;
     const SNIPPET: usize = 180;
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        let lower = line.to_lowercase();
+        let lower = if line.is_ascii() && !line.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Borrowed(line)
+        } else {
+            Cow::Owned(line.to_lowercase())
+        };
         let Some(offset) = lower.find(query) else {
             continue;
         };
@@ -284,6 +275,7 @@ mod tests {
     use super::*;
     use barehand_core::paths::Paths;
     use barehand_core::session::{JournalEvent, append_journal};
+    use std::sync::mpsc;
 
     #[test]
     fn background_catalogue_is_reused_without_reopening_the_files_on_idle_updates() {
@@ -342,22 +334,24 @@ mod tests {
         let ctx = Context::default();
         let store = SessionStore::new(Paths::rooted(std::env::temp_dir().join("barehand-search-no-io")));
         let (tx, rx) = mpsc::sync_channel(1);
-        let cancel = CancelToken::new();
+        let (sent, received) = mpsc::channel();
+        let job = Worker::spawn(&ctx, "test-search", move |_, sender| {
+            sender.send(rx.recv().unwrap()).unwrap();
+            sent.send(()).unwrap();
+        })
+        .unwrap();
         let mut state = HistorySearch {
             key: Some(SearchKey {
                 query: "a".into(),
                 projects: Vec::new(),
             }),
-            job: Some(SearchJob {
-                cancel: cancel.clone(),
-                result: rx,
-            }),
+            job: Some(job),
             ..Default::default()
         };
         for query in ["b", "a", "b", "a"] {
             assert!(!state.update(&ctx, &store, query, &[]));
             assert!(state.job.is_some());
-            assert!(cancel.is_cancelled());
+            assert!(state.job.as_ref().unwrap().cancelled());
         }
         tx.send(SearchResult {
             sessions: Vec::new(),
@@ -368,6 +362,8 @@ mod tests {
             }],
         })
         .unwrap();
+        received.recv_timeout(Duration::from_secs(5)).unwrap();
+        state.due = Some(Instant::now() + DEBOUNCE);
         assert!(!state.update(&ctx, &store, "a", &[]));
         assert!(state.result.is_none());
         assert!(state.job.is_none(), "the next query remains debounced");
@@ -376,18 +372,21 @@ mod tests {
 
     #[test]
     fn closing_discards_a_completed_catalogue_instead_of_retaining_its_queue() {
-        let (tx, rx) = mpsc::sync_channel(1);
-        tx.send(SearchResult {
-            sessions: vec![SessionMeta::default()],
-            projects: Vec::new(),
-            hits: Vec::new(),
+        let (sent, received) = mpsc::channel();
+        let job = Worker::spawn(&Context::default(), "test-search", move |_, sender| {
+            sender
+                .send(SearchResult {
+                    sessions: vec![SessionMeta::default()],
+                    projects: Vec::new(),
+                    hits: Vec::new(),
+                })
+                .unwrap();
+            sent.send(()).unwrap();
         })
         .unwrap();
+        received.recv_timeout(Duration::from_secs(5)).unwrap();
         let mut state = HistorySearch {
-            job: Some(SearchJob {
-                cancel: CancelToken::new(),
-                result: rx,
-            }),
+            job: Some(job),
             ..Default::default()
         };
         state.invalidate();
@@ -398,18 +397,18 @@ mod tests {
 
     #[test]
     fn closing_a_search_cancels_without_detaching_its_disk_reader() {
-        let (_tx, rx) = mpsc::sync_channel(1);
-        let cancel = CancelToken::new();
+        let (_tx, rx) = mpsc::channel::<()>();
+        let job = Worker::spawn(&Context::default(), "test-search", move |_, _| {
+            let _ = rx.recv();
+        })
+        .unwrap();
         let mut state = HistorySearch {
-            job: Some(SearchJob {
-                cancel: cancel.clone(),
-                result: rx,
-            }),
+            job: Some(job),
             due: Some(Instant::now()),
             ..Default::default()
         };
         state.invalidate();
-        assert!(cancel.is_cancelled());
+        assert!(state.job.as_ref().unwrap().cancelled());
         assert!(state.job.is_some());
         assert!(state.due.is_none());
         assert!(state.key.is_none());
@@ -447,6 +446,27 @@ mod tests {
         let hits = search_sessions_in(&store, &sessions, "NEEDLE");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].session_id, meta.id);
+        barehand_core::journal::Journal::open(&files.journal())
+            .unwrap()
+            .append_batch(&[
+                JournalEvent::Reasoning {
+                    text: "batch private".into(),
+                    summary: false,
+                    ts: 1.0,
+                },
+                JournalEvent::Assistant {
+                    text: "first\nBatch \"reply\" 中文".into(),
+                    ts: 2.0,
+                },
+                JournalEvent::Assistant {
+                    text: "batch duplicate".into(),
+                    ts: 3.0,
+                },
+            ])
+            .unwrap();
+        let hits = search_sessions_in(&store, &sessions, "batch");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].line, "Batch \"reply\" 中文");
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -249,9 +249,10 @@ impl AsyncRequest {
                 return Err(HttpError::cancelled());
             }
             let remaining = idle.saturating_sub(started.elapsed());
-            let notification = match self.rx.recv_timeout(poll.min(remaining)) {
+            let notification = match self.rx.recv_timeout(cancel.limit_wait(poll.min(remaining))) {
                 Ok(notification) => notification,
-                Err(mpsc::RecvTimeoutError::Timeout) if remaining <= poll => return Err(stalled(context)),
+                Err(mpsc::RecvTimeoutError::Timeout) if cancel.is_cancelled() => return Err(HttpError::cancelled()),
+                Err(mpsc::RecvTimeoutError::Timeout) if started.elapsed() >= idle => return Err(stalled(context)),
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Err(HttpError::new(

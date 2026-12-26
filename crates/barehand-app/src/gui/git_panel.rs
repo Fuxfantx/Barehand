@@ -1,23 +1,20 @@
 //! The Git tab of the workbench.
 //!
-//! The Git tab of the workbench.
-//!
 //! Git through the installed `git` binary: repository and branch summary, status and diffs,
 //! staging, commit, recent history, branch switching, fetch/pull/push, stash/pop, discard,
 //! commit-and-push, remote add/remove and worktrees. Reads run on the workbench's background
-//! worker (`probe` below), so a large repository or a slow disk never blocks a frame; the writes
-//! the person asks for stay synchronous, since their own button should finish its action.
+//! worker. An explicit write owns the panel state on a separate thread through completion;
+//! a long fetch never holds the UI thread or queues unrelated file reads behind a network wait.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use barehand_core::config::Language;
-use barehand_snapshot::{Git, Target};
 use barehand_ui::fonts;
 use barehand_ui::icons::IconCache;
 use barehand_ui::theme::Palette;
@@ -61,6 +58,7 @@ enum GitView {
     Worktrees,
 }
 
+#[derive(Default)]
 pub(crate) struct GitState {
     context: String,
     pub(crate) needs_refresh: bool,
@@ -102,69 +100,33 @@ pub(crate) struct GitState {
     confirm_commit: bool,
     confirm_branch: Option<String>,
     confirm_discard: Option<String>,
-    /// Where a queued read stores its outcome; empty while nothing is running.
+    /// Where a queued repository read stores its outcome; empty while nothing is running.
     page: background::Slot<Result<GitCatalog, String>>,
+    /// The folder and probe generation a queued repository read was started for, so a second ask
+    /// for the same repository joins it instead of probing it twice.
+    reading: Option<(PathBuf, u64)>,
+    /// The queued repository read, so a newer ask supersedes it before it starts.
+    read_stale: Option<Arc<AtomicBool>>,
+    /// Where a queued patch read stores its outcome.
+    patches: background::Slot<ReadPatches>,
+    /// Set when the patch of the open selection is owed to the worker: a click, a refreshed file
+    /// list, or a payload the closed drawer released.
+    patch_wanted: bool,
+    /// The queued patch read, so a newer selection supersedes it before it starts.
+    patch_stale: Option<Arc<AtomicBool>>,
     /// The Workspace overview's quick Git action. There is no repository read on the UI thread.
     quick: Option<QuickAction>,
     quick_page: background::Slot<QuickAction>,
     quick_pending: bool,
+    write: Option<background::Worker<Box<GitState>>>,
+    created_worktree: Option<PathBuf>,
 }
 
-impl GitState {
-    /// An empty panel. It never allocates a second box, so it cannot recurse.
-    fn value() -> Self {
-        Self {
-            context: String::new(),
-            needs_refresh: false,
-            branch_changed: false,
-            root: None,
-            branch: String::new(),
-            upstream: String::new(),
-            ahead: 0,
-            behind: 0,
-            files: Vec::new(),
-            chosen: HashSet::new(),
-            selected: None,
-            diff: None,
-            view: GitView::Changes,
-            error: None,
-            commits: Vec::new(),
-            selected_commit: None,
-            commit_diff: None,
-            branches: Vec::new(),
-            remotes: Vec::new(),
-            remote: String::new(),
-            default_branch: String::new(),
-            web: None,
-            gh: false,
-            pr_open: false,
-            actions_menu: false,
-            notice: None,
-            confirm_pr: false,
-            stashes: 0,
-            worktrees: Vec::new(),
-            new_branch: String::new(),
-            new_worktree: String::new(),
-            confirm_worktree: None,
-            new_remote: String::new(),
-            new_remote_url: String::new(),
-            confirm_remote: None,
-            message: String::new(),
-            confirm_commit: false,
-            confirm_branch: None,
-            confirm_discard: None,
-            page: background::Slot::empty(),
-            quick: None,
-            quick_page: background::Slot::empty(),
-            quick_pending: false,
-        }
-    }
-}
-
-impl Default for GitState {
-    fn default() -> GitState {
-        GitState::value()
-    }
+pub(crate) enum WriteResult {
+    Done,
+    Notice(String),
+    Failed(String),
+    OpenProject(PathBuf),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -250,6 +212,9 @@ pub(crate) struct GitCatalog {
     pub(crate) branch: String,
     /// Local branches and remote HEADs, in `for-each-ref` order.
     reference_names: Vec<String>,
+    /// The local branches only (`refs/heads`), so a branch whose name begins with a remote's
+    /// name (`original/fix`) is never taken for a remote ref.
+    local_branches: Vec<String>,
     commits: Vec<CommitInfo>,
     files: Vec<GitFile>,
     upstream: String,
@@ -267,33 +232,47 @@ pub(crate) struct GitCatalog {
 impl GitCatalog {
     /// The local branches: `for-each-ref` order, without the remote HEADs that share the list.
     pub(crate) fn branches(&self) -> Vec<String> {
-        self.reference_names
-            .iter()
-            .filter(|name| !self.remotes.iter().any(|remote| name.starts_with(remote.as_str())))
-            .cloned()
-            .collect()
+        self.local_branches.clone()
+    }
+}
+
+/// The patches a read brings back. Each keeps the selection it was computed for, so a selection
+/// the person changed (or the catalogue retired) while the read ran is not answered.
+#[derive(Default)]
+struct ReadPatches {
+    file: Option<(Selected, Result<DiffView, String>)>,
+    commit: Option<(String, Result<DiffView, String>)>,
+}
+
+/// What the probe cache holds for one working folder.
+enum Cached {
+    /// A read in flight, with the number that orders it against the folder's other reads.
+    Reading(u64),
+    /// The answer of the read that started last, with that read's number.
+    Ready(u64, Arc<GitCatalog>),
+}
+
+impl Cached {
+    fn accepts(&self, seq: u64) -> bool {
+        matches!(self, Cached::Reading(other) if *other == seq)
     }
 }
 
 /// Repositories already probed for a working folder, so switching between conversations in one
-/// folder, or between a repository and its subfolders, does not re-run Git.
-static PROBES: OnceLock<Mutex<HashMap<PathBuf, GitCatalog>>> = OnceLock::new();
-
-/// The nearest known parent folder's answer for a folder Git could not place. A folder that is not
-/// inside a repository cannot become one because a conversation was started in it, so the parent's
-/// probe answers until Git writes there and the probe is invalidated.
-static PARENTS: OnceLock<Mutex<HashMap<PathBuf, Result<PathBuf, String>>>> = OnceLock::new();
-static PROBE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-fn probes() -> std::sync::MutexGuard<'static, HashMap<PathBuf, GitCatalog>> {
-    PROBES
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+/// folder, or between a repository and its subfolders, does not re-run Git. One lock holds the
+/// answers and the reads in flight, so an invalidation cannot land between a read's two halves.
+#[derive(Default)]
+struct ProbeCache {
+    catalogs: HashMap<PathBuf, Cached>,
 }
 
-fn parent_states() -> std::sync::MutexGuard<'static, HashMap<PathBuf, Result<PathBuf, String>>> {
-    PARENTS
+static PROBES: OnceLock<Mutex<ProbeCache>> = OnceLock::new();
+static PROBE_GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Orders the reads of one folder: a read that started later wins.
+static READ_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn probes() -> std::sync::MutexGuard<'static, ProbeCache> {
+    PROBES
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -304,19 +283,56 @@ fn parent_states() -> std::sync::MutexGuard<'static, HashMap<PathBuf, Result<Pat
 /// The tab used to spawn about ten `git` processes per refresh and the header chip four more for
 /// its own copy; both read this, cached per working folder. It runs on the workbench's background
 /// worker, so its filesystem, index and object work never blocks a frame.
-pub(crate) fn probe(cwd: &Path) -> GitCatalog {
-    if let Some(catalog) = probes().get(cwd) {
-        return catalog.clone();
+pub(crate) fn probe_shared(cwd: &Path) -> Arc<GitCatalog> {
+    let seq = {
+        let mut cache = probes();
+        if let Some(Cached::Ready(_, catalog)) = cache.catalogs.get(cwd) {
+            return Arc::clone(catalog);
+        }
+        // The UI may visit hundreds of working folders; retain only recent catalogues.
+        if cache.catalogs.len() >= 32
+            && !cache.catalogs.contains_key(cwd)
+            && let Some(oldest) = cache
+                .catalogs
+                .values()
+                .filter_map(|entry| match entry {
+                    Cached::Ready(seq, _) => Some(*seq),
+                    Cached::Reading(_) => None,
+                })
+                .min()
+        {
+            cache
+                .catalogs
+                .retain(|_, entry| !matches!(entry, Cached::Ready(seq, _) if *seq == oldest));
+        }
+        let seq = READ_SEQ.fetch_add(1, Ordering::Relaxed);
+        cache.catalogs.insert(cwd.to_path_buf(), Cached::Reading(seq));
+        seq
+    };
+    let catalog = Arc::new(read_repository(cwd));
+    let mut cache = probes();
+    // No entry means an invalidation dropped this read while it ran: its answer describes the
+    // repository before that write, so it is returned but never cached.
+    if let Some(entry) = cache.catalogs.get_mut(cwd)
+        && entry.accepts(seq)
+    {
+        *entry = Cached::Ready(seq, Arc::clone(&catalog));
     }
-    let catalog = read_repository(cwd);
-    probes().insert(cwd.to_path_buf(), catalog.clone());
     catalog
+}
+
+/// The panel takes ownership of the lists, outside the shared cache lock. The header only
+/// needs branch names and can borrow the catalogue without cloning patches and commit lists.
+fn probe(cwd: &Path) -> GitCatalog {
+    Arc::unwrap_or_clone(probe_shared(cwd))
 }
 
 /// The Workspace overview's quick action, computed entirely on the workbench worker.
 fn quick_probe(cwd: &Path) -> QuickAction {
-    let mut state = GitState::value();
-    state.context = cwd.to_string_lossy().into_owned();
+    let mut state = GitState {
+        context: cwd.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
     invalidate(cwd);
     state.accept(probe(cwd));
     state.pr_open = state.open_pull_request();
@@ -338,44 +354,29 @@ fn quick_hint(label: &'static str, why: &str) -> QuickAction {
 
 /// Call after Git writes in a folder: every conversation in it or below it rereads its repository.
 pub(crate) fn invalidate(cwd: &Path) {
-    probes().retain(|probed, _| !probed.starts_with(cwd) && !cwd.starts_with(probed));
-    parent_states().retain(|parent, _| !parent.starts_with(cwd) && !cwd.starts_with(parent));
-    PROBE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Publish the generation only after invalidation. A reader that sees the new generation
+    // must never obtain the old answer while the invalidator is still waiting for this lock.
+    let mut cache = probes();
+    cache
+        .catalogs
+        .retain(|probed, _| !probed.starts_with(cwd) && !cwd.starts_with(probed));
+    PROBE_GENERATION.fetch_add(1, Ordering::Release);
 }
 
 /// Bumped by every [`invalidate`], so a view that caches a catalogue knows when to reread it.
 pub(crate) fn probe_generation() -> u64 {
-    PROBE_GENERATION.load(std::sync::atomic::Ordering::Relaxed)
+    PROBE_GENERATION.load(Ordering::Acquire)
 }
 
 fn read_repository(cwd: &Path) -> GitCatalog {
-    let known = parent_states()
-        .iter()
-        .filter(|(parent, _)| cwd.starts_with(parent))
-        .max_by_key(|(parent, _)| parent.components().count())
-        .map(|(parent, answer)| (parent.clone(), answer.clone()));
-    if let Some((_, answer)) = known {
-        return match answer {
-            Ok(root) => repository_catalog(cwd, root, true),
-            Err(error) => absent(cwd, error),
-        };
-    }
     let Ok(top) = git(cwd, &["rev-parse", "--show-toplevel"]) else {
-        let error = top_error();
-        if let Some(slot) = parent_states().get_mut(cwd) {
-            *slot = Err(error.clone());
-        }
-        return absent(cwd, error);
+        return absent(cwd, top_error());
     };
     let root = PathBuf::from(top.trim());
     if root.as_os_str().is_empty() {
-        let error = top_error();
-        return absent(cwd, error);
+        return absent(cwd, top_error());
     }
-    if let Some(slot) = parent_states().get_mut(cwd) {
-        *slot = Ok(root.clone());
-    }
-    repository_catalog(cwd, root, false)
+    repository_catalog(cwd, root)
 }
 
 /// A working folder that Git could not place in a repository.
@@ -385,6 +386,7 @@ fn absent(_cwd: &Path, error: String) -> GitCatalog {
         error: Some(error),
         branch: String::new(),
         reference_names: Vec::new(),
+        local_branches: Vec::new(),
         commits: Vec::new(),
         files: Vec::new(),
         upstream: String::new(),
@@ -404,22 +406,23 @@ fn top_error() -> String {
     "No Git repository in this folder.".to_owned()
 }
 
-/// `git for-each-ref --format=%(refname:short) <patterns>`.
+/// `git for-each-ref --format=%(refname) <patterns>`, one full ref name per line, so a caller
+/// knows which namespace each name came from instead of guessing from the short name.
 fn for_each_ref(root: &Path, patterns: &[&str]) -> Result<String, String> {
-    let mut args: Vec<&str> = vec!["for-each-ref", "--format=%(refname:short)"];
+    let mut args: Vec<&str> = vec!["for-each-ref", "--format=%(refname)%09%(symref)"];
     args.extend_from_slice(patterns);
     git(root, &args)
 }
 
-/// The default branch: the remote HEAD's branch when there is one, otherwise the first of
-/// `main`, `master` or `trunk` the repository has.
-fn default_branch(names: &[String]) -> String {
-    if let Some((_, branch)) = names.iter().find_map(|name| name.split_once('/')) {
+/// The default branch: the branch a remote HEAD points at when the repository has one, otherwise
+/// the first of `main`, `master` or `trunk` it has.
+fn default_branch(references: &References) -> String {
+    if let Some(branch) = references.remote_default.as_deref().filter(|branch| !branch.is_empty()) {
         return branch.to_owned();
     }
     ["main", "master", "trunk"]
         .into_iter()
-        .find(|want| names.iter().any(|name| name == want))
+        .find(|want| references.local.iter().any(|name| name == want))
         .unwrap_or_default()
         .to_owned()
 }
@@ -445,18 +448,18 @@ fn names(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Collect a repository's state, one `git` invocation per fact. `from_parent` means a cached
-/// probe of the same repository already answered its branch list: this read takes it from there
-/// instead of asking git again, because branch names only change when Git writes.
-fn repository_catalog(cwd: &Path, root: PathBuf, from_parent: bool) -> GitCatalog {
+/// Collect a repository's state, one `git` invocation per fact.
+fn repository_catalog(cwd: &Path, root: PathBuf) -> GitCatalog {
     let mut catalog = GitCatalog {
         reference_names: Vec::new(),
+        local_branches: Vec::new(),
         ..absent(cwd, String::new())
     };
     catalog.root = Some(root.clone());
-    let references = reference_names(&root, from_parent);
+    let references = reference_names(&root);
     catalog.default_branch = default_branch(&references);
-    catalog.reference_names = references;
+    catalog.reference_names = references.all;
+    catalog.local_branches = references.local;
     catalog.branch = git(&root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
         .map(|text| text.trim().to_owned())
         .unwrap_or_default();
@@ -519,15 +522,53 @@ fn repository_catalog(cwd: &Path, root: PathBuf, from_parent: bool) -> GitCatalo
     catalog
 }
 
-/// Local branches, then one `<remote>/<branch>` per remote HEAD. A parent's cached probe
-/// answers instead of another `git` run when the repository was already inspected.
-fn reference_names(root: &Path, from_parent: bool) -> Vec<String> {
-    if from_parent && let Some(cached) = probes().values().find(|probe| probe.root.as_deref() == Some(root)) {
-        return cached.reference_names.clone();
-    }
-    for_each_ref(root, &["refs/heads", "refs/remotes/*/HEAD"])
-        .map(|text| names(&text))
+/// What `for-each-ref` answers for a repository: every name the panel lists, the local branches
+/// among them, and the branch a remote HEAD points at.
+struct References {
+    all: Vec<String>,
+    local: Vec<String>,
+    remote_default: Option<String>,
+}
+
+/// Local branches, then one `<remote>/HEAD` per remote HEAD.
+fn reference_names(root: &Path) -> References {
+    let mut references = References {
+        all: Vec::new(),
+        local: Vec::new(),
+        remote_default: None,
+    };
+    // `refs/remotes/<remote>/HEAD` is a symbolic ref: its own short name says nothing about the
+    // branch, so the target is read from the same line instead of guessed from the name.
+    for line in for_each_ref(root, &["refs/heads", "refs/remotes/*/HEAD"])
         .unwrap_or_default()
+        .lines()
+    {
+        let (full, symref) = line.split_once('\t').unwrap_or((line, ""));
+        let full = full.trim();
+        let Some(short) = full
+            .strip_prefix("refs/heads/")
+            .map(|name| (name, true))
+            .or_else(|| full.strip_prefix("refs/remotes/").map(|name| (name, false)))
+        else {
+            continue;
+        };
+        let (short, local) = short;
+        if short.is_empty() {
+            continue;
+        }
+        if local {
+            references.local.push(short.to_owned());
+        } else if references.remote_default.is_none()
+            && let Some(target) = symref
+                .trim()
+                .strip_prefix(full.rsplit_once('/').map_or("", |(parent, _)| parent))
+            && !target.is_empty()
+        {
+            references.remote_default = Some(target.trim_matches('/').to_owned());
+        }
+        references.all.push(short.to_owned());
+    }
+    references
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -539,12 +580,104 @@ struct GitWorktree {
 }
 
 impl GitState {
+    pub(crate) fn busy(&self) -> bool {
+        self.write.is_some()
+    }
+
+    /// Transfer ownership rather than cloning the status, histories, selected paths and diffs.
+    /// Start the receiver first: a thread creation failure leaves every field in place.
+    fn dispatch(&mut self, ctx: &egui::Context, action: impl FnOnce(&mut Self) + Send + 'static) {
+        if self.busy() {
+            return;
+        }
+        let (send, receive) = std::sync::mpsc::sync_channel::<Box<Self>>(1);
+        let job = background::Worker::spawn(ctx, "barehand-git-action", move |_, done| {
+            let Ok(mut panel) = receive.recv() else { return };
+            panel.error = None;
+            panel.notice = None;
+            action(&mut panel);
+            panel.invalidate_quick();
+            let _ = done.send(panel);
+        });
+        let job = match job {
+            Ok(job) => job,
+            Err(error) => {
+                self.error = Some(error.to_string());
+                ctx.request_repaint();
+                return;
+            }
+        };
+        self.cancel_reads();
+        let running = Self {
+            context: self.context.clone(),
+            write: Some(job),
+            ..Default::default()
+        };
+        let panel = Box::new(std::mem::replace(self, running));
+        if let Err(error) = send.send(panel) {
+            *self = *error.0;
+            self.error = Some("The Git worker stopped.".into());
+        }
+        ctx.request_repaint();
+    }
+
+    /// Also polled when the drawer is closed. An action keeps its original folder even if
+    /// the user has switched conversations; its result must never replace another panel.
+    pub(crate) fn poll_write(&mut self, current: Option<&Path>) -> Option<WriteResult> {
+        use std::sync::mpsc::TryRecvError;
+        let mut panel = match self.write.as_ref()?.try_recv() {
+            Ok(panel) => panel,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => {
+                self.write = None;
+                self.request_refresh();
+                return Some(WriteResult::Failed("The Git worker stopped.".into()));
+            }
+        };
+        self.write = None;
+        let same = current == panel.cwd();
+        let result = if let Some(error) = &panel.error {
+            WriteResult::Failed(error.clone())
+        } else if let Some(path) = panel.created_worktree.take() {
+            if same {
+                WriteResult::OpenProject(path)
+            } else {
+                WriteResult::Notice(format!("Created {}", path.display()))
+            }
+        } else if let Some(text) = &panel.notice {
+            WriteResult::Notice(text.clone())
+        } else {
+            WriteResult::Done
+        };
+        if same {
+            *self = *panel;
+        } else {
+            self.ensure_context(current);
+            self.needs_refresh = true;
+        }
+        Some(result)
+    }
+
+    fn cancel_reads(&mut self) {
+        for stale in [self.read_stale.take(), self.patch_stale.take()].into_iter().flatten() {
+            stale.store(true, Ordering::Relaxed);
+        }
+        self.reading = None;
+        self.page = background::Slot::empty();
+        self.patches = background::Slot::empty();
+    }
+
     pub(super) fn scroll_key(&self) -> Id {
         Id::unique((self.view, &self.selected, &self.selected_commit))
     }
 
     /// Mark this panel's data stale; the next frame reads it on the worker.
     pub(crate) fn request_refresh(&mut self) {
+        if !self.needs_refresh
+            && let Some(cwd) = self.cwd()
+        {
+            invalidate(cwd);
+        }
         self.needs_refresh = true;
     }
 
@@ -680,18 +813,42 @@ impl GitState {
         message
     }
 
-    /// The action for the workspace overview's Git button, read synchronously: the person
-    /// pressed the button and expects the answer now, including whether a PR is open.
-    pub(crate) fn quick(&mut self) -> QuickAction {
-        self.refresh();
-        self.pr_open = self.open_pull_request();
-        self.quick_action()
+    pub(crate) fn dispatch_quick(&mut self, ctx: &egui::Context, expected: QuickAction, message: String) {
+        self.dispatch(ctx, move |panel| {
+            // The overview probe computes a button, not a full panel. In particular the drawer
+            // may never have opened. Load the actual repository and revalidate the confirmation.
+            panel.refresh();
+            if panel.error.is_some() {
+                return;
+            }
+            if matches!(expected.kind, QuickKind::CreatePr | QuickKind::ViewPr) {
+                panel.pr_open = panel.open_pull_request();
+            }
+            let actual = panel.quick_action();
+            if actual.kind != expected.kind
+                || actual.branch != expected.branch
+                || actual.to != expected.to
+                || actual.base != expected.base
+                || actual.changes != expected.changes
+                || actual.ahead != expected.ahead
+            {
+                panel.error = Some("The Git state changed. Review the action again.".into());
+                return;
+            }
+            match panel.run_quick(expected.kind, &message) {
+                Ok(notice) => panel.notice = Some(notice),
+                Err(error) => panel.error = Some(error),
+            }
+        });
     }
 
     /// The Workspace overview opens on the next frame, not after Git. Take a finished read, use
     /// the last one while a new read is queued, and never run `git`/`gh` on the UI thread when the
     /// workbench worker is available.
     pub(crate) fn quick_cached(&mut self, queue: Option<&mut background::Queue>) -> QuickAction {
+        if self.busy() {
+            return quick_hint("Git", "Git is still working…");
+        }
         if let Some(action) = self.quick_page.take() {
             self.quick_pending = false;
             self.quick = Some(action);
@@ -710,9 +867,7 @@ impl GitState {
             }
             return quick_hint("Git", "Reading the repository…");
         }
-        // Only a fallback for a host whose worker could not start.
-        self.quick = Some(self.quick());
-        self.quick.clone().unwrap_or_else(|| quick_hint("Git", "Git is unavailable."))
+        quick_hint("Git", "The background Git reader is unavailable.")
     }
 
     /// A new Workspace overview asks for a fresh answer. Any in-flight read lands in the old slot
@@ -787,30 +942,31 @@ impl GitState {
     /// Switch to another conversation's folder. Every view starts again from empty; the fields
     /// the person is editing keep their drafts.
     pub(crate) fn ensure_context(&mut self, cwd: Option<&Path>) {
-        let key = cwd.map(|path| path.to_string_lossy().into_owned()).unwrap_or_default();
-        if key == self.context {
+        if cwd == self.cwd() {
             return;
         }
+        self.cancel_reads();
+        let key = cwd.map(|path| path.to_string_lossy().into_owned()).unwrap_or_default();
         let (new_branch, new_worktree, new_remote, new_remote_url) = (
             std::mem::take(&mut self.new_branch),
             std::mem::take(&mut self.new_worktree),
             std::mem::take(&mut self.new_remote),
             std::mem::take(&mut self.new_remote_url),
         );
-        let (message, chosen) = (std::mem::take(&mut self.message), std::mem::take(&mut self.chosen));
+        let message = std::mem::take(&mut self.message);
         *self = Self {
             context: key,
+            write: self.write.take(),
             new_branch,
             new_worktree,
             new_remote,
             new_remote_url,
             message,
-            chosen,
             ..Default::default()
         };
         self.needs_refresh = true;
     }
-    /// Read this conversation's folder, synchronously, when Git wrote at the person's request.
+    /// Refresh on the command worker after a write.
     fn refresh(&mut self) {
         self.needs_refresh = false;
         self.notice = None;
@@ -841,16 +997,59 @@ impl GitState {
             self.nothing_to_read("No working folder for this conversation.");
             return;
         };
+        // A read of this repository is already on its way and nothing has been written since:
+        // its answer is this ask's answer, so the repository is not probed twice.
+        let key = (cwd.clone(), probe_generation());
+        if self.reading.as_ref() == Some(&key) {
+            return;
+        }
+        if let Some(stale) = self.read_stale.take() {
+            stale.store(true, Ordering::Relaxed);
+        }
         let land = self.page.fill();
-        let wake = queue.waker();
-        queue.push(Box::new(move || {
-            land(Ok(probe(&cwd)));
-            wake();
+        // A read that fails unexpectedly still lands, so the panel never waits on it.
+        let stale = queue.push_cancellable(Box::new(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| probe(&cwd)));
+            land(outcome.map_err(|_| "The repository read failed unexpectedly.".to_owned()));
         }));
+        self.reading = Some(key);
+        self.read_stale = Some(stale);
+    }
+
+    /// Read the patch the panel owes its open selection on the workbench worker: the file or the
+    /// commit a click chose, a file list that changed under it, or a payload the closed drawer
+    /// released. A click never waits for `git diff` or `git show`.
+    pub(crate) fn request_patches(&mut self, queue: &mut background::Queue) {
+        if !self.patch_wanted {
+            return;
+        }
+        self.patch_wanted = false;
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        let selected = self.selected.clone();
+        let commit = self.selected_commit.clone();
+        if selected.is_none() && commit.is_none() {
+            return;
+        }
+        let untracked = selected
+            .as_ref()
+            .and_then(|selected| self.files.iter().find(|file| file.path == selected.path))
+            .is_some_and(is_untracked);
+        if let Some(stale) = self.patch_stale.take() {
+            stale.store(true, Ordering::Relaxed);
+        }
+        let land = self.patches.fill();
+        let stale = queue.push_cancellable(Box::new(move || {
+            land(read_patches(&root, selected.as_ref(), commit.as_deref(), untracked));
+        }));
+        self.patch_stale = Some(stale);
     }
 
     /// Land a sync read: a result that is newer but equal keeps its allocations.
     fn accept(&mut self, catalog: GitCatalog) {
+        // A command may finish while a background read of the pre-command index is queued.
+        self.cancel_reads();
         self.publish(catalog);
         // A read may have moved the index, HEAD or the files; the open patch is reread cheaply.
         self.reread();
@@ -859,28 +1058,68 @@ impl GitState {
         if self.commit_diff.is_none() && self.selected_commit.is_some() {
             self.reread_commit_diff();
         }
+        // Both patches are settled here, so the worker is not asked for them again.
+        self.patch_wanted = false;
     }
 
     /// Drop the two large patch payloads while the drawer is closed. The selected file and
-    /// commit stay; the next catalog read refills the selected file and commit patch.
+    /// commit stay; opening the drawer reads them again on the worker.
     pub(crate) fn release_payloads(&mut self) {
         self.diff = None;
         self.commit_diff = None;
+        self.patch_wanted = true;
     }
 
     /// Publish what the worker landed, if anything. Called once per frame before drawing.
     pub(crate) fn collect(&mut self) {
         match self.page.take() {
-            Some(Ok(catalog)) => self.accept(catalog),
+            Some(Ok(catalog)) => {
+                self.reading = None;
+                self.publish(catalog);
+            }
             Some(Err(error)) => self.nothing_to_read(&error),
             None => {}
+        }
+        if let Some(patches) = self.patches.take() {
+            self.apply_patches(patches);
+        }
+    }
+
+    /// Publish the patches a background read brought, each only while its selection is current.
+    fn apply_patches(&mut self, patches: ReadPatches) {
+        if let Some((selected, result)) = patches.file
+            && self.selected.as_ref() == Some(&selected)
+        {
+            match result {
+                Ok(diff) => self.diff = Some(diff),
+                Err(error) => {
+                    self.error = Some(error);
+                    self.diff = None;
+                }
+            }
+        }
+        if let Some((hash, result)) = patches.commit
+            && self.selected_commit.as_deref() == Some(hash.as_str())
+        {
+            match result {
+                Ok(patch) => {
+                    self.commit_diff = Some(patch);
+                    self.error = None;
+                }
+                Err(error) => {
+                    self.commit_diff = None;
+                    self.error = Some(error);
+                }
+            }
         }
     }
 
     /// Nothing could be read at all: the panel shows why instead of waiting for an answer.
     fn nothing_to_read(&mut self, error: &str) {
+        self.reading = None;
         self.error = Some(error.to_owned());
-        self.reread();
+        self.diff = None;
+        self.patch_wanted = self.selected.is_some();
     }
 
     /// Publish a probe. Everything whose rendered value is unchanged keeps its allocation, so a
@@ -924,11 +1163,14 @@ impl GitState {
         self.gh = gh;
         self.stashes = stashes;
         publish(&mut self.worktrees, worktrees);
+        // A file may have changed bytes without changing its status. The list itself can be
+        // reused, but a refresh must still update the selected patch.
+        self.patch_wanted |= self.selected.is_some();
         if files == self.files {
             return false;
         }
-        // A file may have changed bytes without changing its status: the open patch is stale.
         self.diff = None;
+        self.patch_wanted = true;
         self.files = files;
         // Selections and confirmations describe files as they were; a different list retires them.
         self.selected = self
@@ -963,7 +1205,7 @@ impl GitState {
             .iter()
             .find(|file| file.path == path)
             .is_some_and(is_untracked);
-        match self.describe(&root, &path, staged, untracked) {
+        match describe(&root, &path, staged, untracked) {
             Ok(diff) if Some(&diff) == self.diff.as_ref() => {}
             Ok(diff) => self.diff = Some(diff),
             Err(error) => {
@@ -977,59 +1219,12 @@ impl GitState {
         self.confirm_discard = None;
         self.error = None;
         self.diff = None;
-        let Some(root) = self.root.clone() else {
-            return;
-        };
-        let untracked = self
-            .files
-            .iter()
-            .find(|file| file.path == path)
-            .is_some_and(is_untracked);
         self.selected = Some(Selected {
             path: path.to_owned(),
             staged,
         });
-        match self.describe(&root, path, staged, untracked) {
-            Ok(diff) => self.diff = Some(diff),
-            Err(error) => self.error = Some(error),
-        }
-    }
-
-    /// The patch shown for a changed file: an untracked file's content prefixed with `+`, or
-    /// `git diff` against the index (staged) or `HEAD` (not staged).
-    fn describe(&self, root: &Path, path: &str, staged: bool, untracked: bool) -> Result<DiffView, String> {
-        let file = git_entry(root, path)?;
-        let text = if untracked {
-            let meta = std::fs::symlink_metadata(&file).map_err(|error| format!("Could not read {path}: {error}"))?;
-            if meta.file_type().is_symlink() {
-                // Git tracks the link, not what it points at. Show its stored target so a diff can
-                // explain a retargeted or broken link without reading the target's contents.
-                let target = std::fs::read_link(&file).map_err(|error| format!("Could not read {path}: {error}"))?;
-                format!("+{}", target.to_string_lossy())
-            } else {
-                if meta.len() > MAX_UNTRACKED_BYTES {
-                    return Err("This file is too large to show as a diff.".to_owned());
-                }
-                let bytes = std::fs::read(&file).map_err(|error| format!("Could not read {path}: {error}"))?;
-                match String::from_utf8(bytes) {
-                    Ok(text) => text
-                        .lines()
-                        .map(|line| format!("+{line}"))
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                    Err(_) => "Binary file. Open the file preview instead.".to_owned(),
-                }
-            }
-        } else {
-            let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "--no-color"];
-            if staged {
-                args.push("--cached");
-            }
-            args.push("--");
-            args.push(path);
-            git(root, &args)?
-        };
-        Ok(trim_patch(text))
+        // The patch is read on the worker by the next frame's `request_patches`.
+        self.patch_wanted = true;
     }
 
     fn stage_chosen(&mut self) {
@@ -1166,7 +1361,9 @@ impl GitState {
             return;
         };
         self.selected_commit = Some(commit.hash.clone());
-        self.reread_commit_diff();
+        self.commit_diff = None;
+        // The patch is read on the worker by the next frame's `request_patches`.
+        self.patch_wanted = true;
     }
 
     /// Reload the selected commit's patch after a refresh or a hidden-drawer release.
@@ -1179,20 +1376,9 @@ impl GitState {
             self.commit_diff = None;
             return;
         };
-        let patch = git(
-            &root,
-            &[
-                "show",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-color",
-                &hash,
-                "--",
-            ],
-        );
-        match patch {
-            Ok(text) => {
-                self.commit_diff = Some(trim_patch(text));
+        match commit_patch(&root, &hash) {
+            Ok(patch) => {
+                self.commit_diff = Some(patch);
                 self.error = None;
             }
             Err(error) => {
@@ -1203,16 +1389,10 @@ impl GitState {
     }
 
     fn remote_command(&self, args: &[&str]) -> Result<String, String> {
-        let Some(root) = self.root.clone() else {
+        let Some(root) = self.root.as_deref() else {
             return Err("No Git repository in this folder.".to_owned());
         };
-        let git = Git::discover().map_err(|error| error.to_string())?;
-        let output = git
-            .cmd(Target::Project(&root))
-            .args(args.iter().copied())
-            .run()
-            .map_err(|error| error.to_string())?;
-        Ok(output.text())
+        git(root, args)
     }
 
     fn fetch(&mut self) {
@@ -1564,14 +1744,10 @@ const GIT_PINS: [&str; 6] = [
     "credential.interactive=false",
 ];
 
-/// Run one program in a folder with no console window, a null stdin and a bounded wait.
-///
-/// The child writes to scratch files, as `barehand-snapshot`'s runner does: no pipe can fill
-/// while the parent waits, a deadline can be met even for a diff of any size, and a child that
-/// overruns blocks on a file rather than on us. Reads are capped; the capped prefix still shows.
-fn run(dir: &Path, args: &[&str], name: &str, pins: &[&str]) -> Result<String, String> {
-    let mut command = Command::new(name.to_ascii_lowercase());
-    command.args(pins).arg("-C").arg(dir).args(args).stdin(Stdio::null());
+/// A display name is not an executable. In particular `gh` has no Git-style `-C` switch.
+fn command_for(dir: &Path, args: &[&str], name: &str, pins: &[&str]) -> Command {
+    let mut command = Command::new(if name == "Git" { "git" } else { "gh" });
+    command.current_dir(dir).args(pins).args(args).stdin(Stdio::null());
     if name == "Git" {
         for (key, _) in std::env::vars_os() {
             if key.to_string_lossy().starts_with("GIT_") {
@@ -1587,6 +1763,11 @@ fn run(dir: &Path, args: &[&str], name: &str, pins: &[&str]) -> Result<String, S
         use std::os::windows::process::CommandExt;
         command.creation_flags(NO_WINDOW);
     }
+    command
+}
+
+fn run(dir: &Path, args: &[&str], name: &str, pins: &[&str]) -> Result<String, String> {
+    let mut command = command_for(dir, args, name, pins);
     let captured = Capture::new()?;
     command
         .stdout(captured.file("out.bin")?)
@@ -1610,7 +1791,7 @@ fn run(dir: &Path, args: &[&str], name: &str, pins: &[&str]) -> Result<String, S
             text
         });
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(String::from_utf8(output.stdout).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
 }
 /// One run's scratch output files. The guard removes them even when the child is killed.
 struct Capture {
@@ -1622,7 +1803,7 @@ impl Capture {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("barehand-git-capture-{}-{seq}", std::process::id()));
-        std::fs::create_dir_all(&dir).map_err(|error| format!("Could not create {}: {error}", dir.display()))?;
+        std::fs::create_dir(&dir).map_err(|error| format!("Could not create {}: {error}", dir.display()))?;
         Ok(Self { dir })
     }
 
@@ -1663,7 +1844,9 @@ fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
     }
 }
 
-/// Wait for a child under a deadline. `None` means it overran.
+/// Wait for a child under a deadline. `None` means it overran: it is then killed and reaped, so
+/// it cannot outlive the call holding its scratch output files (which the [`Capture`] guard
+/// removes on the way out) or a repository lock it took.
 fn wait_bounded(child: &mut std::process::Child, budget: Duration) -> Option<std::process::ExitStatus> {
     let deadline = Instant::now() + budget;
     while Instant::now() < deadline {
@@ -1673,6 +1856,8 @@ fn wait_bounded(child: &mut std::process::Child, budget: Duration) -> Option<std
             Err(_) => break,
         }
     }
+    let _ = child.kill();
+    let _ = child.wait();
     None
 }
 
@@ -1790,6 +1975,66 @@ fn trim_patch(text: String) -> DiffView {
             text
         },
         cut,
+    }
+}
+
+/// The patch shown for a changed file: an untracked file's content prefixed with `+`, or
+/// `git diff` against the index (staged) or `HEAD` (not staged).
+fn describe(root: &Path, path: &str, staged: bool, untracked: bool) -> Result<DiffView, String> {
+    let file = git_entry(root, path)?;
+    let text = if untracked {
+        let meta = std::fs::symlink_metadata(&file).map_err(|error| format!("Could not read {path}: {error}"))?;
+        if meta.file_type().is_symlink() {
+            // Git tracks the link, not what it points at. Show its stored target so a diff can
+            // explain a retargeted or broken link without reading the target's contents.
+            let target = std::fs::read_link(&file).map_err(|error| format!("Could not read {path}: {error}"))?;
+            format!("+{}", target.to_string_lossy())
+        } else {
+            if meta.len() > MAX_UNTRACKED_BYTES {
+                return Err("This file is too large to show as a diff.".to_owned());
+            }
+            let bytes = std::fs::read(&file).map_err(|error| format!("Could not read {path}: {error}"))?;
+            match String::from_utf8(bytes) {
+                Ok(text) => text
+                    .lines()
+                    .map(|line| format!("+{line}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                Err(_) => "Binary file. Open the file preview instead.".to_owned(),
+            }
+        }
+    } else {
+        let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "--no-color"];
+        if staged {
+            args.push("--cached");
+        }
+        args.push("--");
+        args.push(path);
+        git(root, &args)?
+    };
+    Ok(trim_patch(text))
+}
+
+/// The patch of one commit, as the History view shows it.
+fn commit_patch(root: &Path, hash: &str) -> Result<DiffView, String> {
+    git(
+        root,
+        &["show", "--no-ext-diff", "--no-textconv", "--no-color", hash, "--"],
+    )
+    .map(trim_patch)
+}
+
+/// The patches for the selections a read was queued with, computed on the worker so no frame
+/// runs `git diff` or `git show` for them.
+fn read_patches(root: &Path, selected: Option<&Selected>, commit: Option<&str>, untracked: bool) -> ReadPatches {
+    ReadPatches {
+        file: selected.map(|selected| {
+            (
+                selected.clone(),
+                describe(root, &selected.path, selected.staged, untracked),
+            )
+        }),
+        commit: commit.map(|hash| (hash.to_owned(), commit_patch(root, hash))),
     }
 }
 
@@ -2051,7 +2296,7 @@ fn small_button_sized(
     clicked
 }
 
-const GIT_MENU_ROW_HEIGHT: f32 = 32.0;
+
 
 /// One read-only patch block. The Git Changes page's working diff and the History page's commit
 /// diff use the same block, inset and padding so switching views does not change the rhythm.
@@ -2088,39 +2333,18 @@ fn patch_block(
 /// One row of the Git actions menu, using the same fixed row height, rounded hover wash,
 /// left-aligned icon and optical label midline as the shared Context Menu.
 fn git_menu_item(ui: &mut Ui, icons: &mut IconCache, label: &str, icon: &str, palette: Palette) -> bool {
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), GIT_MENU_ROW_HEIGHT), Sense::click());
-    if response.hovered() {
-        wash(
-            ui.painter(),
-            rect,
-            barehand_ui::theme::control_radius(rect.height()),
-            palette.hover,
-        );
-    }
-    icons.paint(
-        ui.ctx(),
-        ui.painter(),
-        icon,
-        Rect::from_center_size(Pos2::new(rect.left() + 18.0, rect.center().y), Vec2::splat(15.0)),
-        palette.muted,
-    );
-    let galley = widgets::truncated_line(
-        ui.ctx(),
+    crate::gui::dropdown::option_row(
+        ui,
+        ui.make_persistent_id(("git-menu-item", label)),
         label,
-        FontId::new(13.0, fonts::regular()),
-        palette.ink,
-        (rect.width() - 36.0 - 10.0).max(0.0),
-    );
-    widgets::paint_galley_midline_centered(
-        ui.painter(),
-        rect.left() + 36.0,
-        rect.center().y,
-        galley,
-    );
-    let clicked = response.clicked();
-    response.on_hover_cursor(CursorIcon::PointingHand);
-    clicked
+        false,
+        false,
+        true,
+        Some(icon),
+        Some(icons),
+        palette,
+    )
+    .clicked()
 }
 
 fn git_menu_separator(ui: &mut Ui, palette: Palette) {
@@ -2204,7 +2428,7 @@ fn empty_message(ui: &mut Ui, icons: &mut IconCache, palette: Palette, icon: &st
 pub(crate) struct GitScope<'a> {
     pub(crate) cwd: Option<&'a Path>,
     pub(crate) worktrees_root: &'a Path,
-    pub(crate) in_use: &'a [PathBuf],
+    pub(crate) in_use: &'a [barehand_core::session::SessionMeta],
 }
 
 pub(crate) fn draw(
@@ -2223,6 +2447,19 @@ pub(crate) fn draw(
     state.ensure_context(cwd);
     state.collect();
     let width = (ui.available_width() - 36.0).max(120.0);
+    if state.busy() || (state.root.is_none() && state.reading.is_some()) {
+        let text = if state.busy() {
+            t(
+                language,
+                "Git is working… You can switch tabs.",
+                "Git 正在工作…可切换到其他标签页。",
+            )
+        } else {
+            t(language, "Reading the repository…", "正在读取仓库…")
+        };
+        empty_message(ui, icons, palette, "git", "Git", text);
+        return None;
+    }
     if state.root.is_none() {
         let message = state.error.clone().unwrap_or_else(|| {
             t(
@@ -2271,69 +2508,67 @@ pub(crate) fn draw(
     }.draw(ui, icons, palette);
     let mut menu_open = menu_open_after_click(state.actions_menu, head.icon.clicked());
     let mut close_menu = false;
-    {
-        let frame = egui::Frame::popup(ui.style())
-            .fill(palette.raised)
-            .stroke(egui::Stroke::new(1.0, palette.hair))
-            .corner_radius(10.0)
-            .inner_margin(egui::Margin::same(5));
-        egui::Popup::from_response(&head.icon)
-            .align(egui::RectAlign::TOP_END)
-            .gap(4.0)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .open_bool(&mut menu_open)
-            .width(238.0)
-            .frame(frame)
-            .layout(egui::Layout::top_down(egui::Align::Min))
-            .show(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::ZERO;
-                for (action, label) in [
-                    ("fetch", t(language, "Fetch", "抓取")),
-                    ("pull", t(language, "Pull", "拉取")),
-                    ("push", t(language, "Push", "推送")),
-                ] {
-                    let icon = git_remote_action_icon(action);
-                    if git_menu_item(ui, icons, label, icon, palette) {
-                        remote_action = Some(action);
-                        close_menu = true;
-                    }
-                }
-                git_menu_separator(ui, palette);
-                if git_menu_item(ui, icons, t(language, "Refresh", "刷新"), "refresh", palette) {
-                    refresh = true;
+    let menu_out = crate::gui::dropdown::menu(
+        ui,
+        crate::gui::dropdown::MenuSpec::new(
+            egui::Id::unique("git-actions-menu"),
+            head.icon.rect,
+            238.0,
+            egui::RectAlign::BOTTOM_END,
+        )
+        .gap(4.0)
+        .inset(5.0),
+        menu_open,
+        palette,
+        |ui| {
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            for (action, label) in [
+                ("fetch", t(language, "Fetch", "抓取")),
+                ("pull", t(language, "Pull", "拉取")),
+                ("push", t(language, "Push", "推送")),
+            ] {
+                let icon = git_remote_action_icon(action);
+                if git_menu_item(ui, icons, label, icon, palette) {
+                    remote_action = Some(action);
                     close_menu = true;
                 }
-                git_menu_separator(ui, palette);
+            }
+            git_menu_separator(ui, palette);
+            if git_menu_item(ui, icons, t(language, "Refresh", "刷新"), "refresh", palette) {
+                refresh = true;
+                close_menu = true;
+            }
+            git_menu_separator(ui, palette);
+            if git_menu_item(
+                ui,
+                icons,
+                t(language, "Stash (including untracked)", "贮藏（含未跟踪文件）"),
+                "archive",
+                palette,
+            ) {
+                remote_action = Some("stash");
+                close_menu = true;
+            }
+            if state.stashes > 0 {
+                let pop_label = format!(
+                    "{} ({})",
+                    t(language, "Pop stash", "恢复最近的贮藏"),
+                    state.stashes
+                );
                 if git_menu_item(
                     ui,
                     icons,
-                    t(language, "Stash (including untracked)", "贮藏（含未跟踪文件）"),
-                    "archive",
+                    &pop_label,
+                    "restore",
                     palette,
                 ) {
-                    remote_action = Some("stash");
+                    remote_action = Some("pop");
                     close_menu = true;
                 }
-                if state.stashes > 0 {
-                    let pop_label = format!(
-                        "{} ({})",
-                        t(language, "Pop stash", "恢复最近的贮藏"),
-                        state.stashes
-                    );
-                    if git_menu_item(
-                        ui,
-                        icons,
-                        &pop_label,
-                        "restore",
-                        palette,
-                    ) {
-                        remote_action = Some("pop");
-                        close_menu = true;
-                    }
-                }
-            });
-    }
-    if close_menu {
+            }
+        },
+    );
+    if close_menu || menu_out.close {
         menu_open = false;
     }
     state.actions_menu = menu_open;
@@ -2341,11 +2576,11 @@ pub(crate) fn draw(
         state.request_refresh();
     }
     match remote_action {
-        Some("fetch") => state.fetch(),
-        Some("pull") => state.pull(),
-        Some("push") => state.push(),
-        Some("stash") => state.stash(),
-        Some("pop") => state.pop_stash(),
+        Some("fetch") => state.dispatch(ui.ctx(), GitState::fetch),
+        Some("pull") => state.dispatch(ui.ctx(), GitState::pull),
+        Some("push") => state.dispatch(ui.ctx(), GitState::push),
+        Some("stash") => state.dispatch(ui.ctx(), GitState::stash),
+        Some("pop") => state.dispatch(ui.ctx(), GitState::pop_stash),
         _ => {}
     }
     let pr_visible = !state.branch.is_empty()
@@ -2434,10 +2669,10 @@ pub(crate) fn draw(
         state.request_create_pr();
     }
     if view_pr {
-        state.view_pr();
+        state.dispatch(ui.ctx(), GitState::view_pr);
     }
     if continue_pr {
-        state.create_pr();
+        state.dispatch(ui.ctx(), GitState::create_pr);
     }
     if cancel_pr {
         state.confirm_pr = false;
@@ -2687,11 +2922,11 @@ fn draw_changes(ui: &mut Ui, state: &mut GitState, icons: &mut IconCache, palett
             ui.horizontal(|ui| {
                 ui.add_space(18.0);
                 if small_button(ui, t(language, "Stage selected", "暂存所选项"), true, false, palette) {
-                    state.stage_chosen();
+                    state.dispatch(ui.ctx(), GitState::stage_chosen);
                 }
                 ui.add_space(4.0);
                 if small_button(ui, t(language, "Unstage", "取消暂存"), false, false, palette) {
-                    state.unstage_chosen();
+                    state.dispatch(ui.ctx(), GitState::unstage_chosen);
                 }
             });
         }
@@ -2754,7 +2989,7 @@ fn draw_changes(ui: &mut Ui, state: &mut GitState, icons: &mut IconCache, palett
             ui.horizontal(|ui| {
                 ui.add_space(18.0);
                 if small_button(ui, t(language, "Discard", "放弃改动"), false, true, palette) {
-                    state.discard(&path);
+                    state.dispatch(ui.ctx(), move |git| git.discard(&path));
                 }
                 ui.add_space(4.0);
                 if small_button(ui, t(language, "Cancel", "取消"), false, false, palette) {
@@ -2840,7 +3075,7 @@ fn draw_changes(ui: &mut Ui, state: &mut GitState, icons: &mut IconCache, palett
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         if small_button(ui, t(language, "Commit", "提交"), true, false, palette) {
-                            state.commit(false);
+                            state.dispatch(ui.ctx(), |git| git.commit(false));
                         }
                         if small_button(
                             ui,
@@ -2849,7 +3084,7 @@ fn draw_changes(ui: &mut Ui, state: &mut GitState, icons: &mut IconCache, palett
                             false,
                             palette,
                         ) {
-                            state.commit(true);
+                            state.dispatch(ui.ctx(), |git| git.commit(true));
                         }
                         if small_button(ui, t(language, "Cancel", "取消"), false, false, palette) {
                             state.confirm_commit = false;
@@ -3042,7 +3277,7 @@ fn draw_branches(ui: &mut Ui, state: &mut GitState, palette: Palette, language: 
         });
     }
     if let Some(branch) = switch {
-        state.switch_branch(&branch);
+        state.dispatch(ui.ctx(), move |git| git.switch_branch(&branch));
     }
     if let Some(branch) = delete {
         state.confirm_branch = Some(branch);
@@ -3066,7 +3301,7 @@ fn draw_branches(ui: &mut Ui, state: &mut GitState, palette: Palette, language: 
             );
             ui.add_space(8.0);
             if small_button(ui, t(language, "Delete", "删除"), false, true, palette) {
-                state.delete_branch(&branch);
+                state.dispatch(ui.ctx(), move |git| git.delete_branch(&branch));
             }
             ui.add_space(8.0);
             if small_button(ui, t(language, "Cancel", "取消"), false, false, palette) {
@@ -3092,15 +3327,8 @@ fn draw_branches(ui: &mut Ui, state: &mut GitState, palette: Palette, language: 
             );
         });
         ui.add_space(6.0);
-        if small_button_sized(
-            ui,
-            create_label,
-            true,
-            false,
-            palette,
-            field.response.rect.height(),
-        ) {
-            state.create_branch();
+        if small_button_sized(ui, create_label, true, false, palette, field.response.rect.height()) {
+            state.dispatch(ui.ctx(), GitState::create_branch);
         }
     });
     ui.add_space(12.0);
@@ -3163,7 +3391,7 @@ fn draw_branches(ui: &mut Ui, state: &mut GitState, palette: Palette, language: 
             );
             ui.add_space(8.0);
             if small_button(ui, t(language, "Remove", "移除"), false, true, palette) {
-                state.remove_remote(&remote);
+                state.dispatch(ui.ctx(), move |git| git.remove_remote(&remote));
             }
             ui.add_space(8.0);
             if small_button(ui, t(language, "Cancel", "取消"), false, false, palette) {
@@ -3212,7 +3440,7 @@ fn draw_branches(ui: &mut Ui, state: &mut GitState, palette: Palette, language: 
         }
     });
     if add_remote {
-        state.add_remote();
+        state.dispatch(ui.ctx(), GitState::add_remote);
     }
 }
 
@@ -3261,7 +3489,7 @@ fn draw_worktrees(
     state: &mut GitState,
     palette: Palette,
     worktrees_root: &Path,
-    in_use: &[PathBuf],
+    in_use: &[barehand_core::session::SessionMeta],
     outcome: &mut Option<GitOutcome>,
     language: Language,
 ) {
@@ -3381,7 +3609,8 @@ fn draw_worktrees(
             ui.spacing_mut().item_spacing.x = 0.0;
             ui.add_space(18.0);
             if small_button(ui, t(language, "Remove", "移除"), false, true, palette) {
-                state.remove_worktree(&path, in_use);
+                let protected: Vec<_> = in_use.iter().map(|meta| PathBuf::from(&meta.cwd)).collect();
+                state.dispatch(ui.ctx(), move |git| git.remove_worktree(&path, &protected));
             }
             ui.add_space(8.0);
             if small_button(ui, t(language, "Cancel", "取消"), false, false, palette) {
@@ -3419,14 +3648,78 @@ fn draw_worktrees(
             create = true;
         }
     });
-    if create && let Some(path) = state.create_worktree(worktrees_root) {
-        *outcome = Some(GitOutcome::OpenProject(path));
+    if create {
+        let parent = worktrees_root.to_owned();
+        state.dispatch(ui.ctx(), move |git| git.created_worktree = git.create_worktree(&parent));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn finish_write(state: &mut GitState, cwd: &Path) -> WriteResult {
+        let start = Instant::now();
+        loop {
+            if let Some(result) = state.poll_write(Some(cwd)) {
+                return result;
+            }
+            assert!(start.elapsed() < BUDGET, "Git action timed out");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn gh_is_launched_by_its_executable_name_inside_the_repository() {
+        let path = Path::new(r"C:\two words");
+        let command = command_for(path, &["pr", "view"], "GitHub CLI (gh)", &[]);
+        assert_eq!(command.get_program(), "gh");
+        assert_eq!(command.get_current_dir(), Some(path));
+        assert!(command.get_args().eq(["pr", "view"]));
+    }
+
+    #[test]
+    fn a_git_write_does_not_block_or_publish_into_a_different_repository() {
+        let mut state = GitState::default();
+        let ctx = egui::Context::default();
+        let here = Path::new(r"C:\here");
+        let there = Path::new(r"C:\there");
+        state.at(here);
+        state.chosen.insert("same.txt".into());
+        let (release, wait) = std::sync::mpsc::channel();
+        state.dispatch(&ctx, move |panel| {
+            wait.recv_timeout(BUDGET).unwrap();
+            panel.branch = "old repository".into();
+        });
+        assert!(state.busy());
+        assert!(state.poll_write(Some(here)).is_none());
+        state.ensure_context(Some(there));
+        state.dispatch(&ctx, |_| panic!("a second write must not overlap the first"));
+        release.send(()).unwrap();
+        assert!(matches!(finish_write(&mut state, there), WriteResult::Done));
+        assert_eq!(state.cwd(), Some(there));
+        assert!(state.branch.is_empty() && state.chosen.is_empty());
+        assert!(state.needs_refresh && !state.busy());
+    }
+
+    #[test]
+    fn quick_commit_works_without_ever_opening_the_drawer() {
+        let Some(root) = temp_repo("closed-quick") else { return };
+        std::fs::write(root.join("tracked.txt"), "a change\n").unwrap();
+        let mut state = GitState::default();
+        state.ensure_context(Some(&root));
+        assert!(state.root.is_none());
+        let action = quick_probe(&root);
+        assert_eq!(action.kind, QuickKind::Commit);
+        state.dispatch_quick(&egui::Context::default(), action, "background commit".into());
+        assert!(matches!(finish_write(&mut state, &root), WriteResult::Notice(_)));
+        assert!(state.files.is_empty());
+        assert_eq!(
+            git(&root, &["log", "-1", "--format=%s"]).unwrap().trim(),
+            "background commit"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn git_scroll_key_tracks_the_view_and_selected_diff() {
@@ -3522,7 +3815,7 @@ mod tests {
             row_height = ui.min_rect().height();
         });
         output.textures_delta.clear();
-        assert!((row_height - GIT_MENU_ROW_HEIGHT).abs() < 0.01);
+        assert!((row_height - crate::gui::dropdown::MENU_ITEM_HEIGHT).abs() < 0.01);
         let glyph = output
             .shapes
             .iter()
@@ -3531,8 +3824,11 @@ mod tests {
                 _ => None,
             })
             .expect("menu label was not painted");
-        assert_eq!(glyph.galley.job.sections[0].format.font_id.size, 13.0);
-        assert!((glyph.pos.x - (row_left + 36.0)).abs() < 0.01);
+        assert_eq!(
+            glyph.galley.job.sections[0].format.font_id.size,
+            crate::gui::dropdown::MENU_ITEM_FONT
+        );
+        assert!((glyph.pos.x - (row_left + crate::gui::dropdown::MENU_ITEM_TEXT_X)).abs() < 0.01);
     }
 
     #[test]
@@ -3741,6 +4037,21 @@ mod tests {
         let _ = std::fs::remove_dir(link);
     }
 
+    /// Queue the patch read the panel owes and wait for the worker, as the frame loop does.
+    fn settle_patches(state: &mut GitState) {
+        let mut queue = background::Queue::start(Arc::new(|| {})).unwrap();
+        state.request_patches(&mut queue);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            if let Some(patches) = state.patches.take() {
+                state.apply_patches(patches);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("the patch read did not land");
+    }
+
     #[test]
     fn git_entries_reject_escape_and_parent_links() {
         let Some(root) = temp_repo("git-entry") else {
@@ -3762,18 +4073,18 @@ mod tests {
         std::fs::write(real.join("keep.txt"), "keep\n").unwrap();
         let link = root.join("linkdir");
         if link_directory(&real, &link) {
-            assert!(git_entry(&root, "linkdir").is_ok(), "the selected link itself is allowed");
-            assert_eq!(
-                git_entry(&root, "linkdir/keep.txt").unwrap_err(),
-                GIT_LINK_ERROR
+            assert!(
+                git_entry(&root, "linkdir").is_ok(),
+                "the selected link itself is allowed"
             );
+            assert_eq!(git_entry(&root, "linkdir/keep.txt").unwrap_err(), GIT_LINK_ERROR);
             assert_eq!(
                 git_entry(&root, "linkdir/missing/keep.txt").unwrap_err(),
                 GIT_LINK_ERROR
             );
 
             // Showing the link reads its target string, never the edited file behind it.
-            let preview = GitState::default().describe(&root, "linkdir", false, true).unwrap();
+            let preview = describe(&root, "linkdir", false, true).unwrap();
             assert_eq!(preview.text, format!("+{}", real.display()));
 
             // Discarding another path below that link is refused before Git sees it.
@@ -3802,7 +4113,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&root);
             return;
         }
-        let preview = GitState::default().describe(&root, "link.md", false, true).unwrap();
+        let preview = describe(&root, "link.md", false, true).unwrap();
         assert_eq!(preview.text, "+target.md");
         assert!(!preview.text.contains("private contents"));
         remove_link(&link);
@@ -3898,6 +4209,219 @@ mod tests {
         let nested = probe(&root.join("deep"));
         assert_eq!(nested.root.as_deref(), Some(root.as_path()));
         assert_eq!(nested.branch, fresh.branch);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A branch whose name begins with a remote's name is a local branch, and the default branch
+    /// is what the remote HEAD points at — its own short name is only `origin/HEAD`.
+    #[test]
+    fn local_branches_come_from_refs_heads_and_the_default_branch_from_the_remote_head() {
+        let Some(root) = temp_repo("refs") else {
+            return;
+        };
+        git(&root, &["remote", "add", "origin", "https://example.invalid/repo.git"]).unwrap();
+        git(&root, &["branch", "original/fix"]).unwrap();
+        git(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"]).unwrap();
+        git(
+            &root,
+            &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"],
+        )
+        .unwrap();
+        invalidate(&root);
+        let catalog = probe(&root);
+        let branches = catalog.branches();
+        assert!(branches.contains(&"original/fix".to_owned()), "{branches:?}");
+        assert!(branches.contains(&catalog.branch), "{branches:?}");
+        assert!(!branches.iter().any(|name| name == "origin/HEAD"), "{branches:?}");
+        assert_eq!(catalog.default_branch, "main");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A run that overruns its budget must not leave the child holding its scratch output files
+    /// (which the capture guard removes) or a repository lock.
+    #[test]
+    fn an_overrunning_child_is_killed_and_reaped_instead_of_being_orphaned() {
+        let Ok(mut child) = Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            eprintln!("skipping the overrun check: this host has no ping");
+            return;
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the fixture child must still be running"
+        );
+        assert!(wait_bounded(&mut child, Duration::from_millis(50)).is_none());
+        assert!(
+            child.try_wait().unwrap().is_some(),
+            "an overrunning child must not outlive the call"
+        );
+    }
+
+    /// The patch for the open selection is computed on the worker, and one for a selection the
+    /// panel no longer holds is not published.
+    #[test]
+    fn a_background_read_answers_the_open_patch_and_ignores_a_retired_selection() {
+        let Some(root) = temp_repo("read-patches") else {
+            return;
+        };
+        std::fs::write(root.join("tracked.txt"), "two\n").unwrap();
+        invalidate(&root);
+        let selected = Selected {
+            path: "tracked.txt".to_owned(),
+            staged: false,
+        };
+        let (answered, result) = read_patches(&root, Some(&selected), None, false)
+            .file
+            .expect("the selected file is answered");
+        assert_eq!(answered, selected);
+        let diff = result.expect("a tracked file diffs");
+        assert!(
+            diff.text.contains("-one") && diff.text.contains("+two"),
+            "{}",
+            diff.text
+        );
+
+        let mut state = GitState::default();
+        state.apply_patches(read_patches(&root, Some(&selected), None, false));
+        assert!(
+            state.diff.is_none(),
+            "a selection the panel no longer holds is not answered"
+        );
+        state.selected = Some(selected.clone());
+        state.apply_patches(read_patches(&root, Some(&selected), None, false));
+        assert!(state.diff.as_ref() == Some(&diff));
+        assert!(read_patches(&root, None, None, false).file.is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A click chooses a file and a commit; the worker reads both patches, so no frame runs
+    /// `git diff` or `git show`.
+    #[test]
+    fn a_clicked_file_and_commit_are_read_on_the_worker_not_in_the_click() {
+        let Some(root) = temp_repo("click") else {
+            return;
+        };
+        std::fs::write(root.join("tracked.txt"), "two\n").unwrap();
+        let mut state = GitState::default();
+        state.at(&root);
+        state.refresh();
+        assert!(state.error.is_none(), "{:?}", state.error);
+        state.show_file("tracked.txt", false);
+        assert!(state.diff.is_none(), "the click itself reads nothing");
+        state.show_commit(0);
+        assert!(state.commit_diff.is_none());
+        assert!(state.patch_wanted);
+
+        let mut queue = background::Queue::start(Arc::new(|| {})).unwrap();
+        state.request_patches(&mut queue);
+        assert!(!state.patch_wanted, "the ask is queued once");
+        state.request_patches(&mut queue);
+        settle_patches(&mut state);
+        assert!(
+            state.diff.as_ref().is_some_and(|diff| diff.text.contains("+two")),
+            "{:?}",
+            state.error
+        );
+        assert!(
+            state
+                .commit_diff
+                .as_ref()
+                .is_some_and(|patch| patch.text.contains("first")),
+            "{:?}",
+            state.error
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Two asks for one repository are one read; a Git write in between supersedes the read that
+    /// would answer from before the write.
+    #[test]
+    fn a_second_ask_for_the_same_repository_joins_the_read_in_flight() {
+        let Some(root) = temp_repo("coalesce") else {
+            return;
+        };
+        let mut state = GitState::default();
+        state.at(&root);
+        let mut queue = background::Queue::start(Arc::new(|| {})).unwrap();
+        state.request(&mut queue);
+        let first = state.read_stale.clone().expect("a read is queued");
+        let key = state.reading.clone().expect("the read in flight is remembered");
+        state.request(&mut queue);
+        assert!(!first.load(Ordering::Relaxed), "the same ask does not supersede it");
+        assert_eq!(state.reading.as_ref(), Some(&key));
+        invalidate(&root);
+        state.request(&mut queue);
+        assert!(first.load(Ordering::Relaxed), "a write supersedes the read in flight");
+        assert_ne!(state.reading.as_ref(), Some(&key));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The read that started last answers for a folder, an older one finishing late does not
+    /// replace it, and one an invalidation dropped is not cached at all.
+    #[test]
+    fn an_older_read_never_replaces_a_newer_answer_and_an_invalidated_one_is_not_cached() {
+        assert!(Cached::Reading(7).accepts(7), "a read replaces its own marker");
+        assert!(!Cached::Reading(9).accepts(7), "a newer read is still in flight");
+        assert!(!Cached::Ready(9, Arc::new(absent(Path::new("x"), String::new()))).accepts(7));
+
+        let Some(root) = temp_repo("in-flight") else {
+            return;
+        };
+        let seq = READ_SEQ.fetch_add(1, Ordering::Relaxed);
+        probes().catalogs.insert(root.clone(), Cached::Reading(seq));
+        invalidate(&root);
+        assert!(
+            !probes().catalogs.contains_key(&root),
+            "an invalidation drops the read in flight with the answer"
+        );
+        let _ = probe(&root);
+        assert!(matches!(probes().catalogs.get(&root), Some(Cached::Ready(_, _))));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A repository nested in another answers for itself, and a write in either drops the
+    /// answers that could describe it.
+    #[test]
+    fn a_write_in_a_nested_repository_drops_both_caches() {
+        let Some(root) = temp_repo("nested") else {
+            return;
+        };
+        let child = root.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        let nested = git(&child, &["init"]).is_ok()
+            && git(&child, &["config", "user.email", "test@example.com"]).is_ok()
+            && git(&child, &["config", "user.name", "Test User"]).is_ok();
+        if !nested {
+            eprintln!("skipping the nested repository check: this host could not create one");
+            let _ = std::fs::remove_dir_all(root);
+            return;
+        }
+        std::fs::write(child.join("inner.txt"), "x\n").unwrap();
+        git(&child, &["add", "--", "inner.txt"]).unwrap();
+        git(&child, &["commit", "-m", "inner"]).unwrap();
+        invalidate(&root);
+        let parent = probe(&root);
+        let inner = probe(&child);
+        assert_eq!(parent.root.as_deref(), Some(root.as_path()));
+        assert_eq!(
+            inner.root.as_deref(),
+            Some(child.as_path()),
+            "the nested repository answers for itself"
+        );
+        // The parent's tree holds the child, so a write in the child invalidates both.
+        invalidate(&child);
+        assert!(!probes().catalogs.contains_key(&root));
+        assert!(!probes().catalogs.contains_key(&child));
+        let _ = (probe(&root), probe(&child));
+        invalidate(&root);
+        assert!(!probes().catalogs.contains_key(&root));
+        assert!(!probes().catalogs.contains_key(&child));
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -3997,6 +4521,7 @@ mod tests {
         assert!(state.error.is_none(), "{:?}", state.error);
         assert_eq!(state.files.len(), 2);
         state.show_file("tracked.txt", false);
+        settle_patches(&mut state);
         assert!(state.diff.as_ref().is_some_and(|diff| diff.text.contains("-one")));
         state.chosen.insert("tracked.txt".into());
         state.chosen.insert("new.txt".into());

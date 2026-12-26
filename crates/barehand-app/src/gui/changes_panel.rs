@@ -3,7 +3,7 @@
 //! The turn thread records the checkpoints (`barehand_snapshot::Store::commit_workdir`/`finish_turn`);
 //! this panel reads the manifest, diffs a selected turn, and can preview/restore it with the safe merge
 //! or overwrite policy. The reads run on the workbench's background worker, so a large manifest or a
-//! big patch never holds a frame; the person's own Undo stays synchronous. A 20,000-turn session
+//! big patch never holds a frame; confirmed restores run on a separate worker. A 20,000-turn session
 //! keeps one `Entry` per row here — a label, two hashes and a time — not a patch per row.
 
 use std::collections::HashSet;
@@ -132,7 +132,7 @@ impl FileAction {
 }
 
 pub(crate) struct ChangesState {
-    context: String,
+    session: Option<PathBuf>,
     pub(crate) needs_refresh: bool,
     entries: Vec<Entry>,
     selected: Option<u32>,
@@ -158,18 +158,25 @@ pub(crate) struct ChangesState {
     /// Pending single-file confirmation or recovery action, kept across redraws.
     file_action: Option<FileAction>,
     recoveries: std::collections::VecDeque<FileAction>,
-    file_job: Option<PendingFile>,
+    file_job: Option<PendingRestore>,
 }
 
-struct PendingFile {
-    path: String,
-    worker: background::Worker<Result<Option<FileAction>, String>>,
+struct PendingRestore {
+    session: PathBuf,
+    workdir: PathBuf,
+    path: Option<String>,
+    worker: background::Worker<Result<Applied, String>>,
+}
+
+enum Applied {
+    File(Option<FileAction>),
+    Turn(String),
 }
 
 impl Default for ChangesState {
     fn default() -> Self {
         Self {
-            context: String::new(),
+            session: None,
             needs_refresh: true,
             entries: Vec::new(),
             selected: None,
@@ -203,7 +210,8 @@ impl ChangesState {
     /// list, selection and expanded-file indices remain; the next open reloads the same checkpoint
     /// and knows not to collapse it.
     pub(crate) fn release_payloads(&mut self) {
-        let slot_had_result = self.slot.take().is_some();
+        self.auto_confirm = false;
+        let slot_had_result = self.slot.pending();
         let heavy = self.patch.is_some()
             || !self.diffs.is_empty()
             || self.plan.is_some()
@@ -212,6 +220,7 @@ impl ChangesState {
         if !slot_had_result && !heavy {
             return;
         }
+        self.drop_queued_read();
         if let Some(patch) = self.patch.take() {
             let (len, hash) = patch_fingerprint(&patch.patch);
             self.released_patch = Some((self.selected, len, hash));
@@ -229,41 +238,26 @@ impl ChangesState {
     pub(crate) fn request_undo_latest(&mut self) {
         // Drop any older choice so the read the refresh queues resolves to the latest turn and the
         // confirmation that opens for it cannot be paired with a previously selected patch.
-        self.selected = None;
-        self.confirm = None;
-        self.plan = None;
-        self.preview = None;
-        self.file_action = None;
+        self.drop_queued_read();
+        self.clear();
         self.request_refresh();
         self.auto_confirm = true;
     }
 
     /// Point the tab at this conversation. Only a real change resets it.
-    fn set_context(&mut self, session: Option<&Path>, workdir: Option<&Path>) {
-        let key = format!("{session:?}|{workdir:?}");
-        if key == self.context {
+    pub(crate) fn set_context(&mut self, session: Option<&Path>, workdir: Option<&Path>) {
+        if session == self.session.as_deref() && workdir == self.requested_for.as_deref() {
             return;
         }
-        let policy = self.policy;
+        // Bind the two paths as one key, before collecting results. Changing sessions in the
+        // same working folder also changes snapshots.json and every pending confirmation.
         *self = Self {
-            context: key,
-            policy,
+            session: session.map(Path::to_owned),
+            requested_for: workdir.map(Path::to_owned),
+            policy: self.policy,
+            file_job: self.file_job.take(),
             ..Default::default()
         };
-    }
-
-    /// The working folder a request was queued for; `None` while the tab has no checkpoint store.
-    pub(crate) fn set_folder(&mut self, workdir: Option<PathBuf>) {
-        if self.requested_for == workdir {
-            return;
-        }
-        self.requested_for = workdir;
-        // A plan belongs to the folder it was computed for; never let the old one survive a move.
-        self.confirm = None;
-        self.plan = None;
-        self.preview = None;
-        self.file_action = None;
-        self.request_refresh();
     }
 
     /// Read the manifest and the patch of `selected` (the latest checkpoint when `None`).
@@ -271,15 +265,16 @@ impl ChangesState {
         let layout = Layout::for_session(&session, &workdir);
         let repo = layout.repo_dir.clone();
         let outcome = barehand_snapshot::with_repo_io(&repo, || {
-            let store = open_store(layout, &workdir)?;
-            let entries = store.manifest().entries.clone();
+            let mut store = open_store(layout, &workdir)?;
+            let entries = &store.manifest().entries;
             let turn = selected
                 .filter(|turn| entries.iter().any(|entry| entry.turn == *turn))
                 .or_else(|| entries.last().map(|entry| entry.turn));
             let (patch, error) = match turn {
-                Some(turn) => load_patch(&store, &entries, turn),
+                Some(turn) => load_patch(&store, entries, turn),
                 None => (None, None),
             };
+            let entries = std::mem::take(&mut store.manifest_mut().entries);
             // Parsing the (already bounded) patch here keeps the UI thread out of the work.
             let diffs = patch
                 .as_ref()
@@ -306,9 +301,9 @@ impl ChangesState {
     }
 
     /// Read the checkpoints on the workbench worker, when this tab has a conversation folder.
-    pub(crate) fn request(&mut self, queue: &mut background::Queue, session: Option<&Path>) {
+    pub(crate) fn request(&mut self, queue: &mut background::Queue) {
         let selected = self.selected;
-        let Some(session) = session.map(Path::to_path_buf) else {
+        let Some(session) = self.session.clone() else {
             self.clear();
             return;
         };
@@ -317,10 +312,11 @@ impl ChangesState {
             return;
         };
         let land = self.slot.fill();
-        let wake = queue.waker();
         queue.push(Box::new(move || {
-            land(Ok(Self::read(session, workdir, selected)));
-            wake();
+            land(
+                std::panic::catch_unwind(|| Self::read(session, workdir, selected))
+                    .map_err(|_| "The checkpoint reader stopped unexpectedly.".to_owned()),
+            );
         }));
     }
 
@@ -329,6 +325,11 @@ impl ChangesState {
         self.poll_preview();
         match self.slot.take() {
             Some(Ok(readout)) => {
+                if self.confirm.is_some()
+                    && self.patch.as_ref().map(|p| (&p.from, &p.to)) != readout.patch.as_ref().map(|p| (&p.from, &p.to))
+                {
+                    self.cancel_confirm();
+                }
                 let same_patch = self.selected == readout.selected
                     && match (&self.patch, &readout.patch) {
                         (Some(current), Some(incoming)) => current.patch == incoming.patch,
@@ -369,14 +370,27 @@ impl ChangesState {
         self.file_action = None;
     }
 
+    /// Forget whatever a queued read stored, so an answer for a superseded folder or turn is
+    /// never published. The next frame's `collect` cannot take it and `request` reads again.
+    fn drop_queued_read(&mut self) {
+        self.slot = background::Slot::empty();
+    }
+
     /// Show one turn's patch; the worker diffs it.
     fn select(&mut self, turn: u32) {
+        // A readout for the turn being left may already have landed; `collect` runs before the
+        // next `request`, so leaving it in the slot would publish the old turn again.
+        self.drop_queued_read();
+        self.auto_confirm = false;
         self.selected = Some(turn);
         self.confirm = None;
         self.plan = None;
         self.preview = None;
         self.result = None;
         self.file_action = None;
+        // The patch on screen belongs to the turn being left; the heading is painted from the
+        // new selection, so keeping it would label the old turn's files with the new turn.
+        self.patch = None;
         self.diffs.clear();
         self.released_patch = None;
         self.expanded.clear();
@@ -457,64 +471,115 @@ impl ChangesState {
         self.plan = None;
     }
 
-    fn undo(&mut self, session: &Path, workdir: &Path) {
-        let Some(turn) = self.confirm else {
+    fn undo(&mut self, ctx: &Context, session: &Path, workdir: &Path) {
+        let (Some(turn), Some(patch)) = (self.confirm, self.patch.as_ref()) else {
             return;
         };
-        let policy = self.policy;
-        let layout = Layout::for_session(session, workdir);
-        let repo = layout.repo_dir.clone();
-        let outcome = barehand_snapshot::with_repo_io(&repo, || {
-            let mut store = open_store(layout, workdir)?;
-            restore(&mut store, turn, policy).map_err(|error| error.to_string())
-        });
-        match outcome {
-            Ok(result) => {
-                self.result = Some(result.summary());
-                self.confirm = None;
-                self.plan = None;
-                self.preview = None;
-                self.request_refresh();
-            }
-            Err(error) => {
-                self.confirm = None;
-                self.plan = None;
-                self.preview = None;
-                self.error = Some(error);
-            }
+        if self.file_job.is_some() || self.plan.is_none() {
+            return;
         }
+        let (from, to) = (patch.from.clone(), patch.to.clone());
+        let policy = self.policy;
+        self.cancel_confirm();
+        self.start_restore(ctx, session, workdir, None, move |session, workdir| {
+            let layout = Layout::for_session(session, workdir);
+            let repo = layout.repo_dir.clone();
+            barehand_snapshot::with_repo_io(&repo, || {
+                let mut store = open_store(layout, workdir)?;
+                if !store
+                    .manifest()
+                    .entry(turn)
+                    .is_some_and(|entry| entry.commit == from && entry.end.as_ref() == Some(&to))
+                {
+                    return Err("The checkpoint changed. Review the latest changes and try again.".into());
+                }
+                let result = restore(&mut store, turn, policy).map_err(|error| error.to_string())?;
+                if !result.applied() {
+                    return Err(result.summary());
+                }
+                Ok(Applied::Turn(result.summary()))
+            })
+        });
     }
 
     fn start_file_action(&mut self, ctx: &Context, action: FileAction, session: &Path, workdir: &Path) {
-        let session = session.to_owned();
-        let workdir = workdir.to_owned();
-        self.error = None;
-        self.file_action = None;
-        let path = action.path.clone();
-        match background::Worker::spawn(ctx, "changes-file-restore", move |_, sender| {
-            let _ = sender.send(action.apply(&session, &workdir));
-        }) {
-            Ok(worker) => self.file_job = Some(PendingFile { path, worker }),
-            Err(error) => self.error = Some(error.to_string()),
-        }
+        self.start_restore(
+            ctx,
+            session,
+            workdir,
+            Some(action.path.clone()),
+            move |session, workdir| action.apply(session, workdir).map(Applied::File),
+        );
     }
 
-    fn poll_file_action(&mut self) {
-        let Some(job) = &self.file_job else { return };
-        match job.worker.try_recv() {
-            Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => self.error = Some("File restore stopped unexpectedly.".into()),
-            Ok(Err(error)) => self.error = Some(error),
-            Ok(Ok(receipt)) => {
-                self.recoveries.retain(|item| item.path != job.path);
-                if let Some(receipt) = receipt {
+    fn start_restore(
+        &mut self,
+        ctx: &Context,
+        session: &Path,
+        workdir: &Path,
+        path: Option<String>,
+        restore: impl FnOnce(&Path, &Path) -> Result<Applied, String> + Send + 'static,
+    ) {
+        if self.busy() {
+            return;
+        }
+        let source = session.to_owned();
+        let target = workdir.to_owned();
+        self.error = None;
+        self.result = None;
+        self.file_action = None;
+        match background::Worker::spawn(ctx, "barehand-restore", move |_, sender| {
+            let _ = sender.send(restore(&source, &target));
+        }) {
+            Ok(worker) => {
+                self.file_job = Some(PendingRestore {
+                    session: session.to_owned(),
+                    workdir: workdir.to_owned(),
+                    path,
+                    worker,
+                })
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn busy(&self) -> bool {
+        self.file_job.is_some()
+    }
+
+    pub(crate) fn poll_restore(&mut self) -> Option<Result<Option<String>, String>> {
+        let job = self.file_job.as_ref()?;
+        let outcome = match job.worker.try_recv() {
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err("File restore stopped unexpectedly.".into()),
+            Ok(result) => result,
+        };
+        let job = self.file_job.take()?;
+        let same = self.session.as_ref() == Some(&job.session) && self.requested_for.as_ref() == Some(&job.workdir);
+        if same {
+            self.drop_queued_read();
+            self.request_refresh();
+        }
+        Some(match outcome {
+            Err(error) => Err(error),
+            Ok(Applied::Turn(summary)) => {
+                if same {
+                    self.result = Some(summary.clone());
+                }
+                Ok(Some(summary))
+            }
+            Ok(Applied::File(receipt)) => {
+                if same {
+                    self.recoveries.retain(|item| Some(&item.path) != job.path.as_ref());
+                }
+                if same && let Some(receipt) = receipt {
                     self.recoveries.push_front(receipt);
                     self.recoveries.truncate(16);
                 }
-                self.request_refresh();
+                Ok(None)
             }
-        }
-        self.file_job = None;
+        })
     }
 }
 
@@ -814,8 +879,7 @@ pub(crate) fn draw(
     // A preview may have landed since `collect` ran (or the caller drew without collecting): take
     // it before deciding what the confirmation shows this frame.
     state.poll_preview();
-    state.poll_file_action();
-    if state.auto_confirm && state.file_job.is_none() {
+    if state.auto_confirm && !state.needs_refresh && !state.slot.pending() && !state.busy() {
         state.auto_confirm = false;
         if let (Some(session), Some(workdir)) = (session, workdir)
             && let Some(turn) = state.entries.last().map(|entry| entry.turn)
@@ -855,6 +919,9 @@ pub(crate) fn draw(
     if head.icon.clicked() {
         state.request_refresh();
     }
+    if state.busy() {
+        ui.weak(t(language, "Restoring files…", "正在恢复文件…"));
+    }
     if let Some(error) = &state.error {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -875,6 +942,10 @@ pub(crate) fn draw(
         ui.add_space(6.0);
     }
     if state.entries.is_empty() {
+        if state.slot.pending() || state.needs_refresh {
+            ui.weak(t(language, "Reading checkpoints…", "正在读取检查点…"));
+            return;
+        }
         empty(
             ui,
             icons,
@@ -920,6 +991,7 @@ pub(crate) fn draw(
         state.select(turn);
     }
     if collapse {
+        state.drop_queued_read();
         state.selected = None;
         state.patch = None;
         state.confirm = None;
@@ -981,7 +1053,7 @@ pub(crate) fn draw(
                             ui.vertical(|ui| {
                                 ui.set_width(width);
                                 if let Some(job) = &state.file_job {
-                                    if job.path == file.path {
+                                    if job.path.as_deref() == Some(file.path.as_str()) {
                                         ui.weak(t(language, "Updating file…", "正在更新文件…"));
                                     }
                                     return;
@@ -1181,7 +1253,7 @@ pub(crate) fn draw(
     }
     if let Some(turn) = choose_undo {
         state.confirm = Some(turn);
-        state.undo(session, workdir);
+        state.undo(ui.ctx(), session, workdir);
     }
 }
 
@@ -1595,6 +1667,54 @@ mod tests {
             state.expanded.contains(&0),
             "the same checkpoint reload keeps its expanded file"
         );
+    }
+
+    /// `collect` runs before the frame's `request`, so an answer that landed for the turn or the
+    /// folder the panel has already left would be published before the new read is even queued.
+    #[test]
+    fn a_readout_that_lands_after_the_selection_or_folder_changed_is_dropped() {
+        let readout_of = |state: &ChangesState| Readout {
+            entries: state.entries.clone(),
+            selected: state.selected,
+            patch: state.patch.clone(),
+            diffs: state.diffs.clone(),
+            error: None,
+        };
+
+        let mut state = checkpoint_state(Path::new("session"), Path::new("work"), one_file_patch());
+        let land = state.slot.fill();
+        land(Ok(readout_of(&state)));
+        state.select(2);
+        state.collect();
+        assert_eq!(
+            state.selected,
+            Some(2),
+            "the answer for the turn being left must not win"
+        );
+        assert!(
+            state.patch.is_none(),
+            "the turn being left keeps neither patch nor file rows"
+        );
+        assert!(state.diffs.is_empty());
+        assert!(state.needs_refresh, "the new selection is still owed a read");
+
+        let mut state = checkpoint_state(Path::new("session"), Path::new("work"), one_file_patch());
+        // An answer for another folder: publishing it would replace the list and the patch.
+        let elsewhere = Readout {
+            entries: Vec::new(),
+            selected: Some(7),
+            patch: None,
+            diffs: Vec::new(),
+            error: None,
+        };
+        let land = state.slot.fill();
+        land(Ok(elsewhere));
+        state.set_context(Some(Path::new("elsewhere")), Some(Path::new("work")));
+        state.collect();
+        assert_eq!(state.selected, None, "the folder that was left must not be published");
+        assert!(state.entries.is_empty());
+        assert!(state.patch.is_none());
+        assert!(state.needs_refresh);
     }
 
     fn empty_plan() -> Restore {

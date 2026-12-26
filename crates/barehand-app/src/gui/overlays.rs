@@ -101,20 +101,41 @@ impl GitQuickState {
         self.focus = needs_commit_message(self.action.kind);
     }
 
-    fn title(&self) -> &'static str {
+    fn title(&self, language: Language) -> &'static str {
         match self.action.kind {
-            QuickKind::Commit => "Commit",
-            QuickKind::CommitPush => "Commit and push?",
-            QuickKind::Pull => "Pull?",
-            QuickKind::Push => "Push?",
-            QuickKind::CreatePr => "Open a pull request?",
-            QuickKind::ViewPr => "View pull request?",
+            QuickKind::Commit => t(language, "Commit", "提交"),
+            QuickKind::CommitPush => t(language, "Commit and push?", "提交并推送？"),
+            QuickKind::Pull => t(language, "Pull?", "拉取？"),
+            QuickKind::Push => t(language, "Push?", "推送？"),
+            QuickKind::CreatePr => t(language, "Open a pull request?", "创建拉取请求？"),
+            QuickKind::ViewPr => t(language, "View pull request?", "查看拉取请求？"),
             QuickKind::Hint => "",
         }
     }
 
-    fn body(&self) -> String {
+    fn body(&self, language: Language) -> String {
         let action = &self.action;
+        if language == Language::Chinese {
+            let to = if action.to.is_empty() {
+                "远程仓库"
+            } else {
+                &action.to
+            };
+            let base = if action.base.is_empty() {
+                "默认分支"
+            } else {
+                &action.base
+            };
+            return match action.kind {
+                QuickKind::Commit => format!("将所有 {} 个文件的改动提交到 {}？", action.changes, action.branch),
+                QuickKind::CommitPush => format!("提交全部改动并推送到 {to}？"),
+                QuickKind::Pull => format!("将 {} 快进到 {to}？", action.branch),
+                QuickKind::Push => format!("将 {} 个提交推送到 {to}？", action.ahead),
+                QuickKind::CreatePr => format!("推送 {} 并向 {base} 创建拉取请求？", action.branch),
+                QuickKind::ViewPr => format!("在浏览器中查看 {} 的拉取请求？", action.branch),
+                QuickKind::Hint => String::new(),
+            };
+        }
         match action.kind {
             QuickKind::Commit => format!(
                 "Commit all {} changed file{} on {}?",
@@ -163,17 +184,30 @@ impl GitQuickState {
         }
     }
 
-    fn confirm_label(&self) -> &'static str {
+    fn confirm_label(&self, language: Language) -> &'static str {
         match self.action.kind {
-            QuickKind::Commit => "Commit",
-            QuickKind::CommitPush => "Commit & push",
-            QuickKind::Pull => "Pull",
-            QuickKind::Push => "Push",
-            QuickKind::CreatePr => "Continue",
-            QuickKind::ViewPr => "Open",
-            QuickKind::Hint => "Close",
+            QuickKind::CreatePr => t(language, "Continue", "继续"),
+            QuickKind::ViewPr => t(language, "Open", "打开"),
+            QuickKind::Hint => t(language, "Close", "关闭"),
+            _ => quick_label(&self.action, language),
         }
     }
+}
+
+fn quick_label(action: &QuickAction, language: Language) -> &'static str {
+    t(
+        language,
+        action.label,
+        match action.kind {
+            QuickKind::Commit => "提交",
+            QuickKind::CommitPush => "提交并推送",
+            QuickKind::Pull => "拉取",
+            QuickKind::Push => "推送",
+            QuickKind::CreatePr => "创建拉取请求",
+            QuickKind::ViewPr => "查看拉取请求",
+            QuickKind::Hint => "Git",
+        },
+    )
 }
 
 fn needs_commit_message(kind: QuickKind) -> bool {
@@ -333,6 +367,9 @@ struct Choice {
 }
 
 pub(super) fn draw(app: &mut App, ctx: &Context, screen: Rect) {
+    if !app.archived_open && app.menu.is_none() {
+        app.archive_rows.clear();
+    }
     if app.command_palette.is_none() {
         app.palette_search.invalidate();
     }
@@ -1108,12 +1145,8 @@ fn draw_menu(app: &mut App, ctx: &Context, screen: Rect) {
                     disabled: false,
                 },
             ];
-            let archived = app
-                .store
-                .list()
-                .into_iter()
-                .filter(|session| session.archived && super::session_belongs_to_project(session, name, path))
-                .count();
+            read_archive(app, ctx, Some((name, path)));
+            let archived = app.archive_rows.value.as_deref().map_or(0, Vec::len);
             if archived > 0 {
                 entries.push(MenuEntry::Item {
                     label: match app.cfg.language {
@@ -1279,8 +1312,8 @@ fn handle_menu_action(app: &mut App, ctx: &Context, action: MenuAction) {
                 None,
             );
         }
-        MenuAction::ExportMarkdown(id) => app.export_session(&id, crate::export::Format::Markdown),
-        MenuAction::ExportHtml(id) => app.export_session(&id, crate::export::Format::Html),
+        MenuAction::ExportMarkdown(id) => app.export_session(ctx, &id, crate::export::Format::Markdown),
+        MenuAction::ExportHtml(id) => app.export_session(ctx, &id, crate::export::Format::Html),
         MenuAction::Context(id) => app.show_context_view(&id),
         MenuAction::UndoChanges => {
             if let Some(id) = app.view_session.clone() {
@@ -1553,13 +1586,25 @@ fn draw_new_branch(app: &mut App, ctx: &Context, screen: Rect) {
     if !app.branch_chip.new_branch_open {
         return;
     }
+    let language = app.cfg.language;
+    let busy = app.file_operation_busy();
+    let cancel_label = if busy {
+        t(language, "Hide", "隐藏")
+    } else {
+        t(language, "Cancel", "取消")
+    };
+    let create_label = if busy {
+        t(language, "Creating…", "正在创建…")
+    } else {
+        t(language, "Create branch", "创建分支")
+    };
     let palette = app.palette;
     let suppress = app.overlay_suppress;
     let input_id = Id::unique("new-branch-input");
     let width = SheetLayout::text_width(screen, 480.0);
     let title = layout_text(
         ctx,
-        "New branch",
+        t(language, "New branch", "新建分支"),
         FontId::new(15.5, fonts::named(fonts::SEMIBOLD)),
         palette.ink,
         width,
@@ -1567,14 +1612,14 @@ fn draw_new_branch(app: &mut App, ctx: &Context, screen: Rect) {
     );
     let body = layout_text(
         ctx,
-        "Give a name to the new branch.",
+        t(language, "Give a name to the new branch.", "请输入新分支的名称。"),
         FontId::new(13.0, fonts::regular()),
         palette.muted,
         width,
         Some(13.0 * 1.55),
     );
     let content_height = title.size().y + 6.0 + body.size().y + 8.0 + 40.0;
-    let layout = SheetLayout::new(ctx, screen, 480.0, content_height, &["Cancel", "Create branch"]);
+    let layout = SheetLayout::new(ctx, screen, 480.0, content_height, &[cancel_label, create_label]);
     let panel = layout.panel;
     let cancel_rect = layout.buttons[0];
     let create_rect = layout.buttons[1];
@@ -1620,7 +1665,8 @@ fn draw_new_branch(app: &mut App, ctx: &Context, screen: Rect) {
                     input_rect,
                     egui::TextEdit::singleline(&mut name)
                         .id(input_id)
-                        .hint_text("branch-name")
+                        .interactive(!busy)
+                        .hint_text(t(language, "branch-name", "分支名称"))
                         .font(FontId::new(13.5, fonts::regular()))
                         .text_color(palette.ink)
                         .desired_width(f32::INFINITY),
@@ -1630,10 +1676,10 @@ fn draw_new_branch(app: &mut App, ctx: &Context, screen: Rect) {
                     focus = false;
                 }
             });
-            if dialog_button(ui, &painter, ctx, cancel_rect, "Cancel", false, false, palette) {
+            if dialog_button(ui, &painter, ctx, cancel_rect, cancel_label, false, false, palette) {
                 close = true;
             }
-            if dialog_button(ui, &painter, ctx, create_rect, "Create branch", true, false, palette) {
+            if dialog_button(ui, &painter, ctx, create_rect, create_label, true, false, palette) {
                 confirm = true;
             }
             if !suppress
@@ -1648,14 +1694,9 @@ fn draw_new_branch(app: &mut App, ctx: &Context, screen: Rect) {
         });
     app.branch_chip.new_branch = name;
     app.branch_chip.new_branch_focus = focus;
-    if confirm {
-        match app.branch_chip.create_branch() {
-            Ok(()) => {
-                app.workbench.refresh_git();
-            }
-            Err(error) => {
-                app.notify(error, 5.0, None);
-            }
+    if confirm && !busy {
+        if let Err(error) = app.branch_chip.create_branch(ctx, language) {
+            app.notify(error, 5.0, None);
         }
     } else if close {
         app.branch_chip.new_branch_open = false;
@@ -2277,27 +2318,27 @@ fn draw_workspace(app: &mut App, ctx: &Context, screen: Rect) {
         return;
     }
     let palette = app.palette;
+    let language = app.cfg.language;
     let suppress = app.overlay_suppress;
-    let folder = app.current_working_directory();
+    let quick = app.workspace_git_quick();
+    let folder = app.current_folder();
     let project = app
         .current_meta()
         .and_then(|meta| {
-            meta.project.clone().or_else(|| {
+            meta.project.as_deref().or_else(|| {
                 app.cfg
                     .projects
                     .iter()
                     .find(|project| project.path == meta.cwd)
-                    .map(|project| project.name.clone())
+                    .map(|project| project.name.as_str())
             })
         })
-        .or_else(|| {
-            if app.view_new {
-                app.pending_project.clone()
-            } else {
-                None
-            }
+        .or(if app.view_new {
+            app.pending_project.as_deref()
+        } else {
+            None
         })
-        .unwrap_or_else(|| "No project".to_owned());
+        .unwrap_or_else(|| t(language, "No project", "无项目"));
     let choice = app.current_model();
     let model = choice
         .as_ref()
@@ -2314,9 +2355,9 @@ fn draw_workspace(app: &mut App, ctx: &Context, screen: Rect) {
                 .unwrap_or(choice.reference.provider.as_str());
             format!("{provider} \u{b7} {label}")
         })
-        .unwrap_or_else(|| "No model connected".to_owned());
+        .unwrap_or_else(|| t(language, "No model connected", "未连接模型").to_owned());
     let effort = app
-        .current_effort()
+        .effort_for_choice(choice.as_ref())
         .map(|effort| {
             if let Some(choice) = &choice {
                 super::effort_label(&effort, &choice.model.efforts)
@@ -2324,36 +2365,36 @@ fn draw_workspace(app: &mut App, ctx: &Context, screen: Rect) {
                 effort
             }
         })
-        .unwrap_or_else(|| "Set by the model".to_owned());
-    let folder_value = folder.clone().unwrap_or_else(|| "No working folder yet.".to_owned());
-    let quick = app.workspace_git_quick();
-    let session_title = app.current_meta().map(|meta| meta.title.clone());
-    let quick_suggestion = app
-        .workbench
-        .quick_git_suggestion(session_title.as_deref().filter(|title| !title.trim().is_empty()));
+        .unwrap_or_else(|| t(language, "Set by the model", "由模型决定").to_owned());
+    let folder_value = folder.unwrap_or_else(|| t(language, "No working folder yet.", "还没有工作文件夹。"));
+    let action_label = quick_label(&quick, language);
     let title_line = 15.5 * 1.4;
     let inner_w = SheetLayout::text_width(screen, 540.0);
     let title = line(
         ctx,
-        "Workspace",
+        t(language, "Workspace", "工作区"),
         FontId::new(15.5, fonts::named(fonts::SEMIBOLD)),
         palette.ink,
     );
     let lede = layout_text(
         ctx,
-        "The folder Barehand works in, and how it opens.",
+        t(
+            language,
+            "The folder Barehand works in, and how it opens.",
+            "查看工作文件夹、当前模型和仓库状态。",
+        ),
         FontId::new(13.0, fonts::regular()),
         palette.muted,
         inner_w,
         Some(13.0 * 1.55),
     );
-    let mut rows = Vec::new();
-    for (label, value) in [
-        ("Working folder", folder_value.as_str()),
-        ("Project", project.as_str()),
-        ("Model", model.as_str()),
-        ("Effort", effort.as_str()),
-    ] {
+    let rows = [
+        (t(language, "Working folder", "工作文件夹"), folder_value),
+        (t(language, "Project", "项目"), project),
+        (t(language, "Model", "模型"), model.as_str()),
+        (t(language, "Effort", "推理强度"), effort.as_str()),
+    ]
+    .map(|(label, value)| {
         let label = line(
             ctx,
             label,
@@ -2368,8 +2409,8 @@ fn draw_workspace(app: &mut App, ctx: &Context, screen: Rect) {
             inner_w,
             Some(13.5 * 1.45),
         );
-        rows.push(WorkspaceRow { label, value });
-    }
+        WorkspaceRow { label, value }
+    });
     let rows_height: f32 = rows
         .iter()
         .map(|row| row.label.size().y + 2.0 + row.value.size().y + 10.0)
@@ -2377,7 +2418,7 @@ fn draw_workspace(app: &mut App, ctx: &Context, screen: Rect) {
     let git_hint = quick.hint.as_ref().map(|hint| {
         layout_text(
             ctx,
-            &format!("{} \u{2014} {hint}", quick.label),
+            hint,
             FontId::new(12.5, fonts::regular()),
             palette.muted,
             inner_w,
@@ -2395,11 +2436,14 @@ fn draw_workspace(app: &mut App, ctx: &Context, screen: Rect) {
     // not after an extra one; the old double gap made Worked→Git spacing visibly different from
     // the other field pairs.
     let content_height = title_line + 6.0 + lede.size().y + 10.0 + rows_height + git_height;
-    let editor = app.cfg.editor.clone();
-    let editor_label = editor_label(&editor);
-    let editor_button = format!("Open in {editor_label}");
+    let editor_label = editor_label(&app.cfg.editor);
+    let editor_button = match language {
+        Language::Chinese => format!("用 {editor_label} 打开"),
+        Language::English => format!("Open in {editor_label}"),
+    };
+    let explorer_button = t(language, "Open in Explorer", "在资源管理器中打开");
     let labels: &[&str] = if folder.is_some() {
-        &["Open in Explorer", &editor_button]
+        &[explorer_button, &editor_button]
     } else {
         &[]
     };
@@ -2465,7 +2509,7 @@ fn draw_workspace(app: &mut App, ctx: &Context, screen: Rect) {
                         ui.painter()
                             .galley(Pos2::new(origin.x, git_action_top), hint.clone(), Color32::PLACEHOLDER);
                     } else {
-                        let label_width = line(ctx, quick.label, FontId::new(13.0, fonts::regular()), palette.ink)
+                        let label_width = line(ctx, action_label, FontId::new(13.0, fonts::regular()), palette.ink)
                             .size()
                             .x;
                         let quick_rect = Rect::from_min_size(
@@ -2477,7 +2521,7 @@ fn draw_workspace(app: &mut App, ctx: &Context, screen: Rect) {
                             &ui.painter().clone(),
                             ctx,
                             quick_rect,
-                            quick.label,
+                            action_label,
                             false,
                             false,
                             palette,
@@ -2493,7 +2537,7 @@ fn draw_workspace(app: &mut App, ctx: &Context, screen: Rect) {
                     &painter,
                     ctx,
                     layout.buttons[0],
-                    "Open in Explorer",
+                    explorer_button,
                     false,
                     false,
                     palette,
@@ -2524,12 +2568,15 @@ fn draw_workspace(app: &mut App, ctx: &Context, screen: Rect) {
             pop.dialog(ui, panel.center());
         });
     if let Some(action) = start_quick {
+        let quick_suggestion = app
+            .workbench
+            .quick_git_suggestion(app.current_meta().map(|meta| meta.title.as_str()));
         app.git_quick = Some(GitQuickState::new(action, quick_suggestion));
         app.workspace_open = false;
     } else if (open_explorer || open_editor)
-        && let Some(folder) = folder.as_deref()
+        && let Some(folder) = folder.map(str::to_owned)
     {
-        open_workspace_path(app, folder, open_editor);
+        open_workspace_path(app, &folder, open_editor);
         app.workspace_open = false;
     } else if close {
         app.workspace_open = false;
@@ -2546,12 +2593,15 @@ fn draw_git_quick(app: &mut App, ctx: &Context, screen: Rect) {
         return;
     };
     let suppress = app.overlay_suppress;
+    let language = app.cfg.language;
+    let cancel_label = t(language, "Cancel", "取消");
+    let confirm_label = state.confirm_label(language);
     let needs_message = needs_commit_message(state.action.kind);
     let input_id = Id::unique("git-quick-input");
     let width = SheetLayout::text_width(screen, 500.0);
     let title = layout_text(
         ctx,
-        state.title(),
+        state.title(language),
         FontId::new(15.5, fonts::named(fonts::SEMIBOLD)),
         palette.ink,
         width,
@@ -2559,14 +2609,14 @@ fn draw_git_quick(app: &mut App, ctx: &Context, screen: Rect) {
     );
     let body = layout_text(
         ctx,
-        &state.body(),
+        &state.body(language),
         FontId::new(13.0, fonts::regular()),
         palette.muted,
         width,
         Some(13.0 * 1.55),
     );
     let content_height = title.size().y + 6.0 + body.size().y + if needs_message { 10.0 + 40.0 } else { 0.0 };
-    let layout = SheetLayout::new(ctx, screen, 500.0, content_height, &["Cancel", state.confirm_label()]);
+    let layout = SheetLayout::new(ctx, screen, 500.0, content_height, &[cancel_label, confirm_label]);
     let panel = layout.panel;
     let cancel_rect = layout.buttons[0];
     let confirm_rect = layout.buttons[1];
@@ -2616,7 +2666,7 @@ fn draw_git_quick(app: &mut App, ctx: &Context, screen: Rect) {
                         input_rect,
                         egui::TextEdit::singleline(&mut state.message)
                             .id(input_id)
-                            .hint_text("Write a commit message.")
+                            .hint_text(t(language, "Write a commit message.", "填写提交信息。"))
                             .frame(egui::Frame::NONE.inner_margin(egui::Margin {
                                 left: 10,
                                 right: 10,
@@ -2646,19 +2696,10 @@ fn draw_git_quick(app: &mut App, ctx: &Context, screen: Rect) {
                     );
                 }
             });
-            if dialog_button(ui, &painter, ctx, cancel_rect, "Cancel", false, false, palette) {
+            if dialog_button(ui, &painter, ctx, cancel_rect, cancel_label, false, false, palette) {
                 close = true;
             }
-            if dialog_button(
-                ui,
-                &painter,
-                ctx,
-                confirm_rect,
-                state.confirm_label(),
-                true,
-                false,
-                palette,
-            ) {
+            if dialog_button(ui, &painter, ctx, confirm_rect, confirm_label, true, false, palette) {
                 confirm = true;
             }
             if !suppress
@@ -2673,11 +2714,17 @@ fn draw_git_quick(app: &mut App, ctx: &Context, screen: Rect) {
         });
     if confirm {
         let message = state.message.trim().to_owned();
-        if needs_message && message.is_empty() {
+        if app.file_operation_busy() {
+            app.notice_l(
+                "Wait for the current file operation to finish.",
+                "请等待当前文件操作完成。",
+            );
+            app.git_quick = Some(state);
+        } else if needs_message && message.is_empty() {
             app.notice_l("Write a commit message.", "请填写提交信息。");
             app.git_quick = Some(state);
         } else {
-            app.run_git_quick(state.action.kind, &message);
+            app.workbench.run_quick_git(ctx, state.action, message);
             app.git_quick = None;
         }
     } else if close {
@@ -2729,6 +2776,42 @@ fn open_workspace_path(app: &mut App, folder: &str, editor: bool) {
     }
 }
 
+pub(super) struct ArchiveRow {
+    id: String,
+    title: String,
+    updated: f64,
+}
+
+/// The project menu and its archive share one worker result. In particular neither surface
+/// reopens every session.json or resolves network paths on mouse movement.
+fn read_archive(app: &mut App, ctx: &Context, project: Option<(&str, &str)>) {
+    if !app.archive_rows.needs_load() {
+        return;
+    }
+    let store = app.store.clone();
+    let scope = project.map(|(name, path)| (name.to_owned(), path.to_owned()));
+    app.archive_rows.update(ctx, move |_, cancel| {
+        let mut rows: Vec<_> = store
+            .list_cancellable(cancel)
+            .into_iter()
+            .take_while(|_| !cancel.is_cancelled())
+            .filter(|session| {
+                session.archived
+                    && scope
+                        .as_ref()
+                        .is_none_or(|(name, path)| super::session_belongs_to_project(session, name, path))
+            })
+            .map(|session| ArchiveRow {
+                id: session.id,
+                title: session.title,
+                updated: session.updated,
+            })
+            .collect();
+        rows.sort_unstable_by(|a, b| b.updated.total_cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
+        Ok(rows)
+    });
+}
+
 fn draw_archived(app: &mut App, ctx: &Context, screen: Rect) {
     if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, egui::Key::Escape)) {
         app.archived_open = false;
@@ -2737,27 +2820,23 @@ fn draw_archived(app: &mut App, ctx: &Context, screen: Rect) {
     }
     let palette = app.palette;
     let suppress = app.overlay_suppress;
+    let language = app.cfg.language;
     let scope = app.archived_project.clone();
-    let mut archived: Vec<SessionMeta> = app
-        .store
-        .list()
-        .into_iter()
-        .filter(|session| {
-            session.archived
-                && scope
-                    .as_ref()
-                    .is_none_or(|(name, path)| super::session_belongs_to_project(session, name, path))
-        })
-        .collect();
-    archived.sort_by(|a, b| b.updated.total_cmp(&a.updated));
+    read_archive(
+        app,
+        ctx,
+        scope.as_ref().map(|(name, path)| (name.as_str(), path.as_str())),
+    );
+    let archived = app.archive_rows.value.as_deref().map_or(&[][..], Vec::as_slice);
     let panel_w = SheetLayout::width(screen, 560.0);
     let title_line = 15.5 * 1.4;
     let body_line = 13.0 * 1.55;
     let row_height = 50.0;
     let inner_w = panel_w - 40.0;
+    let heading = t(language, "Archived conversations", "已归档的对话");
     let title_text = match &scope {
-        Some((name, _)) => format!("Archived conversations \u{b7} {name}"),
-        None => "Archived conversations".to_owned(),
+        Some((name, _)) => format!("{heading} · {name}"),
+        None => heading.to_owned(),
     };
     let title = widgets::truncated_line(
         ctx,
@@ -2768,7 +2847,11 @@ fn draw_archived(app: &mut App, ctx: &Context, screen: Rect) {
     );
     let lede = layout_text(
         ctx,
-        "Restore one to put it back in the sidebar.",
+        t(
+            language,
+            "Restore one to put it back in the sidebar.",
+            "恢复后，对话会重新显示在侧栏中。",
+        ),
         FontId::new(13.0, fonts::regular()),
         palette.muted,
         inner_w,
@@ -2813,10 +2896,18 @@ fn draw_archived(app: &mut App, ctx: &Context, screen: Rect) {
             painter.galley(Pos2::new(panel.left() + 20.0, title_top), title, Color32::PLACEHOLDER);
             painter.galley(Pos2::new(panel.left() + 20.0, lede_top), lede, Color32::PLACEHOLDER);
             if archived.is_empty() {
-                let empty_text = if scope.is_some() {
-                    "No archived conversations for this project."
+                let empty_text = if app.archive_rows.pending() {
+                    t(language, "Reading conversations…", "正在读取对话…")
+                } else if let Some(error) = app.archive_rows.error.as_deref() {
+                    error
+                } else if scope.is_some() {
+                    t(
+                        language,
+                        "No archived conversations for this project.",
+                        "此项目没有已归档的对话。",
+                    )
                 } else {
-                    "No archived conversations."
+                    t(language, "No archived conversations.", "还没有已归档的对话。")
                 };
                 let empty = line(ctx, empty_text, FontId::new(13.0, fonts::regular()), palette.muted);
                 painter.galley(
@@ -2830,14 +2921,15 @@ fn draw_archived(app: &mut App, ctx: &Context, screen: Rect) {
                         .max_rect(list_rect)
                         .layout(Layout::top_down(Align::Min)),
                     |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
                         egui::ScrollArea::vertical()
-                            .id_salt("archived-list")
+                            .id_salt(("archived-list", &scope))
                             .max_height(list_rect.height())
                             .auto_shrink([false, false])
                             .scroll_bar_visibility(barehand_ui::widgets::scroll_bar_visibility(ui.ctx()))
-                            .show(ui, |ui| {
+                            .show_rows(ui, row_height, archived.len(), |ui, visible| {
                                 let row_width = ui.available_width();
-                                for session in &archived {
+                                for session in &archived[visible] {
                                     let (rect, _) =
                                         ui.allocate_exact_size(Vec2::new(row_width, row_height), Sense::hover());
                                     let response = ui.interact(
@@ -2859,7 +2951,7 @@ fn draw_archived(app: &mut App, ctx: &Context, screen: Rect) {
                                         &row_painter,
                                         ctx,
                                         restore_rect,
-                                        "Restore",
+                                        t(language, "Restore", "恢复"),
                                         false,
                                         false,
                                         palette,
@@ -2867,7 +2959,7 @@ fn draw_archived(app: &mut App, ctx: &Context, screen: Rect) {
                                     );
                                     let text_w = (rect.width() - 8.0 - 84.0 - 12.0 - 8.0).max(20.0);
                                     let title_text = if session.title.trim().is_empty() {
-                                        "(no title)"
+                                        t(language, "(no title)", "（无标题）")
                                     } else {
                                         &session.title
                                     };
@@ -2885,7 +2977,7 @@ fn draw_archived(app: &mut App, ctx: &Context, screen: Rect) {
                                         Color32::PLACEHOLDER,
                                     );
                                     let when = super::relative_when(now_unix() - session.updated);
-                                    let detail = format!("Archived \u{b7} {when}");
+                                    let detail = format!("{} · {when}", t(language, "Archived", "已归档"));
                                     let detail = widgets::truncated_line(
                                         ctx,
                                         &detail,

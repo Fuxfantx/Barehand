@@ -306,7 +306,7 @@ pub fn help_text(connections: &[ResolvedConnection], config_path: &Path, languag
     out.push_str(t(language, "Usage:\n", "用法：\n"));
     out.push_str("  barehand\n");
     out.push_str("  barehand -d <TRANSCRIPT> [-m <CONNECTION>/<MODEL>] [-e <LEVEL>]\n");
-    out.push_str("  barehand --acp [-m <CONNECTION>/<MODEL>] [-e <LEVEL>]\n");
+    out.push_str("  barehand -a [-m <CONNECTION>/<MODEL>] [-e <LEVEL>]\n");
     out.push_str("  barehand -u <SERVER> [TOOL] [JSON] [-t <SECONDS>]\n");
     out.push_str("  barehand -h\n\n");
     out.push_str(t(language, "Options:\n", "选项：\n"));
@@ -343,8 +343,8 @@ pub fn help_text(connections: &[ResolvedConnection], config_path: &Path, languag
             "-t, --timeout <SECONDS>",
             t(
                 language,
-                "MCP only; 1-86400 s (default: 120)",
-                "仅 MCP；1-86400 秒（默认：120）",
+                "MCP; 1-86400 s (default 120; login 300)",
+                "仅 MCP；1-86400 秒（默认 120；登录 300）",
             ),
         ),
         (
@@ -363,16 +363,18 @@ pub fn help_text(connections: &[ResolvedConnection], config_path: &Path, languag
     out.push_str(t(language, "\nExamples:\n", "\n示例：\n"));
     out.push_str("  barehand\n");
     out.push_str("  barehand -d task.json -m ollama/local-model\n");
-    out.push_str("  barehand --acp\n");
     out.push_str("  barehand -u files\n");
     out.push_str("  barehand -u files read_file '{\"path\":\"README.md\"}' -t 30\n");
+    out.push_str("  barehand -u docs bu-login '{\"port\":8484,\"no_browser\":false}'\n");
+    out.push_str("  barehand -u docs bu-logout\n");
+    out.push_str("  barehand -a\n");
     out.push_str(t(language, "\nNotes:\n", "\n说明：\n"));
     out.push_str(t(language,
         "  Delegate: the shell starts in the current directory and stdout stays empty.\n    Put instructions in a user message. Barehand manages the system prompt.\n\n",
         "  Delegate：shell 从当前目录启动，stdout 保持为空。请将任务写在用户消息里，\n    系统提示由 Barehand 管理。\n\n"));
     out.push_str(t(language,
-        "  MCP: -u <SERVER> lists tools and descriptions; add <TOOL> [JSON] to call one\n    (JSON is optional for tools with no arguments; `-` reads it from stdin).\n    -u must come first; the only help entry is barehand -h.\n\n",
-        "  MCP：-u <SERVER> 列出工具与说明；添加 <TOOL> [JSON] 即可调用，无参数工具可省略\n    JSON，用 `-` 从 stdin 读取。-u 须为首个参数；唯一帮助入口是 barehand -h。\n\n"));
+        "  MCP: -u <SERVER> lists tools; add <TOOL> [JSON] to call (`-` reads stdin).\n    bu-login / bu-logout are built-in tools for OAuth sign-in / sign-out.\n    -u must come first; the only help entry is barehand -h.\n\n",
+        "  MCP：-u <SERVER> 列出工具；加 <TOOL> [JSON] 调用（`-` 从 stdin 读取）。\n    bu-login / bu-logout 是登录与退出远程 OAuth 的内置工具。\n    -u 须为首个参数；唯一帮助入口是 barehand -h。\n\n"));
     out.push_str(t(language,
         "  ACP: newline-delimited JSON-RPC 2.0 on stdin; stdout carries protocol messages\n    only and diagnostics go to stderr. Supports initialize, session/new,\n    session/prompt, session/cancel and session/request_permission, and streams\n    session/update; session transcripts are created in Barehand's session store.\n",
         "  ACP：stdin 读取换行分隔的 JSON-RPC 2.0；stdout 仅写协议消息，诊断写入 stderr。\n    支持 initialize、session/new、session/prompt、session/cancel 与\n    session/request_permission，流式发送 session/update；每个会话的 transcript\n    创建在 Barehand 的会话存储中。\n"));
@@ -467,12 +469,20 @@ fn append_models(out: &mut String, connections: &[ResolvedConnection], language:
             let provider = plain_text(&connection.id).into_owned();
             connection.models.iter().map(move |model| {
                 let id = plain_text(&model.id).into_owned();
-                (format!("{provider}/{id}"), model.context_window, model.efforts.as_slice())
+                (
+                    format!("{provider}/{id}"),
+                    model.context_window,
+                    model.efforts.as_slice(),
+                )
             })
         })
         .collect();
     if rows.is_empty() {
-        out.push_str(t(language, "Locally available models: none yet.\n", "本地可用模型：暂无。\n"));
+        out.push_str(t(
+            language,
+            "Locally available models: none yet.\n",
+            "本地可用模型：暂无。\n",
+        ));
         out.push_str(t(language,
             "  Save an API key in Settings, or set the connection's environment variable\n  (e.g. ANTHROPIC_API_KEY / DEEPSEEK_API_KEY / XAI_API_KEY).\n",
             "  在设置中保存 API key，或设置连接的环境变量\n  （例如 ANTHROPIC_API_KEY / DEEPSEEK_API_KEY / XAI_API_KEY）。\n"));
@@ -485,10 +495,19 @@ fn append_models(out: &mut String, connections: &[ResolvedConnection], language:
     ));
     // Column widths come from the same cell policy as the rows, so CJK headers stay aligned.
     let model_width = text_width(model_header)
-        .max(rows.iter().map(|(reference, _, _)| text_width(reference)).max().unwrap_or(0))
+        .max(
+            rows.iter()
+                .map(|(reference, _, _)| text_width(reference))
+                .max()
+                .unwrap_or(0),
+        )
         .min(34);
-    let context_width = text_width(context_header)
-        .max(rows.iter().map(|(_, window, _)| text_width(&context_of(*window))).max().unwrap_or(0));
+    let context_width = text_width(context_header).max(
+        rows.iter()
+            .map(|(_, window, _)| text_width(&context_of(*window)))
+            .max()
+            .unwrap_or(0),
+    );
     out.push_str("  ");
     push_cell(out, model_header, model_width);
     out.push_str("  ");
@@ -639,7 +658,8 @@ mod tests {
     #[test]
     fn the_help_text_documents_the_acp_agent() {
         let text = help_text(&[], Path::new("config.json"), Language::English);
-        assert!(text.contains("barehand --acp"));
+        assert!(text.contains("barehand -a"));
+        assert!(!text.contains("barehand --acp"));
         assert!(text.contains("-a, --acp"));
         assert!(text.contains("session/request_permission"));
         assert!(text.contains("stdin"));
@@ -957,7 +977,13 @@ mod tests {
             let compact = text.split_whitespace().collect::<String>();
             assert!(compact.contains(&format!("anthropic/{id}")));
             assert!(compact.contains(&path));
-            assert!(text.lines().find(|line| line.contains("anthropic/short")).unwrap().len() < 80);
+            assert!(
+                text.lines()
+                    .find(|line| line.contains("anthropic/short"))
+                    .unwrap()
+                    .len()
+                    < 80
+            );
         }
     }
 

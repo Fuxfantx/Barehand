@@ -18,8 +18,8 @@ use barehand_platform::console::Console;
 use barehand_platform::instance_cap::{self, DelegateLease, DelegatePhase, DelegateProgress, LeaseError};
 
 use crate::connections::{
-    ModelChoice, ModelResolveError, ResolvedConnection, connection_default_effort, extra_body_for, first_available_model, resolve_connections,
-    resolve_model,
+    ModelChoice, ModelResolveError, ResolvedConnection, connection_default_effort, extra_body_for,
+    first_available_model, resolve_connections, resolve_model,
 };
 use crate::gui::i18n::t;
 use crate::shells;
@@ -50,8 +50,41 @@ pub struct DelegateArgs {
     pub effort: Option<String>,
 }
 
+/// The one-line, flattened form of a failure message, for the stdout summary written right before
+/// a non-zero exit. Shows up to 500 characters, with line breaks and other control characters
+/// folded to single spaces, so a caller reading stdout gets one plain line and no structure.
+pub(crate) fn flatten_error_line(message: &str) -> String {
+    let message = message.trim();
+    let message = message.strip_prefix("barehand: ").unwrap_or(message);
+    let mut out = String::with_capacity(message.len().min(500));
+    let mut count = 0usize;
+    let mut pending_space = false;
+    for ch in message.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if count >= 500 {
+            break;
+        }
+        if pending_space && count + 1 < 500 {
+            out.push(' ');
+            count += 1;
+        }
+        pending_space = false;
+        out.push(ch);
+        count += 1;
+    }
+    out.trim_end().to_owned()
+}
+
+/// Report a failure: the diagnostic line on stderr (unchanged) and its short plain-text form on
+/// stdout before the process exits with `code`. stdout stays empty on success.
 fn fail(console: &mut Console, code: i32, message: impl AsRef<str>) -> i32 {
-    let _ = console.write_stderr(&format!("barehand: {}\n", message.as_ref()));
+    let message = message.as_ref();
+    let _ = console.write_stderr(&format!("barehand: {message}\n"));
+    let short = flatten_error_line(message);
+    let _ = console.write_stdout(&format!("barehand: {short}\n"));
     code
 }
 
@@ -72,8 +105,9 @@ pub fn help(console: &mut Console, config: &Config, paths: &Paths) -> i32 {
 
 /// Run one headless delegation, returning the process exit code. The caller exits with it.
 ///
-/// On success nothing is written to stdout; the final model reply is in the transcript. Failures
-/// put one diagnostic line on stderr and the exit code says which class of failure it was.
+/// On success nothing is written to stdout; the final model reply is in the transcript. A failure
+/// puts one diagnostic line on stderr and, just before the non-zero exit, one short plain-text
+/// line on stdout; the exit code says which class of failure it was.
 pub fn run(args: &DelegateArgs, config: &Config, paths: &Paths, console: &mut Console, cancel: &CancelToken) -> i32 {
     let language = config.language;
 
@@ -111,6 +145,10 @@ pub fn run(args: &DelegateArgs, config: &Config, paths: &Paths, console: &mut Co
             );
         }
     };
+
+    // Leave mode: a headless run keeps Windows awake the same way the window does. The guard is
+    // released (restoring the normal power policy) when this function returns, on every path.
+    let _power = barehand_platform::power::PowerGuard::acquire(config.leave_mode);
 
     let transcript_path = match resolve_transcript(&args.transcript, language) {
         Ok(path) => path,
@@ -224,6 +262,7 @@ pub fn run(args: &DelegateArgs, config: &Config, paths: &Paths, console: &mut Co
     );
     turn.service_id = connection.service.id.to_owned();
     turn.context_window = choice.model.context_window;
+    turn.max_output_tokens = choice.model.max_output;
     turn.input_type = choice.model.input_type();
     turn.first_message_context = Some(first_message_context);
     turn.api_key = api_key;
@@ -235,7 +274,11 @@ pub fn run(args: &DelegateArgs, config: &Config, paths: &Paths, console: &mut Co
         return fail(
             console,
             EXIT_CONFIG,
-            format!("{} {} {error}", connection.sign_in_name(), t(language, "sign-in:", "登录：")),
+            format!(
+                "{} {} {error}",
+                connection.sign_in_name(),
+                t(language, "sign-in:", "登录：")
+            ),
         );
     }
     turn.tools = vec![shell_tool(&cwd)];
@@ -261,7 +304,14 @@ pub fn run(args: &DelegateArgs, config: &Config, paths: &Paths, console: &mut Co
     hook_runner.post_turn(outcome.status.as_str(), started.elapsed().as_secs_f64());
     match outcome.status {
         TurnStatus::Replied => EXIT_OK,
-        TurnStatus::Interrupted => EXIT_INTERRUPTED,
+        TurnStatus::Interrupted => {
+            let message = if outcome.summary.trim().is_empty() {
+                t(language, "the run was interrupted", "运行已中断").to_owned()
+            } else {
+                outcome.summary.clone()
+            };
+            fail(console, EXIT_INTERRUPTED, message)
+        }
         TurnStatus::Error | TurnStatus::ContextFull | TurnStatus::Refused => {
             let message = if outcome.summary.trim().is_empty() {
                 format!(
@@ -679,5 +729,46 @@ mod tests {
             session_journal_for_transcript(&root.join("transcript.json")),
             Some(root.join("log").join("journal.jsonl"))
         );
+    }
+
+    #[test]
+    fn failure_text_is_flattened_to_one_short_plain_line() {
+        assert_eq!(flatten_error_line("simple message"), "simple message");
+        assert_eq!(
+            flatten_error_line("first line\nsecond line\r\n\tthird"),
+            "first line second line third"
+        );
+        assert_eq!(
+            flatten_error_line("the checkpoint failed: details\u{0}here"),
+            "the checkpoint failed: details here"
+        );
+        // An existing prefix is not doubled.
+        assert_eq!(flatten_error_line("barehand: already prefixed"), "already prefixed");
+        // Long text is clipped to 500 characters and stays one line.
+        let long = "word ".repeat(200);
+        let line = flatten_error_line(&long);
+        assert!(line.chars().count() <= 500, "{}", line.chars().count());
+        assert!(!line.contains('\n'));
+        assert!(!line.is_empty());
+    }
+
+    #[test]
+    fn a_delegate_failure_reports_a_nonzero_code() {
+        // The transcript does not exist: the command fails before touching the model.
+        let dir = std::env::temp_dir().join(format!("barehand-delegate-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::rooted(dir.join("root"));
+        let config = Config::default();
+        let args = DelegateArgs {
+            transcript: dir.join("missing.json").to_string_lossy().into_owned(),
+            model: None,
+            effort: None,
+        };
+        let mut console = Console::attach();
+        let code = run(&args, &config, &paths, &mut console, &CancelToken::new());
+        assert_ne!(code, EXIT_OK, "a missing transcript must fail");
+        assert_ne!(code, EXIT_INTERRUPTED);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

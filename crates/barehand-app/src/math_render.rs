@@ -84,11 +84,12 @@ pub(crate) fn render_formula(
         if !width.is_finite() || !height.is_finite() || !depth.is_finite() || width <= 0.0 || total_height <= 0.0 {
             return None;
         }
-        // `width`/`height`/`depth` are in ems and `size` is the em size; a size of `size` points
-        // already produces a layout that size times wider, so a point-sized canvas multiplies by
-        // the pixel density only. Multiplying by `size` here again squares it.
-        let width_px = (width * scale).ceil();
-        let height_px = (total_height * scale).ceil();
+        // Layout dimensions are normalized em units. The raster is `em * size` logical points,
+        // so the real pixel canvas is `em * size * scale`; the size contributes to the canvas,
+        // not only to the logical dimensions returned below. Checking `em * scale` here would
+        // let a large em size bypass both the edge and pixel budgets.
+        let width_px = (width * size * scale).ceil();
+        let height_px = (total_height * size * scale).ceil();
         let max_edge = max_edge.min(MAX_RENDER_EDGE);
         if !width_px.is_finite()
             || !height_px.is_finite()
@@ -552,7 +553,7 @@ mod tests {
 
     #[test]
     fn raster_pixels_scale_with_density_only() {
-        // Doubling the pixel density doubles the raster; a bigger em size does not square it.
+        // Doubling the pixel density doubles the raster; the em size is applied exactly once.
         let one = render_formula("x^2", false, 20.0, [255; 3], 1.0, 4096.0).expect("1x");
         let two = render_formula("x^2", false, 20.0, [255; 3], 2.0, 4096.0).expect("2x");
         let size = |formula: &RenderedFormula| {
@@ -563,6 +564,20 @@ mod tests {
         let (w2, h2) = size(&two);
         assert!(w2.abs_diff(w1 * 2) <= 1, "{w1} -> {w2}");
         assert!(h2.abs_diff(h1 * 2) <= 1, "{h1} -> {h2}");
+    }
+
+    #[test]
+    fn raster_limits_compare_the_real_em_scaled_pixels() {
+        // The em size scales the raster too, not just the pixel density. A formula that fits the
+        // normalized em box but not its real canvas must be rejected before allocating it.
+        let sample = "x+x+x+x";
+        let rendered = render_formula(sample, false, 100.0, [255; 3], 1.0, 4096.0).expect("sample");
+        let png = image::load_from_memory(&rendered.png).expect("sample png");
+        let width = png.width();
+        assert!(width > 40, "expected a real raster wider than 40 px, got {width}");
+        assert!(render_formula(sample, false, 100.0, [255; 3], 1.0, 40.0).is_none());
+        // The pixel budget uses that same real canvas; the normalized area here is tiny.
+        assert!(render_formula("x", false, 5000.0, [255; 3], 1.0, 4096.0).is_none());
     }
 
     #[test]

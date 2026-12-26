@@ -158,6 +158,9 @@ const TERMINAL_ERROR_CODES: &[&str] = &[
     "model_not_found",
     "content_policy_violation",
     "invalid_prompt",
+    // A persistent-mode turn hit its reasoning deadline. Retrying the identical request would
+    // only hit the same deadline again, so the turn ends and the caller reports it.
+    "reasoning_deadline_exceeded",
 ];
 
 fn is_terminal_code(code: &str) -> bool {
@@ -522,6 +525,7 @@ mod tests {
             ("invalid_prompt", "Invalid prompt"),
             ("insufficient_quota", "You exceeded your current quota"),
             ("invalid_api_key", "Incorrect API key"),
+            ("reasoning_deadline_exceeded", "The reasoning deadline was exceeded"),
         ] {
             let value: serde_json::Value = serde_json::from_str(&format!(
                 r#"{{"type":"error","error":{{"type":"invalid_request_error","code":"{code}","message":"{message}"}}}}"#

@@ -3,10 +3,6 @@ target/
 /dist/
 /build/
 
-# README videos are hosted as GitHub attachments.
-/docs/assets/promo.*.mp4
-/docs/assets/demo.*.mp4
-
 # Local signing identities and temporary certificate files.
 /signing/
 /barehand-leaf.*
@@ -27,7 +23,6 @@ target/
 .env.*
 !.env.example
 /.scratch/
-/_bh-handoff/
 /test-output/
 *.log
 

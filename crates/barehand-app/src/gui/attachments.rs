@@ -1,12 +1,15 @@
 //! Composer attachments and the picture cache used by the conversation log.
 
+pub(super) use crate::read_bounded;
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::io::{Cursor, Read};
+use std::collections::{HashMap, VecDeque};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, OnceLock};
 
+use super::background::Worker;
+use barehand_platform::clipboard::{self, ClipboardImage};
 use egui::{Color32, ColorImage, Context, TextureHandle, TextureId, TextureOptions, Vec2};
 
 pub const MAX_IMAGES: usize = 8;
@@ -64,6 +67,214 @@ impl PendingAttachment {
             PendingKind::Audio(audio) => &audio.name,
             PendingKind::File(file) => &file.name,
         }
+    }
+
+    fn original_path(&self) -> Option<&Path> {
+        match &self.kind {
+            PendingKind::Audio(audio) => Some(&audio.path),
+            PendingKind::File(PendingFile {
+                content: PendingFileContent::Path(path),
+                ..
+            }) => Some(path),
+            _ => None,
+        }
+    }
+}
+
+/// A paste snapshots the clipboard immediately. Decode, thumbnail, PNG encoding and local
+/// file reads all run after the UI has released the clipboard and returned to the event loop.
+pub(super) enum Import {
+    Path(PathBuf),
+    Image(ClipboardImage),
+    Pixels(Arc<ColorImage>),
+    Wave { dir: PathBuf, bytes: Vec<u8> },
+}
+
+impl Import {
+    fn resident_bytes(&self) -> usize {
+        match self {
+            Self::Image(ClipboardImage::Png(bytes) | ClipboardImage::Dib(bytes)) | Self::Wave { bytes, .. } => {
+                bytes.len()
+            }
+            Self::Pixels(image) => image.pixels.len() * 4,
+            Self::Path(path) => path.as_os_str().len(),
+        }
+    }
+
+    fn prepare(self, ctx: &Context, id: u64) -> Result<PendingAttachment, String> {
+        let ready = |kind| PendingAttachment { id, kind };
+        match self {
+            Self::Path(path) => {
+                let result = if is_image_path(&path) {
+                    read_image_attachment(ctx, id, &path)
+                } else if is_audio_path(&path) {
+                    read_audio_attachment(&path).map(|audio| ready(PendingKind::Audio(audio)))
+                } else {
+                    read_file_attachment(&path).map(|file| ready(PendingKind::File(file)))
+                };
+                result.map_err(|error| format!("{}: {error}", file_name(&path)))
+            }
+            Self::Image(ClipboardImage::Png(bytes)) => {
+                let decoded = decode_image(&bytes)?;
+                pasted_image(ctx, id, decoded, Some(bytes))
+            }
+            Self::Image(ClipboardImage::Dib(bytes)) => {
+                let rgba = clipboard::dib_to_rgba(&bytes).ok_or("Invalid clipboard bitmap")?;
+                pasted_image(ctx, id, image::DynamicImage::ImageRgba8(rgba), None)
+            }
+            Self::Pixels(image) => image_attachment_from_color_image(ctx, id, &image),
+            Self::Wave { dir, bytes } => {
+                use std::io::Write;
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                let path = dir.join(format!("pasted-audio-{}-{id}.wav", std::process::id()));
+                let mut file = std::fs::File::create_new(&path).map_err(|e| e.to_string())?;
+                let result = file.write_all(&bytes).map_err(|e| e.to_string());
+                drop(file);
+                let audio = result.and_then(|()| read_audio_attachment(&path));
+                if audio.is_err() {
+                    let _ = std::fs::remove_file(&path);
+                }
+                audio.map(|audio| ready(PendingKind::Audio(audio)))
+            }
+        }
+    }
+}
+
+struct Batch {
+    draft: String,
+    items: Vec<(u64, Import)>,
+}
+
+#[derive(Default)]
+pub(super) struct Prepared {
+    attachments: Vec<PendingAttachment>,
+    errors: Vec<String>,
+}
+
+impl Prepared {
+    pub fn append_to(self, target: &mut Vec<PendingAttachment>) -> Vec<String> {
+        for item in self.attachments {
+            if item
+                .original_path()
+                .is_none_or(|path| !target.iter().any(|old| old.original_path() == Some(path)))
+            {
+                target.push(item);
+            }
+        }
+        self.errors
+    }
+}
+
+/// Coalesce native drops from one frame. At most one reader/decoder runs per window, and a
+/// result always goes back to the draft that requested it, never the currently focused field.
+#[derive(Default)]
+pub(super) struct Imports {
+    queued: VecDeque<Batch>,
+    queued_bytes: usize,
+    active: Option<(String, Worker<Prepared>)>,
+}
+
+impl Imports {
+    pub fn pending(&self, key: &str) -> bool {
+        self.active.as_ref().is_some_and(|(draft, _)| draft == key)
+            || self.queued.iter().any(|batch| batch.draft == key)
+    }
+
+    pub fn push(&mut self, draft: &str, id: u64, source: Import) -> bool {
+        let bytes = source.resident_bytes();
+        if self.queued_bytes.saturating_add(bytes) > 128 * 1024 * 1024 {
+            return false;
+        }
+        if self.queued.back().is_none_or(|batch| batch.draft != draft) {
+            self.queued.push_back(Batch {
+                draft: draft.to_owned(),
+                items: Vec::new(),
+            });
+        }
+        let batch = self.queued.back_mut().expect("batch just created");
+        if batch.items.len() >= 256 {
+            return false;
+        }
+        batch.items.push((id, source));
+        self.queued_bytes += bytes;
+        true
+    }
+
+    pub fn next_draft(&self) -> Option<&str> {
+        if self.active.is_some() {
+            return None;
+        }
+        self.queued.front().map(|batch| batch.draft.as_str())
+    }
+
+    pub fn start(&mut self, ctx: &Context, existing: &[PendingAttachment]) -> std::io::Result<()> {
+        debug_assert!(self.active.is_none());
+        let Some(batch) = self.queued.pop_front() else {
+            return Ok(());
+        };
+        self.queued_bytes -= batch
+            .items
+            .iter()
+            .map(|(_, source)| source.resident_bytes())
+            .sum::<usize>();
+        let mut images = existing
+            .iter()
+            .filter(|a| matches!(a.kind, PendingKind::Image(_)))
+            .count();
+        let mut audio = existing
+            .iter()
+            .filter(|a| matches!(a.kind, PendingKind::Audio(_)))
+            .count();
+        let textures = ctx.clone();
+        let job = Worker::spawn(ctx, "barehand-attachments", move |cancel, sender| {
+            let mut prepared = Prepared::default();
+            for (id, source) in batch.items {
+                if cancel.is_cancelled() {
+                    return;
+                }
+                let image_input = match &source {
+                    Import::Image(_) | Import::Pixels(_) => true,
+                    Import::Path(path) => is_image_path(path),
+                    Import::Wave { .. } => false,
+                };
+                if image_input && images >= MAX_IMAGES {
+                    prepared.errors.push("Eight images at most".into());
+                    continue;
+                }
+                if audio >= MAX_AUDIOS
+                    && (matches!(&source, Import::Wave { .. })
+                        || matches!(&source, Import::Path(path) if is_audio_path(path)))
+                {
+                    prepared.errors.push("Eight audio clips at most".into());
+                    continue;
+                }
+                match source.prepare(&textures, id) {
+                    Ok(item) => {
+                        images += usize::from(matches!(item.kind, PendingKind::Image(_)));
+                        audio += usize::from(matches!(item.kind, PendingKind::Audio(_)));
+                        prepared.attachments.push(item);
+                    }
+                    Err(error) => prepared.errors.push(error),
+                }
+            }
+            let _ = sender.send(prepared);
+        })?;
+        self.active = Some((batch.draft, job));
+        Ok(())
+    }
+
+    pub fn poll(&mut self) -> Option<(String, Prepared)> {
+        let (_, job) = self.active.as_ref()?;
+        let result = match job.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Prepared {
+                errors: vec!["Attachment reader stopped".into()],
+                ..Default::default()
+            },
+        };
+        let (key, _) = self.active.take()?;
+        Some((key, result))
     }
 }
 
@@ -157,26 +368,6 @@ pub(super) enum ImageSource {
 pub(super) struct LoadedImage {
     pub(super) preview: ColorImage,
     pub(super) bytes: Arc<Vec<u8>>,
-}
-
-/// Open a regular file once and read at most limit+1, even if it grows after metadata.
-pub(super) fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
-    let file = std::fs::File::open(path).map_err(|_| "Could not read this file")?;
-    let metadata = file.metadata().map_err(|_| "Could not read this file")?;
-    if !metadata.is_file() {
-        return Err("That is not a file".into());
-    }
-    if metadata.len() > limit as u64 {
-        return Err("File exceeds the size limit".into());
-    }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(limit as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "Could not read this file")?;
-    if bytes.len() > limit {
-        return Err("File exceeds the size limit".into());
-    }
-    Ok(bytes)
 }
 
 /// Header/dimension/output checks precede allocating the decoded pixel buffer. Decoder
@@ -412,14 +603,40 @@ pub fn image_attachment_from_color_image(
     {
         return Err("Image dimensions exceed the limit".into());
     }
-    let bytes = color_image_to_png(image)?;
-    if bytes.len() > MAX_IMAGE_BYTES {
-        return Err(format!(
-            "Too large \u{b7} limit {}",
-            file_size_text(MAX_IMAGE_BYTES as u64)
-        ));
+    pasted_image(
+        ctx,
+        id,
+        image::DynamicImage::ImageRgba8(rgba_image_from_color_image(image)),
+        None,
+    )
+}
+
+fn pasted_image(
+    ctx: &Context,
+    id: u64,
+    image: image::DynamicImage,
+    original: Option<Vec<u8>>,
+) -> Result<PendingAttachment, String> {
+    if image.width() > MAX_DECODE_EDGE
+        || image.height() > MAX_DECODE_EDGE
+        || u64::from(image.width()) * u64::from(image.height()) > MAX_DECODE_PIXELS
+    {
+        return Err("Image dimensions exceed the limit".into());
     }
-    let preview = preview_color_image_from_color_image(image, 256);
+    let bytes = match original {
+        Some(bytes) if bytes.len() <= MAX_IMAGE_BYTES => bytes,
+        _ => {
+            let mut cursor = LimitedPng(Cursor::new(Vec::new()));
+            image.write_to(&mut cursor, image::ImageFormat::Png).map_err(|_| {
+                format!(
+                    "Could not encode image within {}",
+                    file_size_text(MAX_IMAGE_BYTES as u64)
+                )
+            })?;
+            cursor.0.into_inner()
+        }
+    };
+    let preview = preview_color_image(&image, 256);
     let texture = ctx.load_texture(format!("attachment-image-{id}"), preview, TextureOptions::LINEAR);
     Ok(PendingAttachment {
         id,
@@ -453,8 +670,10 @@ pub fn read_file_attachment(path: &Path) -> Result<PendingFile, String> {
         if bytes.contains(&0) {
             return Err("Not a text file".to_owned());
         }
-        let text = String::from_utf8(bytes).map_err(|_| "Not a text file".to_owned())?;
-        let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned();
+        let mut text = String::from_utf8(bytes).map_err(|_| "Not a text file".to_owned())?;
+        if text.starts_with('\u{feff}') {
+            text.drain(..'\u{feff}'.len_utf8());
+        }
         return Ok(PendingFile {
             name,
             size,
@@ -708,29 +927,12 @@ impl std::io::Seek for LimitedPng {
     }
 }
 
-fn color_image_to_png(image: &ColorImage) -> Result<Vec<u8>, String> {
-    let rgba = rgba_image_from_color_image(image);
-    let mut cursor = LimitedPng(Cursor::new(Vec::new()));
-    image::DynamicImage::ImageRgba8(rgba)
-        .write_to(&mut cursor, image::ImageFormat::Png)
-        .map_err(|_| "Could not read this image".to_owned())?;
-    Ok(cursor.0.into_inner())
-}
-
 fn preview_color_image(image: &image::DynamicImage, max: u32) -> ColorImage {
     if image.width() > max || image.height() > max {
         color_image_from_rgba(image.thumbnail(max, max).into_rgba8())
     } else {
         color_image_from_rgba(image.to_rgba8())
     }
-}
-
-fn preview_color_image_from_color_image(image: &ColorImage, max: u32) -> ColorImage {
-    if image.size[0] <= max as usize && image.size[1] <= max as usize {
-        return image.clone();
-    }
-    let rgba = rgba_image_from_color_image(image);
-    preview_color_image(&image::DynamicImage::ImageRgba8(rgba), max)
 }
 
 fn color_image_from_rgba(image: image::RgbaImage) -> ColorImage {
@@ -762,26 +964,12 @@ fn rgba_image_from_color_image(image: &ColorImage) -> image::RgbaImage {
         .expect("a ColorImage always has one pixel per size entry")
 }
 
-pub fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = chunk.get(1).copied().unwrap_or(0);
-        let b2 = chunk.get(2).copied().unwrap_or(0);
-        out.push(TABLE[(b0 >> 2) as usize] as char);
-        out.push(TABLE[(((b0 & 3) << 4) | (b1 >> 4)) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[(((b1 & 15) << 2) | (b2 >> 6)) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(b2 & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
+pub(super) fn data_uri(mime: &str, bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(13 + mime.len() + bytes.len().div_ceil(3) * 4);
+    out.push_str("data:");
+    out.push_str(mime);
+    out.push_str(";base64,");
+    barehand_core::base64::encode_into(&mut out, bytes);
     out
 }
 
@@ -799,6 +987,50 @@ mod tests {
         .write_to(&mut cursor, image::ImageFormat::Png)
         .unwrap();
         cursor.into_inner()
+    }
+
+    #[test]
+    fn imports_preserve_draft_order_and_reuse_the_native_png() {
+        let ctx = Context::default();
+        let mut queue = Imports::default();
+        let png = png_bytes(12, 12);
+        let address = png.as_ptr();
+        assert!(queue.push("first", 6, Import::Image(ClipboardImage::Png(png))));
+        assert!(queue.push("first", 7, Import::Image(ClipboardImage::Png(vec![0; 8]))));
+        assert!(queue.push(
+            "other",
+            8,
+            Import::Pixels(Arc::new(ColorImage::filled([4, 4], Color32::WHITE)))
+        ));
+        assert_eq!(queue.next_draft(), Some("first"));
+        queue.start(&ctx, &[]).unwrap();
+        assert!(queue.pending("first") && queue.pending("other"));
+        assert_eq!(queue.next_draft(), None);
+        let finish = |queue: &mut Imports| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if let Some(ready) = queue.poll() {
+                    break ready;
+                }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+        };
+        let (draft, ready) = finish(&mut queue);
+        assert_eq!(draft, "first");
+        assert_eq!(ready.errors.len(), 1);
+        let PendingKind::Image(image) = &ready.attachments[0].kind else {
+            panic!("image expected")
+        };
+        assert_eq!(image.bytes.as_ptr(), address);
+        assert!(!queue.pending("first"));
+        assert_eq!(queue.next_draft(), Some("other"));
+        queue.start(&ctx, &[]).unwrap();
+        let (draft, ready) = finish(&mut queue);
+        assert_eq!(draft, "other");
+        assert_eq!(ready.attachments[0].id, 8);
+        assert!(ready.errors.is_empty());
+        assert_eq!(queue.queued_bytes, 0);
     }
 
     #[test]
@@ -975,6 +1207,8 @@ mod tests {
 
     #[test]
     fn base64_matches_known_vectors() {
+        use barehand_core::base64::encode as base64_encode;
+        assert_eq!(data_uri("audio/wav", b"fo"), "data:audio/wav;base64,Zm8=");
         assert_eq!(base64_encode(b""), "");
         assert_eq!(base64_encode(b"f"), "Zg==");
         assert_eq!(base64_encode(b"fo"), "Zm8=");

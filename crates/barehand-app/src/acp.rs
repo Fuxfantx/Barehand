@@ -28,7 +28,8 @@ use barehand_provider::ToolSpec;
 use serde_json::{Value, json};
 
 use crate::connections::{
-    ModelChoice, ResolvedConnection, default_model, extra_body_for, resolve_connections, resolve_model,
+    ModelChoice, ResolvedConnection, capture_connection, connection_default_effort, default_model, resolve_connections,
+    resolve_model, turn_wire,
 };
 use crate::shells;
 
@@ -61,9 +62,11 @@ struct Session {
     id: String,
     cwd: PathBuf,
     transcript: PathBuf,
-    /// The model chosen through `session/set_config_option`, when it differs from the default.
+    /// The model chosen through `session/set_config_option`, restored from `session.json`, when it
+    /// differs from the process default.
     choice: Option<ModelChoice>,
-    /// The effort chosen for this session through `session/set_config_option`, if any.
+    /// The effort chosen for this session through `session/set_config_option` or restored from
+    /// `session.json`, if any.
     effort: Option<String>,
     /// Tools contributed by the servers this session asked for.
     mcp: Arc<SessionMcp>,
@@ -158,13 +161,37 @@ struct Runtime {
 }
 
 /// Run the agent until stdin closes. Returns the process exit code.
+///
+/// Stdout carries ACP JSON-RPC messages only. The one exception is a process that is about to exit
+/// non-zero before any protocol traffic happened (a missing model or PowerShell): the user asked
+/// for one short diagnostic line on stdout before the exit code, so `-a`, `-d` and `-u` report
+/// startup failures the same way. Nothing is written to stdout for a run that reaches the server.
 pub fn run(config: &Config, paths: &Paths, model: Option<String>, effort: Option<String>) -> i32 {
     let mut console = Console::attach();
+    let mut report = |message: &str| {
+        // Only reached on a failure that exits before the JSON-RPC loop; a normal session never
+        // touches this, so stdout stays protocol-only.
+        console.ensure_output();
+        let _ = console.write_stderr(message);
+        let _ = console.write_stdout(message);
+    };
+    run_reporting(config, paths, model, effort, &mut report)
+}
+
+/// The body of `run`, with the startup-failure report abstracted so tests can capture the line
+/// without a console. `report` receives one short plain-text line (already newline-terminated).
+fn run_reporting(
+    config: &Config,
+    paths: &Paths,
+    model: Option<String>,
+    effort: Option<String>,
+    report: &mut dyn FnMut(&str),
+) -> i32 {
     let connections = resolve_connections(config);
     if let Some(text) = model.as_deref()
         && resolve_choice(config, &connections, Some(text)).is_none()
     {
-        let _ = console.write_stderr(&format!(
+        report(&format!(
             "barehand: `{text}` is not a usable model; run `barehand -h` for the local model list\n"
         ));
         return crate::delegate::EXIT_CONFIG;
@@ -172,7 +199,7 @@ pub fn run(config: &Config, paths: &Paths, model: Option<String>, effort: Option
     let choice = resolve_choice(config, &connections, model.as_deref());
     let engine = shells::default_engine();
     if engine.is_none() {
-        let _ = console.write_stderr("barehand: PowerShell 7 or Windows PowerShell 5.1 was not found\n");
+        report("barehand: PowerShell 7 or Windows PowerShell 5.1 was not found\n");
         return crate::delegate::EXIT_CONFIG;
     }
     let writer: Writer = Arc::new(Mutex::new(Box::new(std::io::stdout())));
@@ -201,7 +228,11 @@ pub fn run(config: &Config, paths: &Paths, model: Option<String>, effort: Option
         responses: Arc::new(Mutex::new(response_rx)),
         next_request_id: Arc::new(AtomicU64::new(0)),
     };
-    runtime.serve(&request_rx)
+    let code = runtime.serve(&request_rx);
+    if code != crate::delegate::EXIT_OK {
+        report(&format!("barehand: the ACP session ended with code {code}\n"));
+    }
+    code
 }
 
 /// Choose the model a session runs: `-m`, else the configured default, else the first usable one.
@@ -389,24 +420,64 @@ impl Runtime {
         if !cwd.is_absolute() {
             return Err((INVALID_PARAMS, "`cwd` must be an absolute path".into()));
         }
-        if self.choice.is_none() {
+        if !cwd.is_dir() {
+            return Err((INVALID_PARAMS, format!("`cwd` does not exist: {}", cwd.display())));
+        }
+        // The model a new session runs: the request's `model`, else the process default.
+        let choice = match params
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            Some(text) => match resolve_request_choice(&self.connections, text) {
+                Ok(choice) => Some(choice),
+                Err((code, message)) => return Err((code, message)),
+            },
+            None => self.choice.clone(),
+        };
+        let Some(choice) = choice else {
             return Err((
                 INTERNAL_ERROR,
                 "no model is connected; save a connection and a model in Barehand's Settings, or pass `-m`".into(),
             ));
+        };
+        // The effort a new session starts with: the request's `effort` when the model takes it,
+        // then the connection's default effort, then the process default, then the model default.
+        let requested_effort = params
+            .get("effort")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|effort| !effort.is_empty());
+        let connection = self
+            .connections
+            .get(choice.connection_index)
+            .ok_or((INTERNAL_ERROR, "the selected model is no longer available".to_owned()))?;
+        let offered = self.efforts_for(&choice);
+        if let Some(effort) = requested_effort
+            && !offered.iter().any(|option| option == effort)
+        {
+            return Err((
+                INVALID_PARAMS,
+                format!("unknown effort `{effort}`; choose one of the model's levels"),
+            ));
         }
-        if !cwd.is_dir() {
-            return Err((INVALID_PARAMS, format!("`cwd` does not exist: {}", cwd.display())));
-        }
+        let effort = requested_effort
+            .map(str::to_owned)
+            .or_else(|| connection_default_effort(connection, &choice.reference.model))
+            .or_else(|| self.effort.clone())
+            .or_else(|| self.config.default_effort.clone())
+            .and_then(|value| fit_effort_local(Some(&value), &offered));
         let store = self.store.clone();
         let mut meta = store
             .create(&cwd.to_string_lossy())
             .map_err(|error| (INTERNAL_ERROR, format!("the session could not be created: {error}")))?;
         meta.title = "ACP session".into();
         meta.title_auto = true;
-        meta.provider = self.choice.as_ref().map(|choice| choice.reference.provider.clone());
-        meta.model = self.choice.as_ref().map(|choice| choice.reference.model.clone());
-        meta.effort = self.effort.clone().or_else(|| self.config.default_effort.clone());
+        meta.provider = Some(choice.reference.provider.clone());
+        meta.model = Some(choice.reference.model.clone());
+        meta.effort = effort.clone();
+        capture_connection(&mut meta, connection);
         store
             .save_meta(&meta)
             .map_err(|error| (INTERNAL_ERROR, format!("the session could not be saved: {error}")))?;
@@ -422,8 +493,8 @@ impl Runtime {
             id: session_id.clone(),
             cwd,
             transcript: files.transcript(),
-            choice: None,
-            effort: None,
+            choice: Some(choice),
+            effort,
             mcp,
         });
         Ok(session_id)
@@ -452,13 +523,44 @@ impl Runtime {
             .unwrap_or_default();
         let efforts = choice
             .as_ref()
-            .map(|choice| choice.model.efforts.clone())
+            .map(|choice| self.efforts_for(choice))
             .unwrap_or_default();
+        // The editor's current value is the level actually in effect, but only when the model
+        // offers it as a choice; an effort a model with no picker carries over shows `default`.
         let current_effort = self
-            .sessions
-            .get(session_id)
-            .and_then(|session| session.effort.as_deref());
-        config_options(&models, &current_model, &efforts, current_effort)
+            .effective_effort(session_id, choice.as_ref())
+            .filter(|effort| efforts.iter().any(|option| option == effort));
+        config_options(&models, &current_model, &efforts, current_effort.as_deref())
+    }
+
+    /// The effort levels a model offers on its connection, exactly as the GUI picker lists them:
+    /// the catalogue's list with `persistent` appended when the connection offers it. An empty
+    /// list means the model has no effort picker.
+    fn efforts_for(&self, choice: &ModelChoice) -> Vec<String> {
+        let connection = self.connections.get(choice.connection_index);
+        barehand_core::models::efforts_for_model(
+            connection.map_or(barehand_core::models::ApiStyle::Responses, |connection| {
+                connection.style
+            }),
+            &choice.model.efforts,
+        )
+    }
+
+    /// The effort a turn of this session runs with, the same chain the GUI's `current_effort`
+    /// uses: the session's own choice, then the connection's default for the model, then the
+    /// process `-e` default, then the config default. The chain ends at `None` (the model's own
+    /// default) when none of them names a level.
+    fn effective_effort(&self, session_id: &str, choice: Option<&ModelChoice>) -> Option<String> {
+        if let Some(effort) = self.sessions.get(session_id).and_then(|session| session.effort.clone()) {
+            return Some(effort);
+        }
+        let choice = choice?;
+        let connection = self.connections.get(choice.connection_index)?;
+        connection_default_effort(connection, &choice.reference.model)
+            .or_else(|| self.effort.clone())
+            .or_else(|| self.config.default_effort.clone())
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
     }
 
     /// The `session/new`, `session/resume` and `session/load` result: id, modes and config options.
@@ -493,7 +595,9 @@ impl Runtime {
     }
 
     /// `session/set_config_option`: `model` picks a connected model, `effort` a level of the
-    /// current model; `default` clears the effort choice.
+    /// current model; `default` clears the effort choice. Every choice is written back to
+    /// `session.json` so a later `session/load` or `session/resume` runs the same model and effort
+    /// the picker showed, like the GUI's conversation metadata.
     fn set_config_option(&mut self, params: &Value) -> Result<Value, (i64, String)> {
         let session_id = params
             .get("sessionId")
@@ -521,40 +625,74 @@ impl Runtime {
                 "session/set_config_option needs a string `value`".to_owned(),
             ))?
             .to_owned();
-        if !self.sessions.contains_key(&session_id) {
-            return Err((INVALID_PARAMS, format!("unknown session `{session_id}`")));
-        }
+        let session = self
+            .sessions
+            .get(&session_id)
+            .cloned()
+            .ok_or((INVALID_PARAMS, format!("unknown session `{session_id}`")))?;
+        let previous = self.session_choice(&session_id);
+        let mut meta = self
+            .store()
+            .load(&session_id)
+            .map_err(|_| (RESOURCE_NOT_FOUND, format!("unknown session `{session_id}`")))?;
         if config_id == "model" {
-            let Some(reference) = ModelRef::parse(value.trim()) else {
-                return Err((
-                    INVALID_PARAMS,
-                    format!("invalid model reference `{value}`; use <connection>/<model>"),
-                ));
+            let choice = resolve_request_choice(&self.connections, &value)?;
+            let connection = self
+                .connections
+                .get(choice.connection_index)
+                .ok_or((INVALID_PARAMS, "the selected model is no longer available".to_owned()))?;
+            // The effort the session had is fitted to the new model's levels; a session with no
+            // explicit effort keeps following its connection/config defaults.
+            let offered = self.efforts_for(&choice);
+            meta.provider = Some(choice.reference.provider.clone());
+            meta.model = Some(choice.reference.model.clone());
+            meta.effort = match session.effort.as_deref() {
+                Some(effort) => fit_effort_local(Some(effort), &offered),
+                None => None,
             };
-            let choice =
-                resolve_model(&self.connections, &reference).map_err(|error| (INVALID_PARAMS, error.to_string()))?;
-            if let Some(session) = self.sessions.get_mut(&session_id) {
-                session.choice = Some(choice);
-                session.effort = None;
+            // Picking a model again takes a fresh snapshot of the connection's settings.
+            meta.connection = None;
+            capture_connection(&mut meta, connection);
+            self.store()
+                .save_meta(&meta)
+                .map_err(|error| (INTERNAL_ERROR, format!("the model could not be saved: {error}")))?;
+            if let Some(slot) = self.sessions.get_mut(&session_id) {
+                slot.choice = Some(choice);
+                slot.effort = meta.effort.clone();
             }
+            self.emit_config_update(&session_id);
             return Ok(json!({"configOptions": self.config_options_for(&session_id)}));
         }
-        let efforts = self
-            .session_choice(&session_id)
-            .map(|choice| choice.model.efforts)
+        let offered = previous
+            .as_ref()
+            .map(|choice| self.efforts_for(choice))
             .unwrap_or_default();
-        if value != "default" && !efforts.iter().any(|effort| effort == &value) {
+        if value != "default" && !offered.iter().any(|effort| effort == &value) {
             return Err((
                 INVALID_PARAMS,
                 format!("unknown effort `{value}`; choose default or one of the model's levels"),
             ));
         }
-        let session = self
-            .sessions
-            .get_mut(&session_id)
-            .ok_or((INVALID_PARAMS, format!("unknown session `{session_id}`")))?;
-        session.effort = (value != "default").then_some(value);
+        let effort = (value != "default").then_some(value);
+        meta.effort = effort.clone();
+        self.store()
+            .save_meta(&meta)
+            .map_err(|error| (INTERNAL_ERROR, format!("the effort could not be saved: {error}")))?;
+        if let Some(slot) = self.sessions.get_mut(&session_id) {
+            slot.effort = effort;
+        }
+        self.emit_config_update(&session_id);
         Ok(json!({"configOptions": self.config_options_for(&session_id)}))
+    }
+
+    /// Tell the client its select values changed, so an editor that opened the session before the
+    /// change keeps showing the model and effort actually in effect.
+    fn emit_config_update(&self, session_id: &str) {
+        update(
+            &self.writer,
+            session_id,
+            json!({"sessionUpdate": "config_option_update", "configOptions": self.config_options_for(session_id)}),
+        );
     }
 
     fn handle_prompt(&mut self, id: Value, params: &Value) {
@@ -598,29 +736,54 @@ impl Runtime {
             self.error(id, INTERNAL_ERROR, "the selected model is no longer available");
             return;
         };
+        let effort = self.effective_effort(&session_id, Some(&choice));
+        // As the GUI does when a message is sent, record the model and effort this turn runs and
+        // pin the connection snapshot when the conversation has none, so a later connection edit
+        // only affects conversations started afterwards.
+        let meta_connection = match self.store().load(&session_id) {
+            Ok(mut meta) => {
+                meta.provider = Some(choice.reference.provider.clone());
+                meta.model = Some(choice.reference.model.clone());
+                meta.effort = effort.clone();
+                capture_connection(&mut meta, connection);
+                if let Err(error) = self.store().save_meta(&meta) {
+                    eprintln!("barehand: the session metadata could not be saved: {error}");
+                }
+                meta.connection
+            }
+            Err(error) => {
+                eprintln!("barehand: the session metadata could not be read: {error}");
+                None
+            }
+        };
+        // A conversation keeps the connection settings it started with, as the GUI does: the
+        // snapshot in `session.json` pins address, wire API and extra request fields until the
+        // model is picked again.
+        let (style, base_url, extra_body) = turn_wire(meta_connection.as_ref(), connection);
         let (cache_keepalive_s, cache_keepalive_max) = connection.cache_keepalive(&self.config);
         let mut turn = TurnConfig::base(
             session.transcript.clone(),
             session.cwd.clone(),
             session.id.clone(),
-            connection.style,
-            connection.base_url.clone(),
+            style,
+            base_url,
             choice.reference.model.clone(),
             self.transport.clone(),
         );
-        turn.service_id = connection.id.clone();
+        turn.service_id = connection.service.id.to_owned();
         turn.context_window = choice.model.context_window;
         turn.input_type = choice.model.input_type();
         turn.api_key = connection.api_key.clone();
-        turn.effort = session
-            .effort
-            .clone()
-            .or_else(|| self.effort.clone())
-            .or_else(|| self.config.default_effort.clone());
-        turn.extra_body = extra_body_for(connection);
+        turn.effort = effort;
+        turn.extra_body = extra_body;
+        turn.max_output_tokens = choice.model.max_output;
         turn.prompt_cache_key = Some(prompt_cache_key(&session.id));
         if let Err(error) = connection.authenticate(&mut turn, &cancel) {
-            self.error(id.clone(), INTERNAL_ERROR, &format!("{} sign-in: {error}", connection.sign_in_name()));
+            self.error(
+                id.clone(),
+                INTERNAL_ERROR,
+                &format!("{} sign-in: {error}", connection.sign_in_name()),
+            );
             return;
         }
         turn.tools = vec![shell_tool(&session.cwd)];
@@ -635,7 +798,7 @@ impl Runtime {
                 let Some((server, spec)) = mcp.servers.get(*index) else {
                     return "The MCP server for this session is no longer configured.".to_owned();
                 };
-                match Client::open(spec, Duration::from_secs(60)) {
+                match Client::open_named(server, spec, Duration::from_secs(60)) {
                     Ok(mut client) => match client.call(original, args.clone()) {
                         Ok(value) => {
                             let text = result_text(&value);
@@ -880,13 +1043,45 @@ impl Runtime {
         } else {
             Vec::new()
         };
+        // The model the session last ran, so a resumed session continues where it left off. A
+        // model whose connection was removed or disabled falls back to the process default.
+        let choice = meta
+            .model_ref()
+            .and_then(|reference| resolve_model(&self.connections, &reference).ok());
+        let effort = meta
+            .effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|effort| !effort.is_empty())
+            .map(str::to_owned);
+        // A stored level the model no longer offers is fitted to the model this session runs, as a
+        // model switch is: the picker hides a level the model does not offer, so a turn must not
+        // run one either.
+        let effort = match (choice.as_ref().or(self.choice.as_ref()), effort) {
+            (Some(running), Some(effort)) => fit_effort_local(Some(&effort), &self.efforts_for(running)),
+            (_, effort) => effort,
+        };
+        // MCP servers the load request names are tried first; without them the session keeps the
+        // tools of the session's earlier `session/new` for this process.
+        let mcp = if params
+            .get("mcpServers")
+            .and_then(Value::as_array)
+            .is_some_and(|entries| !entries.is_empty())
+        {
+            start_mcp(params)
+        } else {
+            self.mcp
+                .get(&meta.id)
+                .cloned()
+                .unwrap_or_else(|| Arc::new(SessionMcp::default()))
+        };
         self.open_session(Session {
             id: meta.id.clone(),
             cwd: PathBuf::from(&meta.cwd),
             transcript: files.transcript(),
-            choice: None,
-            effort: None,
-            mcp: Arc::new(SessionMcp::default()),
+            choice,
+            effort,
+            mcp,
         });
         Ok((meta.id, updates))
     }
@@ -966,11 +1161,14 @@ fn paths_match(left: &str, right: &str) -> bool {
     normal(left) == normal(right)
 }
 
-/// The transcript's user and assistant messages as `session/update` payloads, in order.
+/// The transcript's user and assistant messages as `session/update` payloads, in order. A user
+/// message's images are replayed as ACP image content next to its text, so a restored conversation
+/// keeps the pictures it sent. A purely visual message still produces its image chunks.
 fn replay_updates(items: &[Value]) -> Vec<Value> {
     let mut updates = Vec::new();
     for item in items {
-        let kind = if transcript::is_message(item, "user") {
+        let user = transcript::is_message(item, "user");
+        let kind = if user {
             "user_message_chunk"
         } else if transcript::is_message(item, "assistant") {
             "agent_message_chunk"
@@ -978,15 +1176,38 @@ fn replay_updates(items: &[Value]) -> Vec<Value> {
             continue;
         };
         let text = transcript::text_of(item);
-        if text.trim().is_empty() {
+        if !text.trim().is_empty() {
+            updates.push(json!({
+                "sessionUpdate": kind,
+                "content": {"type": "text", "text": text},
+            }));
+        }
+        if !user {
             continue;
         }
-        updates.push(json!({
-            "sessionUpdate": kind,
-            "content": {"type": "text", "text": text},
-        }));
+        for (url, _detail) in transcript::images_of(item) {
+            let Some((mime, data)) = data_uri_parts(&url) else {
+                continue;
+            };
+            updates.push(json!({
+                "sessionUpdate": "user_message_chunk",
+                "content": {"type": "image", "mimeType": mime, "data": data},
+            }));
+        }
     }
     updates
+}
+
+/// Split a `data:<mime>;base64,<data>` URI into its MIME type and base64 payload. None for any
+/// other URI (a local path or an `https:` URL), which ACP image content cannot carry.
+fn data_uri_parts(url: &str) -> Option<(String, String)> {
+    let rest = url.strip_prefix("data:")?;
+    let (meta, data) = rest.split_once(',')?;
+    let mime = meta.strip_suffix(";base64")?;
+    if mime.trim().is_empty() || data.is_empty() {
+        return None;
+    }
+    Some((mime.to_owned(), data.to_owned()))
 }
 
 /// Start the MCP servers a `session/new` request asked for and collect the tools they offer. A
@@ -1005,7 +1226,7 @@ fn start_mcp(params: &Value) -> Arc<SessionMcp> {
             continue;
         };
         let index = servers.len();
-        let mut client = match Client::open(&spec, Duration::from_secs(30)) {
+        let mut client = match Client::open_named(&server, &spec, Duration::from_secs(30)) {
             Ok(client) => client,
             Err(error) => {
                 eprintln!("barehand: MCP server {server} could not start: {error}");
@@ -1420,6 +1641,40 @@ fn available_models(connections: &[ResolvedConnection]) -> Vec<(String, String)>
     rows
 }
 
+/// Resolve a `session/new` or `session/set_config_option` model reference. The returned error is
+/// the JSON-RPC code and message the client sees: a malformed reference or a connection that is
+/// gone is `INVALID_PARAMS`, while a model that cannot be turned on (no context window, missing
+/// key, no base URL) names the setting to fix, as the GUI's `validate_turnable` does.
+fn resolve_request_choice(connections: &[ResolvedConnection], value: &str) -> Result<ModelChoice, (i64, String)> {
+    let Some(reference) = ModelRef::parse(value.trim()) else {
+        return Err((
+            INVALID_PARAMS,
+            format!("invalid model reference `{value}`; use <connection>/<model>"),
+        ));
+    };
+    let choice = resolve_model(connections, &reference).map_err(|error| (INVALID_PARAMS, error.to_string()))?;
+    let connection = &connections[choice.connection_index];
+    if choice.model.context_window.is_none_or(|window| window == 0) {
+        return Err((
+            INVALID_PARAMS,
+            format!(
+                "{} has no context window. Add one in Settings → Models.",
+                connection.service.name
+            ),
+        ));
+    }
+    Ok(choice)
+}
+
+/// Fit the effort a session already chose to the levels the new model offers, using the shared
+/// rule the GUI's picker uses: an offered level stays; `persistent` stays when the model offers it
+/// and otherwise falls back to the closest fixed level; `none` is avoided while another level
+/// exists; an empty choice list means the model has no effort picker. A session with no explicit
+/// effort (`None`) keeps following its connection and config defaults.
+fn fit_effort_local(current: Option<&str>, offered: &[String]) -> Option<String> {
+    barehand_core::models::fit_effort_choice(current, offered)
+}
+
 /// The single mode Barehand offers to ACP clients.
 fn modes_json() -> Value {
     json!({
@@ -1745,7 +2000,8 @@ fn emit_event(
         AgentEvent::Notice { text } => {
             eprintln!("barehand: {text}");
         }
-        AgentEvent::TurnStarted { .. }
+        AgentEvent::InputAccepted
+        | AgentEvent::TurnStarted { .. }
         | AgentEvent::Retrying { .. }
         | AgentEvent::UserSteer { .. }
         | AgentEvent::TurnEnd { .. } => {}
@@ -2397,5 +2653,481 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             json!("agent_message_chunk")
         );
         assert!(message.get("id").is_none());
+    }
+
+    // ---- ACP model/effort persistence, replay and startup-failure tests ----
+
+    /// A test connection on the keyless Ollama service, with an explicit model catalogue.
+    fn test_connection(id: &str, models: Vec<barehand_core::models::ModelEntry>) -> ResolvedConnection {
+        let service = barehand_core::models::SERVICES
+            .iter()
+            .find(|service| service.id == "ollama")
+            .expect("the ollama service");
+        ResolvedConnection {
+            id: id.to_owned(),
+            label: id.to_owned(),
+            service,
+            config: None,
+            base_url: service.default_base.to_owned(),
+            style: service.api_style,
+            api_key: None,
+            key_error: None,
+            key_env: None,
+            connected: true,
+            models,
+            default_model: None,
+        }
+    }
+
+    fn test_model(id: &str, context_window: Option<u32>, efforts: &[&str]) -> barehand_core::models::ModelEntry {
+        barehand_core::models::ModelEntry {
+            id: id.to_owned(),
+            label: id.to_owned(),
+            context_window,
+            efforts: efforts.iter().map(|effort| (*effort).to_owned()).collect(),
+            ..barehand_core::models::ModelEntry::default()
+        }
+    }
+
+    fn test_runtime(root: &Path, connections: Vec<ResolvedConnection>, choice: Option<ModelChoice>) -> Runtime {
+        let (writer, _) = buffer_writer();
+        let (_tx, response_rx) = mpsc::channel::<Value>();
+        Runtime {
+            config: Config::default(),
+            connections,
+            choice,
+            effort: None,
+            client_caps: ClientCapabilities::default(),
+            engine: None,
+            transport: Arc::new(WinHttpTransport::default()),
+            store: SessionStore::new(Paths::rooted(root)),
+            writer,
+            sessions: BTreeMap::new(),
+            mcp: BTreeMap::new(),
+            cancels: Arc::new(Mutex::new(BTreeMap::new())),
+            responses: Arc::new(Mutex::new(response_rx)),
+            next_request_id: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn test_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "barehand-acp-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|time| time.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).expect("create the test root");
+        root
+    }
+
+    fn test_choice(
+        connection_index: usize,
+        provider: &str,
+        model: &str,
+        context_window: u32,
+        efforts: &[&str],
+    ) -> ModelChoice {
+        ModelChoice {
+            connection_index,
+            reference: ModelRef {
+                provider: provider.to_owned(),
+                model: model.to_owned(),
+            },
+            model: test_model(model, Some(context_window), efforts),
+            known: true,
+        }
+    }
+
+    #[test]
+    fn fitting_an_effort_matches_the_gui_picker_rule() {
+        let full: Vec<String> = ["low", "medium", "high", "xhigh", "max"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let basic: Vec<String> = ["low", "high", "max"].iter().map(|s| (*s).to_owned()).collect();
+        let with_persistent: Vec<String> = ["low", "high", "max", "persistent"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        // A level the model still offers is kept.
+        assert_eq!(fit_effort_local(Some("high"), &full), Some("high".into()));
+        // A level it does not offer moves to the closest level, preferring the higher on a tie.
+        assert_eq!(
+            fit_effort_local(Some("medium"), &["low".into(), "high".into()]),
+            Some("high".into())
+        );
+        assert_eq!(fit_effort_local(Some("xhigh"), &basic), Some("max".into()));
+        assert_eq!(fit_effort_local(Some("xhigh"), &full), Some("xhigh".into()));
+        // `none`/`minimal` are not fitting targets while another level exists.
+        assert_eq!(
+            fit_effort_local(Some("medium"), &["none".into(), "low".into()]),
+            Some("low".into())
+        );
+        // `persistent` stays while offered and falls back to a fixed level when not.
+        assert_eq!(
+            fit_effort_local(Some("persistent"), &with_persistent),
+            Some("persistent".into())
+        );
+        assert_eq!(fit_effort_local(Some("persistent"), &full), Some("max".into()));
+        // No current effort has nothing to fit; an empty list keeps the choice as typed.
+        assert_eq!(fit_effort_local(None, &full), None);
+        assert_eq!(fit_effort_local(Some("xhigh"), &[]), Some("xhigh".into()));
+    }
+
+    #[test]
+    fn new_session_persists_the_model_and_effort_it_starts_with() {
+        let root = test_root("new-session");
+        let work = test_root("new-session-cwd");
+        let connections = vec![test_connection(
+            "ollama",
+            vec![test_model("m1", Some(128_000), &["low", "high", "max"])],
+        )];
+        let choice = test_choice(0, "ollama", "m1", 128_000, &["low", "high", "max"]);
+        let mut runtime = test_runtime(&root, connections, Some(choice));
+        let session_id = runtime
+            .new_session(&json!({"cwd": work.to_string_lossy(), "effort": "max"}))
+            .expect("a session starts");
+        let meta = runtime.store().load(&session_id).unwrap();
+        assert_eq!(meta.provider.as_deref(), Some("ollama"));
+        assert_eq!(meta.model.as_deref(), Some("m1"));
+        assert_eq!(meta.effort.as_deref(), Some("max"), "the requested effort is stored");
+        assert!(meta.connection.is_some(), "the connection snapshot is captured");
+        let state = runtime.session_state(&session_id);
+        assert_eq!(state["configOptions"][0]["currentValue"], json!("ollama/m1"));
+        assert_eq!(state["configOptions"][1]["currentValue"], json!("max"));
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(work);
+    }
+
+    #[test]
+    fn new_session_rejects_an_unusable_model_or_effort() {
+        let root = test_root("new-reject");
+        let work = test_root("new-reject-cwd");
+        let connections = vec![test_connection(
+            "ollama",
+            vec![test_model("m1", Some(128_000), &["low", "high"])],
+        )];
+        let choice = test_choice(0, "ollama", "m1", 128_000, &["low", "high"]);
+        let mut runtime = test_runtime(&root, connections, Some(choice));
+        // An effort the model does not offer is refused.
+        let (code, message) = runtime
+            .new_session(&json!({"cwd": work.to_string_lossy(), "effort": "ultra"}))
+            .unwrap_err();
+        assert_eq!(code, INVALID_PARAMS);
+        assert!(message.contains("ultra"), "{message}");
+        // A model reference whose connection is unknown is refused.
+        let (code, message) = runtime
+            .new_session(&json!({"cwd": work.to_string_lossy(), "model": "nowhere/m"}))
+            .unwrap_err();
+        assert_eq!(code, INVALID_PARAMS);
+        assert!(message.contains("nowhere"), "{message}");
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(work);
+    }
+
+    #[test]
+    fn load_session_restores_the_model_and_effort_from_the_session_metadata() {
+        let root = test_root("load");
+        let work = test_root("load-cwd");
+        let connections = vec![test_connection(
+            "ollama",
+            vec![
+                test_model("m1", Some(128_000), &["low", "high", "max"]),
+                test_model("m2", Some(256_000), &["low", "medium", "high"]),
+            ],
+        )];
+        let default_choice = test_choice(0, "ollama", "m1", 128_000, &["low", "high", "max"]);
+        // Write a stored session whose metadata names m2 at `medium`, as the picker would.
+        let store = SessionStore::new(Paths::rooted(&root));
+        let mut meta = store.create(&work.to_string_lossy()).unwrap();
+        meta.provider = Some("ollama".into());
+        meta.model = Some("m2".into());
+        meta.effort = Some("medium".into());
+        store.save_meta(&meta).unwrap();
+
+        let mut runtime = test_runtime(&root, connections, Some(default_choice));
+        let params = json!({"sessionId": meta.id, "cwd": work.to_string_lossy()});
+        let (session_id, updates) = runtime.load_session(&params, false).expect("the session loads");
+        assert_eq!(session_id, meta.id);
+        assert!(updates.is_empty());
+        let state = runtime.session_state(&session_id);
+        assert_eq!(
+            state["configOptions"][0]["currentValue"],
+            json!("ollama/m2"),
+            "the session runs the stored model, not the process default"
+        );
+        assert_eq!(state["configOptions"][1]["currentValue"], json!("medium"));
+        let loaded = runtime.sessions.get(&session_id).unwrap();
+        assert_eq!(loaded.choice.as_ref().unwrap().reference.model, "m2");
+        assert_eq!(loaded.effort.as_deref(), Some("medium"));
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(work);
+    }
+
+    #[test]
+    fn load_session_falls_back_to_the_default_when_the_stored_model_is_gone() {
+        let root = test_root("load-gone");
+        let work = test_root("load-gone-cwd");
+        let connections = vec![test_connection(
+            "ollama",
+            vec![test_model("m1", Some(128_000), &["low", "high"])],
+        )];
+        let default_choice = test_choice(0, "ollama", "m1", 128_000, &["low", "high"]);
+        let store = SessionStore::new(Paths::rooted(&root));
+        let mut meta = store.create(&work.to_string_lossy()).unwrap();
+        meta.provider = Some("removed-connection".into());
+        meta.model = Some("gone-model".into());
+        meta.effort = Some("high".into());
+        store.save_meta(&meta).unwrap();
+        let mut runtime = test_runtime(&root, connections, Some(default_choice));
+        let params = json!({"sessionId": meta.id, "cwd": work.to_string_lossy()});
+        let (session_id, _) = runtime.load_session(&params, false).expect("the session loads");
+        let state = runtime.session_state(&session_id);
+        assert_eq!(state["configOptions"][0]["currentValue"], json!("ollama/m1"));
+        assert_eq!(state["configOptions"][1]["currentValue"], json!("high"));
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(work);
+    }
+
+    #[test]
+    fn load_session_fits_a_stored_effort_the_model_no_longer_offers() {
+        let root = test_root("load-stale-effort");
+        let work = test_root("load-stale-effort-cwd");
+        let connections = vec![test_connection(
+            "ollama",
+            vec![test_model("m1", Some(128_000), &["low", "high"])],
+        )];
+        let default_choice = test_choice(0, "ollama", "m1", 128_000, &["low", "high"]);
+        // A session stored with a level the model no longer offers, as an earlier catalogue or
+        // another client could have left it.
+        let store = SessionStore::new(Paths::rooted(&root));
+        let mut meta = store.create(&work.to_string_lossy()).unwrap();
+        meta.provider = Some("ollama".into());
+        meta.model = Some("m1".into());
+        meta.effort = Some("xhigh".into());
+        store.save_meta(&meta).unwrap();
+
+        let mut runtime = test_runtime(&root, connections, Some(default_choice));
+        let params = json!({"sessionId": meta.id, "cwd": work.to_string_lossy()});
+        let (session_id, _) = runtime.load_session(&params, false).expect("the session loads");
+        // The picker cannot show a level the model does not offer, so the turn must not run one
+        // either: the stored level is fitted to the model, as a model switch does.
+        assert_eq!(
+            runtime.sessions.get(&session_id).unwrap().effort.as_deref(),
+            Some("high")
+        );
+        assert_eq!(runtime.effective_effort(&session_id, None).as_deref(), Some("high"));
+        assert_eq!(
+            runtime.session_state(&session_id)["configOptions"][1]["currentValue"],
+            json!("high")
+        );
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(work);
+    }
+
+    #[test]
+    fn switching_models_keeps_or_fits_the_effort_and_writes_session_json() {
+        let root = test_root("switch");
+        let work = test_root("switch-cwd");
+        let connections = vec![test_connection(
+            "ollama",
+            vec![
+                test_model("m1", Some(128_000), &["low", "medium", "high", "xhigh", "max"]),
+                test_model("m2", Some(256_000), &["low", "medium"]),
+                test_model("m3", Some(64_000), &[]),
+            ],
+        )];
+        let default_choice = test_choice(0, "ollama", "m1", 128_000, &["low", "medium", "high", "xhigh", "max"]);
+        let mut runtime = test_runtime(&root, connections, Some(default_choice));
+        let session_id = runtime
+            .new_session(&json!({"cwd": work.to_string_lossy(), "effort": "high"}))
+            .unwrap();
+
+        // Switch to a model that does not offer `high`: the effort is fitted to `medium`.
+        runtime
+            .set_config_option(&json!({"sessionId": session_id, "configId": "model", "value": "ollama/m2"}))
+            .expect("the model switches");
+        let meta = runtime.store().load(&session_id).unwrap();
+        assert_eq!(meta.provider.as_deref(), Some("ollama"));
+        assert_eq!(meta.model.as_deref(), Some("m2"));
+        assert_eq!(meta.effort.as_deref(), Some("medium"), "the effort was fitted on disk");
+        assert_eq!(
+            runtime.sessions.get(&session_id).unwrap().effort.as_deref(),
+            Some("medium")
+        );
+
+        // Back to the original model: `medium` is offered by m1 and stays.
+        runtime
+            .set_config_option(&json!({"sessionId": session_id, "configId": "model", "value": "ollama/m1"}))
+            .expect("the model switches back");
+        let meta = runtime.store().load(&session_id).unwrap();
+        assert_eq!(meta.model.as_deref(), Some("m1"));
+        assert_eq!(meta.effort.as_deref(), Some("medium"));
+
+        // Choose an explicit level, then switch to a model with no effort levels: an empty offered
+        // list keeps the chosen level as typed, as the shared fit rule does, while the editor's
+        // select shows `default` because the model has no picker.
+        runtime
+            .set_config_option(&json!({"sessionId": session_id, "configId": "effort", "value": "xhigh"}))
+            .expect("the effort is chosen");
+        assert_eq!(
+            runtime.store().load(&session_id).unwrap().effort.as_deref(),
+            Some("xhigh")
+        );
+        runtime
+            .set_config_option(&json!({"sessionId": session_id, "configId": "model", "value": "ollama/m3"}))
+            .expect("the model switches to one without effort levels");
+        let meta = runtime.store().load(&session_id).unwrap();
+        assert_eq!(
+            meta.effort.as_deref(),
+            Some("xhigh"),
+            "an empty level list keeps the choice"
+        );
+        assert_eq!(
+            runtime.session_state(&session_id)["configOptions"][1]["currentValue"],
+            json!("default")
+        );
+
+        // A model without a context window is refused and the session stays unchanged.
+        let mut connections = runtime.connections.clone();
+        connections[0].models.push(test_model("no-window", None, &["low"]));
+        runtime.connections = connections;
+        let error = runtime
+            .set_config_option(&json!({"sessionId": session_id, "configId": "model", "value": "ollama/no-window"}))
+            .unwrap_err();
+        assert_eq!(error.0, INVALID_PARAMS);
+        assert!(error.1.contains("context window"), "{}", error.1);
+        assert_eq!(runtime.store().load(&session_id).unwrap().model.as_deref(), Some("m3"));
+
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(work);
+    }
+
+    #[test]
+    fn an_effort_choice_must_be_offered_by_the_current_model() {
+        let root = test_root("effort-valid");
+        let work = test_root("effort-valid-cwd");
+        let connections = vec![test_connection(
+            "ollama",
+            vec![test_model("m1", Some(128_000), &["low", "high"])],
+        )];
+        let default_choice = test_choice(0, "ollama", "m1", 128_000, &["low", "high"]);
+        let mut runtime = test_runtime(&root, connections, Some(default_choice));
+        let session_id = runtime.new_session(&json!({"cwd": work.to_string_lossy()})).unwrap();
+        let error = runtime
+            .set_config_option(&json!({"sessionId": session_id, "configId": "effort", "value": "xhigh"}))
+            .unwrap_err();
+        assert_eq!(error.0, INVALID_PARAMS);
+        runtime
+            .set_config_option(&json!({"sessionId": session_id, "configId": "effort", "value": "high"}))
+            .unwrap();
+        assert_eq!(
+            runtime.store().load(&session_id).unwrap().effort.as_deref(),
+            Some("high")
+        );
+        runtime
+            .set_config_option(&json!({"sessionId": session_id, "configId": "effort", "value": "default"}))
+            .unwrap();
+        assert_eq!(runtime.store().load(&session_id).unwrap().effort, None);
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(work);
+    }
+
+    #[test]
+    fn replay_sends_user_images_as_acp_image_content_and_skips_empty_text() {
+        let items = vec![
+            transcript::user_message(
+                "look at this",
+                &[("data:image/png;base64,AAAA".to_owned(), "auto".to_owned())],
+            ),
+            // A purely visual message has no text but must still produce its image chunk.
+            transcript::user_message("", &[("data:image/jpeg;base64,BBBB".to_owned(), "auto".to_owned())]),
+            transcript::assistant_message("I see it"),
+        ];
+        let updates = replay_updates(&items);
+        assert_eq!(updates.len(), 4, "text, image, image and assistant text");
+        assert_eq!(updates[0]["content"]["type"], json!("text"));
+        assert_eq!(updates[0]["content"]["text"], json!("look at this"));
+        assert_eq!(updates[1]["sessionUpdate"], json!("user_message_chunk"));
+        assert_eq!(updates[1]["content"]["type"], json!("image"));
+        assert_eq!(updates[1]["content"]["mimeType"], json!("image/png"));
+        assert_eq!(updates[1]["content"]["data"], json!("AAAA"));
+        assert_eq!(updates[2]["sessionUpdate"], json!("user_message_chunk"));
+        assert_eq!(updates[2]["content"]["type"], json!("image"));
+        assert_eq!(updates[2]["content"]["mimeType"], json!("image/jpeg"));
+        assert_eq!(updates[2]["content"]["data"], json!("BBBB"));
+        assert_eq!(updates[3]["sessionUpdate"], json!("agent_message_chunk"));
+        let text_chunks: Vec<&Value> = updates
+            .iter()
+            .filter(|update| update["content"]["type"] == json!("text"))
+            .collect();
+        assert_eq!(
+            text_chunks.len(),
+            2,
+            "no empty text chunk was sent for the image-only message"
+        );
+        // A non-data URI (a local path) is skipped rather than sent as broken base64.
+        let local = transcript::user_message("see", &[("C:/work/images/a.png".to_owned(), "auto".to_owned())]);
+        let updates = replay_updates(&[local]);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0]["content"]["type"], json!("text"));
+    }
+
+    #[test]
+    fn a_startup_failure_reports_one_short_line_on_stdout_before_the_exit_code() {
+        let root = test_root("startup-failure");
+        let paths = Paths::rooted(&root);
+        let config = Config::default();
+        let mut lines: Vec<String> = Vec::new();
+        let code = run_reporting(
+            &config,
+            &paths,
+            Some("no-such-connection/model".to_owned()),
+            None,
+            &mut |line| lines.push(line.to_owned()),
+        );
+        assert_eq!(code, crate::delegate::EXIT_CONFIG);
+        assert_eq!(lines.len(), 1, "exactly one diagnostic line");
+        assert!(lines[0].contains("no-such-connection/model"), "{}", lines[0]);
+        assert!(lines[0].starts_with("barehand: "), "{}", lines[0]);
+        assert!(lines[0].ends_with('\n'));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn load_without_mcp_servers_keeps_the_sessions_cached_tools_and_never_probes() {
+        // `session/load` without `mcpServers` keeps whatever the live session already offered, and
+        // without a live session starts with none: no server probing is triggered.
+        let root = test_root("mcp-load");
+        let work = test_root("mcp-load-cwd");
+        let connections = vec![test_connection(
+            "ollama",
+            vec![test_model("m1", Some(128_000), &["low", "high"])],
+        )];
+        let default_choice = test_choice(0, "ollama", "m1", 128_000, &["low", "high"]);
+        let store = SessionStore::new(Paths::rooted(&root));
+        let meta = store.create(&work.to_string_lossy()).unwrap();
+        let mut runtime = test_runtime(&root, connections, Some(default_choice));
+        // A session already open in this process with MCP tools cached by its `session/new`.
+        let cached = Arc::new(SessionMcp {
+            tools: vec![ToolSpec {
+                name: "mcp_mock_echo".into(),
+                description: "Echo".into(),
+                parameters: json!({"type": "object"}),
+            }],
+            lookup: BTreeMap::from([("mcp_mock_echo".to_owned(), (0usize, "echo".to_owned()))]),
+            servers: Arc::new(Vec::new()),
+        });
+        runtime.mcp.insert(meta.id.clone(), cached.clone());
+        let params = json!({"sessionId": meta.id, "cwd": work.to_string_lossy(), "mcpServers": []});
+        let (session_id, _) = runtime.load_session(&params, false).expect("the session loads");
+        let loaded = runtime.sessions.get(&session_id).unwrap();
+        assert_eq!(loaded.mcp.tools.len(), 1, "the cached MCP tools are restored");
+        assert_eq!(loaded.mcp.tools[0].name, "mcp_mock_echo");
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(work);
     }
 }

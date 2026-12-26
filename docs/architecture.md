@@ -61,11 +61,13 @@ The workspace denies unsafe code by default. Keep native ownership rules at the 
 
 A working folder has one private Git repository; individual sessions hold their own `snapshots.json` turn indexes. Project objects may be borrowed through Git alternates. The private index disables text normalization, re-encoding, ident expansion and filters to preserve bytes. Large files, generated folders and nested repositories are outside checkpoint coverage.
 
-The snapshot code serializes operations locally and uses a cross-process lock. Do not hold the snapshot lock while waiting for the model or running a tool. Restore plans compare the before, after and current files. Merge can produce conflict markers; force restore first records a backup. See [file undo and rewind](user-guide.md#checkpoints-file-undo-rewind-and-branch).
+The snapshot code serializes work on the same repository with a Windows file lock; independent repositories can proceed concurrently. Do not hold the snapshot lock while waiting for the model or running a tool. A turn retains its own before-entry: if the index loses that record, recovery verifies the original Git object instead of looking up a possibly non-unique commit subject. A late, discarded worker can remove only its own still-open record. Restore plans compare the before, after and current files. Merge can produce conflict markers; force restore first records a backup. See [file undo and rewind](user-guide.md#checkpoints-file-undo-rewind-and-branch).
 
 ## Following a frame
 
 The native UI uses winit, egui and wgpu's DX12 backend. WebView2 is confined to browser tabs; its controllers run on a separate COM apartment. The UI does not synchronously join a worker that may be waiting for its parent window to process messages.
+
+Workbench reads publish through single-request slots: replacing the receiver retires the old answer. A refreshable inventory can keep displaying its previous rows while dirty, but the presence of rows never suppresses a requested refresh. Window-owned file operations and Git writes are polled even when their original tab is hidden. UI state and draft writes coalesce while another write is outstanding; shutdown orders the last save after the in-flight rename.
 
 - Input flows through [the Windows gesture driver](../vendor/winit/src/platform_impl/windows/event_loop/touchpad_wheel.rs), egui-winit and the scroll area. The viewport consumes gestures before layout; rendering, hit testing and text selection must agree on the same geometry.
 - [Conversation layout](../crates/barehand-app/src/gui/conversation.rs) stores document-relative row tops. Versioned history has sparse checkpoints for settled pages. Open folds, asynchronous media and ongoing work can invalidate later heights. Selection must keep off-screen participants when needed.

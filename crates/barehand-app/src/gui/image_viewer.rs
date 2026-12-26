@@ -232,6 +232,7 @@ impl ImageViewer {
                     Pos2::new(viewport.left(), top.bottom()),
                     Pos2::new(viewport.right(), bottom.top()),
                 );
+                let fit = fit_scale(self.image_size, image_area);
                 let name = self.images[self.index].name.as_str();
                 let title = format!("{}  ·  {} / {}", name, self.index + 1, self.images.len());
                 ui.scope_builder(UiBuilder::new().max_rect(top), |ui| {
@@ -270,15 +271,14 @@ impl ImageViewer {
                 if area_response.dragged() {
                     self.offset += area_response.drag_delta();
                 }
-                if area_response.hovered() {
+                if self.texture.is_some() && area_response.hovered() {
                     let scroll = ui.input(|input| input.smooth_scroll_delta.y);
                     if scroll != 0.0 {
-                        self.zoom = (self.zoom * (scroll * 0.0015).exp()).clamp(0.1, 40.0);
+                        self.zoom = clamp_zoom(self.zoom * (scroll * 0.0015).exp(), fit);
                     }
                 }
                 if let Some(texture) = &self.texture {
                     let (width, height) = (self.image_size.x.max(1.0), self.image_size.y.max(1.0));
-                    let fit = (image_area.width() / width).min(image_area.height() / height).max(0.01);
                     let scale = fit * self.zoom;
                     let center = image_area.center() + self.offset;
                     let draw_rect = Rect::from_center_size(center, Vec2::new(width, height) * scale);
@@ -302,23 +302,17 @@ impl ImageViewer {
                             self.offset = Vec2::ZERO;
                         }
                         if text_button(ui, "1:1", palette) {
-                            let fit = (image_area.width() / self.image_size.x.max(1.0))
-                                .min(image_area.height() / self.image_size.y.max(1.0))
-                                .max(0.01);
                             self.zoom = 1.0 / fit;
                             self.offset = Vec2::ZERO;
                         }
                         if text_button(ui, "−", palette) {
-                            self.zoom = (self.zoom / 1.25).clamp(0.1, 40.0);
+                            self.zoom = clamp_zoom(self.zoom / 1.25, fit);
                         }
                         if text_button(ui, "+", palette) {
-                            self.zoom = (self.zoom * 1.25).clamp(0.1, 40.0);
+                            self.zoom = clamp_zoom(self.zoom * 1.25, fit);
                         }
                         ui.add_space(8.0);
                         // The size the picture is drawn at against its own pixels, so 1:1 reads 100%.
-                        let fit = (image_area.width() / self.image_size.x.max(1.0))
-                            .min(image_area.height() / self.image_size.y.max(1.0))
-                            .max(0.01);
                         let percent = format!("{:.0}%", fit * self.zoom * 100.0);
                         ui.label(egui::RichText::new(percent).size(12.0).color(palette.muted));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -339,6 +333,23 @@ impl ImageViewer {
             });
         close
     }
+}
+
+/// Fit never magnifies a small picture; it only shrinks one that is larger than the stage.
+fn fit_scale(image_size: Vec2, area: Rect) -> f32 {
+    (area.width() / image_size.x.max(1.0))
+        .min(area.height() / image_size.y.max(1.0))
+        .clamp(0.01, 1.0)
+}
+
+/// Zoom is stored relative to the fit factor, while the percentage and the controls are measured
+/// against the image's own pixels. Clamp the drawn scale to 10%..4000% (or to the fit scale when
+/// a large picture already fits below 10%), so the fixed relative clamp cannot hide the range or
+/// magnify a small picture far past its own pixels.
+fn clamp_zoom(zoom: f32, fit: f32) -> f32 {
+    let fit = fit.clamp(0.01, 1.0);
+    let min_scale = fit.min(0.1);
+    zoom.clamp(min_scale / fit, 40.0 / fit)
 }
 
 fn text_button(ui: &mut Ui, label: &str, palette: Palette) -> bool {
@@ -409,5 +420,27 @@ mod tests {
         empty.select(2);
         empty.load_current(&Context::default());
         assert_eq!(empty.index, 0);
+    }
+
+    #[test]
+    fn fit_never_upscales_and_zoom_clamps_the_drawn_scale() {
+        let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0));
+        assert_eq!(fit_scale(Vec2::new(100.0, 50.0), area), 1.0);
+        assert!((fit_scale(Vec2::new(800.0, 600.0), area) - 0.5).abs() < 1e-5);
+        for fit in [0.01f32, 0.02, 0.05, 0.2, 0.5, 1.0] {
+            let min_scale = fit.min(0.1);
+            for requested in [0.0, 1.0, 1.0 / fit, 5000.0] {
+                let zoom = clamp_zoom(requested, fit);
+                let drawn = zoom * fit;
+                assert!(
+                    drawn >= min_scale - 1e-5 && drawn <= 40.0 + 1e-5,
+                    "fit {fit}, requested {requested}: drawn scale {drawn} must stay within {min_scale}..40"
+                );
+            }
+            // One-to-one must always be representable, not only for fits inside the old
+            // relative 0.1..40 clamp.
+            let one_to_one = 1.0 / fit;
+            assert!((clamp_zoom(one_to_one, fit) - one_to_one).abs() < 1e-5);
+        }
     }
 }

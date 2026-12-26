@@ -7,7 +7,7 @@ use barehand_ui::fonts;
 use barehand_ui::icons::{GlyphStyle, IconCache};
 use barehand_ui::theme::Palette;
 use barehand_ui::widgets::paint_galley_midline_centered;
-use barehand_ui::widgets::{fitted_columns, layout_text, line, truncated_line};
+use barehand_ui::widgets::{SegFit, SegMetrics, SegOption, layout_text, line, paint_segmented, truncated_line};
 use barehand_ui::{motion, theme};
 use egui::{Color32, CursorIcon, FontId, Frame, Id, Key, Margin, Pos2, Rect, ScrollArea, Sense, TextEdit, Ui, Vec2};
 
@@ -39,14 +39,6 @@ impl PickerModel {
 
 /// The brand mark a model's own name suggests, before falling back to its connection's mark.
 pub(super) fn model_mark(model_id: &str, label: &str) -> Option<&'static str> {
-    let mut words = Vec::new();
-    for name in [model_id, label] {
-        for word in name.split(|ch: char| !ch.is_ascii_alphanumeric()) {
-            if !word.is_empty() {
-                words.push(word.to_ascii_lowercase());
-            }
-        }
-    }
     const MARKS: &[(&str, &str)] = &[
         ("claude", "claude"),
         ("anthropic", "claude"),
@@ -76,16 +68,27 @@ pub(super) fn model_mark(model_id: &str, label: &str) -> Option<&'static str> {
         ("codestral", "mistral"),
     ];
     MARKS.iter().find_map(|(needle, mark)| {
-        words
-            .iter()
-            .any(|word| {
-                word == needle
-                    || (needle.len() >= 3
-                        && word.starts_with(needle)
-                        && word[needle.len()..].chars().all(|ch| ch.is_ascii_digit()))
+        // Model ids can contain dozens of words and every row lays out a few marks each frame, so
+        // match ASCII-insensitively in place instead of lowercasing every word into a fresh Vec.
+        [model_id, label]
+            .into_iter()
+            .any(|name| {
+                name.split(|ch: char| !ch.is_ascii_alphanumeric())
+                    .filter(|word| !word.is_empty())
+                    .any(|word| mark_word_matches(word, needle))
             })
             .then_some(*mark)
     })
+}
+
+/// Whether one ASCII word names `needle`, or is `needle` followed only by digits (for example
+/// `qwen3` or `gpt4o`). `word` comes from a split on non-ASCII-alphanumeric characters.
+fn mark_word_matches(word: &str, needle: &str) -> bool {
+    word.eq_ignore_ascii_case(needle)
+        || (needle.len() >= 3
+            && word.len() >= needle.len()
+            && word[..needle.len()].eq_ignore_ascii_case(needle)
+            && word.as_bytes()[needle.len()..].iter().all(u8::is_ascii_digit))
 }
 
 fn model_position(list: &BTreeMap<String, Vec<String>>, model: &PickerModel) -> Option<usize> {
@@ -538,11 +541,9 @@ fn show_contents(
         Color32::PLACEHOLDER,
     );
     ui.add_space(6.0);
-    let track_width = ui.available_width();
-    let label_font = FontId::new(12.5, fonts::regular());
-    let (track, _) = ui.allocate_exact_size(Vec2::new(track_width, 28.0), Sense::hover());
-    ui.painter().rect_filled(track, 9.0, palette.fill);
     if offered_efforts.is_empty() {
+        let (track, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::hover());
+        ui.painter().rect_filled(track, 9.0, palette.fill);
         let note = line(
             ui.ctx(),
             "Set by the model",
@@ -555,37 +556,42 @@ fn show_contents(
             Color32::PLACEHOLDER,
         );
     } else {
-        let buttons = fitted_columns(track.shrink(2.0), &vec![1.0; offered_efforts.len()], 2.0);
-        for (position, effort) in offered_efforts.iter().enumerate() {
-            let button = buttons[position];
-            let response = ui.interact(button, Id::unique(("model-effort", effort.as_str())), Sense::click());
-            let selected = current_effort == Some(effort.as_str());
-            if selected {
-                ui.painter().rect_filled(button, 7.0, palette.raised);
-            }
-            let label = super::effort_label(effort, offered_efforts);
-            let galley = truncated_line(
-                ui.ctx(),
-                &label,
-                label_font.clone(),
-                if selected || response.hovered() {
-                    palette.ink
-                } else {
-                    palette.muted
-                },
-                (button.width() - 4.0).max(0.0),
-            );
-            let painter = ui.painter().with_clip_rect(button.intersect(ui.clip_rect()));
-            paint_galley_midline_centered(
-                &painter,
-                button.center().x - galley.size().x * 0.5,
-                button.center().y,
-                galley,
-            );
-            if response.clicked() {
-                chosen = Some(PickerChoice::Effort(effort.clone()));
-            }
-            response.on_hover_text(label).on_hover_cursor(CursorIcon::PointingHand);
+        // The exact Settings segmented pill: shared track, sliding inner plate, optical baseline
+        // and cubic-bezier selection motion. This block is the picker's one full-width control:
+        // the segments share the whole selector width instead of hugging their labels.
+        let metrics = SegMetrics::compact();
+        // Format labels once into owned strings and borrow them for the segmented control.
+        let labels: Vec<String> = offered_efforts
+            .iter()
+            .map(|effort| super::effort_label(effort, offered_efforts))
+            .collect();
+        let options: Vec<SegOption<'_>> = labels
+            .iter()
+            .map(|label| SegOption {
+                label: label.as_str(),
+                glyph: None,
+            })
+            .collect();
+        let selected = current_effort
+            .and_then(|current| offered_efforts.iter().position(|effort| effort == current))
+            .unwrap_or(usize::MAX);
+        let available = ui.available_width();
+        let height = 28.0_f32;
+        let (slot, _) = ui.allocate_exact_size(Vec2::new(available.max(1.0), height), Sense::hover());
+
+        if let Some(index) = paint_segmented(
+            ui,
+            slot,
+            &options,
+            selected,
+            metrics,
+            palette,
+            Id::unique("model-effort-seg"),
+            Some(icons),
+            SegFit::Fill,
+        ) && let Some(effort) = offered_efforts.get(index)
+        {
+            chosen = Some(PickerChoice::Effort(effort.clone()));
         }
     }
     ui.add_space(2.0);
@@ -680,7 +686,7 @@ mod tests {
         );
     }
     #[test]
-    fn narrow_effort_chips_fit_and_tab_focused_controls_keep_enter() {
+    fn effort_block_fills_the_selector_and_tab_focused_controls_keep_enter() {
         let ctx = egui::Context::default();
         barehand_ui::install(&ctx, false);
         motion::set_enabled(&ctx, false);
@@ -693,13 +699,15 @@ mod tests {
         let mut search = String::new();
         let mut focus = true;
         let star_id = Id::unique(("model-star", "provider", "model"));
-        let effort_id = Id::unique(("model-effort", "max"));
+        let effort_id = Id::unique("model-effort-seg").with(("seg", 5));
+        // Wide enough that `show` does not clamp the selector, so the block must reach both edges.
+        let selector_width = 340.0_f32;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(selector_width + 60.0, 420.0));
         let mut frame = |time, target: Option<Id>| {
             if let Some(id) = target {
                 ctx.memory_mut(|memory| memory.request_focus(id));
             }
             let mut choice = None;
-            let mut bounds = Rect::NOTHING;
             let mut output = ctx.run_ui(
                 egui::RawInput {
                     time: Some(time),
@@ -708,11 +716,11 @@ mod tests {
                     } else {
                         vec![]
                     },
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(220.0, 420.0))),
+                    screen_rect: Some(screen),
                     ..Default::default()
                 },
                 |ui| {
-                    ui.set_width(340.0);
+                    ui.set_width(selector_width);
                     choice = show(
                         ui,
                         Palette::light(),
@@ -728,26 +736,117 @@ mod tests {
                         &mut focus,
                         120.0,
                     );
-                    bounds = ui.min_rect();
                 },
             );
             output.textures_delta.clear();
             for shape in &output.shapes {
                 if let egui::Shape::Text(text) = &shape.shape {
-                    assert!(text.pos.x + text.galley.size().x <= 220.0, "{:?}", text.galley.job.text);
+                    assert!(
+                        text.pos.x + text.galley.size().x <= selector_width + 1.0,
+                        "{:?}",
+                        text.galley.job.text
+                    );
                 }
             }
             output.textures_delta.clear();
-            (choice, bounds)
+            choice
         };
         frame(0.0, None);
         frame(0.1, None);
         frame(0.2, None);
+        // The reasoning-effort block is the picker's one full-width control: its segments share
+        // the whole selector instead of hugging their labels.
+        let column = |index: usize| {
+            ctx.read_response(Id::unique("model-effort-seg").with(("seg", index)))
+                .map(|response| response.rect)
+                .unwrap_or_else(|| panic!("effort column {index} was painted"))
+        };
+        let first = column(0);
+        let last = column(efforts.len() - 1);
+        assert!(
+            first.left() <= 8.0,
+            "the effort block starts at the selector's left edge: {first:?}"
+        );
+        assert!(
+            selector_width - last.right() <= 8.0,
+            "the effort block reaches the selector's right edge: {last:?} in {selector_width}"
+        );
+        assert!(last.right() - first.left() >= selector_width - 16.0);
+        for pair in (0..efforts.len() - 1).map(|index| (column(index), column(index + 1))) {
+            assert!(pair.0.right() <= pair.1.left(), "effort columns never overlap");
+        }
         assert!(matches!(
-            frame(0.3, Some(star_id)).0,
+            frame(0.3, Some(star_id)),
             Some(PickerChoice::ToggleFavorite(0))
         ));
-        assert!(matches!(frame(0.4, Some(effort_id)).0, Some(PickerChoice::Effort(id)) if id == "max"));
+        assert!(matches!(frame(0.4, Some(effort_id)), Some(PickerChoice::Effort(id)) if id == "max"));
+    }
+
+    #[test]
+    fn narrow_selector_squeezes_the_effort_columns_without_overflow() {
+        let ctx = egui::Context::default();
+        barehand_ui::install(&ctx, false);
+        motion::set_enabled(&ctx, false);
+        let models = vec![model_from("provider", "model", "")];
+        let efforts: Vec<String> = ["none", "low", "medium", "high", "xhigh", "max"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let mut icons = IconCache::new();
+        let mut search = String::new();
+        let mut focus = true;
+        let screen_width = 220.0_f32;
+        // `show` clamps the selector to the screen minus its 28 px margin.
+        let selector_width = 340.0_f32.min(screen_width - 28.0);
+        for time in [0.0, 0.1] {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(screen_width, 420.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(340.0);
+                    show(
+                        ui,
+                        Palette::light(),
+                        &mut icons,
+                        &models,
+                        &BTreeMap::new(),
+                        &BTreeMap::new(),
+                        false,
+                        None,
+                        &efforts,
+                        Some("max"),
+                        &mut search,
+                        &mut focus,
+                        120.0,
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            for shape in &output.shapes {
+                if let egui::Shape::Text(text) = &shape.shape {
+                    assert!(
+                        text.pos.x + text.galley.size().x <= selector_width + 1.0,
+                        "{:?} overflows a {selector_width} px selector",
+                        text.galley.job.text
+                    );
+                }
+            }
+        }
+        let column = |index: usize| {
+            ctx.read_response(Id::unique("model-effort-seg").with(("seg", index)))
+                .map(|response| response.rect)
+                .unwrap_or_else(|| panic!("effort column {index} was painted"))
+        };
+        for index in 0..efforts.len() - 1 {
+            assert!(
+                column(index).right() <= column(index + 1).left() + 0.01,
+                "columns overlap"
+            );
+        }
+        assert!(column(efforts.len() - 1).right() <= selector_width + 0.01);
     }
     #[test]
     fn model_names_choose_brand_marks() {

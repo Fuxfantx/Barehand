@@ -28,7 +28,7 @@ const BUILTINS: &[(&str, &str, &str)] = &[
 
 /// Load built-in message commands and the `.md` files in the personal commands folder. App slash
 /// commands in `taken` are never replaced; a file command may replace `/init` or `/review`.
-pub(crate) fn load(dir: &Path, taken: &[&str]) -> Vec<Command> {
+pub(crate) fn load(dir: &Path, taken: &[&str], cancel: &barehand_core::CancelToken) -> Vec<Command> {
     let mut found: BTreeMap<String, Command> = BTreeMap::new();
     for (name, description, body) in BUILTINS {
         if !taken.contains(name) {
@@ -44,6 +44,7 @@ pub(crate) fn load(dir: &Path, taken: &[&str]) -> Vec<Command> {
     }
     if let Ok(entries) = fs::read_dir(dir) {
         let mut files: Vec<PathBuf> = entries
+            .take_while(|_| !cancel.is_cancelled())
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
             .filter(|path| {
                 path.extension()
@@ -53,6 +54,9 @@ pub(crate) fn load(dir: &Path, taken: &[&str]) -> Vec<Command> {
             .collect();
         files.sort();
         for file in files {
+            if cancel.is_cancelled() {
+                break;
+            }
             let Some(name) = file
                 .file_stem()
                 .and_then(|stem| stem.to_str())
@@ -66,12 +70,11 @@ pub(crate) fn load(dir: &Path, taken: &[&str]) -> Vec<Command> {
             let Ok(bytes) = fs::read(&file) else {
                 continue;
             };
-            let text = String::from_utf8_lossy(&bytes);
+            let text = String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes));
             let body = without_front_matter(&text);
             let description = front_matter(&text)
-                .get("description")
+                .remove("description")
                 .filter(|description| !description.trim().is_empty())
-                .cloned()
                 .or_else(|| first_line(&body).map(str::to_owned))
                 .unwrap_or_default();
             let description: String = description
@@ -100,15 +103,25 @@ pub(crate) fn expand(commands: &[Command], text: &str) -> Option<String> {
     let mut parts = text.splitn(2, char::is_whitespace);
     let head = parts.next()?;
     let args = parts.next().unwrap_or("").trim();
-    let name = head.strip_prefix('/')?.to_ascii_lowercase();
-    let command = commands.iter().find(|command| command.name == name)?;
-    let mut body = command.body.clone();
+    let name = head.strip_prefix('/')?;
+    let body = commands
+        .iter()
+        .find(|command| command.name.eq_ignore_ascii_case(name))?
+        .body
+        .trim();
     if body.contains("$ARGUMENTS") {
-        body = body.replace("$ARGUMENTS", args);
-    } else if !args.is_empty() {
-        body = format!("{}\n\n{}", body.trim_end(), args);
+        let mut expanded = body.replace("$ARGUMENTS", args);
+        expanded.truncate(expanded.trim_end().len());
+        let start = expanded.len() - expanded.trim_start().len();
+        expanded.drain(..start);
+        Some(expanded)
+    } else if args.is_empty() {
+        Some(body.to_owned())
+    } else if body.is_empty() {
+        Some(args.to_owned())
+    } else {
+        Some(format!("{body}\n\n{args}"))
     }
-    Some(body.trim().to_owned())
 }
 
 fn valid_name(name: &str) -> bool {
@@ -166,18 +179,14 @@ fn front_matter(text: &str) -> BTreeMap<String, String> {
 }
 
 fn without_front_matter(text: &str) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.first().map(|line| line.trim()) != Some("---") {
-        return text.to_owned();
-    }
-    if let Some(end) = lines
-        .iter()
-        .enumerate()
-        .skip(1)
-        .find(|(_, line)| line.trim() == "---")
-        .map(|(index, _)| index)
-    {
-        return lines[end + 1..].join("\n");
+    let mut lines = text.lines();
+    if lines.next().map(str::trim) == Some("---") && lines.any(|line| line.trim() == "---") {
+        let mut body = String::from(lines.next().unwrap_or_default());
+        for line in lines {
+            body.push('\n');
+            body.push_str(line);
+        }
+        return body;
     }
     text.to_owned()
 }
@@ -226,7 +235,7 @@ mod tests {
             "project barehand body",
         )
         .unwrap();
-        let found = load(&commands, &[]);
+        let found = load(&commands, &[], &barehand_core::CancelToken::new());
         assert!(found.iter().any(|command| command.name == "personal"));
         assert!(!found.iter().any(|command| command.name == "freehand"));
         assert!(!found.iter().any(|command| command.name == "local"));
@@ -244,17 +253,9 @@ mod tests {
             "---\ndescription: custom review\n---\nCustom $ARGUMENTS",
         )
         .unwrap();
-        fs::write(
-            home.join("commands").join("Bad Name.md"),
-            "ignored",
-        )
-        .unwrap();
-        fs::write(
-            home.join("commands").join("new.md"),
-            "ignored",
-        )
-        .unwrap();
-        let commands = load(&home.join("commands"), &["new"]);
+        fs::write(home.join("commands").join("Bad Name.md"), "ignored").unwrap();
+        fs::write(home.join("commands").join("new.md"), "ignored").unwrap();
+        let commands = load(&home.join("commands"), &["new"], &barehand_core::CancelToken::new());
         let both = commands.iter().find(|command| command.name == "both").unwrap();
         assert_eq!(both.body, "home body");
         let review = commands.iter().find(|command| command.name == "review").unwrap();
@@ -277,7 +278,21 @@ mod tests {
         )
         .unwrap();
         fs::write(dir.join("plain.md"), "Just a prompt").unwrap();
-        let commands = load(&dir, &["new"]);
+        fs::write(
+            dir.join("bom.md"),
+            "\u{feff}---\r\ndescription: Windows\r\n---\r\n$ARGUMENTS\r\n  hello\r\n",
+        )
+        .unwrap();
+        let commands = load(&dir, &["new"], &barehand_core::CancelToken::new());
+        assert_eq!(expand(&commands, "/BOM").as_deref(), Some("hello"));
+        assert_eq!(
+            commands
+                .iter()
+                .find(|command| command.name == "bom")
+                .unwrap()
+                .description,
+            "Windows"
+        );
         let one = commands.iter().find(|command| command.name == "one").unwrap();
         assert_eq!(one.description, "first line");
         assert_eq!(one.body, "# Not the body\n\nAsk $ARGUMENTS now.");

@@ -3,11 +3,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::gui::storage::{self, TrashItem, WorkspaceItem, WorkspaceOpen};
+use crate::gui::storage::{self, Change, TrashItem, WorkspaceItem, WorkspaceOpen};
 use barehand_core::models::{ConnectionConfig, SERVICES};
-use barehand_core::session::{SessionMeta, load_run_state};
+use barehand_core::session::load_run_state;
 use barehand_ui::brand::MARK_ASPECT;
 use barehand_ui::fonts;
 use barehand_ui::theme::Palette;
@@ -162,14 +163,20 @@ pub(super) fn form_popup<T>(
 /// The service whose usage the page opens on: the open conversation's, otherwise the one a new
 /// conversation would use.
 pub(super) fn default_usage_service(app: &App) -> String {
+    let configured = usage_configured_ids(app);
     if !app.view_new
         && let Some(provider) = app.current_meta().and_then(|meta| meta.provider.as_deref())
-        && !provider.trim().is_empty()
+        && configured.contains(provider.trim())
     {
         return usage_service_label(app, provider);
     }
     app.current_model()
-        .map(|choice| usage_service_label(app, &choice.reference.provider))
+        .and_then(|choice| {
+            let provider = choice.reference.provider;
+            configured
+                .contains(provider.as_str())
+                .then(|| usage_service_label(app, &provider))
+        })
         .unwrap_or_default()
 }
 
@@ -244,10 +251,6 @@ fn usage_service_label_with(provider: &str, custom_label: impl Fn(&str) -> Optio
     }
 }
 
-fn usage_matches_service(app: &App, provider: Option<&str>, service: &str) -> bool {
-    usage_matches_service_with(provider, service, |id| usage_custom_connection_label(app, id))
-}
-
 fn usage_matches_service_with(
     provider: Option<&str>,
     service: &str,
@@ -277,65 +280,90 @@ fn reconcile_usage_selection(selected: &mut String, available: impl Fn(&str) -> 
     true
 }
 
-/// Changes whenever a conversation's provider or a connection's label/service changes, so the
-/// cached Usage filter rebuilds even when the conversation count stays the same.
-fn usage_cache_fingerprint(sessions: &[SessionMeta], connections: &BTreeMap<String, ConnectionConfig>) -> u64 {
-    use std::hash::{Hash, Hasher};
+/// The service labels the Usage filter may offer: the ones the person still has a connection for.
+/// A conversation's provider id names that connection; a removed profile or service must not stay
+/// selectable just because old conversations still mention it. Built-in services reachable from
+/// the environment count as configured too, so a key set outside Settings stays filterable.
+fn usage_configured_labels(
+    configured: impl Iterator<Item = String>,
+    custom_label: impl Fn(&str) -> Option<String>,
+) -> BTreeSet<String> {
+    configured
+        .map(|provider| usage_service_label_with(&provider, |id| custom_label(id)))
+        .filter(|label| !label.is_empty())
+        .collect()
+}
 
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    sessions.len().hash(&mut hasher);
-    for meta in sessions {
-        meta.id.hash(&mut hasher);
-        meta.provider.hash(&mut hasher);
+/// The provider ids that count as configured right now: every saved profile plus every resolved
+/// connection that is ready to be called. This is the Usage filter's only source of options.
+fn usage_configured_providers<'a>(
+    connections: &'a BTreeMap<String, ConnectionConfig>,
+    resolved: impl Iterator<Item = &'a str> + 'a,
+) -> Vec<String> {
+    let mut providers: Vec<String> = connections.keys().cloned().collect();
+    for id in resolved {
+        if !providers.iter().any(|existing| existing == id) {
+            providers.push(id.to_owned());
+        }
     }
-    connections.len().hash(&mut hasher);
-    for (id, config) in connections {
-        id.hash(&mut hasher);
-        config.service.hash(&mut hasher);
-        config.label.hash(&mut hasher);
-    }
-    hasher.finish()
+    providers
+}
+
+/// Provider ids that are still configured or reachable in this installation right now.
+/// Conversations remember the provider they used, so historical records whose profile was
+/// deleted must be filtered against this set rather than by label alone.
+fn usage_configured_ids(app: &App) -> BTreeSet<String> {
+    usage_configured_providers(
+        &app.cfg.connections,
+        app.connections
+            .iter()
+            .filter(|connection| connection.connected)
+            .map(|connection| connection.id.as_str()),
+    )
+    .into_iter()
+    .collect()
+}
+
+/// Whether a recorded session belongs in the Usage totals, chart and model breakdown.
+/// Both the "All services" view and a specific service view exclude deleted providers.
+fn usage_session_counted(
+    provider: Option<&str>,
+    service: &str,
+    configured: &BTreeSet<String>,
+    custom_label: impl Fn(&str) -> Option<String>,
+) -> bool {
+    let Some(id) = provider.map(str::trim).filter(|id| configured.contains(*id)) else {
+        return false;
+    };
+    usage_matches_service_with(Some(id), service, custom_label)
 }
 
 fn draw_usage_service_filter(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width: f32, palette: Palette) {
     let language = app.cfg.language;
     let current = default_usage_service(app);
-    // Grouping every conversation by service is linear and allocates one label per conversation
-    // that is not the open one, so the labels are kept until the conversations change.
-    let key = (
-        app.sessions.len(),
-        app.view_session.clone(),
-        app.view_new,
-        usage_cache_fingerprint(&app.sessions, &app.cfg.connections),
+    // The filter offers only the services the person has a connection for now: a conversation
+    // whose connection was removed must not keep its label selectable.
+    let providers = usage_configured_providers(
+        &app.cfg.connections,
+        app.connections
+            .iter()
+            .filter(|connection| connection.connected)
+            .map(|connection| connection.id.as_str()),
     );
-    if state.usage_sessions_key != key {
-        state.usage_sessions_key = key;
-        let mut services = BTreeSet::new();
-        for meta in &app.sessions {
-            let Some(provider) = meta.provider.as_deref().map(str::trim) else {
-                continue;
-            };
-            if provider.is_empty() || usage_service_label(app, provider).is_empty() {
-                continue;
-            }
-            services.insert(usage_service_label(app, provider));
-        }
-        state.usage_sessions = services.into_iter().collect();
-    }
-    let mut services: BTreeSet<&str> = state.usage_sessions.iter().map(String::as_str).collect();
-    if !current.is_empty() {
-        services.insert(current.as_str());
-    }
-    // A rename can remove the label the page was filtered by. Fall back to the open
-    // conversation's label instead of leaving an empty, unreachable selection.
-    reconcile_usage_selection(&mut state.usage_service, |label| services.contains(label), &current);
-    if services.is_empty() && state.usage_limits.result.is_none() {
+    let configured = usage_configured_labels(providers.iter().cloned(), |id| usage_custom_connection_label(app, id));
+    let chatgpt_available = configured.contains("ChatGPT plan");
+    let has_limits = chatgpt_available && state.usage_limits.result.is_some();
+    if configured.is_empty() && !has_limits {
         return;
     }
-    if state.usage_limits.result.is_some() {
-        services.insert("ChatGPT plan");
+    let mut services: BTreeSet<String> = configured;
+    // A rename or removal can leave the stored label stale; fall back to the open conversation's
+    // label instead of leaving an empty, unreachable selection.
+    reconcile_usage_selection(&mut state.usage_service, |label| services.contains(label), &current);
+    if has_limits {
+        services.insert("ChatGPT plan".to_owned());
     }
-    let mut labels: Vec<String> = services.into_iter().map(str::to_owned).collect();
+    let mut labels: Vec<String> = services.into_iter().collect();
     if !current.is_empty()
         && let Some(position) = labels.iter().position(|label| label == &current)
     {
@@ -381,12 +409,22 @@ fn draw_usage_service_filter(app: &mut App, ui: &mut Ui, state: &mut SettingsSta
     ui.add_space(18.0);
 }
 
-fn draw_usage_limits(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width: f32, now: f64, palette: Palette) {
+fn draw_usage_limits(
+    app: &mut App,
+    ui: &mut Ui,
+    state: &mut SettingsState,
+    width: f32,
+    now: f64,
+    palette: Palette,
+    configured_labels: &BTreeSet<String>,
+) {
     let language = app.cfg.language;
     let Some(limit) = state.usage_limits.result.clone() else {
         return;
     };
-    if !state.usage_service.is_empty() && state.usage_service != limit.service {
+    if !configured_labels.contains(&limit.service)
+        || (!state.usage_service.is_empty() && state.usage_service != limit.service)
+    {
         return;
     }
     let heading = layout_text(
@@ -799,16 +837,49 @@ fn capitalize_plan(plan: &str) -> String {
     }
 }
 
+/// The header label sits left of the period selector; it wraps into the space the selector leaves.
+fn usage_header_width(width: f32, period_width: f32) -> f32 {
+    (width - 48.0 - period_width - 12.0).max(0.0)
+}
+
+/// Height of the usage header from its wrapped label through the optional change line.
+fn usage_header_height(label_h: f32, amount_h: f32, change_h: f32) -> f32 {
+    22.0 + label_h + 6.0 + amount_h + change_h
+}
+
+/// Inner text width of one of the four equal metric cells.
+fn usage_metrics_cell_width(card_width: f32) -> f32 {
+    (card_width / 4.0 - 44.0).max(0.0)
+}
+
+/// Height of the metric strip, allowing both its labels and its values to wrap.
+fn usage_metrics_height(label_h: f32, value_h: f32) -> f32 {
+    16.0 + label_h + 4.0 + value_h + 16.0
+}
+
 pub(super) fn draw_usage_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width: f32, palette: Palette) {
     let language = app.cfg.language;
     state.usage_limits.poll();
-    state.usage_limits.ensure(ui.ctx());
+    let configured_ids = usage_configured_ids(app);
+    if configured_ids.contains("chatgpt") {
+        state.usage_limits.ensure(ui.ctx());
+    }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs_f64())
         .unwrap_or(0.0);
     draw_usage_service_filter(app, ui, state, width, palette);
-    draw_usage_limits(app, ui, state, width, now, palette);
+    let providers = usage_configured_providers(
+        &app.cfg.connections,
+        app.connections
+            .iter()
+            .filter(|connection| connection.connected)
+            .map(|connection| connection.id.as_str()),
+    );
+    let configured_labels = usage_configured_labels(providers.into_iter(), |id| {
+        usage_custom_connection_label(app, id)
+    });
+    draw_usage_limits(app, ui, state, width, now, palette, &configured_labels);
     let UsageData {
         totals,
         models,
@@ -820,6 +891,7 @@ pub(super) fn draw_usage_page(app: &mut App, ui: &mut Ui, state: &mut SettingsSt
         state.usage_period,
         now,
         &state.usage_service,
+        &configured_ids,
     );
     let change_text = usage_change_text(
         totals.tokens() as f64,
@@ -859,69 +931,119 @@ pub(super) fn draw_usage_page(app: &mut App, ui: &mut Ui, state: &mut SettingsSt
     let period_width = seg_width(ui, &period_options, SegMetrics::usage());
     let has_chart = series.iter().any(|value| *value > 0.0);
     let change_h = change_galley.as_ref().map_or(0.0, |galley| 8.0 + galley.size().y);
-    let header_h = 22.0 + 19.375 + 6.0 + 40.0 + change_h;
-    let chart_h = if has_chart {
-        30.0 + 190.0 + 30.0
-    } else {
-        56.0 + 20.15 + 56.0
-    };
-    let metrics_h = 16.0 + 19.5 + 4.0 + 25.2 + 16.0;
-    let card_h = header_h + chart_h + 18.0 + metrics_h;
-    let (card, _) = ui.allocate_exact_size(Vec2::new(width, card_h), Sense::hover());
-    let painter = ui.painter().clone();
-    painter.rect_filled(card, CARD_RADIUS, palette.raised);
-    painter.rect_stroke(card, CARD_RADIUS, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
-
-    let label = match state.usage_period {
+    // On a narrow sheet the amount and the three-segment period control would overlap.
+    // Collapse the period control to one measured select before that happens.
+    let compact_period = width < 400.0;
+    let period_control_width = (if compact_period { 120.0 } else { period_width }).min((width - 48.0).max(0.0));
+    let label_text = match state.usage_period {
         UsagePeriod::Week => t(language, "Tokens in the last 7 days", "最近 7 天 Token"),
         UsagePeriod::Month => t(language, "Tokens this month", "本月 Token"),
         UsagePeriod::Year => t(language, "Tokens this year", "今年 Token"),
     };
     let label_galley = layout_text(
         ui.ctx(),
-        label,
+        label_text,
         FontId::new(12.5, fonts::regular()),
         palette.muted,
-        width - 60.0,
+        usage_header_width(width, period_control_width),
         Some(19.375),
     );
-    painter.galley(
-        Pos2::new(card.left() + 24.0, card.top() + 22.0),
-        label_galley,
-        Color32::PLACEHOLDER,
-    );
+    let label_height = label_galley.size().y.max(19.375);
     let amount_text = format_usage_tokens(totals.tokens());
     let amount = super::layout_text_tracking(
         ui.ctx(),
         &amount_text,
         FontId::new(40.0, fonts::named(fonts::SEMIBOLD)),
         palette.ink,
-        width - 60.0,
+        (width - 60.0).max(0.0),
         Some(40.0),
         -1.4,
     );
+    let amount_height = amount.size().y.max(40.0);
+    let header_h = usage_header_height(label_height, amount_height, change_h);
+    let chart_h = if has_chart {
+        30.0 + 190.0 + 30.0
+    } else {
+        56.0 + 20.15 + 56.0
+    };
+    let cache_hit = (totals.cached * 100)
+        .checked_div(totals.input)
+        .map_or_else(|| "—".to_owned(), |percent| format!("{percent}%"));
+    let metric_rows = [
+        (
+            t(language, "Conversations", "对话数"),
+            format_count(totals.conversations as u64),
+        ),
+        (
+            t(language, "Uncached input", "未缓存输入"),
+            format_count(totals.uncached()),
+        ),
+        (t(language, "Output tokens", "输出 token"), format_count(totals.output)),
+        (t(language, "Cache hit", "缓存命中"), cache_hit),
+    ];
+    let metric_width = usage_metrics_cell_width(width);
+    let metric_galleys: Vec<(Arc<egui::Galley>, Arc<egui::Galley>)> = metric_rows
+        .iter()
+        .map(|(label, value)| {
+            (
+                layout_text(
+                    ui.ctx(),
+                    label,
+                    FontId::new(13.0, fonts::regular()),
+                    palette.muted,
+                    metric_width,
+                    Some(19.5),
+                ),
+                layout_text(
+                    ui.ctx(),
+                    value,
+                    FontId::new(18.0, fonts::named(fonts::SEMIBOLD)),
+                    palette.ink,
+                    metric_width,
+                    Some(25.2),
+                ),
+            )
+        })
+        .collect();
+    let metrics_label_h = metric_galleys
+        .iter()
+        .map(|(label, _)| label.size().y)
+        .fold(19.5_f32, f32::max);
+    let metrics_value_h = metric_galleys
+        .iter()
+        .map(|(_, value)| value.size().y)
+        .fold(25.2_f32, f32::max);
+    let metrics_h = usage_metrics_height(metrics_label_h, metrics_value_h);
+    let card_h = header_h + chart_h + 18.0 + metrics_h;
+    let (card, _) = ui.allocate_exact_size(Vec2::new(width, card_h), Sense::hover());
+    let painter = ui.painter().clone();
+    painter.rect_filled(card, CARD_RADIUS, palette.raised);
+    painter.rect_stroke(card, CARD_RADIUS, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
+
     painter.galley(
-        Pos2::new(card.left() + 24.0, card.top() + 22.0 + 19.375 + 6.0),
+        Pos2::new(card.left() + 24.0, card.top() + 22.0),
+        label_galley,
+        Color32::PLACEHOLDER,
+    );
+    painter.galley(
+        Pos2::new(card.left() + 24.0, card.top() + 22.0 + label_height + 6.0),
         amount,
         Color32::PLACEHOLDER,
     );
     if let Some(galley) = change_galley {
         painter.galley(
-            Pos2::new(card.left() + 24.0, card.top() + 22.0 + 19.375 + 6.0 + 40.0 + 8.0),
+            Pos2::new(
+                card.left() + 24.0,
+                card.top() + 22.0 + label_height + 6.0 + amount_height + 8.0,
+            ),
             galley,
             Color32::PLACEHOLDER,
         );
     }
 
-    // On a narrow sheet the amount and the three-segment period control would overlap.
-    // Collapse the period control to one measured select before that happens.
-    let compact_period = width < 400.0;
     let period_rect = Rect::from_min_size(
-        Pos2::new(
-            card.right() - 24.0 - if compact_period { 120.0 } else { period_width },
-            card.top() + 22.0,
-        ),
-        Vec2::new(if compact_period { 120.0 } else { period_width }, 32.0),
+        Pos2::new(card.right() - 24.0 - period_control_width, card.top() + 22.0),
+        Vec2::new(period_control_width, 32.0),
     );
     if compact_period {
         let labels: Vec<String> = period_options.iter().map(|option| option.label.to_owned()).collect();
@@ -994,47 +1116,16 @@ pub(super) fn draw_usage_page(app: &mut App, ui: &mut Ui, state: &mut SettingsSt
             palette.hair,
         );
     }
-    let cache_hit = (totals.cached * 100)
-        .checked_div(totals.input)
-        .map_or_else(|| "—".to_owned(), |percent| format!("{percent}%"));
-    let metrics = [
-        (
-            t(language, "Conversations", "对话数"),
-            format_count(totals.conversations as u64),
-        ),
-        (
-            t(language, "Uncached input", "未缓存输入"),
-            format_count(totals.uncached()),
-        ),
-        (t(language, "Output tokens", "输出 token"), format_count(totals.output)),
-        (t(language, "Cache hit", "缓存命中"), cache_hit),
-    ];
-    for (index, (label, value)) in metrics.iter().enumerate() {
+    for (index, (label_galley, value_galley)) in metric_galleys.iter().enumerate() {
         let cell_left = card.left() + card.width() * index as f32 / 4.0;
-        let label_galley = layout_text(
-            ui.ctx(),
-            label,
-            FontId::new(13.0, fonts::regular()),
-            palette.muted,
-            card.width() / 4.0 - 44.0,
-            Some(19.5),
-        );
         painter.galley(
             Pos2::new(cell_left + 22.0, metrics_top + 16.0),
-            label_galley,
+            label_galley.clone(),
             Color32::PLACEHOLDER,
         );
-        let value_galley = layout_text(
-            ui.ctx(),
-            value,
-            FontId::new(18.0, fonts::named(fonts::SEMIBOLD)),
-            palette.ink,
-            card.width() / 4.0 - 44.0,
-            Some(25.2),
-        );
         painter.galley(
-            Pos2::new(cell_left + 22.0, metrics_top + 16.0 + 19.5 + 4.0),
-            value_galley,
+            Pos2::new(cell_left + 22.0, metrics_top + 16.0 + metrics_label_h + 4.0),
+            value_galley.clone(),
             Color32::PLACEHOLDER,
         );
     }
@@ -1080,6 +1171,7 @@ pub(super) fn draw_usage_page(app: &mut App, ui: &mut Ui, state: &mut SettingsSt
                 title: usage.model.as_str(),
                 desc: Some(detail.as_str()),
                 control_width: 110.0,
+                extra_height: 0.0,
             })
             .collect();
         let heights = row_heights(ui, width, &specs);
@@ -1266,7 +1358,14 @@ impl UsageReads {
     }
 }
 
-fn usage_data(app: &App, reads: &mut UsageReads, period: UsagePeriod, now: f64, service: &str) -> UsageData {
+fn usage_data(
+    app: &App,
+    reads: &mut UsageReads,
+    period: UsagePeriod,
+    now: f64,
+    service: &str,
+    configured_ids: &BTreeSet<String>,
+) -> UsageData {
     let today = now.div_euclid(86_400.0) as i64;
     let (year, month, _) = civil_from_days(today);
     let mut ranges: Vec<(f64, f64)> = Vec::new();
@@ -1320,7 +1419,9 @@ fn usage_data(app: &App, reads: &mut UsageReads, period: UsagePeriod, now: f64, 
     let mut by_model: BTreeMap<String, ModelUsage> = BTreeMap::new();
     let mut series = vec![0.0f64; ranges.len()];
     for meta in &app.sessions {
-        if !usage_matches_service(app, meta.provider.as_deref(), service) {
+        if !usage_session_counted(meta.provider.as_deref(), service, configured_ids, |id| {
+            usage_custom_connection_label(app, id)
+        }) {
             continue;
         }
         let current = meta.updated >= cutoff;
@@ -1529,6 +1630,85 @@ fn inventory_placeholder(ui: &mut Ui, width: f32, palette: Palette, language: La
     empty_card(ui, width, palette, &text);
 }
 
+impl App {
+    /// Poll even when Settings is closed; a finished copy must still register its project.
+    pub(in crate::gui::app) fn poll_storage(&mut self, ctx: &Context) {
+        let Some(result) = self.storage.poll() else { return };
+        match result {
+            Ok(Change::MoveReady { source, target }) => {
+                // An invalid destination, linked worktree or newly shared folder must not
+                // tear down the person's terminal. Stop it only after preflight succeeded.
+                if self.workspace_busy(&source) {
+                    self.notice_l("A session is working in this folder.", "有会话正在此文件夹中工作。");
+                    return;
+                }
+                self.stop_terminals_for_workspace(&source);
+                let language = self.cfg.language;
+                let path = source.clone();
+                if let Err(error) = self.storage.start(ctx, Some(&path), move || {
+                    move_workspace_tree(&source, &target).map_err(|e| {
+                        super::super::detail_text(language, "The workspace could not be moved", "无法移动工作区", &e)
+                    })?;
+                    Ok(Change::Project(target))
+                }) {
+                    self.notice_with("The move could not start", "无法开始移动", error);
+                }
+            }
+            Ok(Change::Project(target)) => {
+                if let Some(state) = &mut self.settings {
+                    state.clear_workspace_promote();
+                }
+                self.refresh_workbench_files();
+                if self.register_project_path(target).is_some() {
+                    self.notify_l(
+                        "Project ready. Start a new conversation there; the original conversation history is preserved.",
+                        "项目已就绪。在那里新建对话即可；原对话历史会保留。",
+                        5.0, Some("check"),
+                    );
+                }
+            }
+            Ok(Change::Cleaned(true)) => self.notify_l("Workspace removed", "工作区已删除", 4.0, Some("check")),
+            Ok(Change::Cleaned(false)) => self.notice_l(
+                "This workspace is now in use and was kept.",
+                "此工作区正在使用，已保留。",
+            ),
+            Ok(Change::Deleted(None)) => self.notify_l("Conversation deleted for good", "对话已永久删除", 3.0, None),
+            Ok(Change::Deleted(Some(error))) => self.notice_with(
+                "Conversation deleted; its workspace was kept",
+                "对话已删除，工作区已保留",
+                error,
+            ),
+            Err(error) => {
+                if let Some(state) = &mut self.settings
+                    && state.workspace_promote.is_some()
+                {
+                    state.workspace_promote_error = Some(error);
+                    state.workspace_promote_focus = true;
+                } else {
+                    self.notice(&error);
+                }
+            }
+        }
+    }
+}
+
+fn show_folder_progress(app: &App, ui: &mut Ui, width: f32, palette: Palette) -> bool {
+    if !app.storage.busy() {
+        return false;
+    }
+    empty_card(
+        ui,
+        width,
+        palette,
+        t(
+            app.cfg.language,
+            "Working on files… You can close Settings.",
+            "正在处理文件…可关闭设置。",
+        ),
+    );
+    true
+}
+
 pub(super) fn draw_workspaces_page(
     app: &mut App,
     ui: &mut Ui,
@@ -1537,10 +1717,15 @@ pub(super) fn draw_workspaces_page(
     palette: Palette,
 ) {
     let language = app.cfg.language;
-    let store = app.store.clone();
-    app.storage.workspaces.update(ui.ctx(), move |previous, cancel| {
-        storage::collect_workspaces(&store, previous, cancel)
-    });
+    if show_folder_progress(app, ui, width, palette) {
+        return;
+    }
+    if app.storage.workspaces.needs_load() {
+        let store = app.store.clone();
+        app.storage
+            .workspaces
+            .update(ui.ctx(), move |_, cancel| storage::collect_workspaces(&store, cancel));
+    }
     let Some(snapshot) = app.storage.workspaces.value.clone() else {
         inventory_placeholder(ui, width, palette, language, app.storage.workspaces.error.as_deref());
         return;
@@ -1570,6 +1755,7 @@ pub(super) fn draw_workspaces_page(
         title: t(language, "Space used", "已用空间"),
         desc: Some(&desc),
         control_width: value_w,
+        extra_height: 0.0,
     };
     let heights = row_heights(ui, width, std::slice::from_ref(&spec));
     let rows = allocate_run(ui, width, &heights, palette);
@@ -1990,27 +2176,23 @@ fn draw_workspace_cleanup_confirmation(
                 None,
             );
         } else {
-            match storage::remove_unowned_workspace(&app.store, &app.cfg.projects, &item.id) {
-                Ok(removed) => {
-                    app.notify(
-                        t(
+            let store = app.store.clone();
+            let projects = app.cfg.projects.clone();
+            let id = item.id.clone();
+            match app.storage.start(ui.ctx(), None, move || {
+                storage::remove_unowned_workspace(&store, &projects, &id)
+                    .map(Change::Cleaned)
+                    .map_err(|e| {
+                        super::super::detail_text(
                             language,
-                            if removed {
-                                "Workspace removed"
-                            } else {
-                                "This workspace is now in use and was kept."
-                            },
-                            if removed {
-                                "工作区已删除"
-                            } else {
-                                "此工作区正在使用，已保留。"
-                            },
-                        ),
-                        4.0,
-                        removed.then_some("check"),
-                    );
+                            "That workspace could not be removed",
+                            "该工作区无法删除",
+                            &e,
+                        )
+                    })
+            }) {
+                Ok(()) => {
                     state.clear_workspace_cleanup();
-                    app.storage.workspaces.invalidate();
                     return true;
                 }
                 Err(error) => app.notice_with("That workspace could not be removed", "该工作区无法删除", error),
@@ -2185,125 +2367,64 @@ fn draw_workspace_promote_confirmation(
         state.clear_workspace_promote();
         return false;
     }
-    let mut failure: Option<String> = None;
-    if copy || move_files {
-        match workspace_destination(&item.path, &state.workspace_destination, language) {
-            Err(error) => failure = Some(error),
-            Ok(target) => {
-                if app.workspace_busy(&item.path) {
-                    failure = Some(
-                        t(
-                            language,
-                            "A session is working in this folder.",
-                            "有会话正在此文件夹中工作。",
-                        )
-                        .to_owned(),
-                    );
-                } else if copy {
-                    match copy_workspace_tree(&item.path, &target, true) {
-                        Ok(()) => {
-                            if app.register_project_path(target.clone()).is_some() {
-                                app.notify(
-                                    t(
-                                        language,
-                                        "Project ready. Start a new conversation there; the original conversation history is preserved.",
-                                        "项目已就绪。在那里新建对话即可；原对话历史会保留。",
-                                    ),
-                                    5.0,
-                                    Some("check"),
-                                );
-                                state.clear_workspace_promote();
-                                app.storage.workspaces.invalidate();
-                                return true;
-                            }
-                            let _ = std::fs::remove_dir_all(&target);
-                            failure = Some(
-                                t(
-                                    language,
-                                    "The new project folder could not be added.",
-                                    "无法添加新的项目文件夹。",
-                                )
-                                .to_owned(),
-                            );
-                        }
-                        Err(error) => {
-                            let _ = std::fs::remove_dir_all(&target);
-                            failure = Some(match language {
-                                Language::Chinese => format!("无法复制工作区：{error}"),
-                                Language::English => {
-                                    format!("The workspace could not be copied: {error}")
-                                }
-                            });
-                        }
-                    }
-                } else if item.owners != 1 {
-                    failure = Some(
-                        t(
-                            language,
-                            "This workspace is shared with another conversation or Trash entry. Copy it instead, so the other conversation keeps its files.",
-                            "此工作区与其他对话或回收站条目共享。请改用复制，让另一个对话保留它的文件。",
-                        )
-                        .to_owned(),
-                    );
-                } else if item.path.join(".git").is_file() {
-                    failure = Some(
-                        t(
-                            language,
-                            "This is a linked worktree. Manage its location in Git instead.",
-                            "这是链接的工作树，请在 Git 中管理它的位置。",
-                        )
-                        .to_owned(),
-                    );
-                } else {
-                    app.stop_terminals_for_workspace(&item.path);
-                    match move_workspace_tree(&item.path, &target) {
-                        Ok(()) => {
-                            app.refresh_workbench_files();
-                            app.storage.workspaces.invalidate();
-                            if app.register_project_path(target).is_some() {
-                                // The conversation still points at the copied-from folder, so its
-                                // own row is wrong the moment the files have gone.
-                                app.storage.workspaces.invalidate();
-                                app.notify(
-                                    t(
-                                        language,
-                                        "Project ready. Start a new conversation there; the original conversation history is preserved.",
-                                        "项目已就绪。在那里新建对话即可；原对话历史会保留。",
-                                    ),
-                                    5.0,
-                                    Some("check"),
-                                );
-                                state.clear_workspace_promote();
-                                return true;
-                            }
-                            failure = Some(
-                                t(
-                                    language,
-                                    "The new project folder could not be added.",
-                                    "无法添加新的项目文件夹。",
-                                )
-                                .to_owned(),
-                            );
-                        }
-                        Err(error) => {
-                            app.storage.workspaces.invalidate();
-                            failure = Some(match language {
-                                Language::Chinese => format!("无法移动工作区：{error}"),
-                                Language::English => {
-                                    format!("The workspace could not be moved: {error}")
-                                }
-                            });
-                        }
-                    }
-                }
+    if !copy && !move_files {
+        return false;
+    }
+    if app.workspace_busy(&item.path) {
+        state.workspace_promote_error = Some(
+            t(
+                language,
+                "A session is working in this folder.",
+                "有会话正在此文件夹中工作。",
+            )
+            .to_owned(),
+        );
+        return false;
+    }
+    let shared = t(
+        language,
+        "This workspace is shared with another conversation or Trash entry. Copy it instead, so the other conversation keeps its files.",
+        "此工作区与其他对话或回收站条目共享。请改用复制，让另一个对话保留它的文件。",
+    );
+    if move_files && (item.owners != 1 || item.open.is_none()) {
+        state.workspace_promote_error = Some(shared.to_owned());
+        return false;
+    }
+    let source = item.path.clone();
+    let raw = state.workspace_destination.clone();
+    let owner = item.open.clone();
+    let store = app.store.clone();
+    let result = app.storage.start(ui.ctx(), Some(&item.path), move || {
+        let target = workspace_destination(&source, &raw, language)?;
+        if move_files {
+            let owner = owner.ok_or_else(|| shared.to_owned())?;
+            if storage::workspace_has_other_owner(&store, &source, Some(&owner.id)).map_err(|e| e.to_string())?
+                || !store
+                    .load(&owner.id)
+                    .is_ok_and(|meta| meta.project.is_none() && crate::same_file_path(Path::new(&meta.cwd), &source))
+            {
+                return Err(shared.to_owned());
             }
+            if source.join(".git").is_file() {
+                return Err(t(
+                    language,
+                    "This is a linked worktree. Manage its location in Git instead.",
+                    "这是链接的工作树，请在 Git 中管理它的位置。",
+                )
+                .to_owned());
+            }
+            return Ok(Change::MoveReady { source, target });
         }
+        copy_workspace_tree(&source, &target, true).map_err(|e| {
+            super::super::detail_text(language, "The workspace could not be copied", "无法复制工作区", &e)
+        })?;
+        Ok(Change::Project(target))
+    });
+    if let Err(error) = result {
+        state.workspace_promote_error = Some(error.to_string());
+        return false;
     }
-    if let Some(error) = failure {
-        state.workspace_promote_error = Some(error);
-        state.workspace_promote_focus = true;
-    }
-    false
+    true
 }
 
 fn workspace_destination(source: &Path, raw: &str, language: Language) -> Result<PathBuf, String> {
@@ -2378,33 +2499,63 @@ fn workspace_destination(source: &Path, raw: &str, language: Language) -> Result
     Ok(target)
 }
 
+fn transfer_sibling(path: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    path.with_file_name(format!(
+        ".barehand-transfer-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+/// Build the copy out of sight. A destination that appears during the copy is never ours
+/// to clean up, nor is an already published project if sidebar registration later fails.
 fn copy_workspace_tree(source: &Path, target: &Path, skip_git: bool) -> std::io::Result<()> {
-    std::fs::create_dir(target)?;
-    for entry in std::fs::read_dir(source)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if skip_git && name.to_string_lossy() == ".git" {
-            continue;
-        }
-        let file_type = entry.file_type()?;
-        let destination = target.join(&name);
-        if file_type.is_symlink() {
-            let link = std::fs::read_link(entry.path())?;
-            let target_meta = std::fs::metadata(entry.path())?;
-            if target_meta.is_dir() {
-                std::os::windows::fs::symlink_dir(&link, &destination)?;
-            } else {
-                std::os::windows::fs::symlink_file(&link, &destination)?;
-            }
-        } else if file_type.is_dir() {
-            copy_workspace_tree(&entry.path(), &destination, skip_git)?;
-        } else if file_type.is_file() {
-            std::fs::copy(entry.path(), destination)?;
-        } else {
+    let staging = transfer_sibling(target);
+    std::fs::create_dir(&staging)?;
+    let result = copy_workspace_contents(source, &staging, skip_git).and_then(|()| std::fs::rename(&staging, target));
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    result
+}
+
+fn copy_workspace_contents(source: &Path, target: &Path, skip_git: bool) -> std::io::Result<()> {
+    use std::os::windows::fs::{FileTypeExt, MetadataExt};
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    let mut folders = vec![(source.to_path_buf(), target.to_path_buf())];
+    while let Some((from, to)) = folders.pop() {
+        if std::fs::symlink_metadata(&from)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
             return Err(std::io::Error::other(format!(
-                "unsupported entry {}",
-                entry.path().display()
+                "unsupported linked directory {}",
+                from.display()
             )));
+        }
+        for entry in std::fs::read_dir(&from)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if skip_git && name.eq_ignore_ascii_case(".git") {
+                continue;
+            }
+            let kind = entry.file_type()?;
+            let destination = to.join(&name);
+            if kind.is_symlink_dir() {
+                std::os::windows::fs::symlink_dir(std::fs::read_link(entry.path())?, destination)?;
+            } else if kind.is_symlink_file() {
+                std::os::windows::fs::symlink_file(std::fs::read_link(entry.path())?, destination)?;
+            } else if kind.is_dir() {
+                std::fs::create_dir(&destination)?;
+                folders.push((entry.path(), destination));
+            } else if kind.is_file() {
+                std::fs::copy(entry.path(), destination)?;
+            } else {
+                return Err(std::io::Error::other(format!(
+                    "unsupported entry {}",
+                    entry.path().display()
+                )));
+            }
         }
     }
     Ok(())
@@ -2419,26 +2570,52 @@ fn move_workspace_tree(source: &Path, target: &Path) -> std::io::Result<()> {
             }
             Ok(())
         }
-        Err(_) => {
-            if let Err(error) = copy_workspace_tree(source, target, false) {
-                let _ = std::fs::remove_dir_all(target);
-                return Err(error);
-            }
-            if let Err(error) = std::fs::remove_dir_all(source) {
-                let _ = std::fs::remove_dir_all(target);
-                return Err(error);
-            }
-            std::fs::create_dir_all(source)
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => move_across_volumes(source, target),
+        Err(error) => Err(error),
     }
+}
+
+/// Isolate the tree first: new writes to the working folder must not be swept away after a
+/// long copy. Once published, the complete destination is the only safe rollback boundary.
+fn move_across_volumes(source: &Path, target: &Path) -> std::io::Result<()> {
+    let original = transfer_sibling(source);
+    std::fs::rename(source, &original)?;
+    if let Err(error) = std::fs::create_dir(source) {
+        let _ = std::fs::rename(&original, source);
+        return Err(error);
+    }
+    if let Err(error) = copy_workspace_tree(&original, target, false) {
+        if std::fs::remove_dir(source)
+            .and_then(|()| std::fs::rename(&original, source))
+            .is_err()
+        {
+            return Err(std::io::Error::other(format!(
+                "{error}; original files kept at {}",
+                original.display()
+            )));
+        }
+        return Err(error);
+    }
+    std::fs::remove_dir_all(&original).map_err(|error| {
+        std::io::Error::other(format!(
+            "{} was copied in full; could not finish cleaning up {}: {error}",
+            target.display(),
+            original.display()
+        ))
+    })
 }
 
 pub(super) fn draw_trash_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width: f32, palette: Palette) {
     let language = app.cfg.language;
-    let store = app.store.clone();
-    app.storage
-        .trash
-        .update(ui.ctx(), move |_, cancel| storage::collect_trash(&store, cancel));
+    if show_folder_progress(app, ui, width, palette) {
+        return;
+    }
+    if app.storage.trash.needs_load() {
+        let store = app.store.clone();
+        app.storage
+            .trash
+            .update(ui.ctx(), move |_, cancel| storage::collect_trash(&store, cancel));
+    }
     let Some(items) = app.storage.trash.value.clone() else {
         inventory_placeholder(ui, width, palette, language, app.storage.trash.error.as_deref());
         return;
@@ -2466,6 +2643,7 @@ pub(super) fn draw_trash_page(app: &mut App, ui: &mut Ui, state: &mut SettingsSt
             title: item.title(language),
             desc: Some(item.detail(language)),
             control_width: control_w,
+            extra_height: 0.0,
         })
         .collect();
     let heights = row_heights(ui, width, &specs);
@@ -2699,25 +2877,21 @@ fn draw_trash_delete_confirmation(
         if !trash_id_matches(&state.trash_id_draft, &item.id) {
             state.trash_id_error = true;
         } else {
-            if let Err(error) = storage::remove_trashed(&app.store, &item.id) {
-                // The row is re-read so the page never keeps offering a deletion that failed.
-                app.storage.trash.invalidate();
+            let id = item.id.clone();
+            let store = app.store.clone();
+            let projects = app.cfg.projects.clone();
+            if let Err(error) = app.storage.start(ui.ctx(), None, move || {
+                storage::remove_trashed(&store, &id).map_err(|e| {
+                    super::super::detail_text(language, "That conversation could not be deleted", "该对话无法删除", &e)
+                })?;
+                let warning = storage::remove_unowned_workspace(&store, &projects, &id)
+                    .err()
+                    .map(|e| e.to_string());
+                Ok(Change::Deleted(warning))
+            }) {
                 app.notice_with("That conversation could not be deleted", "该对话无法删除", error);
                 return false;
             }
-            match storage::remove_unowned_workspace(&app.store, &app.cfg.projects, &item.id) {
-                Ok(_) => app.notify(
-                    t(language, "Conversation deleted for good", "对话已永久删除"),
-                    3.0,
-                    None,
-                ),
-                Err(error) => app.notice_with(
-                    "Conversation deleted; its workspace was kept",
-                    "对话已删除，工作区已保留",
-                    error,
-                ),
-            }
-            app.storage.invalidate();
             state.clear_trash_delete();
             return true;
         }
@@ -2858,6 +3032,12 @@ pub(super) fn draw_about_page(app: &mut App, ui: &mut Ui, width: f32, palette: P
         Language::Chinese => format!("{} 个活跃", app.sessions.len()),
         Language::English => format!("{} active", app.sessions.len()),
     };
+    if !app.storage.busy() && app.storage.trash.needs_load() {
+        let store = app.store.clone();
+        app.storage
+            .trash
+            .update(ui.ctx(), move |_, cancel| storage::collect_trash(&store, cancel));
+    }
     let trash = about_trash_count(app);
     let data_desc = match language {
         Language::Chinese => format!(
@@ -2884,6 +3064,7 @@ pub(super) fn draw_about_page(app: &mut App, ui: &mut Ui, width: f32, palette: P
             title,
             desc: Some(desc.as_str()),
             control_width: health_value_w,
+            extra_height: 0.0,
         })
         .collect();
     let heights = row_heights(ui, width, &specs);
@@ -2923,6 +3104,7 @@ pub(super) fn draw_about_page(app: &mut App, ui: &mut Ui, width: f32, palette: P
             title,
             desc: Some(path.as_str()),
             control_width: copy_w,
+            extra_height: 0.0,
         })
         .collect();
     let heights = row_heights(ui, width, &specs);
@@ -2979,6 +3161,7 @@ pub(super) fn draw_about_page(app: &mut App, ui: &mut Ui, width: f32, palette: P
             title,
             desc: None,
             control_width: value_w,
+            extra_height: 0.0,
         })
         .collect();
     let heights = row_heights(ui, width, &specs);
@@ -3007,6 +3190,7 @@ pub(super) fn draw_about_page(app: &mut App, ui: &mut Ui, width: f32, palette: P
             "关于本次构建、设置状态和数量的纯文本摘要。不会包含 API 密钥或消息内容。",
         )),
         control_width: copy_diag_w,
+        extra_height: 0.0,
     }];
     let heights = row_heights(ui, width, &specs);
     let rows = allocate_run(ui, width, &heights, palette);
@@ -3027,10 +3211,14 @@ pub(super) fn draw_about_page(app: &mut App, ui: &mut Ui, width: f32, palette: P
     }
 }
 
-/// The Trash count shown on About. It counts the archived conversations the window already
-/// loaded at startup, so the page never lists the sessions or trash folders once a frame.
-fn about_trash_count(app: &App) -> usize {
-    app.archived_sessions.len()
+/// Archived conversations remain live. Only the Trash inventory counts as deleted.
+fn about_trash_count(app: &App) -> String {
+    let trash = &app.storage.trash;
+    match &trash.value {
+        Some(rows) => rows.len().to_string(),
+        None if trash.error.is_some() => "—".into(),
+        None => "…".into(),
+    }
 }
 
 fn settings_file_health(app: &App, language: Language) -> (String, String) {
@@ -3166,7 +3354,7 @@ fn diagnostics_report(app: &App) -> String {
         format!(
             "Conversations: {} active, {} in Trash, {} projects",
             app.sessions.len(),
-            app.store.trashed().len(),
+            about_trash_count(app),
             app.cfg.projects.len()
         ),
         format!(
@@ -3367,6 +3555,78 @@ mod tests {
     }
 
     #[test]
+    fn narrow_usage_header_and_metrics_grow_with_wrapped_labels_and_values() {
+        let ctx = Context::default();
+        barehand_ui::install(&ctx, false);
+        let mut first = ctx.run_ui(egui::RawInput::default(), |_| {});
+        first.textures_delta.clear();
+        let palette = Palette::light();
+        let label_width = usage_header_width(300.0, 180.0);
+        assert_eq!(label_width, 60.0);
+        let label = layout_text(
+            &ctx,
+            "Tokens in the last 7 days",
+            FontId::new(12.5, fonts::regular()),
+            palette.muted,
+            label_width,
+            Some(19.375),
+        );
+        let amount = layout_text(
+            &ctx,
+            "12.3M",
+            FontId::new(40.0, fonts::named(fonts::SEMIBOLD)),
+            palette.ink,
+            240.0,
+            Some(40.0),
+        );
+        let change = layout_text(
+            &ctx,
+            "↑ 30% on the 7 days before",
+            FontId::new(12.5, fonts::regular()),
+            palette.muted,
+            240.0,
+            Some(12.5 * 1.55),
+        );
+        assert!(
+            label.size().y > 19.375,
+            "the label must wrap at the width left beside the period control"
+        );
+        let change_h = 8.0 + change.size().y;
+        let header = usage_header_height(label.size().y, amount.size().y.max(40.0), change_h);
+        let old_header = 22.0 + 19.375 + 6.0 + 40.0 + change_h;
+        assert!(
+            header > old_header,
+            "a wrapped header label must push the amount and change line down"
+        );
+
+        let cell_width = usage_metrics_cell_width(372.0);
+        assert_eq!(cell_width, 49.0);
+        let metric_label = layout_text(
+            &ctx,
+            "Uncached input",
+            FontId::new(13.0, fonts::regular()),
+            palette.muted,
+            cell_width,
+            Some(19.5),
+        );
+        let metric_value = layout_text(
+            &ctx,
+            "123456789",
+            FontId::new(18.0, fonts::named(fonts::SEMIBOLD)),
+            palette.ink,
+            cell_width,
+            Some(25.2),
+        );
+        let metrics = usage_metrics_height(metric_label.size().y, metric_value.size().y);
+        let old_metrics = 16.0 + 19.5 + 4.0 + 25.2 + 16.0;
+        assert!(
+            metrics > old_metrics,
+            "wrapped metric labels and values need more than the old fixed strip"
+        );
+        assert!(metrics >= 16.0 + metric_label.size().y + 4.0 + metric_value.size().y + 16.0);
+    }
+
+    #[test]
     fn usage_services_are_named_and_filtered() {
         let no_custom = |_id: &str| None;
         assert_eq!(usage_service_label_with("chatgpt", no_custom), "ChatGPT plan");
@@ -3448,7 +3708,12 @@ mod tests {
     }
 
     #[test]
-    fn usage_cache_key_changes_with_labels_and_session_providers() {
+    fn usage_filter_offers_only_configured_services() {
+        let custom = |id: &str| match id {
+            "custom-2" => Some("Work gateway".to_owned()),
+            "custom" => Some("Custom API".to_owned()),
+            _ => None,
+        };
         let mut connections = BTreeMap::new();
         connections.insert(
             "custom-2".to_owned(),
@@ -3458,29 +3723,95 @@ mod tests {
                 ..ConnectionConfig::default()
             },
         );
-        let sessions = vec![SessionMeta {
-            id: "s1".into(),
-            provider: Some("custom-2".into()),
-            ..SessionMeta::default()
-        }];
-        let first = usage_cache_fingerprint(&sessions, &connections);
-
-        let mut renamed = connections.clone();
-        renamed.get_mut("custom-2").unwrap().label = Some("Work gateway 2".into());
-        assert_ne!(
-            first,
-            usage_cache_fingerprint(&sessions, &renamed),
-            "a label change rebuilds the cached filter labels"
+        connections.insert(
+            "chatgpt".to_owned(),
+            ConnectionConfig {
+                service: None,
+                label: None,
+                ..ConnectionConfig::default()
+            },
         );
+        // No resolved connection is added in this test, so only the saved profiles count.
+        let providers = usage_configured_providers(&connections, std::iter::empty());
+        let labels = usage_configured_labels(providers.iter().cloned(), custom);
+        assert!(labels.contains("Work gateway"));
+        assert!(labels.contains("ChatGPT plan"));
+        assert!(!labels.contains("Custom API"));
+        // A conversation in a deleted profile is not offered even though it still mentions it.
+        assert!(!labels.contains("Home lab"));
+    }
 
-        let mut moved = sessions.clone();
-        moved[0].provider = Some("custom-3".into());
-        assert_ne!(
-            first,
-            usage_cache_fingerprint(&moved, &connections),
-            "a conversation provider change rebuilds the cached filter labels"
+    #[test]
+    fn a_deleted_service_cannot_stay_selected() {
+        let custom = |id: &str| match id {
+            "custom-2" => Some("Work gateway".to_owned()),
+            "custom" => Some("Custom API".to_owned()),
+            _ => None,
+        };
+        let removed = BTreeMap::new();
+        let providers = usage_configured_providers(&removed, std::iter::empty());
+        let available = usage_configured_labels(providers.iter().cloned(), custom);
+        assert!(available.is_empty());
+
+        // The old filter was "Work gateway"; it may not stay selected once that profile is gone.
+        let mut selected = "Work gateway".to_owned();
+        assert!(reconcile_usage_selection(
+            &mut selected,
+            |label| available.contains(label),
+            ""
+        ));
+        assert!(selected.is_empty(), "falls back to All services");
+
+        // A still-configured label stays selected.
+        let mut connections = BTreeMap::new();
+        connections.insert(
+            "custom-2".to_owned(),
+            ConnectionConfig {
+                service: Some("custom".into()),
+                label: Some("Work gateway".into()),
+                ..ConnectionConfig::default()
+            },
         );
-        assert_eq!(first, usage_cache_fingerprint(&sessions, &connections));
+        let providers = usage_configured_providers(&connections, std::iter::empty());
+        let available = usage_configured_labels(providers.iter().cloned(), custom);
+        let mut selected = "Work gateway".to_owned();
+        assert!(!reconcile_usage_selection(
+            &mut selected,
+            |label| available.contains(label),
+            ""
+        ));
+        assert_eq!(selected, "Work gateway");
+    }
+
+    #[test]
+    fn a_ready_builtin_connection_is_offered_without_a_saved_profile() {
+        let custom = |_id: &str| None;
+        let connections = BTreeMap::new();
+        let providers = usage_configured_providers(&connections, ["openai"].into_iter());
+        let available = usage_configured_labels(providers.iter().cloned(), custom);
+        assert_eq!(available, BTreeSet::from(["OpenAI API".to_owned()]));
+    }
+
+    #[test]
+    fn usage_totals_never_count_sessions_of_a_deleted_provider() {
+        let configured = BTreeSet::from(["anthropic".to_owned(), "custom-2".to_owned()]);
+        let custom = |id: &str| (id == "custom-2").then(|| "Work gateway".to_owned());
+        for service in ["", "Anthropic API", "Work gateway"] {
+            assert!(
+                !usage_session_counted(Some("openai"), service, &configured, custom),
+                "deleted built-in provider counted for {service:?}"
+            );
+            assert!(
+                !usage_session_counted(Some("custom-9"), service, &configured, custom),
+                "deleted custom profile counted for {service:?}"
+            );
+            assert!(!usage_session_counted(None, service, &configured, custom));
+            assert!(!usage_session_counted(Some("  "), service, &configured, custom));
+        }
+        assert!(usage_session_counted(Some("anthropic"), "", &configured, custom));
+        assert!(usage_session_counted(Some("anthropic"), "Anthropic API", &configured, custom));
+        assert!(!usage_session_counted(Some("anthropic"), "Work gateway", &configured, custom));
+        assert!(usage_session_counted(Some("custom-2"), "Work gateway", &configured, custom));
     }
 
     #[test]
@@ -3576,6 +3907,43 @@ mod tests {
         assert_eq!(target.parent().unwrap(), root.join("parent").canonicalize().unwrap());
         assert_eq!(target.file_name().unwrap(), "new");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_destination_created_after_validation_is_never_erased() {
+        let root = workspace_test_dir("racing-destination");
+        let source = root.join("source");
+        let target = root.join("destination");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("source.txt"), "original").unwrap();
+        let target = workspace_destination(&source, &target.to_string_lossy(), Language::English).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("user.txt"), "unrelated").unwrap();
+        assert!(copy_workspace_tree(&source, &target, true).is_err());
+        assert!(move_workspace_tree(&source, &target).is_err());
+        assert!(move_across_volumes(&source, &target).is_err());
+        assert_eq!(std::fs::read(target.join("user.txt")).unwrap(), b"unrelated");
+        assert_eq!(std::fs::read(source.join("source.txt")).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cross_volume_transfer_publishes_full_tree_then_cleans_only_the_original() {
+        let root = workspace_test_dir("volume-transfer");
+        let source = root.join("source");
+        let target = root.join("destination");
+        std::fs::create_dir_all(source.join(".GIT")).unwrap();
+        std::fs::write(source.join(".GIT/config"), "git").unwrap();
+        std::fs::write(source.join("a"), "alpha").unwrap();
+        copy_workspace_tree(&source, &root.join("copy"), true).unwrap();
+        assert!(!root.join("copy/.GIT").exists());
+        move_across_volumes(&source, &target).unwrap();
+        assert_eq!(std::fs::read(target.join(".GIT/config")).unwrap(), b"git");
+        assert_eq!(std::fs::read(target.join("a")).unwrap(), b"alpha");
+        assert_eq!(std::fs::read_dir(&source).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 3);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

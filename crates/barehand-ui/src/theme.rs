@@ -7,6 +7,18 @@ use egui::theme::StyleProvider;
 use egui::widget_style::{StyleArgs, TextEditStyle};
 use egui::{Color32, Context, CornerRadius, Shadow, Stroke, Vec2};
 
+/// One type scale shared by chrome and reading UI.
+pub mod type_scale {
+    pub const XS: f32 = 11.0;
+    pub const S: f32 = 12.0;
+    pub const M: f32 = 13.0;
+    pub const L: f32 = 14.0;
+    pub const XL: f32 = 16.0;
+    pub const XXL: f32 = 20.0;
+    pub const XXXL: f32 = 28.0;
+    pub const FIGURE: f32 = 40.0;
+}
+
 /// Shared chrome metrics; reading typography remains independent.
 pub const CONTROL_RADIUS: u8 = 8;
 pub const PANEL_RADIUS: u8 = 14;
@@ -81,8 +93,10 @@ pub struct Palette {
     pub soft: Color32,
     /// Muted text.
     pub muted: Color32,
-    /// Disabled text and faint glyphs.
+    /// Quiet text at least 4.5:1 against page, sidebar and raised backgrounds.
     pub faint: Color32,
+    /// Lines, dots and focus strokes — never used for words.
+    pub edge: Color32,
     /// Hairline borders.
     pub hair: Color32,
     /// Hover wash.
@@ -160,8 +174,9 @@ impl Palette {
             raised: Color32::from_rgb(0xff, 0xff, 0xff),
             ink: Color32::from_rgb(0x18, 0x18, 0x1b),
             soft: Color32::from_rgb(0x3f, 0x3f, 0x46),
-            muted: Color32::from_rgb(0x71, 0x71, 0x7a),
-            faint: Color32::from_rgb(0xa1, 0xa1, 0xaa),
+            muted: Color32::from_rgb(0x5c, 0x5c, 0x65),
+            faint: Color32::from_rgb(0x6e, 0x6e, 0x77),
+            edge: Color32::from_rgb(0xa1, 0xa1, 0xaa),
             hair: Color32::from_rgb(0xe4, 0xe4, 0xe7),
             hover: Color32::from_rgba_unmultiplied(24, 24, 27, 13),
             press: Color32::from_rgba_unmultiplied(24, 24, 27, 23),
@@ -181,7 +196,7 @@ impl Palette {
             // lower alpha so the violet selection remains legible on top of either green or red.
             add: Color32::from_rgba_unmultiplied(0x16, 0x80, 0x3c, 28),
             del: Color32::from_rgba_unmultiplied(0xdc, 0x26, 0x26, 28),
-    select: Color32::from_rgba_unmultiplied(107, 63, 242, 84),
+            select: Color32::from_rgba_unmultiplied(107, 63, 242, 84),
             fill: Color32::from_rgba_unmultiplied(24, 24, 27, 13),
             fill_strong: Color32::from_rgba_unmultiplied(24, 24, 27, 23),
             on_accent: Color32::WHITE,
@@ -198,8 +213,9 @@ impl Palette {
             raised: Color32::from_rgb(0x18, 0x18, 0x1c),
             ink: Color32::from_rgb(0xed, 0xed, 0xef),
             soft: Color32::from_rgb(0xc9, 0xc9, 0xcf),
-            muted: Color32::from_rgb(0x9b, 0x9b, 0xa4),
-            faint: Color32::from_rgb(0x6b, 0x6b, 0x75),
+            muted: Color32::from_rgb(0xa4, 0xa4, 0xad),
+            faint: Color32::from_rgb(0x84, 0x84, 0x8f),
+            edge: Color32::from_rgb(0x6b, 0x6b, 0x75),
             hair: Color32::from_rgb(0x27, 0x27, 0x2d),
             hover: Color32::from_rgba_unmultiplied(255, 255, 255, 15),
             press: Color32::from_rgba_unmultiplied(255, 255, 255, 26),
@@ -217,7 +233,7 @@ impl Palette {
             syntax_type: Color32::from_rgb(0x89, 0xbd, 0xdd),
             add: Color32::from_rgba_unmultiplied(0x4a, 0xde, 0x80, 36),
             del: Color32::from_rgba_unmultiplied(0xf8, 0x71, 0x71, 36),
-    select: Color32::from_rgba_unmultiplied(164, 139, 255, 115),
+            select: Color32::from_rgba_unmultiplied(164, 139, 255, 115),
             fill: Color32::from_rgba_unmultiplied(255, 255, 255, 18),
             fill_strong: Color32::from_rgba_unmultiplied(255, 255, 255, 31),
             on_accent: Color32::WHITE,
@@ -410,7 +426,8 @@ mod tests {
             ctx.begin_pass(egui::RawInput::default());
             let mut frame_radius = None;
             egui::Window::new("probe").show(&ctx, |ui| {
-                let style: TextEditStyle = ui.widget_style(egui::Id::unique("probe-input"), &egui::class::Classes::default());
+                let style: TextEditStyle =
+                    ui.widget_style(egui::Id::unique("probe-input"), &egui::class::Classes::default());
                 frame_radius = Some(style.atom_layout.frame.corner_radius);
             });
             let mut output = ctx.end_pass();
@@ -451,6 +468,30 @@ mod tests {
             assert_ne!(hover, rest);
             assert_ne!(press, rest);
             assert_ne!(hover, press);
+        }
+    }
+    #[test]
+    fn text_greys_reach_wcag_aa_on_every_surface() {
+        fn luminance(c: Color32) -> f32 {
+            let channel = |v: u8| {
+                let s = f32::from(v) / 255.0;
+                if s <= 0.04045 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+        }
+        fn ratio(a: Color32, b: Color32) -> f32 {
+            let (la, lb) = (luminance(a), luminance(b));
+            (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+        }
+        for p in [Palette::light(), Palette::dark()] {
+            for surface in [p.bg, p.side, p.raised] {
+                assert!(ratio(p.faint, surface) >= 4.5, "faint {:?} on {:?}", p.faint, surface);
+                assert!(ratio(p.muted, surface) >= 4.5, "muted {:?} on {:?}", p.muted, surface);
+            }
         }
     }
 }

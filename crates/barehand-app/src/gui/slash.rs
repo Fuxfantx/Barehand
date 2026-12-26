@@ -171,14 +171,11 @@ fn matching(prefix: &str, messages: &[UserCommand]) -> Vec<Candidate> {
         .filter(|info| info.name.starts_with(&lower))
         .map(Candidate::Builtin)
         .collect();
+    let stem = lower.strip_prefix('/').unwrap_or(&lower);
     for message in messages {
-        let name = format!("/{}", message.name);
-        if COMMANDS.iter().any(|info| info.name == name) {
-            continue;
-        }
-        if name.starts_with(&lower) {
+        if message.name.starts_with(stem) && !COMMANDS.iter().any(|info| info.name[1..] == message.name) {
             candidates.push(Candidate::Message {
-                name,
+                name: format!("/{}", message.name),
                 detail: message.description.clone(),
             });
         }
@@ -205,15 +202,10 @@ pub fn parse(text: &str) -> Parsed {
     if name == "/" || name.trim_start_matches('/').contains('/') {
         return Parsed::Message;
     }
-    let stem: String = name.trim_start_matches('/').chars().take(2).collect();
-    let near = (!stem.is_empty())
-        .then(|| {
-            COMMANDS.iter().find(|info| {
-                let candidate: String = info.name.trim_start_matches('/').chars().take(2).collect();
-                candidate == stem
-            })
-        })
-        .flatten()
+    let stem = name.trim_start_matches('/');
+    let near = COMMANDS
+        .iter()
+        .find(|info| !stem.is_empty() && info.name[1..].chars().take(2).eq(stem.chars().take(2)))
         .map(|info| info.name);
     Parsed::Unknown {
         name: name.to_owned(),
@@ -283,29 +275,23 @@ impl State {
 
     /// Refresh from the text before the caret. A command only completes from the start of the draft.
     pub fn refresh(&mut self, text: &str, caret: Option<usize>, focused: bool, messages: &[UserCommand]) {
-        if !focused {
-            self.clear_active();
-            self.dismissed = None;
+        if !focused || !text.starts_with('/') {
+            self.clear();
             return;
         }
         let Some(caret) = caret.map(|caret| char_to_byte(text, caret)) else {
-            self.clear_active();
-            self.dismissed = None;
+            self.clear();
             return;
         };
         let before = &text[..caret];
         if !command_prefix(before) {
-            self.clear_active();
-            self.dismissed = None;
+            self.clear();
             return;
         }
         if self.dismissed.as_deref() == Some(before) {
-            self.prefix = before.to_owned();
-            self.caret = caret;
-            self.candidates.clear();
-            self.selected = 0;
             return;
         }
+        self.dismissed = None;
         // Bodies do not affect completion. Idle frames allocate no candidates.
         let messages_changed = self.message_labels.len() != messages.len()
             || self
@@ -323,20 +309,12 @@ impl State {
                 .map(|message| (message.name.clone(), message.description.clone()))
                 .collect();
         }
-        let candidates = matching(before, messages);
-        if candidates.is_empty() {
-            self.clear_active();
-            self.dismissed = None;
-            return;
-        }
-        let changed = self.prefix != before;
-        self.prefix = before.to_owned();
+        // An empty list is a valid cached result too, particularly while typing a path.
+        self.candidates = matching(before, messages);
+        before.clone_into(&mut self.prefix);
         self.caret = caret;
-        if changed || messages_changed {
-            self.selected = 0;
-            self.scroll_to_selected.set(true);
-        }
-        self.candidates = candidates;
+        self.selected = 0;
+        self.scroll_to_selected.set(true);
     }
 
     pub fn accept_selected(&mut self, text: &mut String) -> Option<Accepted> {
@@ -344,19 +322,20 @@ impl State {
     }
 
     pub fn accept(&mut self, text: &mut String, index: usize) -> Option<Accepted> {
-        let candidate = self.candidates.get(index)?.clone();
-        if self.caret > text.len() {
+        let candidate = self.candidates.get(index)?;
+        if text.get(..self.caret) != Some(self.prefix.as_str()) {
+            self.clear();
             return None;
         }
-        let rest = text[self.caret..].trim_start().to_owned();
+        let rest_start = text.len() - text[self.caret..].trim_start().len();
         let accepted = match candidate {
             Candidate::Builtin(info) => {
-                *text = rest;
+                text.drain(..rest_start);
                 Accepted::Builtin(info.command)
             }
             Candidate::Message { name, .. } => {
-                let caret = name.chars().count() + 1;
-                *text = format!("{name} {rest}");
+                let caret = name.len() + 1; // message command names are ASCII
+                text.replace_range(..rest_start, &format!("{name} "));
                 Accepted::Message { caret }
             }
         };
@@ -476,6 +455,24 @@ mod tests {
         text.push('w');
         state.refresh(&text, Some(4), true, &[]);
         assert!(state.is_active());
+        text.pop();
+        state.refresh(&text, Some(3), true, &[]);
+        assert!(
+            state.is_active(),
+            "editing back to an old prefix must not revive dismissal"
+        );
+    }
+
+    #[test]
+    fn accepting_a_stale_completion_cannot_split_or_overwrite_new_text() {
+        let mut state = State::default();
+        for new_text in ["/你好", "/mo changed"] {
+            state.refresh("/ne", Some(3), true, &[]);
+            let mut draft = new_text.to_owned();
+            assert_eq!(state.accept_selected(&mut draft), None);
+            assert_eq!(draft, new_text);
+            assert!(!state.is_active());
+        }
     }
 
     #[test]

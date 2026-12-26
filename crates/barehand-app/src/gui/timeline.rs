@@ -62,7 +62,7 @@ pub fn draw(
     while y < bottom {
         painter.line_segment(
             [Pos2::new(x, y), Pos2::new(x, (y + 2.0).min(bottom))],
-            Stroke::new(1.0, palette.faint),
+            Stroke::new(1.0, palette.edge),
         );
         y += 6.0;
     }
