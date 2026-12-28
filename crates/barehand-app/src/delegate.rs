@@ -75,7 +75,7 @@ pub(crate) fn flatten_error_line(message: &str) -> String {
         out.push(ch);
         count += 1;
     }
-    out.trim_end().to_owned()
+    out
 }
 
 /// Report a failure: the diagnostic line on stderr (unchanged) and its short plain-text form on
@@ -166,22 +166,23 @@ pub fn run(args: &DelegateArgs, config: &Config, paths: &Paths, console: &mut Co
     let initial = DelegateProgress {
         transcript: transcript_path.to_string_lossy().into_owned(),
         session_id: managed_session_id(paths, &transcript_path),
-        model: format!("{}/{}", choice.reference.provider, choice.reference.model),
+        model: choice.reference.to_string(),
         ..DelegateProgress::default()
     };
     let progress = match ProgressReporter::new(lease, initial) {
         Ok(progress) => progress,
         Err(error) => return fail(console, EXIT_LIMIT, format!("delegate activity worker: {error}")),
     };
+    let connection = &connections[choice.connection_index];
+    let trimmed = |value: &str| value.trim().to_owned();
     let effort = args
         .effort
-        .clone()
-        .or_else(|| connection_default_effort(&connections[choice.connection_index], &choice.reference.model))
-        .or_else(|| config.default_effort.clone())
-        .map(|value| value.trim().to_owned())
+        .as_deref()
+        .map(trimmed)
+        .or_else(|| connection_default_effort(connection, &choice.reference.model))
+        .or_else(|| config.default_effort.as_deref().map(trimmed))
         .filter(|value| !value.is_empty());
-    let engine = shells::default_engine();
-    let Some(engine) = engine else {
+    let Some(engine) = shells::default_engine() else {
         return fail(
             console,
             EXIT_CONFIG,
@@ -192,7 +193,6 @@ pub fn run(args: &DelegateArgs, config: &Config, paths: &Paths, console: &mut Co
             ),
         );
     };
-    let connection = &connections[choice.connection_index];
     let (cache_keepalive_s, cache_keepalive_max) = connection.cache_keepalive(config);
     let api_key = match (connection.service.auth, connection.api_key.clone()) {
         (ServiceAuth::ApiKey, Some(key)) => Some(key),
@@ -246,18 +246,18 @@ pub fn run(args: &DelegateArgs, config: &Config, paths: &Paths, console: &mut Co
         env.date = barehand_platform::system::local_today();
         env.journal = context_journal.clone();
         let project_instructions = context_project
-            .clone()
-            .and_then(|root| barehand_agent::context::load_project_instructions(&root));
+            .as_deref()
+            .and_then(barehand_agent::context::load_project_instructions);
         barehand_agent::context::render_context(&env, project_instructions.as_ref())
     });
     let transport: Arc<dyn Transport> = Arc::new(WinHttpTransport::default());
     let mut turn = TurnConfig::base(
-        transcript_path.clone(),
-        cwd.clone(),
-        session_id.clone(),
+        transcript_path,
+        cwd,
+        session_id,
         connection.style,
         connection.base_url.clone(),
-        choice.reference.model.clone(),
+        choice.reference.model,
         transport,
     );
     turn.service_id = connection.service.id.to_owned();
@@ -268,7 +268,7 @@ pub fn run(args: &DelegateArgs, config: &Config, paths: &Paths, console: &mut Co
     turn.api_key = api_key;
     turn.effort = effort;
     turn.extra_body = extra_body_for(connection);
-    turn.prompt_cache_key = Some(prompt_cache_key(&session_id));
+    turn.prompt_cache_key = Some(prompt_cache_key(&turn.session_id));
     progress.phase(DelegatePhase::Connecting);
     if let Err(error) = connection.authenticate(&mut turn, cancel) {
         return fail(
@@ -281,7 +281,7 @@ pub fn run(args: &DelegateArgs, config: &Config, paths: &Paths, console: &mut Co
             ),
         );
     }
-    turn.tools = vec![shell_tool(&cwd)];
+    turn.tools = vec![shell_tool(&turn.cwd)];
     turn.engine = Some(engine);
     turn.retry = RetryPolicy::default();
     turn.set_network_limits(
@@ -300,15 +300,15 @@ pub fn run(args: &DelegateArgs, config: &Config, paths: &Paths, console: &mut Co
     progress.phase(DelegatePhase::Working);
     let mut emit = |event: AgentEvent| progress.event(&event);
     let started = std::time::Instant::now();
-    let outcome = run_turn(&turn, Start::Existing, cancel, &mut emit);
+    let outcome = run_turn(turn, Start::Existing, cancel, &mut emit);
     hook_runner.post_turn(outcome.status.as_str(), started.elapsed().as_secs_f64());
     match outcome.status {
         TurnStatus::Replied => EXIT_OK,
         TurnStatus::Interrupted => {
             let message = if outcome.summary.trim().is_empty() {
-                t(language, "the run was interrupted", "运行已中断").to_owned()
+                t(language, "the run was interrupted", "运行已中断")
             } else {
-                outcome.summary.clone()
+                &outcome.summary
             };
             fail(console, EXIT_INTERRUPTED, message)
         }
@@ -320,7 +320,7 @@ pub fn run(args: &DelegateArgs, config: &Config, paths: &Paths, console: &mut Co
                     status_text(outcome.status, language)
                 )
             } else {
-                outcome.summary.clone()
+                outcome.summary
             };
             fail(console, EXIT_RUN, message)
         }
@@ -468,11 +468,14 @@ fn resolve_transcript(input: &str, language: Language) -> Result<PathBuf, String
 /// Read the transcript, refuse a BOM/parse error, and prove the file can be written. The system
 /// prompt is injected by the runtime once the resolved model's context window is known.
 fn prepare_transcript(path: &Path, language: Language) -> Result<(), (i32, String)> {
-    let _doc = transcript::load(path).map_err(|error| (EXIT_TRANSCRIPT, format!("{error}")))?;
-    match OpenOptions::new().read(true).write(true).open(path) {
-        Ok(_) => {}
-        Err(error) => {
-            return Err((
+    transcript::load(path).map_err(|error| (EXIT_TRANSCRIPT, error.to_string()))?;
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map(|_| ())
+        .map_err(|error| {
+            (
                 EXIT_TRANSCRIPT,
                 match language {
                     Language::English => format!("{}: {error} (the transcript must be writable)", path.display()),
@@ -480,10 +483,8 @@ fn prepare_transcript(path: &Path, language: Language) -> Result<(), (i32, Strin
                         format!("{}：{error}（transcript 必须可写）", path.display())
                     }
                 },
-            ));
-        }
-    }
-    Ok(())
+            )
+        })
 }
 
 fn resolve_choice(
@@ -509,8 +510,8 @@ fn resolve_choice(
         return resolve_model(connections, &reference)
             .map_err(|error| (exit_for_model_error(&error), model_error_text(&error, language)));
     }
-    if let Some(configured) = config.default_model.clone() {
-        let Some(reference) = ModelRef::parse(&configured) else {
+    if let Some(configured) = config.default_model.as_deref() {
+        let Some(reference) = ModelRef::parse(configured) else {
             return Err((
                 EXIT_CONFIG,
                 match language {

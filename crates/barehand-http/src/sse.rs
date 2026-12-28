@@ -129,15 +129,22 @@ impl SseDecoder {
         match field {
             "event" => self.event = Some(value.to_owned()),
             "data" => {
-                let data = self.data.get_or_insert_with(String::new);
-                if data.len().saturating_add(value.len()).saturating_add(1) > MAX_EVENT_BYTES {
-                    return Err("SSE event data exceeds 64 MiB".into());
+                // One data line is by far the common case. Store exactly the payload:
+                // appending a temporary newline doubles a full String's allocation.
+                if let Some(data) = &mut self.data {
+                    if data.len() + 1 + value.len() > MAX_EVENT_BYTES {
+                        return Err("SSE event data exceeds 64 MiB".into());
+                    }
+                    data.reserve(1 + value.len());
+                    data.push('\n');
+                    data.push_str(value);
+                } else {
+                    // A single line is already bounded by MAX_LINE_BYTES.
+                    self.data = Some(value.to_owned());
                 }
-                data.push_str(value);
-                data.push('\n');
             }
             "retry" if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => {
-                self.retry_ms = value.parse::<u64>().ok().map(|n| n.min(86_400_000));
+                self.retry_ms = Some(value.parse::<u64>().unwrap_or(u64::MAX).min(86_400_000));
             }
             _ => {}
         }
@@ -148,13 +155,12 @@ impl SseDecoder {
         let data = self.data.take();
         let event = self.event.take();
         let retry_ms = self.retry_ms.take();
-        // Per the spec, an event with no data field is not dispatched. The last data line's
-        // trailing newline is stripped, not all of them.
-        let mut data = data?;
-        if data.ends_with('\n') {
-            data.pop();
-        }
-        Some(SseEvent { event, data, retry_ms })
+        // A missing data field differs from a present but empty data field.
+        Some(SseEvent {
+            event,
+            data: data?,
+            retry_ms,
+        })
     }
 }
 
@@ -215,6 +221,19 @@ mod tests {
         let mut d = SseDecoder::new();
         let events = d.push(b"data: a\ndata:\ndata: b\n\n").unwrap();
         assert_eq!(events[0].data, "a\n\nb");
+    }
+
+    #[test]
+    fn empty_edge_lines_and_large_retry_values_survive_bytewise_delivery() {
+        let mut decoder = SseDecoder::new();
+        let mut events = Vec::new();
+        for byte in b"retry: 18446744073709551616\r\ndata\ndata: x\ndata:\n\ndata\n\n".chunks(1) {
+            events.extend(decoder.push(byte).unwrap());
+        }
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].data, "\nx\n");
+        assert_eq!(events[0].retry_ms, Some(86_400_000));
+        assert_eq!(events[1], SseEvent::default());
     }
     #[test]
     fn all_chunk_boundaries_preserve_utf8_bom_and_mixed_line_endings() {

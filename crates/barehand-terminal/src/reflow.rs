@@ -14,15 +14,18 @@
 //!   that line)* and re-derived against the new chunking, so a resize in the middle of a wrapped paragraph
 //!   leaves the caret on the same character.
 //!
-//! **Columns, not cells or characters,** are what the chunker counts. A wide glyph is two columns and a
-//! combining tail is zero (see [`crate::cell::Cell::columns`]), so a re-wrap cannot split a CJK glyph from
-//! its own head or shift a row by a column, and 80 columns of text becomes exactly `ceil(80 / new_width)`
-//! rows.
+//! **Columns, not cells or characters,** are what the chunker counts. A wide glyph is two columns and its
+//! spacer tail is zero (see [`crate::cell::Cell::columns`]), so a re-wrap cannot split a CJK glyph from
+//! its own head or shift a row by a column. A wide glyph can leave a spare column before the break.
+//! Combining marks are stored inside their base [`Cell`], so they move with it as one unit without
+//! entering the chunker's column arithmetic at all.
 
-use crate::cell::Cell;
+use std::collections::VecDeque;
+
+use crate::cell::{Cell, SPACER};
 use crate::screen::{Cursor, Line, Screen};
 
-/// Columns a row occupies: wide glyphs count two, combining tails count zero.
+/// Columns a row occupies: wide glyphs count two, spacer tails count zero.
 #[must_use]
 pub fn row_columns(cells: &[Cell]) -> u32 {
     cells.iter().map(|c| u32::from(c.columns())).sum()
@@ -69,279 +72,228 @@ pub fn reflow_lines(
     rows: usize,
     keep_history: bool,
 ) -> Reflowed {
-    let rows = rows.max(1);
-    let cols = cols.max(1);
-    let mut all = all;
+    let cap = if keep_history { usize::MAX } else { 0 };
+    rewrap(
+        all,
+        cursor,
+        cursor_col,
+        cursor_screen_row,
+        cols.max(1),
+        rows.max(1),
+        cap,
+    )
+    .0
+}
 
-    // ---- join the physical rows into logical lines ----------------------------------------------------
-    // A group is `(first row index, row count)`; a row claims a continuation with its `wrapped` flag.
-    let mut groups: Vec<(usize, usize)> = Vec::new();
-    let mut i = 0usize;
-    while i < all.len() {
-        let start = i;
-        while all.get(i).is_some_and(|l| l.wrapped) && i + 1 < all.len() {
-            i += 1;
+/// Hold only the rows that can still reach the pane or its history. In particular, narrowing a
+/// long build log to a single column must not allocate a `Line` for every character at once.
+struct Window {
+    lines: VecDeque<Line>,
+    rows: usize,
+    cap: usize,
+    total: usize,
+    evicted: usize,
+    cursor: Option<(usize, u32)>,
+}
+
+impl Window {
+    /// Give the chunker back a scratch row when the window discarded one. A long wrapped line
+    /// narrowed to a single column then needs at most `cap + rows + 1` allocations before the caret.
+    fn emit(&mut self, line: Line, cursor_col: Option<u32>) -> Line {
+        let index = self.total;
+        self.total += 1;
+        if let Some(col) = cursor_col {
+            self.cursor = Some((index, col));
         }
-        groups.push((start, i + 1 - start));
-        i += 1;
-    }
-    if groups.is_empty() {
-        groups.push((0, 1));
+        // No window containing the caret can reach this row. Still count dropped tail rows.
+        let mut scratch = if self.cursor.is_some_and(|(want, _)| index - want >= self.rows) {
+            line
+        } else {
+            let evicted = if self.cursor.is_none() && self.lines.len() == self.cap.saturating_add(self.rows) {
+                self.evicted += 1;
+                self.lines.pop_front()
+            } else {
+                None
+            };
+            self.lines.push_back(line);
+            evicted.unwrap_or_default()
+        };
+        scratch.cells.clear();
+        scratch.wrapped = false;
+        scratch
     }
 
-    // ---- the caret's position inside its logical line, measured in columns -----------------------------
-    let mut gi = groups.len() - 1;
-    let mut gs = 0usize;
-    for (n, &(start, _)) in groups.iter().enumerate() {
-        if n + 1 == groups.len() || cursor < groups.get(n + 1).map_or(0, |&(next, _)| next) {
-            gi = n;
-            gs = start;
-            break;
-        }
+    fn finish(mut self, screen_row: usize, cols: u16) -> (Reflowed, bool, usize) {
+        let (want, col) = self.cursor.unwrap_or_default();
+        // Preserve the old pane row if possible, but always keep the caret inside the window.
+        let lo = want
+            .saturating_sub(screen_row.min(self.rows - 1))
+            .min(self.total.saturating_sub(self.rows));
+        let hi = (lo + self.rows).min(self.total);
+        // Tail rows are *below* the pane, not history. Never drain the middle then retain both ends.
+        self.lines.truncate(hi - self.evicted);
+        let mut visible: Vec<_> = self.lines.drain(lo - self.evicted..).collect();
+        visible.resize_with(self.rows, Line::new);
+        let excess = self.lines.len().saturating_sub(self.cap);
+        self.lines.drain(..excess);
+        let pending = col >= u32::from(cols)
+            && visible
+                .get(want - lo)
+                .is_some_and(|line| line.len() == usize::from(cols));
+        let result = Reflowed {
+            history: self.lines.into(),
+            visible,
+            cursor: NewCursor {
+                row: want - lo,
+                col: col.min(u32::from(cols - 1)) as u16,
+            },
+            dropped_tail: (self.total - hi) as u64,
+        };
+        (result, pending, self.evicted + excess)
     }
+}
+
+/// Locate the caret as we emit its logical line. An offset exactly at an internal row boundary
+/// belongs to the following row; at the very end it may instead be a deferred wrap.
+fn rewrap(
+    all: Vec<Line>,
+    cursor: usize,
+    cursor_col: u32,
+    screen_row: usize,
+    cols: u16,
+    rows: usize,
+    cap: usize,
+) -> (Reflowed, bool, usize) {
+    let cursor = cursor.min(all.len().saturating_sub(1));
+    let mut start = cursor;
     let mut offset = cursor_col;
-    for l in all.get(gs..cursor).unwrap_or(&[]) {
-        offset = offset.saturating_add(row_columns(&l.cells));
+    while let Some(prev) = start.checked_sub(1).and_then(|i| all.get(i)).filter(|l| l.wrapped) {
+        offset = offset.saturating_add(row_columns(&prev.cells));
+        start -= 1;
     }
-    // Where logical line `gi` begins in `out`, so the caret's row is found without walking every row.
-    let first_group_row = groups.iter().take(gi).map(|&(_, count)| count).sum();
-
-    // ---- break each logical line into rows of at most `cols` columns -----------------------------------
-    // Rows are *assembled in place*: the open run is the one logical line still being built, `out` grows
-    // by a row only when the chunker fills one, and no cell is copied on the way through. A resize
-    // of an ordinary screen — every row its own logical line, every row already narrow enough — copies
-    // no cells at all; only text that actually re-breaks pays for new rows.
-    let mut out: Vec<Line> = Vec::with_capacity(all.len().max(1));
-    // Per emitted row: the logical line it belongs to and the column offset where it begins. Two words
-    // per row, so the caret search below finds the caret's row among this line's rows, not all of them.
-    let mut marks: Vec<Mark> = Vec::with_capacity(all.len().max(1));
-    // The open run. `open_width == 0` means no row of the current logical line is waiting for more text.
-    let width = u32::from(cols);
-    for (n, &(s, count)) in groups.iter().enumerate() {
-        let mut open_start = 0u32;
-        let mut open_width = 0u32;
-        for k in s..s.saturating_add(count) {
-            let Some(line) = all.get_mut(k) else { continue };
-            let cells = std::mem::take(&mut line.cells);
-            if cells.is_empty() {
-                // An empty logical line is still a blank row: a program that printed an empty line meant one.
-                out.push(Line::new());
-                marks.push(Mark { group: n, start: 0 });
-                continue;
-            }
-            let mut pos = 0usize;
-            while pos < cells.len() {
-                // A glyph and its zero-width tails are one atom: splitting a CJK glyph from its spacer would
-                // leave an orphan tail at the head of the next row, and a wide glyph whose half is elsewhere
-                // paints half a character. The tails are already base-width cells, so they add no column.
-                let mut atom = pos + 1;
-                while cells.get(atom).is_some_and(|c| c.columns() == 0) {
-                    atom += 1;
-                }
-                let atom = cells.get(pos..atom).unwrap_or(&[]);
-                let w = atom.iter().map(|c| u32::from(c.columns())).sum::<u32>();
-                if open_width > 0 && open_width.saturating_add(w) > width {
-                    // No room left for this glyph: close the open row before it rather than splitting it.
-                    open_start = open_start.saturating_add(open_width);
-                    open_width = 0;
-                }
-                if open_width == 0 {
-                    // A new row of the same logical line, beginning where the previous one left off.
-                    out.push(Line {
-                        cells: Vec::with_capacity(usize::from(cols)),
-                        wrapped: true,
-                    });
-                    marks.push(Mark {
-                        group: n,
-                        start: open_start,
-                    });
-                }
-                if let Some(row) = out.last_mut() {
-                    row.cells.extend_from_slice(atom);
-                }
-                open_width = open_width.saturating_add(w);
-                pos += atom.len();
-                if open_width >= width {
-                    open_start = open_start.saturating_add(open_width);
-                    open_width = 0;
-                }
-            }
-            if let Some(l) = all.get_mut(k) {
-                l.cells = cells;
-            }
-        }
-        // The logical line is complete. A row left flush on the right margin continues nowhere, and
-        // leaving its flag set would glue the next paragraph onto it.
-        if let Some(last) = out.last_mut() {
-            last.wrapped = false;
-        }
-    }
-    // ---- locate the caret's new row, then choose the pane's window over the rows ------------------------
-    // The logical line's rows are a contiguous run of `marks`, so the walk stops as soon as another group's
-    // row appears — no full scan, and the row widths the chunker already measured are reused.
-    let mut want = 0usize;
-    for (idx, mark) in marks.iter().enumerate().skip(first_group_row) {
-        if mark.group != gi {
-            if mark.group > gi {
-                break;
-            }
+    let width = usize::from(cols);
+    let mut out = Window {
+        lines: VecDeque::with_capacity(all.len().min(cap.saturating_add(rows))),
+        rows,
+        cap,
+        total: 0,
+        evicted: 0,
+        cursor: None,
+    };
+    let mut lines = all.into_iter().enumerate();
+    while let Some((index, mut line)) = lines.next() {
+        let mut caret = (index == start).then_some(offset);
+        // The common resize case: move short unwrapped lines (including blank lines) unchanged.
+        if !line.wrapped && line.len() <= width && !line.cells.last().is_some_and(|c| c.columns() == 2 && width > 1) {
+            out.emit(line, caret);
             continue;
         }
-        let used = out.get(idx).map(|l| l.cells.len() as u32).unwrap_or(0);
-        want = idx;
-        if offset < mark.start.saturating_add(used) {
-            break;
+        let mut row = Line::new();
+        let mut used = 0u32;
+        loop {
+            for cell in line.cells {
+                if cell.is_spacer() {
+                    continue;
+                }
+                let w = u32::from(cell.columns());
+                if used > 0 && used + w > u32::from(cols) {
+                    row.wrapped = true;
+                    row = out.emit(row, caret.filter(|&c| c < used));
+                    caret = caret.and_then(|c| c.checked_sub(used));
+                    used = 0;
+                }
+                // A one-column pane stores the wide head only. Recreate the tail when widened.
+                row.cells.push(cell);
+                if w == 2 && width > 1 {
+                    row.cells.push(Cell::new(SPACER, cell.attrs));
+                }
+                used += w;
+            }
+            if !line.wrapped {
+                break;
+            }
+            let Some((_, next)) = lines.next() else { break };
+            line = next;
         }
+        out.emit(row, caret);
     }
-    let total = out.len();
-    // Scroll minimally: keep the caret on the pane row it already had, which is what makes a resize
-    // invisible to somebody watching the pane.
-    //
-    // Three constraints, and the order matters:
-    //   1. the window must contain the caret's new row (`lo <= want < lo + rows`) — otherwise a resize
-    //      "succeeds" with the caret off-screen and the next character lands on the wrong row;
-    //   2. it must not start past the end of the content;
-    //   3. subject to those, the caret keeps the pane row it had, which is why the *first* candidate is
-    //      `want - cursor_screen_row` rather than a bottom-anchored window.
-    // Constraint 1 is the one a naive implementation misses: shrink a 4-row pane showing the caret on row 3
-    // to 2 rows and `want - 3` underflows to 0, which drops the two rows *below* the caret.
-    let lo = if total <= rows {
-        0
-    } else {
-        want.saturating_sub(cursor_screen_row)
-            .min(total - rows)
-            .max(want.saturating_sub(rows - 1))
-            .min(want)
-    };
-    let hi = lo.saturating_add(rows).min(total);
-    // The pane and the history are *moved* out of the rebuilt rows, not copied again: the caller is
-    // rebuilding the screen anyway, so a resize over a full scrollback costs one walk and one move.
-    let mut visible: Vec<Line> = out.drain(lo..hi).collect();
-    let history: Vec<Line> = if keep_history { out } else { Vec::new() };
-    while visible.len() < rows {
-        visible.push(Line::new());
+    out.finish(screen_row, cols)
+}
+
+/// With `DECAWM` off the application chose physical columns: clip, don't join. The pane is
+/// bottom-anchored, so moving its top edge also changes the cursor's pane-relative row.
+fn resize_buffer(
+    mut all: Vec<Line>,
+    cursor: Cursor,
+    history: usize,
+    autowrap: bool,
+    cols: u16,
+    rows: usize,
+    cap: usize,
+) -> (Reflowed, bool, usize) {
+    let screen_row = usize::from(cursor.row);
+    let flat = history + screen_row;
+    if autowrap {
+        let mut col = u32::from(cursor.col) + u32::from(cursor.wrap_pending);
+        if cursor.wrap_pending
+            && all
+                .get(flat)
+                .is_some_and(|l| l.cell(usize::from(cursor.col)).columns() == 2)
+        {
+            col += 1;
+        }
+        return rewrap(all, flat, col, screen_row, cols, rows, cap);
     }
-
-    // The caret's column: its offset inside the logical line minus the column its new row starts at.
-    let col = marks
-        .get(want)
-        .map(|mark| offset.saturating_sub(mark.start))
-        .unwrap_or(0)
-        .min(u32::from(cols.saturating_sub(1))) as u16;
-
-    Reflowed {
-        history,
+    for line in &mut all {
+        line.clip_to(cols);
+    }
+    let skip = all.len().saturating_sub(rows);
+    let mut visible = all.split_off(skip);
+    visible.resize_with(rows, Line::new);
+    let excess = skip.saturating_sub(cap);
+    all.drain(..excess);
+    let result = Reflowed {
+        history: all,
         visible,
         cursor: NewCursor {
-            row: want.saturating_sub(lo).min(rows - 1),
-            col,
+            row: flat.saturating_sub(skip).min(rows - 1),
+            col: cursor.col.min(cols - 1),
         },
-        dropped_tail: if total > hi { (total - hi) as u64 } else { 0 },
-    }
-}
-
-/// One emitted row's place in its logical line: the group it came from and the column offset of the
-/// logical line where it begins.
-#[derive(Clone, Copy, Debug)]
-struct Mark {
-    /// Index into the group list.
-    group: usize,
-    /// Column offset of the logical line where this row begins.
-    start: u32,
-}
-
-/// Clip a row to `cols` columns without re-wrapping: the resize shape for a program that turned
-/// `DECAWM` off and is placing its own columns.
-fn clip(lines: Vec<Line>, cols: u16) -> Vec<Line> {
-    lines
-        .into_iter()
-        .map(|mut l| {
-            l.clip_to(cols);
-            l
-        })
-        .collect()
+        dropped_tail: 0,
+    };
+    (result, false, excess)
 }
 
 /// Reflow both buffers of a screen. Called from [`Screen::resize`].
 pub(crate) fn reflow(screen: &mut Screen, cols: u16, rows: u16) {
-    let cols = cols.max(1);
-    let rows = usize::from(rows.max(1));
-
-    // ---- the primary buffer, with its history joined in front -----------------------------------------
-    let hist: Vec<Line> = screen.take_history().into_iter().collect();
-    let vis: Vec<Line> = screen.take_primary_lines().into_iter().collect();
-    let pc: Cursor = screen.primary_cursor();
-    let hist_len = hist.len();
-    let all: Vec<Line> = hist.into_iter().chain(vis).collect();
-    let cursor_flat = hist_len
-        .saturating_add(usize::from(pc.row))
-        .min(all.len().saturating_sub(1));
-
-    let out = if screen.primary_autowrap() {
-        reflow_lines(
-            all,
-            cursor_flat,
-            u32::from(pc.col),
-            usize::from(pc.row),
-            cols,
-            rows,
-            true,
-        )
-    } else {
-        // `DECAWM` off: the program chose every column, so joining its rows would invent continuations it
-        // never asked for. Clip instead, and keep the bottom-anchored rows.
-        let clipped = clip(all, cols);
-        let skip = clipped.len().saturating_sub(rows);
-        let history = clipped.iter().take(skip).cloned().collect();
-        let mut visible = clipped.into_iter().skip(skip).collect::<Vec<Line>>();
-        while visible.len() < rows {
-            visible.push(Line::new());
-        }
-        Reflowed {
-            history,
-            cursor: NewCursor {
-                row: usize::from(pc.row).min(rows - 1),
-                col: pc.col.min(cols.saturating_sub(1)),
-            },
-            visible,
-            dropped_tail: 0,
-        }
-    };
-
-    // ---- the alternate buffer: the same re-wrap, with no history to spill into --------------------------
-    let alt: Vec<Line> = screen.take_alternate_lines().into_iter().collect();
-    let ac: Cursor = screen.alternate_cursor();
-    let alt_cursor = usize::from(ac.row).min(alt.len().saturating_sub(1));
-    let alt_out = if screen.alternate_autowrap() {
-        reflow_lines(alt, alt_cursor, u32::from(ac.col), alt_cursor, cols, rows, false)
-    } else {
-        let clipped = clip(alt, cols);
-        let skip = clipped.len().saturating_sub(rows);
-        let mut visible = clipped.into_iter().skip(skip).collect::<Vec<Line>>();
-        while visible.len() < rows {
-            visible.push(Line::new());
-        }
-        Reflowed {
-            history: Vec::new(),
-            visible,
-            cursor: NewCursor {
-                row: usize::from(ac.row).min(rows - 1),
-                col: ac.col.min(cols.saturating_sub(1)),
-            },
-            dropped_tail: 0,
-        }
-    };
-    screen.set_alternate_cursor(alt_out.cursor.row as u16, alt_out.cursor.col, false);
-    screen.set_primary_cursor(out.cursor.row as u16, out.cursor.col, false);
-
-    // Geometry last but one, contents after, then re-assert every derived bound. Doing the contents in
-    // this order means `fit` is the only place a row count or a cell count is corrected, so a bug in the
-    // chunker degrades to a clipped row rather than a malformed buffer.
-    screen.set_geometry(cols, rows as u16);
-    screen.set_history(out.history);
-    screen.set_primary_lines(out.visible);
-    screen.set_alternate_lines(alt_out.visible);
-    screen.note_dropped(out.dropped_tail);
+    let history = screen.scrollback_len();
+    let mut all: Vec<_> = screen.take_history().into();
+    all.extend(screen.take_primary_lines());
+    let (primary, pending, evicted) = resize_buffer(
+        all,
+        screen.primary_cursor(),
+        history,
+        screen.primary_autowrap(),
+        cols,
+        usize::from(rows),
+        screen.scrollback_cap(),
+    );
+    let (alt, alt_pending, _) = resize_buffer(
+        screen.take_alternate_lines().into(),
+        screen.alternate_cursor(),
+        0,
+        screen.alternate_autowrap(),
+        cols,
+        usize::from(rows),
+        0,
+    );
+    screen.set_alternate_cursor(alt.cursor.row as u16, alt.cursor.col, alt_pending);
+    screen.set_primary_cursor(primary.cursor.row as u16, primary.cursor.col, pending);
+    screen.set_geometry(cols, rows);
+    screen.set_history(primary.history);
+    screen.set_primary_lines(primary.visible);
+    screen.set_alternate_lines(alt.visible);
+    screen.note_dropped(primary.dropped_tail.saturating_add(evicted as u64));
     screen.finish_reflow();
 }
 
@@ -434,6 +386,43 @@ mod tests {
         // columns not even two fit, which is a different (and also correct) shape — see the next test.
         let out = reflow_lines(rows(&[("你好世", false)]), 0, 0, 0, 4, 2, false);
         assert_eq!(texts(&out.visible), vec!["你好", "世"]);
+    }
+
+    #[test]
+    fn combining_marks_never_separate_from_their_base_when_rewrapping() {
+        // `push_char` builds the line the way a screen does: marks stay inside their base cell, so
+        // `cells` holds no extra entries for them.
+        let r = row("e\u{301}!", false);
+        assert_eq!(r.cells.len(), 2);
+        assert_eq!(r.text(), "e\u{301}!");
+
+        // At one column per row a naive per-codepoint chunker would put U+0301 on its own row.
+        let out = reflow_lines(rows(&[("ae\u{301}b", false)]), 0, 0, 0, 1, 4, false);
+        assert_eq!(texts(&out.visible), vec!["a", "e\u{301}", "b", ""]);
+        assert!(
+            out.visible[..3].iter().all(|l| l.cells.len() == 1),
+            "each row holds one base cell, with the mark inside it: {out:?}"
+        );
+
+        // A wide head carrying a mark and its spacer tail are one indivisible atom: at width 2 the
+        // wide glyph cannot fit beside `a` and must move whole onto row 1.
+        let mut t = Terminal::new(10, 3);
+        t.feed("a漢\u{301}b".as_bytes());
+        t.resize(2, 5);
+        let row_texts: Vec<String> = (0..5)
+            .filter_map(|i| t.screen().visible_line(i))
+            .map(Line::text)
+            .collect();
+        assert_eq!(&row_texts[..3], ["a", "漢\u{301}", "b"]);
+        assert_eq!(t.screen().visible_line(1).unwrap().cells.len(), 2, "head plus spacer");
+
+        // Narrow then widen round-trips the exact decomposed text without losing or duplicating marks.
+        t.resize(6, 3);
+        t.resize(10, 3);
+        assert_eq!(
+            t.screen().visible_line(0).map(Line::text),
+            Some("a漢\u{301}b".to_owned())
+        );
     }
 
     #[test]

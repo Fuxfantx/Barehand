@@ -2,22 +2,19 @@
 use std::ffi::c_void;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+use std::sync::{Arc, Mutex, mpsc};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
-    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
-    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
-    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
-    CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Environment,
-    ICoreWebView2EnvironmentOptions, ICoreWebView2_15, ICoreWebView2_19,
+    COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+    COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL,
+    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2_15, ICoreWebView2_19,
+    ICoreWebView2Controller, ICoreWebView2Environment, ICoreWebView2EnvironmentOptions,
 };
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, CoTaskMemPWSTR, CreateCoreWebView2ControllerCompletedHandler,
-    CreateCoreWebView2EnvironmentCompletedHandler, DocumentTitleChangedEventHandler, HistoryChangedEventHandler,
-    FaviconChangedEventHandler, GetFaviconCompletedHandler, NavigationCompletedEventHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, DocumentTitleChangedEventHandler, FaviconChangedEventHandler,
+    GetFaviconCompletedHandler, HistoryChangedEventHandler, NavigationCompletedEventHandler,
     NavigationStartingEventHandler, NewWindowRequestedEventHandler, SourceChangedEventHandler,
 };
 use windows::Win32::Foundation::{E_POINTER, HWND, LPARAM, RECT, WPARAM};
@@ -27,8 +24,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONT
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, TranslateMessage,
 };
-use windows::core::{BOOL, PCWSTR, PWSTR};
 use windows::core::Interface;
+use windows::core::{BOOL, PCWSTR, PWSTR};
 
 const WM_APP: u32 = 0x8000;
 pub const MAX_BROWSER_TABS: usize = 8;
@@ -99,6 +96,7 @@ struct Activation {
 
 #[derive(Default)]
 struct Pending {
+    thread_id: u32,
     bounds: Option<([i32; 2], [i32; 2])>,
     visible: Option<bool>,
     activation: Option<Activation>,
@@ -106,6 +104,49 @@ struct Pending {
     focus_parent: bool,
     close: bool,
     posted: bool,
+}
+
+impl Pending {
+    fn take_commands(&mut self, thread_id: u32) -> Self {
+        // Publish the thread ID only after its Win32 message queue exists. Any commands
+        // submitted during startup are already in this first batch, including close.
+        std::mem::replace(
+            self,
+            Self {
+                thread_id,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn retain_tabs(&mut self, retained: &[u64]) {
+        // A close can overtake the first navigation while the runtime starts. Do not
+        // recreate the closed tab or prune newer tabs using an older activation's list.
+        if let Some(request) = &mut self.activation {
+            if request.id != 0 && !retained.contains(&request.id) {
+                self.activation = None;
+            } else {
+                request.retained.clear();
+                request.retained.extend_from_slice(retained);
+            }
+        }
+        self.retained = Some(retained.to_vec());
+    }
+
+    fn supersedes(&self, id: u64) -> bool {
+        self.close
+            || self.activation.is_some()
+            || (id != 0 && self.retained.as_ref().is_some_and(|ids| !ids.contains(&id)))
+    }
+
+    fn has_work(&self) -> bool {
+        self.close
+            || self.focus_parent
+            || self.activation.is_some()
+            || self.retained.is_some()
+            || self.bounds.is_some()
+            || self.visible.is_some()
+    }
 }
 
 #[derive(Default)]
@@ -121,16 +162,12 @@ struct Sent {
 pub struct PreviewHost {
     pending: Arc<Mutex<Pending>>,
     sent: Mutex<Sent>,
-    thread_id: u32,
-    thread: Option<JoinHandle<()>>,
     error: Arc<Mutex<Option<String>>>,
     updates: SharedUpdates,
 }
 
 impl PreviewHost {
     pub fn new(parent: isize, user_data: &Path, wake: Box<dyn Fn() + Send + 'static>) -> Result<Self, String> {
-        std::fs::create_dir_all(user_data)
-            .map_err(|error| format!("Could not create the WebView2 profile: {error}"))?;
         let pending = Arc::new(Mutex::new(Pending::default()));
         let updates = Arc::new(Mutex::new(Updates::default()));
         let error = Arc::new(Mutex::new(None));
@@ -138,14 +175,17 @@ impl PreviewHost {
         let thread_updates = Arc::clone(&updates);
         let thread_error = Arc::clone(&error);
         let data = user_data.to_path_buf();
-        let (ready_tx, ready_rx) = mpsc::channel();
-        let thread = std::thread::Builder::new()
+        // The STA consumes commands queued before it is ready. Never wait for COM,
+        // the filesystem or the native message queue on the UI thread.
+        std::thread::Builder::new()
             .name("barehand-webview".into())
             .spawn(move || {
                 let wake: Rc<dyn Fn()> = Rc::from(wake as Box<dyn Fn()>);
-                if let Err(message) =
-                    run_preview(parent, &data, thread_pending, thread_updates, &ready_tx, wake.clone())
-                {
+                let result = run_preview(parent, &data, &thread_pending, thread_updates, wake.clone());
+                if let Ok(mut pending) = thread_pending.lock() {
+                    pending.thread_id = 0;
+                }
+                if let Err(message) = result {
                     if let Ok(mut slot) = thread_error.lock() {
                         *slot = Some(message);
                     }
@@ -153,14 +193,9 @@ impl PreviewHost {
                 }
             })
             .map_err(|error| format!("Could not start the WebView2 thread: {error}"))?;
-        let thread_id = ready_rx
-            .recv()
-            .map_err(|_| "The WebView2 thread stopped before it was ready.".to_owned())??;
         Ok(Self {
             pending,
             sent: Mutex::new(Sent::default()),
-            thread_id,
-            thread: Some(thread),
             error,
             updates,
         })
@@ -186,7 +221,7 @@ impl PreviewHost {
 
     /// [`Self::set_area`] with edges instead of a size.
     pub fn set_bounds(&self, left: i32, top: i32, right: i32, bottom: i32) {
-        self.set_area([left, top], [right - left, bottom - top]);
+        self.set_area([left, top], [right.saturating_sub(left), bottom.saturating_sub(top)]);
     }
 
     pub fn set_visible(&self, visible: bool) {
@@ -205,6 +240,7 @@ impl PreviewHost {
             return;
         }
         if let Ok(mut sent) = self.sent.lock() {
+            let retained = &retained[..retained.len().min(MAX_BROWSER_TABS)];
             // Compare borrowed values before allocating: an idle frame does not rebuild strings.
             if sent.activation.as_ref().is_some_and(|a| {
                 a.id == id && a.generation == generation && a.action == action && a.url == url && a.retained == retained
@@ -216,10 +252,14 @@ impl PreviewHost {
                 url: url.to_owned(),
                 generation,
                 action,
-                retained: retained.iter().copied().take(MAX_BROWSER_TABS).collect(),
+                retained: retained.to_vec(),
             };
+            sent.retained.clone_from(&activation.retained);
             sent.activation = Some(activation.clone());
-            self.post(|p| p.activation = Some(activation));
+            self.post(|p| {
+                p.retained = None;
+                p.activation = Some(activation);
+            });
         }
     }
 
@@ -230,9 +270,16 @@ impl PreviewHost {
             if sent.retained == retained {
                 return;
             }
+            if sent
+                .activation
+                .as_ref()
+                .is_some_and(|a| a.id != 0 && !retained.contains(&a.id))
+            {
+                sent.activation = None;
+            }
             sent.retained.clear();
             sent.retained.extend_from_slice(retained);
-            self.post(|p| p.retained = Some(retained.to_vec()));
+            self.post(|p| p.retain_tabs(retained));
         }
     }
 
@@ -247,10 +294,11 @@ impl PreviewHost {
             return None;
         }
         updates.dirty = false;
-        let mut state = updates.state.clone();
-        state.popup = updates.state.popup.take();
-        state.shortcut = updates.state.shortcut.take();
-        Some(state)
+        Some(PreviewSnapshot {
+            tabs: updates.state.tabs.clone(),
+            popup: updates.state.popup.take(),
+            shortcut: updates.state.shortcut.take(),
+        })
     }
 
     pub fn take_error(&self) -> Option<String> {
@@ -260,11 +308,8 @@ impl PreviewHost {
     fn post(&self, change: impl FnOnce(&mut Pending)) {
         if let Ok(mut pending) = self.pending.lock() {
             change(&mut pending);
-            if !pending.posted {
-                pending.posted = true;
-                unsafe {
-                    let _ = PostThreadMessageW(self.thread_id, WM_APP, WPARAM(0), LPARAM(0));
-                }
+            if !pending.posted && pending.thread_id != 0 {
+                pending.posted = unsafe { PostThreadMessageW(pending.thread_id, WM_APP, WPARAM(0), LPARAM(0)) }.is_ok();
             }
         }
     }
@@ -272,10 +317,9 @@ impl PreviewHost {
 
 impl Drop for PreviewHost {
     fn drop(&mut self) {
-        self.post(|p| p.close = true);
         // Close can synchronously message the parent HWND. Joining here on its UI thread would
         // deadlock; the STA owns all COM state and releases it after this final mailbox command.
-        self.thread.take();
+        self.post(|p| p.close = true);
     }
 }
 
@@ -319,23 +363,20 @@ fn memory_target_level(shown: bool) -> COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL {
 fn run_preview(
     parent: isize,
     data: &Path,
-    pending: Arc<Mutex<Pending>>,
+    pending: &Mutex<Pending>,
     updates: SharedUpdates,
-    ready: &Sender<Result<u32, String>>,
     wake: Rc<dyn Fn()>,
 ) -> Result<(), String> {
-    if let Err(error) = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok() {
-        let message = format!("WebView2 needs a single-threaded COM apartment: {error}");
-        let _ = ready.send(Err(message.clone()));
-        return Err(message);
-    }
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+        .ok()
+        .map_err(|error| format!("WebView2 needs a single-threaded COM apartment: {error}"))?;
     let _apartment = Apartment;
     // PostThreadMessage requires the destination queue to exist, not just a thread ID.
     let mut message = MSG::default();
     unsafe {
         let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
     }
-    let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
+    let thread_id = unsafe { GetCurrentThreadId() };
     // The WebView2 environment owns the browser process. Create it only when a preview view is
     // actually needed, and drop it again once no tab owns a view, so closing the last preview tab
     // does not leave a hidden browser process behind for the rest of the app run.
@@ -345,9 +386,25 @@ fn run_preview(
     let mut visible = false;
     let mut bounds: ([i32; 2], [i32; 2]) = ([0, 0], [0, 0]);
     loop {
-        let commands = {
+        // Nested WebView2 setup pumps can consume WM_APP. Check the mailbox before
+        // sleeping, but don't reapply layout or prune snapshots for every native message.
+        let commands = loop {
             let mut p = pending.lock().map_err(|_| "WebView2 command mailbox poisoned.")?;
-            std::mem::take(&mut *p)
+            if p.thread_id == 0 || p.has_work() {
+                break p.take_commands(thread_id);
+            }
+            drop(p);
+            match unsafe { GetMessageW(&mut message, None, 0, 0) }.0 {
+                // Only our mailbox `close` command stops this STA. A stray WM_QUIT (for example
+                // posted by WebView2 teardown or a nested pump) is removed by GetMessageW; keep
+                // pumping instead of leaving a dead host that never wakes or reports an error.
+                0 => continue,
+                -1 => return Err("WebView2 message pump failed.".into()),
+                _ => unsafe {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                },
+            }
         };
         if commands.close {
             break;
@@ -367,45 +424,8 @@ fn run_preview(
                 // File navigation permission belongs to a document, not a reusable tab ID.
                 && !(request.id == 0 && view.id == 0 && view.requested_url != request.url)
             });
-            if !views.iter().any(|view| view.id == request.id) {
-                if views.len() == MAX_LIVE_VIEWS {
-                    views.remove(0);
-                }
-                let env = match &environment {
-                    Some(env) => env.clone(),
-                    None => {
-                        let created = create_environment(data)?;
-                        environment = Some(created.clone());
-                        created
-                    }
-                };
-                let (controller, webview) = create_controller(parent, env)?;
-                unsafe {
-                    controller.SetIsVisible(false).map_err(|e| e.to_string())?;
-                }
-                let generation = Rc::new(std::cell::Cell::new(request.generation));
-                install_events(
-                    &webview,
-                    request.id,
-                    generation.clone(),
-                    updates.clone(),
-                    wake.clone(),
-                    &request.url,
-                )?;
-                install_shortcuts(&controller, request.id, updates.clone(), wake.clone())?;
-                views.push(LiveView {
-                    id: request.id,
-                    generation,
-                    requested_url: request.url.clone(),
-                    visible: false,
-                    memory_low: false,
-                    bounds: None,
-                    controller,
-                    webview,
-                });
-                navigate(&views.last().unwrap().webview, &request.url)?;
-            } else {
-                let at = views.iter().position(|view| view.id == request.id).unwrap();
+            let existing = views.iter().position(|view| view.id == request.id);
+            if let Some(at) = existing {
                 let mut view = views.remove(at);
                 if view.generation.get() != request.generation {
                     view.generation.set(request.generation);
@@ -427,6 +447,54 @@ fn run_preview(
                         }
                     }
                 }
+                views.push(view);
+            } else {
+                if views.len() == MAX_LIVE_VIEWS {
+                    views.remove(0);
+                }
+                let env = match &environment {
+                    Some(env) => env.clone(),
+                    None => {
+                        let created = create_environment(data)?;
+                        environment = Some(created.clone());
+                        created
+                    }
+                };
+                let superseded = || {
+                    pending
+                        .lock()
+                        .map(|p| p.supersedes(request.id))
+                        .map_err(|_| "WebView2 command mailbox poisoned.")
+                };
+                if superseded()? {
+                    continue;
+                }
+                let (controller, webview) = create_controller(parent, env)?;
+                // Establish the Close guard before fallible setup and navigation.
+                let view = LiveView {
+                    id: request.id,
+                    generation: Rc::new(std::cell::Cell::new(request.generation)),
+                    requested_url: request.url,
+                    visible: false,
+                    memory_low: false,
+                    bounds: None,
+                    controller,
+                    webview,
+                };
+                unsafe { view.controller.SetIsVisible(false) }.map_err(|e| e.to_string())?;
+                if superseded()? {
+                    continue;
+                }
+                install_events(
+                    &view.webview,
+                    view.id,
+                    view.generation.clone(),
+                    updates.clone(),
+                    wake.clone(),
+                    &view.requested_url,
+                )?;
+                install_shortcuts(&view.controller, view.id, updates.clone(), wake.clone())?;
+                navigate(&view.webview, &view.requested_url)?;
                 views.push(view);
             }
             active = Some(request.id);
@@ -481,17 +549,6 @@ fn run_preview(
             unsafe {
                 let _ = SetFocus(Some(HWND(parent as *mut c_void)));
             }
-        }
-        let received = unsafe { GetMessageW(&mut message, None, 0, 0) };
-        if received.0 == 0 {
-            break;
-        }
-        if received.0 == -1 {
-            return Err("WebView2 message pump failed.".into());
-        }
-        unsafe {
-            let _ = TranslateMessage(&message);
-            DispatchMessageW(&message);
         }
     }
     // Controllers and their callbacks are released before the environment and COM apartment.
@@ -606,7 +663,7 @@ fn install_events(
         let (u, w, g) = (updates.clone(), wake.clone(), generation.clone());
         webview
             .add_NavigationStarting(
-                &NavigationStartingEventHandler::create(Box::new(move |sender, args| {
+                &NavigationStartingEventHandler::create(Box::new(move |_sender, args| {
                     if let Some(args) = args {
                         let url = read_string(|p| args.Uri(p));
                         if !allowed_navigation(&url, file.as_deref()) {
@@ -621,7 +678,6 @@ fn install_events(
                             return Ok(());
                         }
                     }
-                    let _ = sender;
                     update(&u, &w, |state| {
                         let at = state.tabs.iter().position(|s| s.id == id).unwrap_or_else(|| {
                             if state.tabs.len() >= MAX_LIVE_VIEWS {
@@ -640,6 +696,7 @@ fn install_events(
                         tab.generation = g.get();
                         tab.loading = true;
                         tab.error = None;
+                        tab.favicon = None;
                     });
                     Ok(())
                 })),
@@ -650,11 +707,12 @@ fn install_events(
         // HTTP client, keeps cookies/proxies consistent, and gives the tab selector real favicons.
         let (u, w) = (updates.clone(), wake.clone());
         if let Ok(webview15) = webview.cast::<ICoreWebView2_15>() {
+            let g = generation.clone();
             webview15
                 .add_FaviconChanged(
                     &FaviconChangedEventHandler::create(Box::new(move |sender, _| {
                         if let Some(webview) = sender {
-                            fetch_favicon(&webview, id, &u, &w);
+                            fetch_favicon(&webview, id, &g, &u, &w);
                         }
                         Ok(())
                     })),
@@ -698,7 +756,7 @@ fn install_events(
                 &mut token,
             )
             .map_err(|e| e.to_string())?;
-        let (u, w, g) = (updates.clone(), wake.clone(), generation.clone());
+        let (u, w, g) = (updates.clone(), wake.clone(), generation);
         webview
             .add_NavigationCompleted(
                 &NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
@@ -752,24 +810,35 @@ fn install_events(
 
 /// Ask WebView2 for the current favicon as a bounded PNG. Event handlers run on the STA and must
 /// not block; the read is a few kilobytes from an in-memory stream.
-fn fetch_favicon(webview: &ICoreWebView2, id: u64, updates: &SharedUpdates, wake: &Rc<dyn Fn()>) {
+fn fetch_favicon(
+    webview: &ICoreWebView2,
+    id: u64,
+    generation: &Rc<std::cell::Cell<u64>>,
+    updates: &SharedUpdates,
+    wake: &Rc<dyn Fn()>,
+) {
     let Ok(webview) = webview.cast::<ICoreWebView2_15>() else {
         return;
     };
-    let (updates, wake) = (updates.clone(), wake.clone());
+    let (updates, wake, generation) = (updates.clone(), wake.clone(), generation.clone());
     let _ = unsafe {
         webview.GetFavicon(
             COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
             &GetFaviconCompletedHandler::create(Box::new(move |result, stream| {
-                if result.is_ok()
-                    && let Some(bytes) = stream.and_then(|stream| read_favicon(&stream))
-                {
-                    update(&updates, &wake, |state| {
-                        if let Some(tab) = state.tabs.iter_mut().find(|tab| tab.id == id) {
-                            tab.favicon = Some(bytes);
-                        }
-                    });
-                }
+                let bytes = if result.is_ok() {
+                    stream.and_then(|stream| read_favicon(&stream))
+                } else {
+                    None
+                };
+                update(&updates, &wake, |state| {
+                    // Discard a favicon read that finished after a newer navigation, and clear
+                    // the icon when this page has none so the old site's icon never sticks.
+                    if let Some(tab) = state.tabs.iter_mut().find(|tab| tab.id == id)
+                        && tab.generation == generation.get()
+                    {
+                        tab.favicon = bytes;
+                    }
+                });
                 Ok(())
             })),
         )
@@ -783,14 +852,11 @@ fn read_favicon(stream: &windows::Win32::System::Com::IStream) -> Option<Vec<u8>
     let mut buffer = [0u8; 8192];
     loop {
         let mut read = 0u32;
-        let status = unsafe {
-            stream.Read(
-                buffer.as_mut_ptr().cast(),
-                buffer.len() as u32,
-                Some(&mut read),
-            )
-        };
-        if status.is_err() || read == 0 {
+        let status = unsafe { stream.Read(buffer.as_mut_ptr().cast(), buffer.len() as u32, Some(&mut read)) };
+        if status.is_err() || read as usize > buffer.len() {
+            return None;
+        }
+        if read == 0 {
             break;
         }
         if bytes.len() + read as usize > MAX_FAVICON_BYTES {
@@ -883,7 +949,7 @@ pub fn physical_area(outer: (i32, i32), inner: (i32, i32)) -> ([i32; 2], [i32; 2
 }
 
 fn create_environment(user_data: &Path) -> Result<ICoreWebView2Environment, String> {
-    let folder = wide(user_data.as_os_str().to_string_lossy().as_ref());
+    let folder = crate::system::wide_path(user_data)?;
     let (tx, rx) = mpsc::channel();
     CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
         Box::new(move |handler| unsafe {
@@ -926,11 +992,10 @@ fn create_controller(
     let controller = rx
         .recv()
         .map_err(|_| "WebView2 did not create a controller.".to_owned())?;
-    let webview = unsafe {
-        controller
-            .CoreWebView2()
-            .map_err(|error| format!("WebView2 web content: {error}"))?
-    };
+    let webview = unsafe { controller.CoreWebView2() }.map_err(|error| {
+        let _ = unsafe { controller.Close() };
+        format!("WebView2 web content: {error}")
+    })?;
     Ok((controller, webview))
 }
 
@@ -997,16 +1062,64 @@ mod tests {
         assert_eq!(pending.retained.unwrap(), [1, 2]);
     }
 
-    #[test]
-    fn a_preview_larger_than_a_child_window_can_be_is_shrunk_to_the_limit() {
-        let host = PreviewHost {
+    fn unstarted_host() -> PreviewHost {
+        PreviewHost {
             pending: Arc::new(Mutex::new(Pending::default())),
             sent: Mutex::new(Sent::default()),
-            thread_id: 0,
-            thread: None,
             error: Arc::new(Mutex::new(None)),
             updates: Arc::new(Mutex::new(Updates::default())),
-        };
+        }
+    }
+
+    #[test]
+    fn dropping_during_sta_startup_stops_without_creating_a_profile() {
+        let (tx, rx) = mpsc::channel();
+        // No activation: this synthetic parent and intentionally invalid path must
+        // never be passed to WebView2. Once the STA exits its wake sender drops.
+        let host = PreviewHost::new(
+            0,
+            Path::new("invalid\0profile"),
+            Box::new(move || {
+                let _ = tx.send(());
+            }),
+        )
+        .unwrap();
+        host.set_visible(false);
+        drop(host);
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn closed_tab_is_not_resurrected_by_pending_activation_and_can_be_restored() {
+        let host = unstarted_host();
+        let activate = || host.activate(3, "https://example.org", 1, PreviewAction::Navigate, &[3]);
+        activate();
+        host.retain_tabs(&[]);
+        {
+            let p = host.pending.lock().unwrap();
+            assert!(p.activation.is_none());
+            assert!(p.supersedes(3));
+            assert!(!p.posted);
+        }
+        activate();
+        let mailbox = host.pending.clone();
+        drop(host);
+        let mut p = mailbox.lock().unwrap();
+        let batch = p.take_commands(7);
+        assert!(batch.close);
+        assert_eq!(batch.activation.unwrap().id, 3);
+        assert_eq!(p.thread_id, 7);
+        assert!(!p.has_work());
+    }
+
+    #[test]
+    fn a_preview_larger_than_a_child_window_can_be_is_shrunk_to_the_limit() {
+        let host = unstarted_host();
+        host.set_bounds(i32::MIN, i32::MAX, i32::MAX, i32::MIN);
+        assert_eq!(host.sent.lock().unwrap().bounds.unwrap().1, [MAX_CONTROLLER_PIXELS, 0]);
         host.set_area([0, 0], [9000, 40]);
         let sent = host.sent.lock().unwrap().bounds.unwrap();
         assert_eq!(sent, ([0, 0], [MAX_CONTROLLER_PIXELS, 40]));

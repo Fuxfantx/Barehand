@@ -35,7 +35,7 @@ pub(crate) fn wide_path(path: &Path) -> Vec<u16> {
 
 /// Quote one argument under the MSVCRT/`CommandLineToArgvW` rules.
 pub(crate) fn quote_arg(arg: &str) -> String {
-    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '\r', '"']) {
         return arg.to_owned();
     }
     let mut out = String::with_capacity(arg.len() + 2);
@@ -79,9 +79,8 @@ pub(crate) fn command_line(exe: &Path, args: &[String]) -> Vec<u16> {
 
 /// A process-thread attribute list sized for `count` attributes.
 pub(crate) struct AttrList {
-    buf: Vec<u8>,
+    _buf: Vec<u8>,
     list: LPPROC_THREAD_ATTRIBUTE_LIST,
-    count: u32,
 }
 
 impl AttrList {
@@ -105,16 +104,11 @@ impl AttrList {
         // SAFETY: `list` points into the live buffer for `count` attributes.
         unsafe { InitializeProcThreadAttributeList(Some(list), count, None, &mut size) }
             .map_err(|error| io_err(error, "InitializeProcThreadAttributeList"))?;
-        Ok(Self { buf, list, count })
+        Ok(Self { _buf: buf, list })
     }
 
     /// Add an attribute whose value is the pointer-sized datum itself.
-    pub(crate) fn add_handle(
-        &mut self,
-        attribute: u32,
-        value: usize,
-        size: usize,
-    ) -> io::Result<()> {
+    pub(crate) fn add_handle(&mut self, attribute: u32, value: usize, size: usize) -> io::Result<()> {
         // SAFETY: handle-shaped attributes take the datum, not a pointer to it.
         unsafe {
             UpdateProcThreadAttribute(
@@ -140,16 +134,13 @@ impl Drop for AttrList {
     fn drop(&mut self) {
         // SAFETY: the list was initialized successfully and is deleted once.
         unsafe { DeleteProcThreadAttributeList(self.list) };
-        self.buf.clear();
-        let _ = self.count;
     }
 }
 
 /// A kill-on-close Job Object.
 pub(crate) fn create_job_for(kill_on_close: bool) -> io::Result<HANDLE> {
     // SAFETY: unnamed job, no security descriptor.
-    let job = unsafe { CreateJobObjectW(None, PCWSTR::null()) }
-        .map_err(|error| io_err(error, "CreateJobObjectW"))?;
+    let job = unsafe { CreateJobObjectW(None, PCWSTR::null()) }.map_err(|error| io_err(error, "CreateJobObjectW"))?;
     if !kill_on_close {
         return Ok(job);
     }
@@ -169,10 +160,7 @@ pub(crate) fn create_job_for(kill_on_close: bool) -> io::Result<HANDLE> {
         unsafe {
             let _ = CloseHandle(job);
         }
-        return Err(io_err(
-            error,
-            "SetInformationJobObject(KILL_ON_JOB_CLOSE)",
-        ));
+        return Err(io_err(error, "SetInformationJobObject(KILL_ON_JOB_CLOSE)"));
     }
     Ok(job)
 }

@@ -23,7 +23,7 @@ use barehand_http::{HttpTimeouts, RetryPolicy, Transport};
 use barehand_provider::{ToolSpec, Usage};
 use serde_json::Value;
 
-pub use runtime::{note_rewind_transcript, shell_tool};
+pub use runtime::{RewindRecovery, file_identity, shell_tool};
 
 /// A picture attached to a user message.
 #[derive(Debug, Clone)]
@@ -159,6 +159,8 @@ pub enum AgentEvent {
     ReasoningSummaryDelta {
         /// New summary text.
         text: String,
+        /// Number of summary phases received in this call so far.
+        phases: usize,
     },
     /// The model requested a tool.
     ToolCall {
@@ -466,25 +468,33 @@ pub struct TurnOutcome {
     pub model_calls: u32,
 }
 
+/// A reusable template can be passed by reference; one-shot callers should move the
+/// configuration so the runtime can consume media buffers without duplicating them.
+impl From<&TurnConfig> for TurnConfig {
+    fn from(config: &TurnConfig) -> Self {
+        config.clone()
+    }
+}
+
 /// Run the loop on the current transcript. See the module docs.
 pub fn run_turn(
-    config: &TurnConfig,
+    config: impl Into<TurnConfig>,
     start: Start,
     cancel: &CancelToken,
     emit: &mut dyn FnMut(AgentEvent),
 ) -> TurnOutcome {
-    runtime::run_turn(config, start, cancel, None, emit)
+    runtime::run_turn(config.into(), start, cancel, None, emit)
 }
 
 /// Run the loop and accept messages typed while it works for its next model call.
 pub fn run_turn_with_steer(
-    config: &TurnConfig,
+    config: impl Into<TurnConfig>,
     start: Start,
     cancel: &CancelToken,
     steer: &Receiver<SteerMessage>,
     emit: &mut dyn FnMut(AgentEvent),
 ) -> TurnOutcome {
-    runtime::run_turn(config, start, cancel, Some(steer), emit)
+    runtime::run_turn(config.into(), start, cancel, Some(steer), emit)
 }
 
 /// A deterministic 32-hex cache key derived from a session id. Not a security hash.

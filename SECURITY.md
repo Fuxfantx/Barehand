@@ -6,7 +6,7 @@ Read [Data, backup and security](docs/data-and-security.md) for the scope of fil
 
 ## Reporting a vulnerability
 
-Please do not post sensitive details in public issues, commits or pull requests. Use **Security → Report a vulnerability** on GitHub when available, or contact a repository maintainer privately. Include:
+Please report vulnerabilities privately. Use **Security → Report a vulnerability** on GitHub when available, or contact a repository maintainer directly. Keep sensitive details out of public issues and commits. Include:
 
 - the version or commit, Windows version and architecture;
 - the affected interface and a minimal reproduction using synthetic files and accounts;

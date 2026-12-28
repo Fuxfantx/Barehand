@@ -1,18 +1,9 @@
 //! The append-only session journal.
 //!
-//! `log/journal.jsonl` holds one `JournalEvent` per line. A line may also be an **array** of events:
-//! an event carrying multi-megabyte tool output makes one enormous JSON line, and git's own index
-//! rewrites every line's newline-to-memory position from scratch, so a session of such lines turns
-//! appending into quadratic work. An array is the same events in the same order, is still one line, and
-//! is what every reader here already sees through its line splitter. A reader that predates this
-//! format would have treated such a line as unreadable; nothing else about the file changed.
-//!
-//! One file handle per journal, one `write` per batch of events, one flush to the OS. Nothing is
-//! reopened and nothing is read back: the torn-tail handling lives in the one place that creates the
-//! file (see `crate::paths::create_append_log`) and in the reader, which skips an unreadable line
-//! rather than letting it hide its neighbours.
+//! A line is one `JournalEvent` or an ordered array of them. Append handles isolate torn
+//! tails; readers skip malformed records but can report underlying I/O failures to exporters.
 
-use std::io::{BufRead, BufReader, BufWriter, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, BufWriter, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
@@ -110,27 +101,29 @@ impl JournalReader {
         };
         // One handle serves every call, so a later visit has to start over: this reads the whole
         // file from the beginning, not what the previous visit left behind.
-        if file.seek(SeekFrom::Start(0)).is_err() {
+        if file.rewind().is_err() {
             return 0;
         }
-        let mut reader = BufReader::new(file);
         let mut visited = 0;
-        loop {
-            self.line.clear();
-            match reader.read_until(b'\n', &mut self.line) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let keep_going = visit_line(&self.line, &mut |event| {
-                        visited += 1;
-                        visit(event)
-                    });
-                    if !keep_going {
-                        break;
-                    }
-                }
-            }
-        }
+        let _ = scan(file, &mut self.line, |event| {
+            visited += 1;
+            visit(event)
+        });
         visited
+    }
+}
+
+pub(crate) fn scan<T: serde::de::DeserializeOwned>(
+    file: &std::fs::File,
+    line: &mut Vec<u8>,
+    mut visit: impl FnMut(T) -> bool,
+) -> std::io::Result<()> {
+    let mut reader = BufReader::new(file);
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', line)? == 0 || !visit_line_as(line, &mut visit) {
+            return Ok(());
+        }
     }
 }
 
@@ -165,11 +158,19 @@ pub fn visit_line_as<'a, T: serde::Deserialize<'a>>(line: &'a [u8], mut visit: i
 }
 
 /// Visit every readable event of a session's journal without holding the file or the events.
-pub fn visit(files: &SessionFiles, mut visit: impl FnMut(JournalEvent)) {
-    JournalReader::open(&files.journal()).visit(|event| {
+pub fn visit(files: &SessionFiles, visit: impl FnMut(JournalEvent)) {
+    let _ = try_visit(files, visit);
+}
+
+/// Unlike a best-effort UI read, an export must not publish a partial file as a success.
+pub fn try_visit(files: &SessionFiles, mut visit: impl FnMut(JournalEvent)) -> Result<()> {
+    let path = files.journal();
+    let file = std::fs::File::open(&path).map_err(|e| Error::io(&path, e))?;
+    scan(&file, &mut Vec::new(), |event| {
         visit(event);
         true
-    });
+    })
+    .map_err(|e| Error::io(path, e))
 }
 
 /// Copy a branch into a new, unpublished journal. Keep memory proportional
@@ -185,7 +186,9 @@ pub fn copy_reply_prefix(source: &Path, destination: &Path, assistant: usize, ex
     let mut result = Ok(());
     loop {
         line.clear();
-        if input.read_until(b'\n', &mut line).map_err(|e| Error::io(source, e))? == 0 { break; }
+        if input.read_until(b'\n', &mut line).map_err(|e| Error::io(source, e))? == 0 {
+            break;
+        }
         let keep_going = visit_line(&line, &mut |event| {
             // The transcript's branch cut ends at the next user message, and a message steered into
             // a running turn is one. The journal has to stop at the same place, or a branch would
@@ -198,7 +201,9 @@ pub fn copy_reply_prefix(source: &Path, destination: &Path, assistant: usize, ex
             {
                 seen += 1;
                 if seen == assistant {
-                    if text != expected { return false; }
+                    if text != expected {
+                        return false;
+                    }
                     matched = true;
                 }
             }
@@ -207,10 +212,14 @@ pub fn copy_reply_prefix(source: &Path, destination: &Path, assistant: usize, ex
                 .and_then(|()| output.write_all(b"\n").map_err(|e| Error::io(destination, e)));
             result.is_ok()
         });
-        if !keep_going { break; }
+        if !keep_going {
+            break;
+        }
     }
     result?;
-    if !matched { return Err(Error::invalid("That reply is no longer in this conversation.")); }
+    if !matched {
+        return Err(Error::invalid("That reply is no longer in this conversation."));
+    }
     output.flush().map_err(|e| Error::io(destination, e))
 }
 

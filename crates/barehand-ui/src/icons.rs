@@ -103,10 +103,7 @@ impl IconAtlas {
         );
         let inv = 1.0 / self.size as f32;
         let min = Pos2::new((x + ATLAS_PAD) as f32 * inv, (y + ATLAS_PAD) as f32 * inv);
-        let max = Pos2::new(
-            (x + ATLAS_PAD + w) as f32 * inv,
-            (y + ATLAS_PAD + h) as f32 * inv,
-        );
+        let max = Pos2::new((x + ATLAS_PAD + w) as f32 * inv, (y + ATLAS_PAD + h) as f32 * inv);
         Some((self.texture.clone(), Rect::from_min_max(min, max)))
     }
 }
@@ -150,7 +147,7 @@ pub struct IconCache {
     textures: HashMap<CacheKey, IconEntry>,
     marks: HashMap<(&'static str, u32), IconEntry>,
     mark_images: HashMap<&'static str, TextureHandle>,
-    optical: HashMap<(String, u32), Option<egui::Vec2>>,
+    optical: HashMap<(&'static str, u32), Option<egui::Vec2>>,
     atlas: Option<IconAtlas>,
 }
 
@@ -163,6 +160,24 @@ impl IconCache {
     /// Paint an interface glyph in `rect` with the default FreeHand stroke.
     pub fn paint(&mut self, ctx: &Context, painter: &Painter, name: &str, rect: Rect, color: Color32) {
         self.paint_styled(ctx, painter, name, rect, color, GlyphStyle::default());
+    }
+
+    /// Paint a glyph with its whole opacity scaled. Used when two glyphs cross-fade on one control;
+    /// the geometry and optical alignment stay exactly those of [`Self::paint`].
+    pub fn paint_icon_faded(
+        &mut self,
+        ctx: &Context,
+        painter: &Painter,
+        name: &str,
+        rect: Rect,
+        color: Color32,
+        alpha: f32,
+    ) {
+        let alpha = alpha.clamp(0.0, 1.0);
+        if alpha <= 0.0 {
+            return;
+        }
+        self.paint(ctx, painter, name, rect, color.gamma_multiply(alpha));
     }
 
     /// Paint an interface glyph with its *actual path bounds* centred in `rect`, instead of the
@@ -273,17 +288,18 @@ impl IconCache {
             .round()
             .clamp(1.0, 2048.0) as u32;
         if let Some((key, bytes)) = PROVIDER_IMAGES.iter().find(|(candidate, _)| *candidate == name) {
-            let texture = if let Some(texture) = self.mark_images.get(key) {
-                texture.clone()
+            let texture_id = if let Some(texture) = self.mark_images.get(key) {
+                texture.id()
             } else {
                 let Some(texture) = render_mark_image(ctx, key, bytes) else {
                     return;
                 };
-                self.mark_images.insert(key, texture.clone());
-                texture
+                let id = texture.id();
+                self.mark_images.insert(key, texture);
+                id
             };
             let uv = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
-            painter.add(Shape::image(texture.id(), rect, uv, Color32::WHITE));
+            painter.add(Shape::image(texture_id, rect, uv, Color32::WHITE));
             return;
         }
         let Some((key, path, evenodd)) = PROVIDER_MARKS
@@ -300,13 +316,7 @@ impl IconCache {
             let Some((width, alpha)) = render_mark_alpha(path, evenodd, pixels) else {
                 return;
             };
-            let Some(entry) = self.insert_image(
-                ctx,
-                format!("provider:{name}:{pixels}"),
-                width,
-                width,
-                &alpha,
-            ) else {
+            let Some(entry) = self.insert_image(ctx, format!("provider:{name}:{pixels}"), width, width, &alpha) else {
                 return;
             };
             let view = entry.icon_ref();
@@ -371,14 +381,11 @@ impl IconCache {
 
     fn optical_center(&mut self, name: &str, weight: f32) -> Option<egui::Vec2> {
         let tenths = (weight * 10.0).round() as u32;
-        let key = (name.to_owned(), tenths);
+        let &(name, path) = ICONS.iter().find(|(candidate, _)| *candidate == name)?;
+        let key = (name, tenths);
         if let Some(value) = self.optical.get(&key) {
             return *value;
         }
-        let Some(path) = path_for(name) else {
-            self.optical.insert(key, None);
-            return None;
-        };
         let source =
             format!("<svg><path d=\"{path}\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"{weight}\"/></svg>");
         let value = parse(&source, &[], &[]).ok().and_then(|doc| {
@@ -490,11 +497,7 @@ fn render_alpha(key: CacheKey) -> Option<(u32, Vec<u8>)> {
     Some((size, alpha))
 }
 
-fn render_mark_alpha(
-    path: &'static str,
-    evenodd: bool,
-    pixels: u32,
-) -> Option<(u32, Vec<u8>)> {
+fn render_mark_alpha(path: &'static str, evenodd: bool, pixels: u32) -> Option<(u32, Vec<u8>)> {
     let rule = if evenodd { "evenodd" } else { "nonzero" };
     let source = format!("<svg><path d=\"{path}\" fill=\"currentColor\" fill-rule=\"{rule}\"/></svg>");
     let doc = parse(&source, &[], &[]).ok()?;
@@ -556,6 +559,31 @@ mod tests {
         assert_ne!(path("unread"), path("archive"));
         assert_ne!(path("unread"), path("inbox"));
         assert_ne!(path("archive"), path("inbox"));
+    }
+
+    #[test]
+    fn editing_menu_icons_are_present_and_distinct() {
+        let path = |wanted: &str| {
+            ICONS
+                .iter()
+                .find(|(name, _)| *name == wanted)
+                .map(|(_, path)| *path)
+                .unwrap_or_else(|| panic!("{wanted} is missing from the icon table"))
+        };
+        // The composer's menu shows undo and redo beside cut, copy and paste, and the transcript
+        // shows rewind: no two of them may share the path a cache key is built from.
+        for name in ["undo", "redo", "cut", "copy", "paste"] {
+            assert!(!path(name).is_empty(), "{name} has no path");
+        }
+        for (a, b) in [
+            ("undo", "redo"),
+            ("undo", "rewind"),
+            ("redo", "refresh"),
+            ("undo", "back"),
+            ("redo", "forward"),
+        ] {
+            assert_ne!(path(a), path(b), "{a} and {b} must not share a glyph");
+        }
     }
 
     #[test]
@@ -665,5 +693,21 @@ mod tests {
         // A normal mask fits.
         let pixels = vec![255u8; 4 * 4];
         assert!(atlas.insert(2, 2, &pixels).is_some());
+    }
+
+    #[test]
+    fn optical_center_reuses_static_key_without_allocating_per_call() {
+        let mut cache = IconCache::new();
+        let first = cache.optical_center("up", BASE_STROKE);
+        assert!(first.is_some());
+        assert_eq!(cache.optical.len(), 1);
+        for _ in 0..100 {
+            // A fresh heap String each call must still hit the same static-path cache slot.
+            let dynamic = String::from("up");
+            assert_eq!(cache.optical_center(dynamic.as_str(), BASE_STROKE), first);
+        }
+        assert_eq!(cache.optical.len(), 1, "repeated lookups must not add map entries");
+        assert_eq!(cache.optical_center("missing-icon-name", BASE_STROKE), None);
+        assert_eq!(cache.optical.len(), 1, "unknown names must not bloat the cache");
     }
 }

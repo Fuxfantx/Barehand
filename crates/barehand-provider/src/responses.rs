@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 
-use barehand_core::time::now_secs;
 use barehand_http::SseEvent;
 use serde_json::Value;
 
@@ -16,7 +15,7 @@ struct PartialCall {
     position: u64,
     /// Insertion order, so indexed and unindexed items that share a position stay in arrival order.
     order: u64,
-    item_id: String,
+    item_id: Option<std::sync::Arc<str>>,
     id: String,
     name: String,
     arguments: String,
@@ -42,6 +41,7 @@ pub(crate) struct ResponsesState {
     summary: Summary,
     refusal: String,
     tools: BTreeMap<CallKey, PartialCall>,
+    tool_indices: BTreeMap<std::sync::Arc<str>, CallKey>,
     /// Message item id to its output index, learned only from events that carry both.
     message_indices: BTreeMap<String, u64>,
     usage: Usage,
@@ -65,15 +65,7 @@ impl ResponsesState {
         if data.is_empty() || data == "[DONE]" {
             return Ok(());
         }
-        let mut value: Value = serde_json::from_str(data).map_err(|_| {
-            ProviderError::new(
-                ProviderErrorKind::MalformedResponse,
-                format!(
-                    "the Responses stream carried invalid JSON: {}",
-                    crate::error::sanitize(data, 200)
-                ),
-            )
-        })?;
+        let mut value = crate::event_json(crate::ApiStyle::Responses, event, data)?;
         let kind = value
             .get("type")
             .and_then(Value::as_str)
@@ -81,28 +73,23 @@ impl ResponsesState {
             .unwrap_or("");
         match kind {
             "response.output_text.delta" => {
-                self.remember_message_event(&value);
+                let part = self.text_part(&value);
                 if let Some(delta) = value.get("delta").and_then(Value::as_str)
                     && !delta.is_empty()
                 {
-                    self.append_text(&value, delta);
+                    self.part_mut(part).push_str(delta);
                     sink.on_text(delta);
                 }
             }
             "response.output_text.done" => {
-                self.remember_message_event(&value);
+                let part = self.text_part(&value);
                 if let Some(text) = value.get("text").and_then(Value::as_str) {
-                    let suffix = {
-                        let suffix = text.strip_prefix(self.part(&value)).unwrap_or("");
-                        if suffix.is_empty() {
-                            None
-                        } else {
-                            Some(suffix.to_owned())
-                        }
-                    };
-                    if let Some(suffix) = suffix {
-                        self.append_text(&value, &suffix);
-                        sink.on_text(&suffix);
+                    let displayed = self.part_mut(part);
+                    if let Some(suffix) = text.strip_prefix(displayed.as_str())
+                        && !suffix.is_empty()
+                    {
+                        displayed.push_str(suffix);
+                        sink.on_text(suffix);
                     }
                 }
             }
@@ -129,18 +116,15 @@ impl ResponsesState {
                     sink.on_reasoning(delta);
                 }
             }
-            "response.output_item.added" => {
+            "response.output_item.added" | "response.output_item.done" => {
                 if let Some(item) = value.get("item") {
                     match item.get("type").and_then(Value::as_str) {
+                        Some("message") if kind == "response.output_item.done" => {
+                            self.absorb_message_item(&value, item, sink);
+                        }
                         Some("message") => self.remember_message_item(&value, item),
                         Some("function_call") => {
-                            let key = value
-                                .get("output_index")
-                                .and_then(Value::as_u64)
-                                .map(CallKey::Indexed)
-                                .or_else(|| self.key_for_item(item.get("id").and_then(Value::as_str)))
-                                .unwrap_or(CallKey::Unindexed(self.tools.len() as u64));
-                            let call = self.call_mut(key);
+                            let call = self.call_for_event(&value, item.get("id").and_then(Value::as_str))?;
                             apply_call_item(call, item);
                             announce(call, sink);
                         }
@@ -148,47 +132,26 @@ impl ResponsesState {
                     }
                 }
             }
-            "response.function_call_arguments.delta" => {
-                let index = value
-                    .get("output_index")
-                    .and_then(Value::as_u64)
-                    .map(CallKey::Indexed)
-                    .or_else(|| self.key_for_item(value.get("item_id").and_then(Value::as_str)));
-                if let Some(index) = index
-                    && let Some(delta) = value.get("delta").and_then(Value::as_str)
+            "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
+                let item_id = value.get("item_id").and_then(Value::as_str).filter(|id| !id.is_empty());
+                let done = kind.ends_with(".done");
+                if (item_id.is_some() || value.get("output_index").is_some_and(Value::is_u64))
+                    && let Some(text) = value
+                        .get(if done { "arguments" } else { "delta" })
+                        .and_then(Value::as_str)
                 {
-                    self.call_mut(index).arguments.push_str(delta);
-                }
-            }
-            "response.function_call_arguments.done" => {
-                let index = value
-                    .get("output_index")
-                    .and_then(Value::as_u64)
-                    .map(CallKey::Indexed)
-                    .or_else(|| self.key_for_item(value.get("item_id").and_then(Value::as_str)));
-                if let Some(index) = index
-                    && let Some(arguments) = value.get("arguments").and_then(Value::as_str)
-                {
-                    self.call_mut(index).arguments = arguments.to_owned();
-                }
-            }
-            "response.output_item.done" => {
-                if let Some(item) = value.get("item") {
-                    match item.get("type").and_then(Value::as_str) {
-                        Some("message") => self.absorb_message_item(&value, item, sink),
-                        Some("function_call") => {
-                            let key = value
-                                .get("output_index")
-                                .and_then(Value::as_u64)
-                                .map(CallKey::Indexed)
-                                .or_else(|| self.key_for_item(item.get("id").and_then(Value::as_str)))
-                                .unwrap_or(CallKey::Unindexed(self.tools.len() as u64));
-                            let call = self.call_mut(key);
-                            apply_call_item(call, item);
-                            announce(call, sink);
-                        }
-                        _ => {}
+                    let call = self.call_for_event(&value, item_id)?;
+                    // An empty `arguments` string on `.done` is a placeholder from some
+                    // gateways; never erase JSON already streamed through deltas.
+                    if done && !text.is_empty() {
+                        call.arguments.clear();
                     }
+                    call.arguments.push_str(text);
+                }
+            }
+            "response.created" | "response.in_progress" => {
+                if let Some(usage) = value.get("response").and_then(|r| r.get("usage")) {
+                    usage::apply_chat(&mut self.usage, usage);
                 }
             }
             "response.completed" | "response.incomplete" | "response.done" => {
@@ -196,37 +159,22 @@ impl ResponsesState {
                 self.final_response = value.get_mut("response").map(Value::take);
             }
             "response.failed" => {
-                let response = value.get("response");
-                let error = response
-                    .and_then(|r| r.get("error"))
-                    .cloned()
-                    .unwrap_or_else(|| value.clone());
-                return Err(crate::stream_error(crate::ApiStyle::Responses, Some(kind), &error));
-            }
-            "error" => {
-                return Err(crate::stream_error(crate::ApiStyle::Responses, Some(kind), &value));
+                let response = value
+                    .get("response")
+                    .filter(|r| r.get("error").is_some())
+                    .unwrap_or(&value);
+                return Err(crate::stream_error(crate::ApiStyle::Responses, Some(kind), response));
             }
             _ => {}
         }
         Ok(())
     }
 
-    /// The accumulated text of one part.
-    fn part(&self, value: &Value) -> &str {
-        let part = text_part(value);
+    fn part_mut(&mut self, part: (u64, u64)) -> &mut String {
         if part == self.single {
-            return &self.single_text;
-        }
-        self.text.get(&part).map_or("", String::as_str)
-    }
-
-    /// Append a delta to the part, keeping the single-part stream out of the map.
-    fn append_text(&mut self, value: &Value, delta: &str) {
-        let part = text_part(value);
-        if part == self.single {
-            self.single_text.push_str(delta);
+            &mut self.single_text
         } else {
-            self.text.entry(part).or_default().push_str(delta);
+            self.text.entry(part).or_default()
         }
     }
 
@@ -234,7 +182,12 @@ impl ResponsesState {
     /// own place.
     fn take_streamed_text(&mut self) -> String {
         let mut parts = std::mem::take(&mut self.text);
-        parts.insert(self.single, std::mem::take(&mut self.single_text));
+        if parts.is_empty() {
+            return std::mem::take(&mut self.single_text);
+        }
+        if !self.single_text.is_empty() {
+            parts.insert(self.single, std::mem::take(&mut self.single_text));
+        }
         parts
             .into_values()
             .reduce(|mut text, part| {
@@ -292,9 +245,14 @@ impl ResponsesState {
         self.remember_message_index(item_id, event.get("output_index").and_then(Value::as_u64));
     }
 
-    fn remember_message_event(&mut self, event: &Value) {
+    fn text_part(&mut self, event: &Value) -> (u64, u64) {
         let item_id = event.get("item_id").and_then(Value::as_str).filter(|id| !id.is_empty());
-        self.remember_message_index(item_id, event.get("output_index").and_then(Value::as_u64));
+        let explicit = event.get("output_index").and_then(Value::as_u64);
+        self.remember_message_index(item_id, explicit);
+        let output = explicit
+            .or_else(|| self.message_indices.get(item_id?).copied())
+            .unwrap_or(0);
+        (output, event.get("content_index").and_then(Value::as_u64).unwrap_or(0))
     }
 
     fn remember_message_index(&mut self, item_id: Option<&str>, index: Option<u64>) {
@@ -427,25 +385,48 @@ impl ResponsesState {
         }
     }
 
-    fn key_for_item(&self, item_id: Option<&str>) -> Option<CallKey> {
-        let item_id = item_id?;
-        self.tools
-            .iter()
-            .find(|(_, call)| call.item_id == item_id)
-            .map(|(key, _)| *key)
-    }
-
-    /// One tool call per identity; replayed indexed items update the call already at that index.
-    fn call_mut(&mut self, key: CallKey) -> &mut PartialCall {
+    /// A gateway can supply the index later than the item id. Promote the
+    /// existing call rather than announcing or running it a second time.
+    fn call_for_event(&mut self, event: &Value, item_id: Option<&str>) -> Result<&mut PartialCall, ProviderError> {
+        let conflict = || {
+            ProviderError::new(
+                ProviderErrorKind::MalformedResponse,
+                "conflicting Responses tool identities",
+            )
+        };
+        let item_id = item_id.filter(|id| !id.is_empty());
+        let known = item_id.and_then(|id| self.tool_indices.get(id)).copied();
+        let explicit = event.get("output_index").and_then(Value::as_u64).map(CallKey::Indexed);
         let next = self.tools.len() as u64;
-        self.tools.entry(key).or_insert_with(|| PartialCall {
+        let key = explicit.or(known).unwrap_or(CallKey::Unindexed(next));
+        if let (Some(old), Some(CallKey::Indexed(index))) = (known, explicit)
+            && old != key
+        {
+            if matches!(old, CallKey::Indexed(_)) || self.tools.contains_key(&key) {
+                return Err(conflict());
+            }
+            let mut call = self.tools.remove(&old).ok_or_else(conflict)?;
+            call.position = index;
+            self.tools.insert(key, call);
+        }
+        let call = self.tools.entry(key).or_insert_with(|| PartialCall {
             position: match key {
                 CallKey::Indexed(index) => index,
                 CallKey::Unindexed(_) => next,
             },
             order: next,
             ..PartialCall::default()
-        })
+        });
+        if let Some(id) = item_id
+            && known != Some(key)
+        {
+            if call.item_id.as_deref().is_some_and(|previous| previous != id) {
+                return Err(conflict());
+            }
+            let id = call.item_id.get_or_insert_with(|| id.into());
+            self.tool_indices.insert(id.clone(), key);
+        }
+        Ok(call)
     }
 
     /// Finalize; without a terminal event this is a retryable truncation.
@@ -457,40 +438,23 @@ impl ResponsesState {
             )
             .retryable());
         };
-        let parsed = self.final_response.as_ref().and_then(parse_response_object);
-        if let Some(parsed) = parsed {
-            if let Some(error) = parsed.error {
-                return Err(crate::stream_error(crate::ApiStyle::Responses, None, &error));
-            }
-            if parsed.status.as_deref() == Some("failed") {
-                return Err(ProviderError::new(
-                    ProviderErrorKind::Server,
-                    "the provider marked the response as failed",
-                ));
-            }
+        if let Some(response) = self.final_response.take().filter(Value::is_object) {
+            let parsed = parse_response_object(&response, self.usage, true)?;
+            drop(response);
             // Streaming gateways commonly send the text/tool deltas and item.done events, then
             // a terminal response with an empty `output` list or an empty message. Only final
             // text/tools that actually carry content may replace what was streamed; a final
             // refusal still overrides both below.
-            let (text, tools) = if !parsed.text.is_empty() || !parsed.tools.is_empty() {
-                let text = if !parsed.text.is_empty() {
-                    parsed.text
-                } else {
-                    self.take_streamed_text()
-                };
-                let tools = if parsed.tools.is_empty() {
-                    finish_tools(std::mem::take(&mut self.tools))
-                } else {
-                    parsed.tools
-                };
-                (text, tools)
+            let text = if parsed.text.is_empty() {
+                self.take_streamed_text()
             } else {
-                (self.take_streamed_text(), finish_tools(std::mem::take(&mut self.tools)))
+                parsed.text
             };
-            let mut usage = self.usage;
-            if parsed.usage.input_tokens > 0 || parsed.usage.cached_tokens > 0 || parsed.usage.output_tokens > 0 {
-                usage = parsed.usage;
-            }
+            let tools = if parsed.tools.is_empty() {
+                finish_tools(self.tools)
+            } else {
+                parsed.tools
+            };
             let refusal = if !parsed.refusal.is_empty() {
                 parsed.refusal
             } else {
@@ -509,16 +473,18 @@ impl ResponsesState {
             } else {
                 FinishReason::ToolCalls
             };
+            let summary = if parsed.summary.text.is_empty() {
+                self.summary
+            } else {
+                parsed.summary
+            };
             return Ok(Completion {
                 text,
                 reasoning: self.reasoning,
-                reasoning_summary: if parsed.summary.is_empty() {
-                    self.summary.text
-                } else {
-                    parsed.summary
-                },
+                reasoning_summary: summary.text,
+                summary_phases: summary.phases,
                 tool_calls: tools,
-                usage,
+                usage: parsed.usage,
                 finish,
             });
         }
@@ -530,53 +496,7 @@ impl ResponsesState {
 
     /// A non-streaming Responses body.
     pub(crate) fn from_json(value: &Value, sink: &mut dyn StreamSink) -> Result<Completion, ProviderError> {
-        let parsed = parse_response_object(value).ok_or_else(|| {
-            ProviderError::new(
-                ProviderErrorKind::MalformedResponse,
-                "the Responses body is not a response object",
-            )
-        })?;
-        if let Some(error) = parsed.error {
-            return Err(crate::stream_error(crate::ApiStyle::Responses, None, &error));
-        }
-        if let Some(status) = parsed.status.as_deref()
-            && status == "failed"
-        {
-            return Err(ProviderError::new(
-                ProviderErrorKind::Server,
-                "the provider marked the response as failed",
-            ));
-        }
-        match parsed.status.as_deref() {
-            Some("completed" | "incomplete") => {}
-            Some("cancelled" | "canceled") => {
-                return Err(ProviderError::new(
-                    ProviderErrorKind::Server,
-                    "the provider cancelled the response",
-                ));
-            }
-            Some("in_progress" | "queued") | None => {
-                return Err(ProviderError::new(
-                    ProviderErrorKind::Truncated,
-                    match parsed.status.as_deref() {
-                        Some(status) => {
-                            format!("the provider returned an unfinished Responses body (status: {status})")
-                        }
-                        None => "the provider returned a Responses body without a completion status".to_owned(),
-                    },
-                )
-                .retryable());
-            }
-            Some(other) => {
-                return Err(ProviderError::new(
-                    ProviderErrorKind::MalformedResponse,
-                    format!(
-                        "the provider returned an unknown Responses status: {}",
-                        crate::error::sanitize(other, 40)
-                    ),
-                ));
-            }
-        }
+        let parsed = parse_response_object(value, Usage::default(), false)?;
         if !parsed.refusal.trim().is_empty() {
             return Err(ProviderError::new(
                 ProviderErrorKind::Refusal,
@@ -592,8 +512,8 @@ impl ResponsesState {
         if !parsed.text.is_empty() {
             sink.on_text(&parsed.text);
         }
-        if !parsed.summary.is_empty() {
-            sink.on_reasoning_summary(&parsed.summary);
+        if !parsed.summary.text.is_empty() {
+            sink.on_reasoning_summary(&parsed.summary.text, parsed.summary.phases);
         }
         for call in &parsed.tools {
             sink.on_tool_call(&call.id, &call.name);
@@ -608,7 +528,8 @@ impl ResponsesState {
         Ok(Completion {
             text: parsed.text,
             reasoning: String::new(),
-            reasoning_summary: parsed.summary,
+            reasoning_summary: parsed.summary.text,
+            summary_phases: parsed.summary.phases,
             tool_calls: parsed.tools,
             usage: parsed.usage,
             finish,
@@ -621,11 +542,20 @@ impl ResponsesState {
 #[derive(Debug, Default)]
 struct Summary {
     text: String,
+    phases: usize,
     part: Option<(u64, u64)>,
     start: usize,
 }
 
 impl Summary {
+    fn begin_part(&mut self) {
+        if self.phases > 0 {
+            self.text.push_str("\n\n");
+        }
+        self.phases += 1;
+        self.start = self.text.len();
+    }
+
     fn push(&mut self, value: &Value, done: bool, sink: &mut dyn StreamSink) {
         let Some(text) = value
             .get(if done { "text" } else { "delta" })
@@ -638,12 +568,9 @@ impl Summary {
             value.get("output_index").and_then(Value::as_u64).unwrap_or(0),
             value.get("summary_index").and_then(Value::as_u64).unwrap_or(0),
         );
+        let previous_len = self.text.len();
         if self.part != Some(part) {
-            if !self.text.is_empty() {
-                self.text.push_str("\n\n");
-                sink.on_reasoning_summary("\n\n");
-            }
-            self.start = self.text.len();
+            self.begin_part();
             self.part = Some(part);
         }
         let delta = if done {
@@ -653,27 +580,18 @@ impl Summary {
         };
         if !delta.is_empty() {
             self.text.push_str(delta);
-            sink.on_reasoning_summary(delta);
+            sink.on_reasoning_summary(&self.text[previous_len..], self.phases);
         }
     }
 }
 
-fn text_part(value: &Value) -> (u64, u64) {
-    (
-        value.get("output_index").and_then(Value::as_u64).unwrap_or(0),
-        value.get("content_index").and_then(Value::as_u64).unwrap_or(0),
-    )
-}
-
 fn apply_call_item(call: &mut PartialCall, item: &Value) {
-    if let Some(id) = item.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()) {
-        call.item_id = id.to_owned();
-    }
     if let Some(id) = item
         .get("call_id")
-        .or_else(|| item.get("id"))
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
+        .or_else(|| call.id.is_empty().then_some(call.item_id.as_deref()).flatten())
+        && id != call.id
     {
         call.id = id.to_owned();
     }
@@ -713,23 +631,18 @@ fn incomplete_finish(reason: Option<&str>) -> FinishReason {
 }
 
 fn finish_tools(tools: BTreeMap<CallKey, PartialCall>) -> Vec<ToolCall> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(tools.len());
     let mut calls: Vec<PartialCall> = tools.into_values().collect();
-    calls.sort_by_key(|call| (call.position, call.order));
+    calls.sort_unstable_by_key(|call| (call.position, call.order));
     for call in calls {
-        let arguments = call.arguments.trim();
         out.push(ToolCall {
             id: if call.id.is_empty() {
-                format!("call_{}_{}", now_secs(), call.position)
+                crate::fallback_call_id()
             } else {
                 call.id
             },
             name: call.name,
-            arguments: if arguments.is_empty() {
-                "{}".into()
-            } else {
-                arguments.to_owned()
-            },
+            arguments: crate::tool_arguments(call.arguments),
         });
     }
     out
@@ -737,43 +650,89 @@ fn finish_tools(tools: BTreeMap<CallKey, PartialCall>) -> Vec<ToolCall> {
 
 struct ParsedResponse {
     text: String,
-    summary: String,
+    summary: Summary,
     refusal: String,
     tools: Vec<ToolCall>,
     usage: Usage,
     status: Option<String>,
     incomplete_reason: Option<String>,
-    error: Option<Value>,
     has_output: bool,
 }
 
-fn parse_response_object(value: &Value) -> Option<ParsedResponse> {
-    let object = value.as_object()?;
-    let error = object.get("error").filter(|v| !v.is_null()).cloned();
+fn parse_response_object(value: &Value, usage: Usage, terminal_event: bool) -> Result<ParsedResponse, ProviderError> {
+    let object = value.as_object().ok_or_else(|| {
+        ProviderError::new(
+            ProviderErrorKind::MalformedResponse,
+            "the Responses body is not a response object",
+        )
+    })?;
+    if object.get("error").is_some_and(|error| !error.is_null()) {
+        return Err(crate::stream_error(crate::ApiStyle::Responses, None, value));
+    }
+    // A terminal SSE event may stand in for an omitted status, never contradict
+    // an explicit failure or cancellation and thereby release unfinished tools.
+    let status = match object.get("status") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(status)) => Some(status.as_str()),
+        Some(_) => {
+            return Err(ProviderError::new(
+                ProviderErrorKind::MalformedResponse,
+                "the Responses status must be a string or null",
+            ));
+        }
+    };
+    match status {
+        Some("completed" | "incomplete") => {}
+        None if terminal_event => {}
+        Some("failed" | "cancelled" | "canceled") => {
+            return Err(ProviderError::new(
+                ProviderErrorKind::Server,
+                "the provider marked the response as failed or cancelled",
+            ));
+        }
+        Some("in_progress" | "queued") | None => {
+            return Err(ProviderError::new(
+                ProviderErrorKind::Truncated,
+                match status {
+                    Some(status) => format!("the provider returned an unfinished Responses body (status: {status})"),
+                    None => "the provider returned a Responses body without a completion status".to_owned(),
+                },
+            )
+            .retryable());
+        }
+        Some(other) => {
+            return Err(ProviderError::new(
+                ProviderErrorKind::MalformedResponse,
+                format!(
+                    "the provider returned an unknown Responses status: {}",
+                    crate::error::sanitize(other, 40)
+                ),
+            ));
+        }
+    }
     let mut parsed = ParsedResponse {
         text: String::new(),
-        summary: String::new(),
+        summary: Summary::default(),
         refusal: String::new(),
         tools: Vec::new(),
-        usage: Usage::default(),
-        status: object.get("status").and_then(Value::as_str).map(str::to_owned),
+        usage,
+        status: status.map(str::to_owned),
         incomplete_reason: object
             .get("incomplete_details")
             .and_then(|d| d.get("reason"))
             .and_then(Value::as_str)
             .map(str::to_owned),
-        error,
         has_output: false,
     };
     if let Some(usage_value) = object.get("usage") {
-        usage::apply_responses(&mut parsed.usage, usage_value);
+        usage::apply_chat(&mut parsed.usage, usage_value);
     }
     let Some(output) = object.get("output").and_then(Value::as_array) else {
-        return Some(parsed);
+        return Ok(parsed);
     };
     parsed.has_output = true;
     let mut tools = Vec::new();
-    for (position, item) in output.iter().enumerate() {
+    for item in output {
         let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
         match kind {
             "message" => {
@@ -801,11 +760,9 @@ fn parse_response_object(value: &Value) -> Option<ParsedResponse> {
             "reasoning" => {
                 if let Some(parts) = item.get("summary").and_then(Value::as_array) {
                     for text in parts.iter().filter_map(|part| part.get("text").and_then(Value::as_str)) {
-                        if !text.is_empty() {
-                            if !parsed.summary.is_empty() {
-                                parsed.summary.push_str("\n\n");
-                            }
-                            parsed.summary.push_str(text);
+                        if !text.trim().is_empty() {
+                            parsed.summary.begin_part();
+                            parsed.summary.text.push_str(text);
                         }
                     }
                 }
@@ -817,7 +774,7 @@ fn parse_response_object(value: &Value) -> Option<ParsedResponse> {
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
-                    .unwrap_or_else(|| format!("call_{}_{}", now_secs(), position));
+                    .unwrap_or_else(crate::fallback_call_id);
                 let name = crate::convert::namespaced_name(
                     item.get("namespace").and_then(Value::as_str),
                     item.get("name").and_then(Value::as_str).unwrap_or(""),
@@ -833,7 +790,7 @@ fn parse_response_object(value: &Value) -> Option<ParsedResponse> {
         }
     }
     parsed.tools = tools;
-    Some(parsed)
+    Ok(parsed)
 }
 
 #[cfg(test)]
@@ -922,6 +879,104 @@ mod tests {
         let done = state.finish().unwrap();
         assert_eq!(done.finish, FinishReason::ToolCalls);
         assert_eq!(done.tool_calls[0].id, "c1");
+    }
+
+    #[test]
+    fn a_late_index_promotes_one_tool_without_losing_arguments_or_reannouncing_it() {
+        let mut state = ResponsesState::new();
+        let mut sink = Collect::default();
+        for value in [
+            json!({"type":"response.output_item.added","item":{"type":"function_call","id":"f","call_id":"c","name":"lookup"}}),
+            json!({"type":"response.function_call_arguments.delta","item_id":"f","delta":"{\"q\":"}),
+            json!({"type":"response.function_call_arguments.delta","output_index":4,"item_id":"f","delta":"1}"}),
+            json!({"type":"response.output_item.done","output_index":4,"item":{"type":"function_call","id":"f","name":"lookup"}}),
+            json!({"type":"response.completed","response":{"output":[]}}),
+        ] {
+            state.handle(&event(value), &mut sink).unwrap();
+        }
+        let done = state.finish().unwrap();
+        assert_eq!(done.tool_calls.len(), 1);
+        assert_eq!(done.tool_calls[0].id, "c");
+        assert_eq!(done.tool_calls[0].arguments, r#"{"q":1}"#);
+        assert_eq!(sink.announced.len(), 1);
+    }
+
+    #[test]
+    fn conflicting_item_ids_never_mix_tool_arguments() {
+        let mut state = ResponsesState::new();
+        let mut sink = Collect::default();
+        let delta = |id| {
+            event(json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":id,"delta":"1"}))
+        };
+        state.handle(&delta("a"), &mut sink).unwrap();
+        let error = state.handle(&delta("b"), &mut sink).unwrap_err();
+        assert_eq!(error.kind, ProviderErrorKind::MalformedResponse);
+        assert!(!error.is_retryable());
+    }
+
+    #[test]
+    fn terminal_marker_cannot_release_tools_from_an_unfinished_response() {
+        for status in ["cancelled", "canceled", "queued", "in_progress", "failed", "unknown"] {
+            let mut state = ResponsesState::new();
+            let mut sink = Collect::default();
+            let response = json!({"status":status,"output":[{"type":"function_call","call_id":"c","name":"lookup","arguments":"{}"}]});
+            let expected = ResponsesState::from_json(&response, &mut sink).unwrap_err();
+            state
+                .handle(&event(json!({"type":"response.done","response":response})), &mut sink)
+                .unwrap();
+            let actual = state.finish().unwrap_err();
+            assert_eq!(actual.kind, expected.kind, "{status}");
+            assert_eq!(actual.retryable, expected.retryable);
+            assert!(sink.announced.is_empty());
+        }
+    }
+
+    #[test]
+    fn terminal_null_status_and_zero_usage_do_not_erase_a_completed_stream() {
+        let mut state = ResponsesState::new();
+        let mut sink = Collect::default();
+        for value in [
+            json!({"type":"response.created","response":{"usage":{"input_tokens":1000,"input_tokens_details":{"cached_tokens":900}}}}),
+            json!({"type":"response.output_text.delta","output_index":0,"delta":"hello"}),
+            json!({"type":"response.completed","response":{"status":null,"usage":{"input_tokens":0,"output_tokens":0},"output":[]}}),
+        ] {
+            state.handle(&event(value), &mut sink).unwrap();
+        }
+        let done = state.finish().unwrap();
+        assert_eq!(done.text, "hello");
+        assert_eq!(done.finish, FinishReason::Stop);
+        assert_eq!((done.usage.input_tokens, done.usage.cached_tokens), (1000, 900));
+        let error = ResponsesState::from_json(&json!({"status":false,"output":[]}), &mut sink).unwrap_err();
+        assert_eq!(error.kind, ProviderErrorKind::MalformedResponse);
+        assert!(!error.is_retryable());
+    }
+
+    #[test]
+    fn indexless_text_events_use_known_item_identity_and_usage_updates_are_sparse() {
+        let mut state = ResponsesState::new();
+        let mut sink = Collect::default();
+        for value in [
+            json!({"type":"response.created","response":{"usage":{"input_tokens":90,"input_tokens_details":{"cached_tokens":45}}}}),
+            json!({"type":"response.output_item.added","output_index":2,"item":{"type":"message","id":"m"}}),
+            json!({"type":"response.output_text.delta","item_id":"m","delta":"hel"}),
+            json!({"type":"response.output_text.done","output_index":2,"item_id":"m","text":"hello"}),
+            json!({"type":"response.output_text.done","item_id":"m","text":"hello!"}),
+            json!({"type":"response.completed","response":{"usage":{"output_tokens":4,"output_tokens_details":{"reasoning_tokens":2}}}}),
+        ] {
+            state.handle(&event(value), &mut sink).unwrap();
+        }
+        let done = state.finish().unwrap();
+        assert_eq!(sink.text, "hello!");
+        assert_eq!(done.text, sink.text);
+        assert_eq!(
+            done.usage,
+            Usage {
+                input_tokens: 90,
+                cached_tokens: 45,
+                output_tokens: 4,
+                reasoning_tokens: 2
+            }
+        );
     }
 
     #[test]
@@ -1118,6 +1173,27 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind, ProviderErrorKind::RateLimit);
     }
+
+    #[test]
+    fn an_empty_arguments_done_event_keeps_streamed_tool_json() {
+        let mut state = ResponsesState::new();
+        let mut sink = Collect::default();
+        for value in [
+            json!({"type":"response.output_item.added", "output_index":0,
+                "item":{"type":"function_call", "id":"fc_1", "call_id":"c1", "name":"shell"}}),
+            json!({"type":"response.function_call_arguments.delta", "item_id":"fc_1",
+                "output_index":0, "delta":"{\"command\":\"pwd\"}"}),
+            json!({"type":"response.function_call_arguments.done", "item_id":"fc_1",
+                "output_index":0, "arguments":""}),
+            json!({"type":"response.completed", "response":{"status":"completed", "output":[]}}),
+        ] {
+            state.handle(&event(value), &mut sink).unwrap();
+        }
+        let done = state.finish().unwrap();
+        assert_eq!(done.tool_calls.len(), 1);
+        assert_eq!(done.tool_calls[0].arguments, "{\"command\":\"pwd\"}");
+    }
+
     #[test]
     fn argument_events_without_an_output_index_use_the_item_id_not_call_id() {
         let mut state = ResponsesState::new();
@@ -1156,14 +1232,16 @@ mod tests {
     struct Summaries {
         text: String,
         raw: String,
+        phases: usize,
     }
     impl StreamSink for Summaries {
         fn on_text(&mut self, _: &str) {}
         fn on_reasoning(&mut self, text: &str) {
             self.raw.push_str(text);
         }
-        fn on_reasoning_summary(&mut self, text: &str) {
+        fn on_reasoning_summary(&mut self, text: &str, phases: usize) {
             self.text.push_str(text);
+            self.phases = phases;
         }
     }
 
@@ -1185,6 +1263,7 @@ mod tests {
         let completion = state.finish().unwrap();
         assert_eq!(sink.text, "**First**\n\nCheck `code`.\n\nNext item");
         assert_eq!(completion.reasoning_summary, sink.text);
+        assert_eq!((completion.summary_phases, sink.phases), (3, 3));
         assert_eq!(completion.reasoning, "raw fixture");
         assert_eq!(completion.reasoning, sink.raw);
     }
@@ -1192,13 +1271,14 @@ mod tests {
     #[test]
     fn completed_and_non_streaming_objects_preserve_summary_only_responses() {
         let response = json!({"status":"completed", "output":[
-            {"type":"reasoning", "summary":[{"type":"summary_text", "text":"First"},
+            {"type":"reasoning", "summary":[{"type":"summary_text", "text":"**First**\n\nDetails"},
                 {"type":"summary_text", "text":"Second"}]},
             {"type":"message", "content":[{"type":"output_text", "text":"Answer"}]}
         ]});
         let mut sink = Summaries::default();
         let completion = ResponsesState::from_json(&response, &mut sink).unwrap();
-        assert_eq!(completion.reasoning_summary, "First\n\nSecond");
+        assert_eq!(completion.reasoning_summary, "**First**\n\nDetails\n\nSecond");
+        assert_eq!((completion.summary_phases, sink.phases), (2, 2));
         assert_eq!(sink.text, completion.reasoning_summary);
         assert!(completion.reasoning.is_empty());
         let mut state = ResponsesState::new();
@@ -1208,7 +1288,9 @@ mod tests {
                 &mut sink,
             )
             .unwrap();
-        assert_eq!(state.finish().unwrap().reasoning_summary, "First\n\nSecond");
+        let completed = state.finish().unwrap();
+        assert_eq!(completed.reasoning_summary, completion.reasoning_summary);
+        assert_eq!(completed.summary_phases, 2);
     }
 
     #[test]

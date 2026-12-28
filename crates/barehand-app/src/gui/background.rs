@@ -182,8 +182,8 @@ impl<T> Worker<T> {
 
     /// Shutdown barrier for a single-result writer. Never use this on a live frame or
     /// for jobs that can require an answer from the host.
-    pub fn finish_writer(self) {
-        let _ = self.result.recv();
+    pub fn finish_writer(self) -> Option<T> {
+        self.result.recv().ok()
     }
 }
 

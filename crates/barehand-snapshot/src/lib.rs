@@ -68,6 +68,7 @@ pub mod patch;
 pub mod refname;
 pub mod restore;
 pub mod store;
+mod trim;
 
 pub use error::{Error, Result};
 pub use git::{Git, GitVersion, Output as GitOutput, PINS, Target};
@@ -75,7 +76,8 @@ pub use index::{Entry, Manifest, Skip, SnapshotId};
 pub use patch::{FileStatus, Patch};
 pub use refname::{InvalidRefName, Problem as RefNameProblem, RefKind};
 pub use restore::{Blocked, Change, Conflict, ConflictKind, How, Policy, Restore, preview, restore, restore_paths};
-pub use store::{Blob, Layout, Snapshot, Status as StoreStatus, Store, Tree, folds_case};
+pub use store::{Blob, IgnoredPaths, Layout, Snapshot, Status as StoreStatus, Store, Tree, folds_case};
+pub use trim::{TrimReport, trim_snapshots};
 
 /// The turn loop's normal imports.
 pub mod prelude {

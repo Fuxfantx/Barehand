@@ -1,14 +1,17 @@
 //! Conversation rewind: truncate the journal and transcript at one user message and optionally
 //! restore the file checkpoint from the turn that message started.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::sync::OnceLock;
 
-use barehand_core::paths::atomic_write;
+use barehand_core::paths::{PendingReplace, atomic_replace};
 use barehand_core::session::{JournalEvent, SessionFiles};
 use barehand_core::transcript;
-use barehand_snapshot::{Git, Layout, Policy, SnapshotId, Store, patch, preview, restore};
+pub(crate) use barehand_snapshot::FileStatus as FileLine;
+use barehand_snapshot::restore::{RewindReview, review_rewind};
+use barehand_snapshot::{Git, How, Layout, SnapshotId, Store, patch};
 
 static GIT: OnceLock<Result<Git, String>> = OnceLock::new();
 
@@ -24,32 +27,30 @@ fn open_store_with(layout: Layout, work_dir: &Path) -> Result<Store, String> {
     Ok(store)
 }
 
-/// One file in the turn that a rewind would revert.
-#[derive(Clone, Debug)]
-pub(crate) struct FileLine {
-    pub path: String,
-    pub status: char,
-    pub added: u64,
-    pub deleted: u64,
-    pub binary: bool,
+/// What confirming the rewind does to the person's own hand edits at one path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FileNote {
+    /// Local edits survive, either untouched or merged with the undo.
+    Kept,
+    /// Confirm overwrites or removes the hand edit from the checkpoint.
+    Conflict,
 }
 
 /// What the rewind dialog shows for the selected user message before anything is changed.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct RewindPreview {
     pub turn: u32,
-    pub boundary: (SnapshotId, SnapshotId),
+    pub review: RewindReview,
     pub files: Vec<FileLine>,
     pub conflicts: usize,
+    /// Per-path effect on hand edits, for the paths the plan keeps or overwrites.
+    pub notes: BTreeMap<String, FileNote>,
 }
 
-/// A retry has no file plan. A confirmed rewind can opt out of restoring the working tree
-/// while still retiring the checkpoints for the messages that are about to disappear.
+/// Only an explicitly reviewed file rewind may change files or retire checkpoints.
 pub(crate) struct FilePlan {
-    pub turn: Option<u32>,
-    pub boundary: Option<(SnapshotId, SnapshotId)>,
-    pub restore: bool,
-    pub force: bool,
+    pub turn: u32,
+    pub review: RewindReview,
 }
 
 /// An error aborts the rewind. A warning means the histories were committed but checkpoint
@@ -62,19 +63,22 @@ pub(crate) fn apply(
     ts: f64,
     plan: Option<&FilePlan>,
 ) -> Result<Option<String>, String> {
-    rewind_checked(files, index, Some((text, ts)), || {
-        if let Some(plan) = plan
-            && plan.restore
-        {
-            let turn = plan.turn.ok_or("No checkpoint selected.")?;
-            let boundary = plan.boundary.as_ref().ok_or("The checkpoint preview is missing.")?;
-            restore_files(&files.dir, work, turn, boundary, plan.force)?;
+    let mut recovery = None;
+    let histories = rewind_checked(files, index, Some((text, ts)), || {
+        if let Some(plan) = plan {
+            recovery = restore_files(&files.dir, work, plan.turn, &plan.review)?;
         }
         Ok(())
+    });
+    let warning = histories.map_err(|error| match recovery {
+        Some(id) => format!("{error}; working files were already restored. Pre-restore backup: {id}"),
+        None => error,
     })?;
-    Ok(plan
-        .and_then(|plan| plan.turn)
-        .and_then(|turn| truncate_checkpoints(&files.dir, work, turn).err()))
+    let cleanup = plan.and_then(|plan| truncate_checkpoints(&files.dir, work, plan.turn).err());
+    Ok(match (warning, cleanup) {
+        (Some(first), Some(second)) => Some(format!("{first}; {second}")),
+        (first, second) => first.or(second),
+    })
 }
 
 /// New writers record the exact journal timestamp: a background first-turn checkpoint can
@@ -93,12 +97,16 @@ fn turn_for_ts(store: &Store, ts: f64) -> Option<u32> {
     legacy
 }
 
-/// Describe the files the selected message's turn changed and what a merge would decide.
+/// Describe the files the selected message's turn changed and what a merge would decide, on the
+/// caller's worker: this opens the snapshot store and runs Git.
 pub(crate) fn preview_message(session_dir: &Path, work_dir: &Path, ts: f64) -> Result<Option<RewindPreview>, String> {
     let layout = Layout::for_session(session_dir, work_dir);
+    if !layout.index_path.try_exists().map_err(|e| e.to_string())? {
+        return Ok(None);
+    }
     let repo = layout.repo_dir.clone();
     barehand_snapshot::with_repo_io(&repo, || {
-        let mut store = open_store_with(layout, work_dir)?;
+        let store = open_store_with(layout, work_dir)?;
         let Some(turn) = turn_for_ts(&store, ts) else {
             return Ok(None);
         };
@@ -106,28 +114,39 @@ pub(crate) fn preview_message(session_dir: &Path, work_dir: &Path, ts: f64) -> R
             return Ok(None);
         };
         let Some(end) = entry.end.as_ref() else { return Ok(None) };
-        let boundary = (entry.commit.clone(), end.clone());
-        let files = patch::diff(&store, &entry.commit, end)
-            .map_err(|error| error.to_string())?
-            .files
-            .into_iter()
-            .map(|file| FileLine {
-                path: file.path,
-                status: file.status,
-                added: file.added,
-                deleted: file.deleted,
-                binary: file.binary,
-            })
+        if &entry.commit == end {
+            return Ok(None);
+        }
+        let files = patch::file_changes(&store, &entry.commit, end).map_err(|error| error.to_string())?;
+        if files.is_empty() {
+            return Ok(None);
+        }
+        let (plan, review) = review_rewind(&store, turn).map_err(|error| error.to_string())?;
+        let merged = plan.changes().iter().filter(|c| c.how == How::Merged).map(|c| &c.path);
+        let mut notes: BTreeMap<_, _> = plan
+            .kept()
+            .iter()
+            .chain(merged)
+            .map(|p| (p.clone(), FileNote::Kept))
             .collect();
-        let plan = preview(&mut store, turn, Policy::Merge).map_err(|error| error.to_string())?;
-        if !plan.applied() {
-            return Err(plan.summary());
+        // A conflict may also be in `kept` or `merged`. Only these paths are overwritten on confirm.
+        for conflict in plan.conflicts() {
+            notes.insert(conflict.path.clone(), FileNote::Conflict);
+        }
+        if files
+            .iter()
+            .filter(|f| notes.get(&f.path) == Some(&FileNote::Conflict))
+            .count()
+            != plan.conflicts().len()
+        {
+            return Err("Cannot show every conflicting file. Review the latest changes and try again.".into());
         }
         Ok(Some(RewindPreview {
             turn,
-            boundary,
+            review,
             files,
             conflicts: plan.conflicts().len(),
+            notes,
         }))
     })
 }
@@ -135,9 +154,10 @@ pub(crate) fn preview_message(session_dir: &Path, work_dir: &Path, ts: f64) -> R
 /// Preserve every complete prefix line verbatim, including future fields. Only the one
 /// batch straddling the cut needs re-encoding. Steer is a user message in the transcript
 /// but not a numbered user bubble in the journal.
-fn journal_prefix(reader: impl BufRead, index: u32) -> Result<(Vec<u8>, usize, String, f64), String> {
+fn journal_prefix(reader: impl BufRead, index: u32) -> Result<(Vec<u8>, usize, usize, String, f64), String> {
     let mut kept = Vec::new();
     let mut users = 0u32;
+    let mut replies = 0;
     let mut transcript_index = 0usize;
     let mut reader = reader;
     loop {
@@ -158,6 +178,7 @@ fn journal_prefix(reader: impl BufRead, index: u32) -> Result<(Vec<u8>, usize, S
                     transcript_index += 1;
                 }
                 JournalEvent::Steer { .. } => transcript_index += 1,
+                JournalEvent::Assistant { text, .. } if !text.trim().is_empty() => replies += 1,
                 _ => {}
             }
             position += 1;
@@ -174,33 +195,48 @@ fn journal_prefix(reader: impl BufRead, index: u32) -> Result<(Vec<u8>, usize, S
                 serde_json::to_writer(&mut kept, &batch).map_err(|e| e.to_string())?;
                 kept.push(b'\n');
             }
-            return Ok((kept, transcript_index, text, ts));
+            return Ok((kept, transcript_index, replies, text, ts));
         }
     }
 }
 
-/// Validate both histories *before* applying the optional file restore. Keep the journal
+/// Refuse outstanding writers and handles that disallow replacement *before* modifying
+/// working files. Both the data and permission checks must precede the optional restore.
+fn guard_history(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ};
+    let file = std::fs::OpenOptions::new()
+        .access_mode((FILE_GENERIC_READ | DELETE).0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0)
+        .open(path)?;
+    if file.metadata()?.permissions().readonly() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "History is read-only",
+        ));
+    }
+    Ok(file)
+}
+
+fn still_current(path: &Path, guarded: &std::fs::File) -> std::io::Result<bool> {
+    let current = std::fs::File::open(path)?;
+    Ok(barehand_agent::file_identity(&current)? == barehand_agent::file_identity(guarded)?)
+}
+
+/// Validate and stage both histories before the optional file restore. Keep the journal
 /// protected against concurrent appends, and roll back a failed second replace byte-for-byte.
 pub(crate) fn rewind_checked(
     files: &SessionFiles,
     user_index: u32,
     expected: Option<(&str, f64)>,
     before_commit: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+) -> Result<Option<String>, String> {
     let journal = files.journal();
     let transcript_path = files.transcript();
-    let guarded = |path: &Path| {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0)
-            .open(path)
-            .map_err(|e| e.to_string())
-    };
-    let journal_guard = guarded(&journal)?;
-    let transcript_guard = guarded(&transcript_path)?;
-    let (kept, ordinal, text, ts) = journal_prefix(BufReader::new(&journal_guard), user_index)?;
+    let journal_guard = guard_history(&journal).map_err(|e| format!("{}: {e}", journal.display()))?;
+    let transcript_guard =
+        guard_history(&transcript_path).map_err(|e| format!("{}: {e}", transcript_path.display()))?;
+    let (kept, ordinal, replies, text, ts) = journal_prefix(BufReader::new(&journal_guard), user_index)?;
     if expected.is_some_and(|(visible, stamp)| visible != text || stamp != ts) {
         return Err("The selected message changed. Reopen the conversation before rewinding.".into());
     }
@@ -213,7 +249,7 @@ pub(crate) fn rewind_checked(
         .filter(|(_, item)| transcript::is_message(item, "user"))
         .nth(ordinal)
         .ok_or("That message is no longer in the transcript.")?;
-    let actual = transcript::text_of(item);
+    let actual = transcript::message_text(item);
     if actual != text
         && !(ordinal == 0
             && actual.starts_with("<context>")
@@ -225,25 +261,62 @@ pub(crate) fn rewind_checked(
     }
     let removed = doc.items.split_off(cut);
     let replacement = transcript::encode(&doc);
-    before_commit()?;
-    if std::fs::read(&transcript_path).map_err(|e| e.to_string())? != original.as_bytes() {
-        return Err("The transcript was edited while preparing the rewind.".into());
+    let recovery = barehand_agent::RewindRecovery::new(files);
+    let last_good = files.last_good_transcript();
+    let mut sidecars = Vec::new();
+    for path in recovery.paths().into_iter().chain([last_good.as_path()]) {
+        match guard_history(path) {
+            Ok(file) => sidecars.push((path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+        }
     }
-    atomic_write(&transcript_path, replacement.as_bytes()).map_err(|e| e.to_string())?;
-    if let Err(error) = atomic_write(&journal, &kept) {
+    std::fs::create_dir_all(files.state()).map_err(|e| e.to_string())?;
+    let recovery_writes = recovery
+        .stage(ordinal, &removed, replacement.as_bytes())
+        .map_err(|e| e.to_string())?;
+    drop(removed);
+    drop(doc);
+    let new_journal = PendingReplace::stage(&journal, &kept).map_err(|e| e.to_string())?;
+    drop(kept);
+    let new_transcript = PendingReplace::stage(&transcript_path, replacement.as_bytes()).map_err(|e| e.to_string())?;
+    before_commit()?;
+    for (path, guard) in sidecars.iter().map(|(path, guard)| (*path, guard)).chain([
+        (transcript_path.as_path(), &transcript_guard),
+        (journal.as_path(), &journal_guard),
+    ]) {
+        if !still_current(path, guard).map_err(|e| e.to_string())? {
+            return Err(format!("{} was replaced while preparing the rewind.", path.display()));
+        }
+    }
+    new_transcript.commit().map_err(|e| e.to_string())?;
+    if let Err(error) = new_journal.commit() {
         if std::fs::read(&transcript_path).is_ok_and(|saved| saved == replacement.as_bytes()) {
-            atomic_write(&transcript_path, original.as_bytes())
+            atomic_replace(&transcript_path, original.as_bytes())
                 .map_err(|undo| format!("{error}; transcript rollback failed: {undo}"))?;
         }
         return Err(error.to_string());
     }
-    barehand_agent::note_rewind_transcript(files, &removed);
-    Ok(())
+    // The history is committed: an unexpected late failure must refresh the visible rows
+    // and show a warning rather than offer to apply the same rewind twice.
+    crate::gui::reply_images::discard_after(&files.dir, replies);
+    let mut warning = None;
+    for write in recovery_writes {
+        if let Err(error) = write.commit() {
+            warning = Some(format!("Could not update edit recovery: {error}"));
+        }
+    }
+    if !barehand_core::session::checkpoint_saved_transcript(files)
+        && let Err(error) = atomic_replace(&last_good, replacement.as_bytes())
+    {
+        warning = Some(format!("Could not update transcript checkpoint: {error}"));
+    }
+    Ok(warning)
 }
 
 #[cfg(test)]
 pub(crate) fn truncate_conversation(files: &SessionFiles, user_index: u32) -> Result<(), String> {
-    rewind_checked(files, user_index, None, || Ok(()))
+    rewind_checked(files, user_index, None, || Ok(())).map(|warning| assert!(warning.is_none()))
 }
 
 /// Remove the checkpoints from `turn` onward; the git objects stay in the private repository.
@@ -252,43 +325,35 @@ pub(crate) fn truncate_checkpoints(session_dir: &Path, work_dir: &Path, turn: u3
     let repo = layout.repo_dir.clone();
     barehand_snapshot::with_repo_io(&repo, || {
         let mut store = open_store_with(layout, work_dir)?;
-        store.manifest_mut().entries.retain(|entry| entry.turn < turn);
+        if store.manifest_mut().truncate_from(turn) == 0 {
+            return Ok(());
+        }
         store.save().map_err(|error| error.to_string())
     })
 }
 
-/// Restore the selected turn's before-checkpoint. `force` overwrites a conflicting hand edit;
-/// otherwise the safe three-way merge leaves markers or refuses.
-pub(crate) fn restore_files(
+fn restore_files(
     session_dir: &Path,
     work_dir: &Path,
     turn: u32,
-    boundary: &(SnapshotId, SnapshotId),
-    force: bool,
-) -> Result<(), String> {
+    review: &RewindReview,
+) -> Result<Option<SnapshotId>, String> {
     let layout = Layout::for_session(session_dir, work_dir);
     let repo = layout.repo_dir.clone();
     barehand_snapshot::with_repo_io(&repo, || {
         let mut store = open_store_with(layout, work_dir)?;
-        if !store
-            .manifest()
-            .entry(turn)
-            .is_some_and(|entry| entry.commit == boundary.0 && entry.end.as_ref() == Some(&boundary.1))
-        {
-            return Err("The checkpoint changed. Review the files again.".into());
-        }
-        let result = restore(&mut store, turn, if force { Policy::Force } else { Policy::Merge })
-            .map_err(|error| error.to_string())?;
+        let result = review.confirm(&mut store, turn).map_err(|error| error.to_string())?;
         if !result.applied() {
             return Err(result.summary());
         }
-        Ok(())
+        Ok(result.backup().cloned())
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use barehand_core::paths::atomic_write;
     use barehand_core::session::{append_journal, read_journal};
     use barehand_core::transcript::{TranscriptDocument, assistant_message, system_message, user_message};
 
@@ -338,7 +403,13 @@ mod tests {
             )
             .unwrap();
         }
-        truncate_conversation(&files, 1).unwrap();
+        // Conversation-only rewind neither parses the snapshot index nor opens a Git store.
+        let work = dir.join("offline");
+        let layout = Layout::for_session(&files.dir, &work);
+        std::fs::write(&layout.index_path, b"unreadable").unwrap();
+        assert!(apply(&files, &work, 1, "second", 1.0, None).unwrap().is_none());
+        assert_eq!(std::fs::read(&layout.index_path).unwrap(), b"unreadable");
+        assert!(!layout.repo_dir.exists());
         let items = transcript::load(&files.transcript()).unwrap().items;
         assert_eq!(items.len(), 3);
         assert_eq!(transcript::text_of(&items[1]), "first");
@@ -436,6 +507,15 @@ mod tests {
         assert_eq!(std::fs::read(files.transcript()).unwrap(), original);
         assert_eq!(read_journal(&files).len(), 1);
         drop(lock);
+        let bytes = std::fs::read(files.journal()).unwrap();
+        assert!(
+            rewind_checked(&files, 0, None, || {
+                atomic_write(&files.journal(), &bytes).unwrap();
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(std::fs::read(files.transcript()).unwrap(), original);
         assert!(
             rewind_checked(&files, 0, None, || {
                 atomic_write(&files.transcript(), b"[]").unwrap();
@@ -489,8 +569,15 @@ mod tests {
             None,
             "a failed later turn has no checkpoint"
         );
-        let wrong = (preview.boundary.1.clone(), preview.boundary.0.clone());
-        assert!(restore_files(&files.dir, &work, 0, &wrong, false).is_err());
+        let old_end = store.manifest_mut().entries[0].end.take();
+        store.save().unwrap();
+        assert!(
+            restore_files(&files.dir, &work, 0, &preview.review)
+                .unwrap_err()
+                .contains("checkpoint changed")
+        );
+        store.manifest_mut().entries[0].end = old_end;
+        store.save().unwrap();
         assert_eq!(std::fs::read_to_string(work.join("note.txt")).unwrap(), "two\n");
         assert!(
             preview
@@ -498,12 +585,121 @@ mod tests {
                 .iter()
                 .any(|file| file.path == "note.txt" && file.status == 'M')
         );
-        restore_files(&files.dir, &work, 0, &preview.boundary, false).unwrap();
+        use std::os::windows::fs::OpenOptionsExt;
+        let doc = TranscriptDocument::new(vec![user_message("edit note", &[])]);
+        transcript::save(&files.transcript(), &doc).unwrap();
+        append_journal(
+            &files,
+            &JournalEvent::User {
+                text: "edit note".into(),
+                images: vec![],
+                audio: vec![],
+                queued: false,
+                ts: user_ts,
+            },
+        )
+        .unwrap();
+        let plan = FilePlan {
+            turn: 0,
+            review: preview.review,
+        };
+        let rewind = || apply(&files, &work, 0, "edit note", user_ts, Some(&plan));
+        let accepted = files.state().join("transcript.accepted.json");
+        transcript::save(&accepted, &doc).unwrap();
+        assert!(barehand_core::session::checkpoint_saved_transcript(&files));
+        for path in [files.journal(), files.transcript(), accepted.clone()] {
+            let _lock = std::fs::OpenOptions::new().read(true).share_mode(1).open(path).unwrap();
+            assert!(rewind().is_err());
+            assert_eq!(std::fs::read_to_string(work.join("note.txt")).unwrap(), "two\n");
+            assert_eq!(read_journal(&files).len(), 1);
+            assert_eq!(transcript::load(&files.transcript()).unwrap(), doc);
+        }
+        assert!(rewind().unwrap().is_none());
+        assert!(read_journal(&files).is_empty());
+        assert!(transcript::load(&accepted).unwrap().items.is_empty());
+        assert!(
+            transcript::load(&files.last_good_transcript())
+                .unwrap()
+                .items
+                .is_empty()
+        );
         assert_eq!(std::fs::read_to_string(work.join("note.txt")).unwrap(), "one\n");
-        truncate_checkpoints(&files.dir, &work, 0).unwrap();
         let mut store = open_store_with(Layout::for_session(&files.dir, &work), &work).unwrap();
         store.load().unwrap();
         assert!(store.manifest().entries.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn confirmation_overwrites_only_reviewed_conflicts_and_preserves_a_clean_merge() {
+        let (dir, files) = session();
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let base = work.join("base.txt");
+        std::fs::write(&base, "one\n2\n3\n4\n5\n6\n7\n").unwrap();
+        let git = Git::discover().unwrap();
+        let mut store = Store::with_layout(Layout::for_session(&files.dir, &work), &work, git);
+        store.prepare().unwrap();
+        store.load().unwrap();
+        store.commit_workdir(0, "add file").unwrap();
+        std::fs::write(&base, "agent\n2\n3\n4\n5\n6\n7\n").unwrap();
+        std::fs::write(work.join("created.txt"), "agent\n").unwrap();
+        store.finish_turn(0).unwrap();
+        let user_ts = store.manifest().entry(0).unwrap().at - 1.0;
+        store.manifest_mut().entries[0]
+            .extra
+            .insert("user_time".into(), user_ts.into());
+        store.save().unwrap();
+        let with_edits = "agent\n2\n3\n4\n5\n6\nmine\n";
+        std::fs::write(&base, with_edits).unwrap();
+        std::fs::write(work.join("created.txt"), "mine\n").unwrap();
+
+        let preview = preview_message(&files.dir, &work, user_ts).unwrap().unwrap();
+        assert_eq!(preview.conflicts, 1);
+        assert_eq!(preview.notes.get("created.txt"), Some(&FileNote::Conflict));
+        assert_eq!(preview.notes.get("base.txt"), Some(&FileNote::Kept));
+
+        let doc = TranscriptDocument::new(vec![user_message("add file", &[])]);
+        transcript::save(&files.transcript(), &doc).unwrap();
+        append_journal(
+            &files,
+            &JournalEvent::User {
+                text: "add file".into(),
+                images: vec![],
+                audio: vec![],
+                queued: false,
+                ts: user_ts,
+            },
+        )
+        .unwrap();
+        let plan = FilePlan {
+            turn: preview.turn,
+            review: preview.review,
+        };
+        let rewind = || apply(&files, &work, 0, "add file", user_ts, Some(&plan));
+        for (file, previous, newer) in [
+            ("created.txt", "mine\n", "yours\n"),
+            ("base.txt", with_edits, "overlap\n"),
+        ] {
+            std::fs::write(work.join(file), newer).unwrap();
+            assert!(rewind().unwrap_err().contains("changed since"));
+            assert_eq!(std::fs::read_to_string(work.join(file)).unwrap(), newer);
+            assert!(work.join("created.txt").exists());
+            assert_eq!(read_journal(&files).len(), 1);
+            assert_eq!(transcript::load(&files.transcript()).unwrap(), doc);
+            std::fs::write(work.join(file), previous).unwrap();
+        }
+        std::fs::write(work.join("unrelated.txt"), "outside the turn").unwrap();
+        assert_eq!(rewind().unwrap(), None);
+        assert!(
+            !work.join("created.txt").exists(),
+            "confirmed deletion of the turn-added file"
+        );
+        assert_eq!(std::fs::read_to_string(&base).unwrap(), "one\n2\n3\n4\n5\n6\nmine\n");
+        assert_eq!(
+            std::fs::read_to_string(work.join("unrelated.txt")).unwrap(),
+            "outside the turn"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

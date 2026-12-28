@@ -250,7 +250,6 @@ fn save(path: &Path, data: &BTreeMap<String, Saved>) -> std::io::Result<()> {
 struct Locked {
     path: PathBuf,
     /// The held lease; none when this is a re-entrant take inside the same thread.
-    #[allow(dead_code, reason = "the lock is held by the value's lifetime; dropping it releases")]
     lease: Option<barehand_platform::file_lock::FileLock>,
 }
 
@@ -301,13 +300,17 @@ impl Locked {
 
 impl Drop for Locked {
     fn drop(&mut self) {
+        // A nested guard did not add this path. Removing the outer guard's entry would
+        // make the next nested acquisition wait on our own still-open lock.
+        if self.lease.is_none() {
+            return;
+        }
         HELD.with(|held| {
             let mut held = held.borrow_mut();
             if let Some(position) = held.iter().rposition(|path| *path == self.path) {
                 held.remove(position);
             }
         });
-        // Dropping the lease field closes its handle, which releases the file lock.
     }
 }
 
@@ -1612,63 +1615,9 @@ fn sha256(input: &[u8]) -> [u8; 32] {
     digest.finish()
 }
 
-/// Test-only entry points: the encoding helpers the fake server shares, and a context around an
-/// explicit store so tests run in parallel without touching the real data directory.
 /// Counts real calls to the OS browser launcher so tests can assert none happened.
 #[cfg(test)]
-pub(crate) static TEST_SYSTEM_BROWSER_CALLS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-#[cfg(test)]
-fn login_in_context(
-    context: &Context,
-    name: &str,
-    spec: &McpServerConfig,
-    options: LoginOptions,
-    notify: &mut dyn FnMut(&str),
-) -> Result<LoginOutcome, OAuthError> {
-    login_in(context, name, spec, options, notify)
-}
-
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-fn renew_in_context(
-    context: &Context,
-    name: &str,
-    spec: &McpServerConfig,
-    stale: Option<&str>,
-    header: &str,
-    auto_signin: bool,
-    options: LoginOptions,
-    notify: &mut dyn FnMut(&str),
-) -> Result<Option<String>, OAuthError> {
-    renew_in(
-        context,
-        name,
-        spec.url.as_deref().unwrap_or_default().trim(),
-        spec,
-        stale,
-        header,
-        auto_signin,
-        options,
-        notify,
-    )
-}
-
-#[cfg(test)]
-fn access_token_in_context(
-    context: &Context,
-    name: &str,
-    url: &str,
-    spec: &McpServerConfig,
-) -> Result<Option<String>, OAuthError> {
-    access_token_in(context, name, url, spec)
-}
-
-#[cfg(test)]
-fn forget_in_context(context: &Context, name: &str) -> Result<bool, OAuthError> {
-    forget_in(context, name)
-}
+pub(crate) static TEST_SYSTEM_BROWSER_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
 #[path = "http_oauth_tests.rs"]

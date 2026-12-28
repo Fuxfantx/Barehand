@@ -13,8 +13,6 @@ use barehand_http::ResponseSink;
 use barehand_http::{HttpError, HttpErrorKind, HttpRequest, HttpTimeouts, Transport, WinHttpTransport};
 use serde_json::Value;
 
-use crate::connections::ResolvedConnection;
-
 const MAX_MODELS: usize = 1_000;
 const MAX_BODY: usize = 4 * 1024 * 1024;
 const DISCOVERY_TIMEOUT_MS: u32 = 5_000;
@@ -110,15 +108,15 @@ fn fetch_chatgpt_models_with(
 /// Refresh one signed-in provider's live catalogue for the window's background model refresh.
 /// Only OAuth providers have these list endpoints in Barehand.
 pub(crate) fn fetch_for_connection(
-    connection: &ResolvedConnection,
+    service: &str,
+    connection_id: &str,
+    stored: Option<&str>,
     cancel: &CancelToken,
 ) -> Result<Vec<ModelEntry>, String> {
-    match connection.service.id {
-        "chatgpt" => fetch_chatgpt_models(&connection.id, connection.api_key.as_deref(), cancel),
+    match service {
+        "chatgpt" => fetch_chatgpt_models(connection_id, stored, cancel),
         "copilot" => {
-            let github = connection
-                .api_key
-                .as_deref()
+            let github = stored
                 .map(str::trim)
                 .filter(|token| !token.is_empty())
                 .ok_or("Sign in with GitHub before fetching models.")?;
@@ -296,24 +294,36 @@ pub(crate) fn valid_model_id(id: &str) -> bool {
     !id.is_empty() && id.chars().count() <= 1_000 && !id.chars().any(char::is_control)
 }
 
-/// Add newly discovered models to a connection's saved list. Existing entries keep the
-/// person's label and limits; only missing metadata is filled in. Returns how many new entries
-/// were added.
-pub(crate) fn merge_models(saved: &mut Vec<ModelEntry>, discovered: &[ModelEntry]) -> usize {
-    let mut added = 0;
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(crate) struct Merge {
+    pub added: usize,
+    pub updated: usize,
+}
+
+/// Existing entries keep their labels and limits. An upgrade of an existing model must
+/// invalidate the same picker caches as an addition, even when the list length is unchanged.
+pub(crate) fn merge_models<'a>(
+    saved: &mut Vec<ModelEntry>,
+    discovered: impl IntoIterator<Item = &'a ModelEntry>,
+) -> Merge {
+    let mut changes = Merge::default();
     for model in discovered {
         if model.context_window.is_none() {
             continue;
         }
         if let Some(existing) = saved.iter_mut().find(|existing| existing.id == model.id) {
+            let mut changed = false;
             if existing.context_window.is_none() {
                 existing.context_window = model.context_window;
+                changed = true;
             }
-            if existing.max_output.is_none() {
+            if existing.max_output.is_none() && model.max_output.is_some() {
                 existing.max_output = model.max_output;
+                changed = true;
             }
-            if existing.efforts.is_empty() {
-                existing.efforts = model.efforts.clone();
+            if existing.efforts.is_empty() && !model.efforts.is_empty() {
+                existing.efforts.clone_from(&model.efforts);
+                changed = true;
             } else if !existing
                 .efforts
                 .iter()
@@ -327,9 +337,11 @@ pub(crate) fn merge_models(saved: &mut Vec<ModelEntry>, discovered: &[ModelEntry
                 // its person-edited levels. Persistent is only appended at the end, so an
                 // existing upgrade shows the infinity level without replacing anything else.
                 existing.efforts.push(EFFORT_PERSISTENT.to_owned());
+                changed = true;
             }
-            if existing.label.trim().is_empty() {
-                existing.label = model.label.clone();
+            if existing.label.trim().is_empty() && !model.label.trim().is_empty() {
+                existing.label.clone_from(&model.label);
+                changed = true;
             }
             // A later fetch can reveal modalities the service did not report before. Keep every
             // capability already recorded (a person's manual choice included) and add the new
@@ -341,6 +353,7 @@ pub(crate) fn merge_models(saved: &mut Vec<ModelEntry>, discovered: &[ModelEntry
                     .any(|known| known.eq_ignore_ascii_case(modality))
                 {
                     existing.input_modalities.push(modality.clone());
+                    changed = true;
                 }
             }
             if !existing
@@ -349,13 +362,15 @@ pub(crate) fn merge_models(saved: &mut Vec<ModelEntry>, discovered: &[ModelEntry
                 .any(|modality| modality.eq_ignore_ascii_case("text"))
             {
                 existing.input_modalities.insert(0, "text".into());
+                changed = true;
             }
+            changes.updated += usize::from(changed);
             continue;
         }
         saved.push(model.clone());
-        added += 1;
+        changes.added += 1;
     }
-    added
+    changes
 }
 
 /// Reasoning levels the service reports for one model, in its order. Codex sends objects with an
@@ -907,7 +922,7 @@ mod tests {
                 },
             ],
         );
-        assert_eq!(added, 1);
+        assert_eq!(added, Merge { added: 1, updated: 1 });
         assert_eq!(saved.len(), 2);
         assert_eq!(saved[0].label, "My name");
         assert_eq!(saved[0].context_window, Some(900_000));
@@ -1046,11 +1061,11 @@ mod tests {
                 reasoning: true,
             }],
         );
-        assert_eq!(added, 0);
+        assert_eq!(added, Merge { added: 0, updated: 1 });
         // The person's own levels survive; persistent is only appended at the end.
         assert_eq!(saved[0].efforts, ["low", "ultra", "persistent"]);
         // A second merge does not duplicate it.
-        merge_models(
+        let repeated = merge_models(
             &mut saved,
             &[ModelEntry {
                 id: "gpt-6.3-astra".into(),
@@ -1062,6 +1077,7 @@ mod tests {
                 reasoning: true,
             }],
         );
+        assert_eq!(repeated, Merge::default());
         assert_eq!(saved[0].efforts, ["low", "ultra", "persistent"]);
     }
 }

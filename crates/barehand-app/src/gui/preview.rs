@@ -10,8 +10,8 @@ use barehand_platform::webview::{MAX_BROWSER_TABS, PreviewAction, PreviewSnapsho
 use barehand_ui::icons::IconCache;
 use barehand_ui::theme::Palette;
 use barehand_ui::widgets::ButtonKind;
-use barehand_ui::{fonts, theme, widgets};
-use egui::{Context, FontId, Id, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2};
+use barehand_ui::{fonts, motion, theme, widgets};
+use egui::{Color32, Context, FontId, Id, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2};
 
 use super::{PreviewSurface, i18n::t};
 
@@ -22,7 +22,7 @@ const MAX_FAVICON_EDGE: u32 = 1024;
 const MAX_FAVICON_ALLOC: u64 = 8 * 1024 * 1024;
 
 /// Shared compact treatment for Workbench-owned single-line fields: the Files filter and this
-/// address field, for the Git panel to mirror. The height includes the hairline on both sides.
+/// address field, mirrored by the Git fields. The height includes the hairline on both sides.
 pub(super) const WORKBENCH_FIELD_HEIGHT: f32 = 30.0;
 pub(super) const WORKBENCH_FIELD_RADIUS: u8 = 10;
 pub(super) const WORKBENCH_FIELD_INSET_X: f32 = 12.0;
@@ -68,10 +68,16 @@ impl BrowserTab {
 
     fn navigate(&mut self, language: Language) {
         let input = if self.address.trim().is_empty() {
-            "localhost:3000"
+            "localhost:3000".to_owned()
         } else {
-            &self.address
+            self.address.clone()
         };
+        self.navigate_to(&input, language);
+    }
+
+    /// Navigate to an explicit address, replacing any unsubmitted address draft. The local-server
+    /// shortcut must not pick up whatever the person half-typed in the address field.
+    fn navigate_to(&mut self, input: &str, language: Language) {
         match preview_url(input, language) {
             Ok(url) => {
                 self.address.clone_from(&url);
@@ -111,10 +117,11 @@ struct SavedTabs {
 }
 
 /// One browser tab as the Workbench's single selector renders it.
-pub(super) struct BrowserTabView {
+pub(super) struct BrowserTabView<'a> {
+    pub id: u64,
     pub index: usize,
-    pub label: String,
-    pub favicon: Option<TextureHandle>,
+    pub label: &'a str,
+    pub favicon: Option<&'a TextureHandle>,
     pub selected: bool,
 }
 
@@ -168,11 +175,18 @@ impl PreviewState {
             tab.favicon_bytes = None;
             tab.favicon = None;
         }
-        self.saved.push_back(SavedTabs {
-            context: self.context.take(),
-            tabs: parked,
-            selected: self.selected,
-        });
+        // Switching through an empty unsessioned context repeatedly must not enqueue duplicate
+        // `None` entries that push real conversations' parked tabs out of the bounded cache.
+        if !(self.context.is_none() && parked.is_empty()) {
+            self.saved.retain(|entry| entry.context != self.context);
+            self.saved.push_back(SavedTabs {
+                context: self.context.take(),
+                tabs: parked,
+                selected: self.selected,
+            });
+        } else {
+            self.context = None;
+        }
         if self.saved.len() > MAX_SAVED_SESSIONS {
             self.saved.pop_front();
         }
@@ -186,8 +200,13 @@ impl PreviewState {
         self.focus_address = false;
     }
 
-    pub(super) fn retained(&self) -> Vec<u64> {
-        self.tabs.iter().map(|tab| tab.id).collect()
+    pub(super) fn retained(&self) -> impl ExactSizeIterator<Item = u64> + '_ {
+        self.tabs.iter().map(|tab| tab.id)
+    }
+
+    pub(super) fn url_for(&self, surface: PreviewSurface) -> Option<&str> {
+        let tab = self.tabs.get(self.selected)?;
+        (tab.id == surface.id && tab.generation == surface.generation).then_some(tab.url.as_deref())?
     }
 
     pub(super) fn add_tab(&mut self, url: Option<String>) -> bool {
@@ -203,6 +222,7 @@ impl PreviewState {
         }
         self.tabs.push(tab);
         self.selected = self.tabs.len() - 1;
+        self.address_focused = false;
         self.focus_address = self.tabs[self.selected].url.is_none();
         true
     }
@@ -212,6 +232,10 @@ impl PreviewState {
             return;
         }
         self.tabs.remove(at);
+        if at == self.selected {
+            self.address_focused = false;
+            self.focus_address = false;
+        }
         if at < self.selected {
             self.selected -= 1;
         }
@@ -222,14 +246,21 @@ impl PreviewState {
         !self.tabs.is_empty()
     }
 
+    /// Whether the bounded browser tab set is full, so opening another tab would do nothing.
+    pub(super) fn at_tab_limit(&self) -> bool {
+        self.tabs.len() >= MAX_BROWSER_TABS
+    }
+
     pub(super) fn select(&mut self, index: usize) {
-        if index < self.tabs.len() {
+        if index < self.tabs.len() && index != self.selected {
             self.selected = index;
+            self.address_focused = false;
+            self.focus_address = false;
         }
     }
 
-    pub(super) fn selected_label(&self, language: Language) -> Option<String> {
-        self.tabs.get(self.selected).map(|tab| tab.label(language).to_owned())
+    pub(super) fn selected_label(&self, language: Language) -> Option<&str> {
+        self.tabs.get(self.selected).map(|tab| tab.label(language))
     }
 
     pub(super) fn selected_favicon(&self) -> Option<TextureHandle> {
@@ -237,24 +268,21 @@ impl PreviewState {
     }
 
     /// The browser tabs as the Workbench selector needs them: one lightweight descriptor per tab.
-    pub(super) fn selector_tabs(&self, language: Language) -> Vec<BrowserTabView> {
-        self.tabs
-            .iter()
-            .enumerate()
-            .map(|(index, tab)| BrowserTabView {
-                index,
-                label: tab.label(language).to_owned(),
-                favicon: tab.favicon.clone(),
-                selected: index == self.selected,
-            })
-            .collect()
+    pub(super) fn selector_tabs(&self, language: Language) -> impl ExactSizeIterator<Item = BrowserTabView<'_>> {
+        self.tabs.iter().enumerate().map(move |(index, tab)| BrowserTabView {
+            id: tab.id,
+            index,
+            label: tab.label(language),
+            favicon: tab.favicon.as_ref(),
+            selected: index == self.selected,
+        })
     }
 
     /// Returns true when a file-document popup should bring the Preview page forward.
-    pub(super) fn update(&mut self, ctx: &Context, state: PreviewSnapshot, language: Language) -> bool {
-        let selected_id = self.tabs_id_selected();
+    pub(super) fn update(&mut self, ctx: &Context, mut state: PreviewSnapshot, language: Language) -> bool {
+        let selected_id = self.selected_id();
         for tab in &mut self.tabs {
-            let Some(snapshot) = state.tabs.iter().find(|s| s.id == tab.id) else {
+            let Some(snapshot) = state.tabs.iter_mut().find(|s| s.id == tab.id) else {
                 if tab.live {
                     tab.live = false;
                     tab.loading = false;
@@ -270,23 +298,22 @@ impl PreviewState {
             tab.back = snapshot.can_go_back;
             tab.forward = snapshot.can_go_forward;
             tab.loading = snapshot.loading;
-            tab.title.clone_from(&snapshot.title);
-            if let Some(bytes) = snapshot.favicon.as_deref()
-                && tab.favicon_bytes.as_deref() != Some(bytes)
-            {
+            tab.title = std::mem::take(&mut snapshot.title);
+            let favicon = snapshot.favicon.take().filter(|bytes| bytes.len() <= MAX_FAVICON_BYTES);
+            if tab.favicon_bytes != favicon {
                 // Decode at most once per distinct favicon stream, even when the stream is
                 // corrupt or outside the decode budget. A later good favicon replaces both.
-                tab.favicon = favicon_texture(ctx, tab.id, bytes);
-                tab.favicon_bytes = Some(bytes.to_vec());
+                tab.favicon = favicon.as_deref().and_then(|bytes| favicon_texture(ctx, tab.id, bytes));
+                tab.favicon_bytes = favicon;
             }
             if snapshot.error.is_some() || !tab.dirty_address {
-                tab.error.clone_from(&snapshot.error);
+                tab.error = snapshot.error.take();
             }
             if !snapshot.url.is_empty() {
                 if !tab.dirty_address && !(selected_id == Some(tab.id) && self.address_focused) {
                     tab.address.clone_from(&snapshot.url);
                 }
-                tab.url = Some(snapshot.url.clone());
+                tab.url = Some(std::mem::take(&mut snapshot.url));
             }
         }
         if let Some((source, shortcut)) = state.shortcut
@@ -296,7 +323,9 @@ impl PreviewState {
             match shortcut {
                 PreviewShortcut::Address => self.focus_address = true,
                 PreviewShortcut::NewTab => {
-                    self.add_tab(None);
+                    if !self.add_tab(None) {
+                        self.report_tab_limit(language);
+                    }
                 }
                 PreviewShortcut::CloseTab => self.close_tab(self.selected),
                 PreviewShortcut::NextTab | PreviewShortcut::PreviousTab => {
@@ -304,13 +333,12 @@ impl PreviewState {
                     if count == 0 {
                         return false;
                     }
-                    self.selected = (self.selected
-                        + if shortcut == PreviewShortcut::PreviousTab {
-                            count - 1
-                        } else {
-                            1
-                        })
-                        % count;
+                    let step = if shortcut == PreviewShortcut::PreviousTab {
+                        count - 1
+                    } else {
+                        1
+                    };
+                    self.select((self.selected + step) % count);
                 }
                 PreviewShortcut::Reload => self.tabs[self.selected].command(PreviewAction::Reload),
                 PreviewShortcut::Back => {
@@ -332,25 +360,30 @@ impl PreviewState {
             if self.add_tab(Some(url)) {
                 return source == 0;
             }
-            if let Some(tab) = self.tabs.get_mut(self.selected) {
-                tab.error = Some(
-                    t(
-                        language,
-                        "Eight tabs are already open. Close a tab before opening another page.",
-                        "已打开八个标签页。请先关闭一个标签页，再打开新页面。",
-                    )
-                    .to_owned(),
-                );
-            }
+            self.report_tab_limit(language);
         }
         false
     }
 
-    fn tabs_id_selected(&self) -> Option<u64> {
+    /// Explain the tab cap on the selected tab, the way a refused popup does.
+    fn report_tab_limit(&mut self, language: Language) {
+        if let Some(tab) = self.tabs.get_mut(self.selected) {
+            tab.error = Some(
+                t(
+                    language,
+                    "Eight tabs are already open. Close a tab before opening another page.",
+                    "已打开八个标签页。请先关闭一个标签页，再打开新页面。",
+                )
+                .to_owned(),
+            );
+        }
+    }
+
+    pub(super) fn selected_id(&self) -> Option<u64> {
         self.tabs.get(self.selected).map(|tab| tab.id)
     }
 
-    fn shortcuts(&mut self, ctx: &Context) {
+    fn shortcuts(&mut self, ctx: &Context, language: Language) {
         use egui::{Key, Modifiers};
         let (address, new, close, previous, next, reload, back, forward) = ctx.input_mut(|i| {
             (
@@ -364,8 +397,8 @@ impl PreviewState {
                 i.consume_key(Modifiers::ALT, Key::ArrowRight),
             )
         });
-        if new {
-            self.add_tab(None);
+        if new && !self.add_tab(None) {
+            self.report_tab_limit(language);
         }
         if close {
             self.close_tab(self.selected);
@@ -378,7 +411,7 @@ impl PreviewState {
             if count == 0 {
                 return;
             }
-            self.selected = (self.selected + if previous { count - 1 } else { 1 }) % count;
+            self.select((self.selected + if previous { count - 1 } else { 1 }) % count);
         }
         if self.tabs.is_empty() {
             return;
@@ -396,9 +429,6 @@ impl PreviewState {
     }
 }
 
-/// Keep address parsing small and unambiguous; WebView2 does standards-level URL parsing.
-/// Bare public hosts default to HTTPS, loopback/private IPs to HTTP. Never accept credentials,
-/// shell protocols, drive paths, whitespace or backslash browser-normalisation surprises.
 fn favicon_texture(ctx: &Context, tab: u64, bytes: &[u8]) -> Option<TextureHandle> {
     // The WebView2 host bounds the stream at 256 KiB and always asks for PNG. Decode it once when
     // it changes, then keep a 32-px texture: the Workbench paints it at 16 px.
@@ -423,6 +453,8 @@ fn favicon_texture(ctx: &Context, tab: u64, bytes: &[u8]) -> Option<TextureHandl
     Some(ctx.load_texture(format!("preview-favicon-{tab}"), pixels, egui::TextureOptions::LINEAR))
 }
 
+/// Bare public hosts default to HTTPS, loopback/private IPs to HTTP. WebView2 does the
+/// standards-level URL parsing; reject credentials, non-web schemes and ambiguous paths here.
 fn preview_url(input: &str, language: Language) -> Result<String, String> {
     let invalid = || {
         t(
@@ -512,6 +544,46 @@ pub(super) struct PreviewOutput {
     pub external: Option<String>,
 }
 
+/// The browser toolbar's control rectangles, so the one-gap rule can be measured without a frame.
+struct ToolbarRects {
+    back: Rect,
+    forward: Rect,
+    refresh: Rect,
+    field: Rect,
+    devices: Rect,
+    external: Rect,
+}
+
+fn toolbar_rects(bar: Rect, narrow: bool, width: f32) -> ToolbarRects {
+    let y = if narrow { bar.bottom() - 21.0 } else { bar.center().y };
+    let button = |x| Rect::from_center_size(Pos2::new(x, y), Vec2::splat(28.0));
+    // One 8 px gap between every toolbar control and the field.
+    let back = button(bar.left() + 22.0);
+    let forward = button(back.right() + 8.0 + 14.0);
+    let refresh = button(forward.right() + 8.0 + 14.0);
+    let external = button(bar.right() - 22.0);
+    let devices = Rect::from_center_size(Pos2::new(external.left() - 8.0 - 29.0, y), Vec2::new(58.0, 28.0));
+    let field = if narrow {
+        Rect::from_min_size(
+            bar.min + Vec2::splat(8.0),
+            Vec2::new((width - 16.0).max(1.0), WORKBENCH_FIELD_HEIGHT),
+        )
+    } else {
+        Rect::from_min_max(
+            Pos2::new(refresh.right() + 8.0, y - WORKBENCH_FIELD_HEIGHT * 0.5),
+            Pos2::new(devices.left() - 8.0, y + WORKBENCH_FIELD_HEIGHT * 0.5),
+        )
+    };
+    ToolbarRects {
+        back,
+        forward,
+        refresh,
+        field,
+        devices,
+        external,
+    }
+}
+
 pub(super) fn draw(
     ui: &mut Ui,
     state: &mut PreviewState,
@@ -528,7 +600,7 @@ pub(super) fn draw(
         external: None,
     };
     if interactive {
-        state.shortcuts(ui.ctx());
+        state.shortcuts(ui.ctx(), language);
     }
     if state.tabs.is_empty() {
         let ctx = ui.ctx().clone();
@@ -578,25 +650,14 @@ pub(super) fn draw(
     let narrow = width < 460.0;
     let (bar, _) = ui.allocate_exact_size(Vec2::new(width, if narrow { 84.0 } else { 46.0 }), Sense::hover());
     let painter = ui.painter().clone();
-    let y = if narrow { bar.bottom() - 21.0 } else { bar.center().y };
-    let button = |x| Rect::from_center_size(Pos2::new(x, y), Vec2::splat(28.0));
-    let back = button(bar.left() + 22.0);
-    let forward = button(back.right() + 16.0);
-    let refresh = button(forward.right() + 16.0);
-    let external = button(bar.right() - 22.0);
-    let devices = Rect::from_center_size(Pos2::new(external.left() - 34.0, y), Vec2::new(58.0, 28.0));
-    let field = if narrow {
-        Rect::from_min_size(
-            bar.min + Vec2::splat(8.0),
-            Vec2::new((width - 16.0).max(1.0), WORKBENCH_FIELD_HEIGHT),
-        )
-    } else {
-        Rect::from_min_max(
-            Pos2::new(refresh.right() + 6.0, y - WORKBENCH_FIELD_HEIGHT * 0.5),
-            Pos2::new(devices.left() - 6.0, y + WORKBENCH_FIELD_HEIGHT * 0.5),
-        )
-    };
-    let retained = state.retained();
+    let ToolbarRects {
+        back,
+        forward,
+        refresh,
+        field,
+        devices,
+        external,
+    } = toolbar_rects(bar, narrow, width);
     let tab = &mut state.tabs[state.selected];
     if icon_button(
         ui,
@@ -605,9 +666,7 @@ pub(super) fn draw(
         Id::unique("preview-back"),
         "back",
         t(language, "Back · Alt+Left", "后退 · Alt+←"),
-        false,
-        tab.back,
-        palette,
+        ButtonStyle::action(palette, tab.back),
     ) {
         tab.command(PreviewAction::Back);
     }
@@ -618,9 +677,7 @@ pub(super) fn draw(
         Id::unique("preview-forward"),
         "forward",
         t(language, "Forward · Alt+Right", "前进 · Alt+→"),
-        false,
-        tab.forward,
-        palette,
+        ButtonStyle::action(palette, tab.forward),
     ) {
         tab.command(PreviewAction::Forward);
     }
@@ -631,47 +688,35 @@ pub(super) fn draw(
         Id::unique("preview-reload"),
         "refresh",
         t(language, "Reload · Ctrl+R", "重新加载 · Ctrl+R"),
-        false,
-        tab.url.is_some(),
-        palette,
+        ButtonStyle::action(palette, tab.url.is_some()),
     ) {
         tab.command(PreviewAction::Reload);
     }
     let address_id = Id::unique(("preview-address", tab.id));
-    let focused = ui.ctx().memory(|m| m.has_focus(address_id));
-    painter.rect_filled(
-        field,
-        f32::from(WORKBENCH_FIELD_RADIUS),
-        if focused { palette.bg } else { palette.fill },
-    );
-    if focused {
-        painter.rect_stroke(
-            field,
-            f32::from(WORKBENCH_FIELD_RADIUS),
-            Stroke::new(1.0, palette.accent),
-            StrokeKind::Inside,
-        );
-    }
+    // Focus is the accent stroke alone, like the Files filter and the Git fields: the compact
+    // field keeps its fill so the three Workbench fields focus the same way.
+    painter.rect_filled(field, f32::from(WORKBENCH_FIELD_RADIUS), palette.fill);
+    let edit = egui::TextEdit::singleline(&mut tab.address)
+        .id(address_id)
+        .hint_text("example.com / localhost:3000")
+        .font(FontId::new(13.0, fonts::regular()))
+        .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(WORKBENCH_FIELD_INSET_X as i8, 0)))
+        .align(egui::Align2::LEFT_CENTER)
+        .min_size(field.size())
+        .desired_width(field.width())
+        .char_limit(MAX_ADDRESS_BYTES);
+    // Own Escape so `Memory::begin_pass` does not strip focus before the restore branch below;
+    // the caret keys stay with the field.
+    let event_filter = barehand_ui::widgets::escape_owning_filter();
     let response = ui
         .scope_builder(egui::UiBuilder::new().max_rect(field), |ui| {
             // The theme floors a TextEdit at the 34 px control height; this scope lets the address
             // field take the shared compact height without changing the rest of the toolbar.
             ui.spacing_mut().interact_size.y = WORKBENCH_FIELD_HEIGHT;
-            ui.put(
-                field,
-                egui::TextEdit::singleline(&mut tab.address)
-                    .id(address_id)
-                    .hint_text("example.com / localhost:3000")
-                    .font(FontId::new(13.0, fonts::regular()))
-                    .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(WORKBENCH_FIELD_INSET_X as i8, 0)))
-                    .align(egui::Align2::LEFT_CENTER)
-                    .min_size(field.size())
-                    .desired_width(field.width())
-                    .char_limit(MAX_ADDRESS_BYTES),
-            )
+            ui.put(field, edit.event_filter(event_filter))
         })
         .inner;
-    if state.focus_address {
+    if interactive && state.focus_address {
         response.request_focus();
         if let Some(mut edit) = egui::TextEdit::load_state(ui.ctx(), address_id) {
             edit.cursor.set_char_range(Some(egui::text::CCursorRange::two(
@@ -682,7 +727,6 @@ pub(super) fn draw(
         }
         state.focus_address = false;
     }
-    state.address_focused = response.has_focus();
     tab.dirty_address |= response.changed();
     if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
         tab.navigate(language);
@@ -690,8 +734,20 @@ pub(super) fn draw(
     if response.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         tab.address = tab.url.clone().unwrap_or_default();
         tab.dirty_address = false;
+        tab.error = None;
         response.surrender_focus();
     }
+    state.address_focused = response.has_focus();
+    // The accent ring fades on the control clock through the shared helper; called every frame
+    // so losing focus eases it out too.
+    widgets::focus_ring(
+        ui,
+        address_id,
+        field,
+        f32::from(WORKBENCH_FIELD_RADIUS),
+        response.has_focus(),
+        palette,
+    );
     painter.rect_filled(devices, theme::control_radius(devices.height()), palette.fill);
     for (index, icon, label) in [
         (0, "monitor", t(language, "Panel width", "面板宽度")),
@@ -708,9 +764,7 @@ pub(super) fn draw(
             Id::unique(("preview-device", icon)),
             icon,
             label,
-            state.phone == (index == 1),
-            true,
-            palette,
+            ButtonStyle::device(palette, state.phone == (index == 1)),
         ) {
             state.phone = index == 1;
         }
@@ -722,9 +776,7 @@ pub(super) fn draw(
         Id::unique("preview-external"),
         "external",
         t(language, "Open in your browser", "在浏览器中打开"),
-        false,
-        tab.url.is_some(),
-        palette,
+        ButtonStyle::action(palette, tab.url.is_some()),
     ) {
         output.external.clone_from(&tab.url);
     }
@@ -744,34 +796,47 @@ pub(super) fn draw(
         outer.min,
         Pos2::new(
             outer.right(),
-            (outer.bottom() - if problem.is_some() { 32.0 } else { 0.0 }).max(outer.top()),
+            (outer.bottom() - if problem.is_some() { 18.0 } else { 0.0 }).max(outer.top()),
         ),
     );
-    painter.rect_filled(
-        outer,
-        0.0,
-        if state.phone && tab.url.is_some() {
-            palette.side
-        } else {
-            palette.bg
-        },
+    // Phone width is a travelling surface: the backdrop and the page rectangle ease between the
+    // full panel and the phone-sized rect around the same centre instead of snapping. The native
+    // WebView2 child is positioned from the returned rectangle every frame, so it travels with the
+    // stage instead of sitting at the settled size. An empty tab has no native child and is never
+    // phone-sized; the target registers 0 every frame so the first page opens at full width.
+    let phone_target = state.phone && tab.url.is_some();
+    let phone = motion::fraction_with(
+        ui.ctx(),
+        Id::unique("preview-phone-width"),
+        if phone_target { 1.0 } else { 0.0 },
+        motion::CALM_SECONDS,
     );
-    let stage = if state.phone && tab.url.is_some() {
+    painter.rect_filled(outer, 0.0, palette.bg.lerp_to_gamma(palette.side, phone));
+    let phone_stage = Rect::from_center_size(
+        stage.center(),
+        Vec2::new(
+            (stage.width() - 24.0).clamp(0.0, 390.0),
+            (stage.height() - 32.0).max(0.0),
+        ),
+    );
+    // `fraction_with` returns the exact target once the calm clock has settled, so a resting
+    // toggle reproduces the settled rectangle without float drift; mid-flight it interpolates.
+    let stage = if phone >= 1.0 {
+        phone_stage
+    } else if phone <= 0.0 {
+        stage
+    } else {
         Rect::from_center_size(
             stage.center(),
             Vec2::new(
-                (stage.width() - 24.0).clamp(0.0, 390.0),
-                (stage.height() - 32.0).max(0.0),
+                stage.width() + (phone_stage.width() - stage.width()) * phone,
+                stage.height() + (phone_stage.height() - stage.height()) * phone,
             ),
         )
-    } else {
-        stage
     };
     if let Some(problem) = problem {
-        let band = Rect::from_min_max(
-            Pos2::new(outer.left(), stage.bottom().max(outer.bottom() - 32.0)),
-            outer.max,
-        );
+        // The same 18 px error line the Changes and Git pages paint, band-centred at the bottom.
+        let band = Rect::from_min_max(Pos2::new(outer.left(), outer.bottom() - 18.0), outer.max);
         let text = widgets::truncated_line(
             ui.ctx(),
             problem,
@@ -788,33 +853,72 @@ pub(super) fn draw(
         ui.interact(band, Id::unique("preview-problem"), Sense::hover())
             .on_hover_text(problem);
     }
-    if let Some(url) = &tab.url {
+    if tab.url.is_some() {
         output.surface = Some(PreviewSurface {
             rect: stage,
             id: tab.id,
-            url: url.clone(),
             generation: tab.generation,
             action: tab.action,
-            retained,
         });
     } else {
         ui.scope_builder(egui::UiBuilder::new().max_rect(stage.shrink2(Vec2::new(24.0, 0.0))), |ui| {
             ui.set_clip_rect(stage.intersect(ui.clip_rect()));
+            // Measure the stack before centring it: the body wraps to the drawer width, so a fixed
+            // height puts the block off the stage's centre.
+            let content_w = (stage.width() - 48.0).max(120.0);
+            let title = widgets::layout_text(
+                ui.ctx(),
+                t(language, "Preview a site", "预览网页"),
+                FontId::new(15.0, fonts::named(fonts::SEMIBOLD)),
+                palette.ink,
+                content_w,
+                None,
+            );
+            let body = widgets::layout_text(
+                ui.ctx(),
+                t(
+                    language,
+                    "Open a website above, or start a local dev server in Shell. Tabs are temporary; inactive pages may reload to save memory.",
+                    "在上方输入网址，或在 Shell 中启动本地开发服务器。标签页临时保留；非活动页面可能重新加载以节省内存。",
+                ),
+                FontId::new(13.0, fonts::regular()),
+                palette.muted,
+                content_w,
+                Some(18.0),
+            );
+            const PLATE: f32 = 44.0;
+            const BUTTON_H: f32 = 30.0;
+            const BUTTON_GAP: f32 = 8.0;
+            let stack =
+                PLATE + 12.0 + title.size().y + 6.0 + body.size().y + 12.0 + BUTTON_H + BUTTON_GAP + BUTTON_H;
             ui.vertical_centered(|ui| {
-                ui.add_space(((stage.height() - 190.0) * 0.5).max(16.0));
-                let (icon, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
-                ui.painter().rect_filled(icon, 12.0, palette.fill_strong);
-                icons.paint_optical(ui.ctx(), ui.painter(), "globe", Rect::from_center_size(icon.center(), Vec2::splat(22.0)), palette.muted);
-                ui.add_space(10.0);
-                ui.label(egui::RichText::new(t(language, "Preview a site", "预览网页")).font(FontId::new(15.0, fonts::named(fonts::SEMIBOLD))).color(palette.ink));
-                ui.add_space(4.0);
-                ui.add(egui::Label::new(egui::RichText::new(t(language,
-                "Open a website above, or start a local dev server in Shell. Tabs are temporary; inactive pages may reload to save memory.",
-                    "在上方输入网址，或在 Shell 中启动本地开发服务器。标签页临时保留；非活动页面可能重新加载以节省内存。")).size(13.0).color(palette.muted)).wrap());
-                ui.add_space(14.0);
-                if empty_button(ui, t(language, "Open localhost:3000", "打开 localhost:3000"), true, palette) { tab.navigate(language); }
+                ui.add_space(((stage.height() - stack) * 0.5).max(16.0));
+                let (plate, _) = ui.allocate_exact_size(Vec2::splat(PLATE), Sense::hover());
+                ui.painter()
+                    .rect_filled(plate, theme::control_radius(PLATE), palette.fill_strong);
+                icons.paint_optical(
+                    ui.ctx(),
+                    ui.painter(),
+                    "globe",
+                    Rect::from_center_size(plate.center(), Vec2::splat(22.0)),
+                    palette.muted,
+                );
+                ui.add_space(12.0);
+                let (title_rect, _) = ui.allocate_exact_size(title.size(), Sense::hover());
+                widgets::paint_galley(ui.painter(), title_rect.min, title);
                 ui.add_space(6.0);
-                if empty_button(ui, t(language, "Open Shell", "打开 Shell"), false, palette) { output.terminal = true; }
+                let (body_rect, _) = ui.allocate_exact_size(body.size(), Sense::hover());
+                widgets::paint_galley(ui.painter(), body_rect.min, body);
+                ui.add_space(12.0);
+                if empty_button(ui, t(language, "Open localhost:3000", "打开 localhost:3000"), true, palette) {
+                    // The button names its own destination; a half-typed address draft must not
+                    // redirect it to another site.
+                    tab.navigate_to("localhost:3000", language);
+                }
+                ui.add_space(BUTTON_GAP);
+                if empty_button(ui, t(language, "Open Shell", "打开 Shell"), false, palette) {
+                    output.terminal = true;
+                }
             });
         });
     }
@@ -823,7 +927,7 @@ pub(super) fn draw(
 
 fn empty_button(ui: &mut Ui, label: &str, primary: bool, palette: Palette) -> bool {
     let font = FontId::new(13.0, fonts::regular());
-    let width = widgets::line(ui.ctx(), label, font.clone(), palette.ink).size().x + 24.0;
+    let width = widgets::line(ui.ctx(), label, font.clone(), palette.ink).size().x + 20.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width.min(ui.available_width()), 30.0), Sense::click());
     widgets::paint_button_label(
         ui,
@@ -841,7 +945,30 @@ fn empty_button(ui: &mut Ui, label: &str, primary: bool, palette: Palette) -> bo
     response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
-#[allow(clippy::too_many_arguments)]
+struct ButtonStyle {
+    palette: Palette,
+    active: bool,
+    enabled: bool,
+}
+
+impl ButtonStyle {
+    fn action(palette: Palette, enabled: bool) -> Self {
+        Self {
+            palette,
+            active: false,
+            enabled,
+        }
+    }
+
+    fn device(palette: Palette, active: bool) -> Self {
+        Self {
+            palette,
+            active,
+            enabled: true,
+        }
+    }
+}
+
 fn icon_button(
     ui: &mut Ui,
     icons: &mut IconCache,
@@ -849,17 +976,47 @@ fn icon_button(
     id: Id,
     icon: &str,
     label: &str,
-    active: bool,
-    enabled: bool,
-    palette: Palette,
+    style: ButtonStyle,
 ) -> bool {
+    let ButtonStyle {
+        palette,
+        active,
+        enabled,
+    } = style;
     let response = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
-    let color = if active {
+    let radius = theme::nested_radius(theme::control_radius(rect.height() + 4.0), 2.0);
+    let color = if enabled {
+        // The device segment sits 2 px inside its 28 px track, so its corners follow the track's
+        // nested radius. Blend one plate from the active, hover and press weights (composited in
+        // paint, not stacked rects) so a selected segment still shows hover and press feedback.
+        let hovered = response.hovered() || response.has_focus();
+        let hover_t = motion::hover(ui.ctx(), response.id.with("hover"), hovered);
+        let press_t = motion::hover(
+            ui.ctx(),
+            response.id.with("press"),
+            response.is_pointer_button_down_on(),
+        );
+        // A segment that becomes active eases in like every other control: `row_selected` would
+        // light the plate at once and only ease the release.
+        let active_t = motion::toggle(ui.ctx(), id.with("active"), active);
+        let emphasis = hover_t.max(press_t);
+        let hover_fill = Color32::TRANSPARENT.lerp_to_gamma(palette.hover, emphasis);
+        let active_fill = palette.press.gamma_multiply(active_t);
+        let scale = 1.0 - 0.04 * press_t;
+        let visual = Rect::from_center_size(rect.center(), rect.size() * scale);
+        let visual_radius = radius * scale;
         ui.painter()
-            .rect_filled(rect, theme::control_radius(rect.height()), palette.press);
-        palette.ink
-    } else if enabled {
-        widgets::paint_button(ui, rect, &response, ButtonKind::Quiet, palette)
+            .rect_filled(visual, visual_radius, hover_fill.blend(active_fill));
+        let focus = motion::row_hover(ui.ctx(), response.id.with("focus-ring"), response.has_focus());
+        if focus > 0.0 {
+            ui.painter().rect_stroke(
+                rect.expand(2.0),
+                radius + 2.0,
+                Stroke::new(1.5, palette.accent.gamma_multiply(focus)),
+                StrokeKind::Inside,
+            );
+        }
+        palette.muted.lerp_to_gamma(palette.ink, active_t.max(emphasis))
     } else {
         palette.faint
     };
@@ -882,6 +1039,7 @@ fn icon_button(
 mod tests {
     use super::*;
     use barehand_platform::webview::PreviewTabSnapshot;
+    use egui::Color32;
 
     #[test]
     fn accepts_public_lan_and_loopback_addresses_without_a_port_requirement() {
@@ -958,13 +1116,13 @@ mod tests {
         let selected = state.tabs[state.selected].id;
         state.close_tab(0);
         assert_eq!(state.tabs[state.selected].id, selected);
-        assert!(!state.retained().contains(&first));
+        assert!(!state.retained().any(|id| id == first));
         while !state.tabs.is_empty() {
             state.close_tab(state.selected);
         }
         assert!(state.tabs.is_empty());
         assert_eq!(state.selected, 0);
-        assert!(state.retained().is_empty());
+        assert_eq!(state.retained().len(), 0);
         assert!(
             state.add_tab(None),
             "New tab still creates a fresh tab after closing all"
@@ -986,7 +1144,7 @@ mod tests {
         state.add_tab(None);
         state.ensure_context(Some("two"));
         assert!(state.tabs.is_empty(), "a new conversation starts with no browser tabs");
-        assert!(!state.retained().contains(&first));
+        assert!(!state.retained().any(|id| id == first));
         state.ensure_context(Some("one"));
         assert_eq!(state.tabs.len(), 2);
         assert_eq!(state.selected, 1);
@@ -1002,6 +1160,25 @@ mod tests {
             state.ensure_context(Some(&format!("session-{i}")));
         }
         assert_eq!(state.saved.len(), MAX_SAVED_SESSIONS);
+    }
+
+    #[test]
+    fn empty_unsessioned_context_does_not_evict_parked_session_tabs() {
+        let mut state = PreviewState::default();
+        state.ensure_context(Some("keep"));
+        assert!(state.add_tab(None));
+        let kept = state.tabs[0].id;
+        for _ in 0..(MAX_SAVED_SESSIONS * 3) {
+            state.ensure_context(None);
+            assert!(state.tabs.is_empty());
+            state.ensure_context(Some("other"));
+            state.ensure_context(None);
+        }
+        state.ensure_context(Some("keep"));
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(state.tabs[0].id, kept);
+        let none_count = state.saved.iter().filter(|entry| entry.context.is_none()).count();
+        assert!(none_count <= 1, "at most one None-context snapshot retained");
     }
 
     #[test]
@@ -1034,6 +1211,40 @@ mod tests {
         state.update(&ctx, PreviewSnapshot::default(), Language::English);
         assert!(!state.tabs[0].back);
         assert!(!state.tabs[0].loading);
+    }
+
+    #[test]
+    fn tab_switch_does_not_transfer_the_previous_address_focus_or_pending_selection() {
+        let mut state = PreviewState::default();
+        state.add_tab(Some("https://example.com/".to_owned()));
+        let id = state.selected_id().unwrap();
+        state.add_tab(None);
+        assert!(state.focus_address);
+        state.address_focused = true;
+        state.select(0);
+        assert!(!state.focus_address && !state.address_focused);
+        state.update(
+            &Context::default(),
+            PreviewSnapshot {
+                tabs: vec![PreviewTabSnapshot {
+                    id,
+                    generation: 1,
+                    url: "https://example.org/redirect".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            Language::English,
+        );
+        assert_eq!(state.tabs[0].address, "https://example.org/redirect");
+        state.add_tab(None);
+        state.close_tab(state.selected);
+        assert!(!state.focus_address && !state.address_focused);
+        state.close_tab(0);
+        let tab = state.selector_tabs(Language::English).next().unwrap();
+        assert_eq!(Some(tab.id), state.selected_id());
+        assert_eq!(tab.index, 0);
+        assert_ne!(tab.id, id);
     }
 
     #[test]
@@ -1091,7 +1302,8 @@ mod tests {
                             );
                         }
                         assert!(surface.rect.right() <= width + 0.01);
-                        assert_eq!(surface.retained.len(), MAX_BROWSER_TABS);
+                        assert_eq!(state.retained().len(), MAX_BROWSER_TABS);
+                        assert_eq!(state.url_for(surface), Some("https://example.com/a-long-address"));
                         assert!(
                             ui.min_rect().right() <= width + 0.01,
                             "width {width}: {:?}",
@@ -1166,5 +1378,514 @@ mod tests {
         state.update(&ctx, snapshot(png.clone()), Language::English);
         assert!(state.tabs[0].favicon.is_some());
         assert_eq!(state.tabs[0].favicon_bytes.as_deref(), Some(png.as_slice()));
+        let mut missing = snapshot(Vec::new());
+        missing.tabs[0].favicon = None;
+        state.update(&ctx, missing, Language::English);
+        assert!(state.tabs[0].favicon.is_none() && state.tabs[0].favicon_bytes.is_none());
+        state.update(&ctx, snapshot(vec![0; MAX_FAVICON_BYTES + 1]), Language::English);
+        assert!(state.tabs[0].favicon_bytes.is_none());
+    }
+
+    #[test]
+    fn the_toolbar_keeps_one_gap_between_its_controls() {
+        for width in [720.0_f32, 520.0, 380.0] {
+            let narrow = width < 460.0;
+            let bar = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, if narrow { 84.0 } else { 46.0 }));
+            let rects = toolbar_rects(bar, narrow, width);
+            assert!(
+                (rects.back.left() - 8.0).abs() < 0.01,
+                "width {width}: back at {:?}",
+                rects.back
+            );
+            assert!(
+                (bar.right() - rects.external.right() - 8.0).abs() < 0.01,
+                "width {width}: external at {:?}",
+                rects.external
+            );
+            if !narrow {
+                for (left, right, what) in [
+                    (rects.forward.left(), rects.back.right(), "back to forward"),
+                    (rects.refresh.left(), rects.forward.right(), "forward to refresh"),
+                    (rects.field.left(), rects.refresh.right(), "refresh to field"),
+                    (rects.devices.left(), rects.field.right(), "field to devices"),
+                    (rects.external.left(), rects.devices.right(), "devices to external"),
+                ] {
+                    assert!(
+                        (left - right - 8.0).abs() < 0.01,
+                        "width {width}: {what} gap is {}, expected 8",
+                        left - right
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_localhost_button_leaves_to_localhost_even_with_an_address_draft() {
+        let mut state = PreviewState::default();
+        assert!(state.add_tab(None));
+        state.tabs[0].address = "example.com".to_owned();
+        state.tabs[0].dirty_address = true;
+        // What the empty-state button does: explicit destination, not the field's draft.
+        state.tabs[0].navigate_to("localhost:3000", Language::English);
+        assert_eq!(state.tabs[0].url.as_deref(), Some("http://localhost:3000"));
+        assert_eq!(state.tabs[0].address, "http://localhost:3000");
+        assert!(!state.tabs[0].dirty_address);
+        assert_eq!(state.tabs[0].action, PreviewAction::Navigate);
+        // Enter in the address field still submits what the person typed there.
+        assert!(state.add_tab(None));
+        state.tabs[1].address = "example.com".to_owned();
+        state.tabs[1].navigate(Language::English);
+        assert_eq!(state.tabs[1].url.as_deref(), Some("https://example.com"));
+    }
+
+    /// One headless preview frame at a chosen motion time; returns its output plus the shapes.
+    fn preview_frame(
+        ctx: &Context,
+        state: &mut PreviewState,
+        icons: &mut IconCache,
+        palette: Palette,
+        seconds: f64,
+        events: Vec<egui::Event>,
+        width: f32,
+    ) -> (PreviewOutput, Vec<egui::epaint::ClippedShape>) {
+        let mut preview_output = None;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 700.0))),
+                time: Some(seconds),
+                predicted_dt: 1.0 / 60.0,
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_width(width);
+                preview_output = Some(draw(ui, state, icons, palette, Language::English, None, true));
+            },
+        );
+        output.textures_delta.clear();
+        (preview_output.expect("the preview drew a frame"), output.shapes)
+    }
+
+    fn preview_pointer_button(pos: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        }
+    }
+
+    /// The full-panel backdrop is the stage's outer fill: full width, no corner radius.
+    fn backdrop_fill(shapes: &[egui::epaint::ClippedShape], width: f32) -> Option<Color32> {
+        shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Rect(r)
+                if (r.rect.width() - width).abs() < 0.01 && r.corner_radius == egui::CornerRadius::ZERO =>
+            {
+                Some(r.fill)
+            }
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn the_phone_toggle_eases_the_stage_and_backdrop_between_the_panel_and_phone_sizes() {
+        let palette = Palette::light();
+        let ctx = Context::default();
+        barehand_ui::install(&ctx, palette.dark);
+        motion::set_enabled(&ctx, true);
+        let mut state = PreviewState::default();
+        assert!(state.add_tab(Some("https://example.com/".into())));
+        let mut icons = IconCache::new();
+        // Settle at full panel width first: the first use of a fraction starts at its target.
+        let settled = preview_frame(&ctx, &mut state, &mut icons, palette, 0.0, Vec::new(), 800.0).0;
+        let full = settled.surface.expect("a loaded tab has a native surface").rect;
+        assert!(full.width() > 390.0, "expected the full panel width, got {full:?}");
+        // Click the Phone width segment of the device track.
+        let devices = toolbar_rects(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 46.0)), false, 800.0).devices;
+        let phone_button =
+            Rect::from_min_size(devices.min + Vec2::new(2.0 + 27.0, 2.0), Vec2::new(27.0, 24.0)).center();
+        preview_frame(
+            &ctx,
+            &mut state,
+            &mut icons,
+            palette,
+            1.0 / 60.0,
+            vec![
+                egui::Event::PointerMoved(phone_button),
+                preview_pointer_button(phone_button, true),
+            ],
+            800.0,
+        );
+        preview_frame(
+            &ctx,
+            &mut state,
+            &mut icons,
+            palette,
+            2.0 / 60.0,
+            vec![preview_pointer_button(phone_button, false)],
+            800.0,
+        );
+        assert!(state.phone, "the phone segment click should select phone width");
+        // Step the calm clock: the stage narrows and the backdrop tints between the frames, and
+        // every step moves the native rectangle with the painted stage.
+        let mut rects = Vec::new();
+        let mut backdrops = Vec::new();
+        for step in 3..=20 {
+            let t = step as f64 / 60.0;
+            let (out, shapes) = preview_frame(&ctx, &mut state, &mut icons, palette, t, Vec::new(), 800.0);
+            rects.push(out.surface.expect("loaded surface").rect);
+            if step <= 12 {
+                let fill = backdrop_fill(&shapes, 800.0).expect("the stage paints its backdrop");
+                backdrops.push(fill);
+            }
+        }
+        let phone_rect = Rect::from_center_size(
+            full.center(),
+            Vec2::new((full.width() - 24.0).clamp(0.0, 390.0), (full.height() - 32.0).max(0.0)),
+        );
+        let mid_widths: Vec<f32> = rects.iter().take(5).map(Rect::width).collect();
+        assert!(
+            mid_widths[0] < full.width() && mid_widths[0] > phone_rect.width(),
+            "the first stepped frame should be mid-flight between the panel and phone widths: {mid_widths:?}"
+        );
+        assert!(
+            mid_widths.windows(2).all(|w| w[1] <= w[0]),
+            "the stage should only narrow while opening phone width: {mid_widths:?}"
+        );
+        let last = rects.last().copied().unwrap();
+        assert!(
+            (last.width() - phone_rect.width()).abs() < 0.01
+                && (last.height() - phone_rect.height()).abs() < 0.01
+                && (last.center() - full.center()).length() < 0.01,
+            "expected the phone-sized stage around the same centre, got {last:?} vs {phone_rect:?}"
+        );
+        assert_ne!(
+            backdrops[0], palette.side,
+            "the backdrop should still be leaving the page colour on the early frames: {backdrops:?}"
+        );
+        let distinct = backdrops.windows(2).filter(|w| w[0] != w[1]).count();
+        assert!(
+            distinct >= 2,
+            "the backdrop should tint while the stage travels: {backdrops:?}"
+        );
+        // Past the calm clock the backdrop is the side colour and the stage is settled.
+        let (out, shapes) = preview_frame(&ctx, &mut state, &mut icons, palette, 1.0, Vec::new(), 800.0);
+        assert_eq!(backdrop_fill(&shapes, 800.0), Some(palette.side));
+        assert!((out.surface.unwrap().rect.width() - phone_rect.width()).abs() < 0.01);
+    }
+
+    fn button_frame(
+        ctx: &Context,
+        icons: &mut IconCache,
+        palette: Palette,
+        id: Id,
+        seconds: f64,
+        active: bool,
+    ) -> (Vec<Color32>, Vec<Color32>) {
+        button_frame_events(ctx, icons, palette, id, seconds, active, Vec::new())
+    }
+
+    fn button_frame_events(
+        ctx: &Context,
+        icons: &mut IconCache,
+        palette: Palette,
+        id: Id,
+        seconds: f64,
+        active: bool,
+        events: Vec<egui::Event>,
+    ) -> (Vec<Color32>, Vec<Color32>) {
+        let rect = Rect::from_min_size(Pos2::new(20.0, 20.0), Vec2::new(27.0, 24.0));
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 100.0))),
+                time: Some(seconds),
+                predicted_dt: 1.0 / 60.0,
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                icon_button(
+                    ui,
+                    icons,
+                    rect,
+                    id,
+                    "phone",
+                    "Phone width",
+                    ButtonStyle::device(palette, active),
+                );
+            },
+        );
+        let mut fills = Vec::new();
+        let mut inks = Vec::new();
+        for clipped in &output.shapes {
+            match &clipped.shape {
+                egui::Shape::Rect(r) if r.stroke.width == 0.0 => fills.push(r.fill),
+                // Icons are cached tinted textures: the vertex colour carries the ink.
+                egui::Shape::Mesh(mesh) => {
+                    if let Some(vertex) = mesh.vertices.first() {
+                        inks.push(vertex.color);
+                    }
+                }
+                _ => {}
+            }
+        }
+        output.textures_delta.clear();
+        (fills, inks)
+    }
+
+    #[test]
+    fn the_selected_device_button_still_shows_hover_and_press_feedback() {
+        for motion_enabled in [false, true] {
+            let palette = Palette::dark();
+            let ctx = Context::default();
+            barehand_ui::install(&ctx, palette.dark);
+            motion::set_enabled(&ctx, motion_enabled);
+            let mut icons = IconCache::new();
+            let id = Id::unique(("preview-device-hover-test", motion_enabled as u8));
+            let rect = Rect::from_min_size(Pos2::new(20.0, 20.0), Vec2::new(27.0, 24.0));
+
+            // Rest on a selected, unhovered plate; step past the clocks when motion is on.
+            let mut resting_fills = Vec::new();
+            for step in 0..=20 {
+                let (fills, _) = button_frame(&ctx, &mut icons, palette, id, step as f64 / 60.0, true);
+                resting_fills = fills;
+            }
+            assert_eq!(
+                resting_fills.len(),
+                1,
+                "one plate is painted, not stacked plates: {resting_fills:?}"
+            );
+            let resting = resting_fills[0];
+            assert_eq!(resting, palette.press);
+
+            // Hovering the selected segment changes its single plate and keeps it bright.
+            let mut hovered_fill = None;
+            for step in 1..=20 {
+                let (fills, _) = button_frame_events(
+                    &ctx,
+                    &mut icons,
+                    palette,
+                    id,
+                    1.0 + step as f64 / 60.0,
+                    true,
+                    vec![egui::Event::PointerMoved(rect.center())],
+                );
+                assert_eq!(fills.len(), 1);
+                hovered_fill = fills.last().copied();
+            }
+            let hovered_fill = hovered_fill.expect("a plate was painted while hovered");
+            assert_ne!(
+                hovered_fill, resting,
+                "a selected device must still show hover feedback"
+            );
+            assert!(alpha(hovered_fill) > alpha(resting));
+
+            // Pressing the selected segment also shows press feedback (plate wash and scale).
+            let mut visual_width = rect.width();
+            for step in 0..=20 {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 100.0))),
+                        time: Some(3.0 + step as f64 / 60.0),
+                        predicted_dt: 1.0 / 60.0,
+                        events: if step == 0 {
+                            vec![
+                                egui::Event::PointerMoved(rect.center()),
+                                preview_pointer_button(rect.center(), true),
+                            ]
+                        } else {
+                            vec![]
+                        },
+                        ..Default::default()
+                    },
+                    |ui| {
+                        icon_button(
+                            ui,
+                            &mut icons,
+                            rect,
+                            id,
+                            "phone",
+                            "Phone width",
+                            ButtonStyle::device(palette, true),
+                        );
+                    },
+                );
+                for clipped in &output.shapes {
+                    if let egui::Shape::Rect(r) = &clipped.shape
+                        && r.stroke.width == 0.0
+                    {
+                        visual_width = r.rect.width();
+                    }
+                }
+                output.textures_delta.clear();
+            }
+            assert!(
+                visual_width < rect.width() - 0.5,
+                "press scales the selected device plate: {visual_width} vs {}",
+                rect.width()
+            );
+        }
+    }
+    fn alpha(color: Color32) -> u8 {
+        color.a()
+    }
+
+    #[test]
+    fn the_device_buttons_ease_the_active_plate_and_ink_in_and_out() {
+        let palette = Palette::dark();
+        let ctx = Context::default();
+        barehand_ui::install(&ctx, palette.dark);
+        motion::set_enabled(&ctx, true);
+        let mut icons = IconCache::new();
+        let id = Id::unique(("preview-device-test", "phone"));
+
+        // Inactive: the shared quiet button rests transparent with the muted ink.
+        let (fills, inks) = button_frame(&ctx, &mut icons, palette, id, 0.0, false);
+        assert_eq!(
+            fills.last().copied(),
+            Some(Color32::TRANSPARENT),
+            "a quiet device rests transparent"
+        );
+        let muted_ink = inks.last().copied().expect("the device paints its icon");
+        assert_ne!(muted_ink, palette.ink);
+
+        // Active: the press plate and ink first appear eased over the clock, not at once.
+        let mut active_alpha = Vec::new();
+        let mut active_ink = Vec::new();
+        for step in 1..=10 {
+            let t = step as f64 / 60.0;
+            let (fills, inks) = button_frame(&ctx, &mut icons, palette, id, t, true);
+            let plate = *fills.last().expect("paint_button always paints a plate");
+            active_alpha.push(alpha(plate));
+            active_ink.push(inks.last().copied().expect("icon painted"));
+        }
+        assert!(
+            active_alpha[0] < *active_alpha.last().expect("ten active frames"),
+            "the first active frame must be a part of the plate, not the whole: {active_alpha:?}"
+        );
+        assert!(
+            active_alpha.windows(2).all(|w| w[1] >= w[0]) && active_alpha[2] > active_alpha[0],
+            "the active plate should only grow while activating: {active_alpha:?}"
+        );
+        assert_eq!(
+            active_alpha.last().copied(),
+            Some(alpha(palette.press)),
+            "an active device settles on the full press plate"
+        );
+        assert_eq!(
+            active_ink.last().copied(),
+            Some(palette.ink),
+            "active ink settles on the full ink colour"
+        );
+
+        // Deactivating eases back: present shortly after the click, gone once released.
+        let (fills, _) = button_frame(&ctx, &mut icons, palette, id, 0.25, false);
+        let leaving = *fills.last().unwrap();
+        assert!(
+            alpha(leaving) > 0 && leaving != palette.press,
+            "the plate should fade out over the slide clock: {leaving:?}"
+        );
+        let (fills, _) = button_frame(&ctx, &mut icons, palette, id, 0.5, false);
+        assert_eq!(
+            fills.last().copied(),
+            Some(Color32::TRANSPARENT),
+            "the active plate is gone once released"
+        );
+    }
+
+    #[test]
+    fn escape_restores_the_committed_address_and_clears_the_dirty_flag() {
+        let palette = Palette::light();
+        let ctx = Context::default();
+        barehand_ui::install(&ctx, palette.dark);
+        motion::set_enabled(&ctx, false);
+        let mut state = PreviewState::default();
+        assert!(state.add_tab(Some("https://example.com/".into())));
+        let tab_id = state.tabs[0].id;
+        let address_id = Id::unique(("preview-address", tab_id));
+        let mut icons = IconCache::new();
+
+        let run = |time: f64, events: Vec<egui::Event>, state: &mut PreviewState, icons: &mut IconCache| {
+            let escape_sent = events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::Escape,
+                        pressed: true,
+                        ..
+                    }
+                )
+            });
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 700.0))),
+                    time: Some(time),
+                    predicted_dt: 1.0 / 60.0,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(800.0);
+                    let _ = draw(ui, state, icons, palette, Language::English, None, true);
+                    if escape_sent {
+                        assert!(
+                            !ui.input(|input| input.key_pressed(egui::Key::Escape)),
+                            "the field must consume Escape so later handlers do not also act on it"
+                        );
+                    }
+                },
+            );
+            output.textures_delta.clear();
+        };
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        // Click into the field with real pointer events, then give focus a frame to lock its filter.
+        let field = toolbar_rects(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 46.0)), false, 800.0).field;
+        let click = field.center();
+        run(0.0, vec![], &mut state, &mut icons);
+        run(
+            1.0 / 60.0,
+            vec![egui::Event::PointerMoved(click), preview_pointer_button(click, true)],
+            &mut state,
+            &mut icons,
+        );
+        run(
+            2.0 / 60.0,
+            vec![preview_pointer_button(click, false)],
+            &mut state,
+            &mut icons,
+        );
+        assert!(
+            ctx.memory(|memory| memory.has_focus(address_id)),
+            "the click focused the field"
+        );
+        assert!(state.address_focused);
+
+        // Type a draft without submitting it.
+        run(
+            3.0 / 60.0,
+            vec![egui::Event::Text("/unsent-draft".into())],
+            &mut state,
+            &mut icons,
+        );
+        assert!(state.tabs[0].dirty_address, "typing marks the draft dirty");
+        assert_ne!(state.tabs[0].address, "https://example.com/");
+        assert_eq!(state.tabs[0].url.as_deref(), Some("https://example.com/"));
+
+        // A bare Escape must restore the committed URL and clear the dirty draft.
+        state.tabs[0].error = Some("invalid draft".into());
+        run(4.0 / 60.0, vec![key(egui::Key::Escape)], &mut state, &mut icons);
+        assert_eq!(state.tabs[0].address, "https://example.com/");
+        assert!(!state.tabs[0].dirty_address);
+        assert!(state.tabs[0].error.is_none());
+        assert!(!state.address_focused);
+        assert!(!ctx.memory(|memory| memory.has_focus(address_id)));
     }
 }

@@ -19,7 +19,7 @@ use barehand_mcp::{format_command_line, format_pairs, is_valid_server_name, pars
 use barehand_ui::fonts;
 use barehand_ui::motion;
 use barehand_ui::theme::Palette;
-use barehand_ui::widgets::{self, layout_text};
+use barehand_ui::widgets::{self, ButtonKind, layout_text, seg_width};
 use egui::{
     Align, Color32, Context, CornerRadius, CursorIcon, FontId, Id, Layout, Order, Pos2, Rect, ScrollArea, Sense,
     Stroke, StrokeKind, Ui, UiBuilder, Vec2,
@@ -47,7 +47,9 @@ const NAV_PAD: f32 = 14.0;
 const COLUMN_MAX: f32 = 720.0;
 const PAGE_PAD: f32 = 64.0;
 const TAB_HEIGHT: f32 = 34.89;
-const TAB_LINE: f32 = 18.9;
+/// Inset of the 34 px compact-strip controls in the 60 px strip: the tab select and the close
+/// button share one centre line in the narrow and the short-wide layouts.
+pub(super) const COMPACT_ROW_INSET: f32 = 13.0;
 const TAB_FONT: f32 = 14.0;
 const ROW_PAD_X: f32 = 20.0;
 const ROW_PAD_Y: f32 = 14.0;
@@ -58,6 +60,9 @@ const CONTROL_HEIGHT: f32 = barehand_ui::theme::CONTROL_HEIGHT;
 /// Top margin of a non-first section heading in a settings pane, matching FreeHand's
 /// `dialog.settings .pane h3 { margin: 40px 0 14px }` rhythm (`h3:first-child` uses 0).
 pub(super) const SECTION_GAP: f32 = 40.0;
+/// The gap a section heading owns below itself, shared with the page head so the page title, the
+/// first heading and the first block of content keep one vertical rhythm.
+pub(super) const SECTION_HEAD_GAP: f32 = 14.0;
 
 /// Position of a section heading relative to the content immediately above it.
 ///
@@ -151,8 +156,8 @@ impl SettingsTab {
             ),
             Self::Workspaces => t(
                 language,
-                "Folders Barehand made so a conversation could work apart from your checkout.",
-                "Barehand 为对话创建的独立工作分区。",
+                "Manage conversation folders and the space used by file snapshots.",
+                "管理对话的工作文件夹和文件快照占用的空间。",
             ),
             Self::Trash => t(
                 language,
@@ -177,14 +182,6 @@ enum UsagePeriod {
     Week,
     Month,
     Year,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ButtonKind {
-    Normal,
-    Quiet,
-    Primary,
-    Danger,
 }
 
 /// A row of a card run. The control itself is drawn by the page.
@@ -254,6 +251,31 @@ fn models_enter_sign(previous: Option<ModelsView>, next: ModelsView) -> f32 {
     }
 }
 
+/// A stable key for one Settings tab's page entrance and remembered exit snapshot.
+fn settings_tab_key(tab: SettingsTab) -> &'static str {
+    match tab {
+        SettingsTab::General => "settings-tab-general",
+        SettingsTab::Appearance => "settings-tab-appearance",
+        SettingsTab::Shortcuts => "settings-tab-shortcuts",
+        SettingsTab::Models => "settings-tab-models",
+        SettingsTab::Tools => "settings-tab-tools",
+        SettingsTab::Usage => "settings-tab-usage",
+        SettingsTab::Workspaces => "settings-tab-workspaces",
+        SettingsTab::Trash => "settings-tab-trash",
+        SettingsTab::About => "settings-tab-about",
+    }
+}
+
+/// What the incoming tab's page does: a later tab rises from below, an earlier one settles from
+/// above, so the page follows the direction the rail's selection plate travels.
+fn tab_enter_sign(previous: Option<SettingsTab>, next: SettingsTab) -> f32 {
+    let position = |tab: SettingsTab| ALL_TABS.iter().position(|candidate| *candidate == tab).unwrap_or(0);
+    match previous {
+        Some(previous) if position(next) < position(previous) => -1.0,
+        _ => 1.0,
+    }
+}
+
 /// A form popup that has just closed. `painted_open` marks the frame that painted the form and then
 /// closed it; the exit snapshot starts on the following frame.
 #[derive(Clone, Copy)]
@@ -292,14 +314,10 @@ fn advance_form_closing(closing: &mut Option<FormClosing>, was_open: bool, is_op
     }
 }
 
-pub(super) use barehand_ui::widgets::{SegMetrics, SegOption};
+pub(super) use barehand_ui::widgets::{SegControl, SegMetrics, SegOption};
 
-/// One segmented control: its options, the selected index, its metrics and its id salt.
-struct SegControl<'a> {
-    options: &'a [SegOption<'a>],
-    selected: usize,
-    metrics: SegMetrics,
-    id: &'static str,
+fn text_segment(label: &str) -> SegOption<'_> {
+    SegOption { label, glyph: None }
 }
 
 /// A settings page's rectangle and the insets its scrolling content keeps from it.
@@ -350,21 +368,11 @@ pub(super) struct SettingsState {
     model_editor: Option<ModelEditor>,
     confirm_remove: bool,
     /// The trashed conversation waiting for a typed-ID deletion confirmation.
-    trash_confirm: Option<String>,
-    /// What the person has typed into that confirmation.
-    trash_id_draft: String,
-    /// Whether a typed ID was submitted and did not match.
-    trash_id_error: bool,
-    /// Focus and scroll to the ID field on the next frame.
-    trash_id_focus: bool,
+    trash_confirm: Option<pages::IdConfirmation>,
+    /// Only the explicit action in the Trim confirmation starts maintenance.
+    workspace_trim: bool,
     /// An unused workspace waiting for a typed-ID removal confirmation.
-    workspace_cleanup: Option<String>,
-    /// What the person has typed into that confirmation.
-    workspace_id_draft: String,
-    /// Whether a typed workspace ID was submitted and did not match.
-    workspace_id_error: bool,
-    /// Focus and scroll to the workspace ID field on the next frame.
-    workspace_id_focus: bool,
+    workspace_cleanup: Option<pages::IdConfirmation>,
     /// A workspace waiting for a new project folder to copy or move into.
     workspace_promote: Option<String>,
     /// What the person has typed as the new project folder.
@@ -400,6 +408,10 @@ pub(super) struct SettingsState {
     models_view_last: Option<ModelsView>,
     /// Vertical direction of the current Models subpage entrance: +1 from below, -1 from above.
     models_enter_sign: f32,
+    /// The last tab page drawn, used to choose the tab page's transition direction.
+    tab_last: Option<SettingsTab>,
+    /// Vertical direction of the current tab page entrance: +1 from below, -1 from above.
+    tab_enter_sign: f32,
     /// A form popup that is fading out; its full-screen guard blocks the settings page until it ends.
     form_closing: Option<FormClosing>,
 }
@@ -481,7 +493,7 @@ struct UsageLimitsUi {
     worker: Option<Worker<PlanLimit>>,
     result: Option<PlanLimit>,
     /// When the last failure was shown; a failed check is not repeated every frame.
-    failed_at: Option<std::time::Instant>,
+    failed_at: Option<Instant>,
 }
 
 impl UsageLimitsUi {
@@ -489,15 +501,13 @@ impl UsageLimitsUi {
         if self.worker.is_some() {
             return;
         }
-        if self.result.is_some() {
-            if let Some(wait) = self.failed_at.and_then(|at| plan_limit_retry_wait(Instant::now(), at)) {
+        if let Some(at) = self.failed_at {
+            if let Some(wait) = plan_limit_retry_wait(Instant::now(), at) {
                 ctx.request_repaint_after(wait);
-            } else if self.failed_at.is_some() {
-                // The failed check has waited its full retry delay. Start a fresh read so the
-                // page can recover when Codex becomes installed or signed in; waiting forever
-                // while asking egui to repaint at a zero delay was a busy loop.
-                self.start(ctx, false);
+                return;
             }
+            // Retry once due instead of asking for zero-delay repaints forever.
+        } else if self.result.is_some() {
             return;
         }
         self.start(ctx, false);
@@ -530,16 +540,9 @@ impl UsageLimitsUi {
         let result = match worker.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => {
-                self.failed_at = Some(std::time::Instant::now());
-                plan_limits::unavailable("The Codex CLI check stopped unexpectedly.")
-            }
+            Err(TryRecvError::Disconnected) => plan_limits::unavailable("The Codex CLI check stopped unexpectedly."),
         };
-        if result.state == crate::plan_limits::PlanLimitState::Ok {
-            self.failed_at = None;
-        } else {
-            self.failed_at = Some(std::time::Instant::now());
-        }
+        self.failed_at = (result.state != plan_limits::PlanLimitState::Ok).then(Instant::now);
         self.result = Some(result);
         self.worker = None;
     }
@@ -570,13 +573,13 @@ struct ModelDiscoveryUi {
 impl ModelDiscoveryUi {
     fn reset(&mut self) {
         self.discard();
-        self.note = None;
         self.base.clear();
         self.style = ApiStyle::Chat;
     }
 
     fn discard(&mut self) {
         self.worker = None;
+        self.note = None;
     }
 
     fn start(&mut self, ctx: &Context, request: DiscoveryRequest) {
@@ -615,12 +618,7 @@ impl ModelDiscoveryUi {
         let result = match worker.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return None,
-            // A worker that panicked disconnects without sending; the fetch did not come back.
-            Err(TryRecvError::Disconnected) => {
-                let message = "The model fetch stopped unexpectedly.".to_owned();
-                self.set_note(DiscoveryNoteTone::Error, message.clone());
-                return Some(Err(message));
-            }
+            Err(TryRecvError::Disconnected) => Err("The model fetch stopped unexpectedly.".to_owned()),
         };
         self.worker = None;
         Some(result)
@@ -629,8 +627,8 @@ impl ModelDiscoveryUi {
     fn sync_target(&mut self, base: &str, style: ApiStyle) {
         let base = normalized_base(base);
         if self.base != base || self.style != style {
-            self.reset();
-            self.base = base.to_owned();
+            self.discard();
+            base.clone_into(&mut self.base);
             self.style = style;
         }
     }
@@ -1125,13 +1123,8 @@ impl SettingsState {
             model_editor: None,
             confirm_remove: false,
             trash_confirm: None,
-            trash_id_draft: String::new(),
-            trash_id_error: false,
-            trash_id_focus: false,
+            workspace_trim: false,
             workspace_cleanup: None,
-            workspace_id_draft: String::new(),
-            workspace_id_error: false,
-            workspace_id_focus: false,
             workspace_promote: None,
             workspace_destination: String::new(),
             workspace_promote_error: None,
@@ -1149,6 +1142,8 @@ impl SettingsState {
             side_prompt_editor: None,
             models_view_last: None,
             models_enter_sign: 1.0,
+            tab_last: None,
+            tab_enter_sign: 1.0,
             form_closing: None,
         }
     }
@@ -1175,37 +1170,8 @@ impl SettingsState {
         }
     }
 
-    fn begin_trash_delete(&mut self, id: &str) {
-        self.trash_confirm = Some(id.to_owned());
-        self.trash_id_draft.clear();
-        self.trash_id_error = false;
-        self.trash_id_focus = true;
-    }
-
-    fn clear_trash_delete(&mut self) {
-        self.trash_confirm = None;
-        self.trash_id_draft.clear();
-        self.trash_id_error = false;
-        self.trash_id_focus = false;
-    }
-
-    fn begin_workspace_cleanup(&mut self, id: &str) {
-        self.clear_workspace_promote();
-        self.workspace_cleanup = Some(id.to_owned());
-        self.workspace_id_draft.clear();
-        self.workspace_id_error = false;
-        self.workspace_id_focus = true;
-    }
-
-    fn clear_workspace_cleanup(&mut self) {
-        self.workspace_cleanup = None;
-        self.workspace_id_draft.clear();
-        self.workspace_id_error = false;
-        self.workspace_id_focus = false;
-    }
-
     fn begin_workspace_promote(&mut self, id: &str) {
-        self.clear_workspace_cleanup();
+        self.workspace_cleanup = None;
         self.workspace_promote = Some(id.to_owned());
         self.workspace_destination.clear();
         self.workspace_promote_error = None;
@@ -1220,7 +1186,6 @@ impl SettingsState {
     }
 }
 
-/// Start a form for a service, prefilled from the saved connection when there is one.
 /// The next free connection id for a service: the service id itself while it is unused, otherwise
 /// `service-2`, `service-3` and so on. Used when a person adds a second profile of one service.
 fn next_connection_id(app: &App, service_id: &str) -> String {
@@ -1293,24 +1258,8 @@ fn custom_provider_id_occupied(app: &App, candidate: &str) -> bool {
             .any(|connection| connection.id.eq_ignore_ascii_case(candidate))
 }
 
-/// The key a Custom API save should write. New profiles use the typed Provider ID; an existing
-/// profile's key is read-only, so editing never has to migrate credentials or conversation refs.
-fn custom_connection_id(
-    state: &SettingsState,
-    service: &ServiceDef,
-    connection_id: &str,
-    occupied: impl Fn(&str) -> bool,
-) -> Result<String, String> {
-    save_connection_id(
-        service,
-        state.editing,
-        &state.provider_id_draft,
-        connection_id,
-        occupied,
-    )
-}
-
-/// The pure decision behind [`custom_connection_id`].
+/// The key a Custom API save should write: new profiles use the typed Provider ID, while an
+/// existing profile keeps its key so editing never has to migrate credentials or conversation refs.
 fn save_connection_id(
     service: &ServiceDef,
     editing: bool,
@@ -1419,7 +1368,10 @@ fn add_form_is_sign_in_only(service: &ServiceDef, editing: bool) -> bool {
     auth_owns_base(service) && !editing
 }
 
-fn start_form(app: &App, state: &mut SettingsState, connection_id: &str, service_id: &str, editing: bool) {
+/// Start a form for a service, prefilled from the saved connection when there is one.
+fn start_form(app: &mut App, state: &mut SettingsState, connection_id: &str, service_id: &str, editing: bool) {
+    // The form takes a snapshot. Do not let a later background answer race its edits or save.
+    app.auth_catalogues.pause_for_edit(connection_id);
     let service = SERVICES.iter().find(|service| service.id == service_id);
     let saved = app.cfg.connections.get(connection_id);
     state.tab = SettingsTab::Models;
@@ -1469,6 +1421,17 @@ fn start_form(app: &App, state: &mut SettingsState, connection_id: &str, service
     state.saved_models = saved.map(|config| config.models.clone()).unwrap_or_default();
     state.model_editor = None;
     state.stop_connection_work();
+    if let Some(service) = service {
+        sync_discovery_target(state, service);
+    }
+}
+
+fn sync_discovery_target(state: &mut SettingsState, service: &ServiceDef) {
+    let base = state.base_draft.trim();
+    state.model_discovery.sync_target(
+        if base.is_empty() { service.default_base } else { base },
+        state.style_draft,
+    );
 }
 
 fn leave_form_to_list(state: &mut SettingsState) {
@@ -1582,6 +1545,7 @@ pub(super) fn draw(app: &mut App, ctx: &Context, screen: Rect) {
     let modal_open = form_open
         || state.form_closing.is_some()
         || state.trash_confirm.is_some()
+        || state.workspace_trim
         || state.workspace_cleanup.is_some()
         || state.workspace_promote.is_some();
     let mut close = false;
@@ -1621,7 +1585,7 @@ pub(super) fn draw(app: &mut App, ctx: &Context, screen: Rect) {
                     0.0,
                     palette.hair,
                 );
-                if let Some(tab) = draw_nav(app, ui, panel, &state, palette) {
+                if let Some(tab) = draw_nav_rows(ui, panel, state.tab, app.cfg.language, palette) {
                     chosen_tab = Some(tab);
                 }
             }
@@ -1644,21 +1608,18 @@ pub(super) fn draw(app: &mut App, ctx: &Context, screen: Rect) {
             }
 
             if no_rail {
-                chosen_tab = draw_compact_tab_bar(app, ui, &state, panel, content_left, radius, palette);
+                chosen_tab = draw_compact_tab_bar(app, ui, state.tab, panel, content_left, radius);
             }
 
-            // The close button sits above the page and above the compact tab bar.
-            let close_rect = if narrow {
-                Rect::from_min_size(
-                    Pos2::new(panel.right() - 10.0 - 34.0, panel.top() + 12.0),
-                    Vec2::new(34.0, 34.0),
-                )
-            } else {
-                Rect::from_min_size(
-                    Pos2::new(panel.right() - 18.0 - 34.0, panel.top() + 18.0),
-                    Vec2::new(34.0, 34.0),
-                )
-            };
+            // The close button sits above the page and above the compact tab bar. Without the
+            // rail it shares the compact strip's centre line with the tab select; with the rail
+            // it keeps the rail's own 18 px inset.
+            let close_inset = if narrow { 10.0 } else { 18.0 };
+            let close_top = if no_rail { COMPACT_ROW_INSET } else { 18.0 };
+            let close_rect = Rect::from_min_size(
+                Pos2::new(panel.right() - close_inset - 34.0, panel.top() + close_top),
+                Vec2::new(34.0, 34.0),
+            );
             if draw_close_button(app, ui, close_rect, palette) {
                 close = true;
             }
@@ -1699,7 +1660,7 @@ pub(super) fn draw(app: &mut App, ctx: &Context, screen: Rect) {
         if tab != SettingsTab::Trash {
             // A typed-ID confirmation applies to the row it names; another page does not show it,
             // so it is dropped instead of hiding while the person edits a different page.
-            state.clear_trash_delete();
+            state.trash_confirm = None;
         }
         state.tab = tab;
         state.status = None;
@@ -1707,21 +1668,28 @@ pub(super) fn draw(app: &mut App, ctx: &Context, screen: Rect) {
     // An inventory belongs to the page that reads it: leaving it cancels the reader and drops
     // the rows, so nothing is re-read on the next visit and no hidden page keeps scanning.
     if state.tab != SettingsTab::Workspaces {
+        state.workspace_trim = false;
         app.storage.workspaces.clear();
     }
     if !matches!(state.tab, SettingsTab::Trash | SettingsTab::About) {
         app.storage.trash.clear();
     }
+    let layer = egui::LayerId::new(Order::Foreground, Id::unique("settings-area"));
     // The Models subpage's exit snapshot belongs to that tab. Cancel it when the page leaves, so
     // switching tabs or closing the sheet cannot replay a stale Models page over the new surface.
-    if close || state.tab != SettingsTab::Models {
-        forget_models_subpage_snapshot(
-            ctx,
-            egui::LayerId::new(Order::Foreground, Id::unique("settings-area")),
-            &state,
-        );
+    if (close || state.tab != SettingsTab::Models)
+        && let Some(view) = state.models_view_last
+    {
+        forget_snapshot(ctx, layer, Id::unique(("settings-models-page", models_view_key(view))));
     }
     if close {
+        // The whole sheet replays on close; drop the page's own exit snapshot so it does not
+        // paint a second, translucent copy of the page over the sheet's ghost.
+        forget_snapshot(
+            ctx,
+            layer,
+            Id::unique(("settings-tab-page", settings_tab_key(state.tab))),
+        );
         app.storage.invalidate();
         app.shortcut_recording = None;
         app.settings = None;
@@ -1768,7 +1736,7 @@ fn draw_form_overlays(app: &mut App, state: &mut SettingsState, ctx: &Context, a
             },
             palette,
             app.dark,
-            |popup_ui, max_body| draw_model_editor(app, popup_ui, state, service, panel_w - 40.0, max_body, palette),
+            |ui, max_body| draw_model_editor(app, ui, state, service, ui.available_width(), max_body, palette),
         );
         if close || cancelled {
             state.model_editor = None;
@@ -1787,7 +1755,7 @@ fn draw_form_overlays(app: &mut App, state: &mut SettingsState, ctx: &Context, a
             },
             palette,
             app.dark,
-            |popup_ui, max_body| draw_mcp_form(app, popup_ui, state, panel_w - 40.0, max_body, palette),
+            |ui, max_body| draw_mcp_form(app, ui, state, ui.available_width(), max_body, palette),
         );
         if close || cancelled {
             state.mcp_form = None;
@@ -1799,10 +1767,17 @@ fn draw_form_overlays(app: &mut App, state: &mut SettingsState, ctx: &Context, a
     }
 }
 
-fn draw_nav(app: &mut App, ui: &Ui, panel: Rect, state: &SettingsState, palette: Palette) -> Option<SettingsTab> {
+/// Paint the Settings rail rows and return the clicked tab. Takes the row inputs rather than an
+/// `App` so tests can drive the row geometry and label crossfade directly.
+fn draw_nav_rows(
+    ui: &Ui,
+    panel: Rect,
+    current: SettingsTab,
+    language: Language,
+    palette: Palette,
+) -> Option<SettingsTab> {
     let ctx = ui.ctx().clone();
     let painter = ui.painter().clone();
-    let language = app.cfg.language;
     let text_x = panel.left() + NAV_PAD + 12.0;
     let row_x = panel.left() + NAV_PAD;
     let row_w = RAIL_WIDTH - NAV_PAD * 2.0;
@@ -1849,7 +1824,7 @@ fn draw_nav(app: &mut App, ui: &Ui, panel: Rect, state: &SettingsState, palette:
         let response = ui
             .interact(row, Id::unique(("settings-tab", tab.title(language))), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
-        let selected = state.tab == tab;
+        let selected = current == tab;
         if selected {
             let plate = motion::selection_rect(&ctx, Id::unique("settings-nav-plate"), row);
             painter.set(
@@ -1872,31 +1847,29 @@ fn draw_nav(app: &mut App, ui: &Ui, panel: Rect, state: &SettingsState, palette:
                 palette.hover.gamma_multiply(hover),
             );
         }
-        let color = if selected || response.hovered() {
-            palette.ink
-        } else {
-            palette.soft
-        };
-        let family = if selected {
-            fonts::named(fonts::SEMIBOLD)
-        } else {
-            fonts::regular()
-        };
-        let label = layout_text(
+        // The label moves with the plate: weight and ink cross-fade on the control clock. Both
+        // faces share the label band, so the text never shifts while it changes face.
+        let selected_t = motion::toggle(&ctx, response.id.with("selected"), selected);
+        let hover_t = motion::hover(
             &ctx,
-            tab.title(language),
-            FontId::new(TAB_FONT, family),
-            color,
-            row_w - 24.0,
-            Some(TAB_LINE),
+            response.id.with("hover-tint"),
+            response.hovered() || response.has_focus(),
         );
-        widgets::paint_galley_text_band_centered(&painter, row.left() + 12.0, row.center().y, label);
+        let color = palette.soft.lerp_to_gamma(palette.ink, selected_t.max(hover_t));
+        widgets::paint_weighted_label(
+            &painter,
+            row.shrink2(Vec2::new(12.0, 0.0)),
+            tab.title(language),
+            TAB_FONT,
+            Align::Min,
+            color,
+            selected_t,
+        );
         if response.clicked() {
             clicked = Some(tab);
         }
         y += TAB_HEIGHT;
     }
-    let _ = app;
     clicked
 }
 
@@ -1918,14 +1891,14 @@ fn draw_close_button(app: &mut App, ui: &Ui, rect: Rect, palette: Palette) -> bo
 }
 
 fn draw_compact_tab_bar(
-    app: &mut App,
+    app: &App,
     ui: &mut Ui,
-    state: &SettingsState,
+    tab: SettingsTab,
     panel: Rect,
     content_left: f32,
     radius: f32,
-    palette: Palette,
 ) -> Option<SettingsTab> {
+    let palette = app.palette;
     let painter = ui.painter().clone();
     let height = 60.0;
     let strip = Rect::from_min_size(panel.min, Vec2::new(panel.width(), height));
@@ -1946,25 +1919,20 @@ fn draw_compact_tab_bar(
     );
     let _ = ui.interact(strip, Id::unique("settings-compact-bar"), Sense::click());
 
-    let narrow = panel.width() < 760.0;
-    let left = content_left.max(panel.left() + if narrow { 16.0 } else { 24.0 });
-    let available = (panel.right() - 54.0 - left).max(120.0);
-    let width = available.min(200.0);
-    let rect = Rect::from_min_size(
-        Pos2::new(left, panel.top() + if narrow { 12.0 } else { 16.0 }),
-        Vec2::new(width, 34.0),
-    );
+    // The page column already includes its 16 px narrow or 64 px wide inset.
+    let left = content_left;
+    let width = (panel.right() - 54.0 - left).clamp(0.0, 200.0);
+    let rect = Rect::from_min_size(Pos2::new(left, panel.top() + COMPACT_ROW_INSET), Vec2::new(width, 34.0));
 
-    let titles: Vec<String> = ALL_TABS.iter().map(|tab| tab.title(app.cfg.language).to_owned()).collect();
+    let titles = ALL_TABS.map(|tab| tab.title(app.cfg.language));
     crate::gui::dropdown::select(
         ui,
         rect,
         "settings-compact-tab",
-        state.tab.title(app.cfg.language),
+        tab.title(app.cfg.language),
         &titles,
         app.palette,
-        false,
-        (panel.bottom() - rect.bottom() - 12.0).max(160.0),
+        crate::gui::dropdown::SelectStyle::Navigation((panel.bottom() - rect.bottom() - 12.0).max(160.0)),
     )
     .and_then(|index| ALL_TABS.get(index).copied())
 }
@@ -2013,8 +1981,43 @@ fn draw_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, frame: PageF
                                 ui.spacing_mut().item_spacing.x = gap_x;
                                 ui.spacing_mut().item_spacing.y = 0.0;
                                 ui.set_width(content_w);
-                                page_head(ui, state.tab, content_w, app.cfg.language, palette);
-                                draw_tab(app, ui, state, content_w, palette);
+                                // The rail's plate slides to the new tab, so the page crossfades
+                                // with it: the outgoing page's last full frame fades and lifts
+                                // while the incoming page fades and rises into place.
+                                let layer = ui.layer_id();
+                                let tab_key = settings_tab_key(state.tab);
+                                if state.tab_last != Some(state.tab) {
+                                    state.tab_enter_sign = tab_enter_sign(state.tab_last, state.tab);
+                                    state.tab_last = Some(state.tab);
+                                }
+                                let start = motion::mark(ui.ctx(), layer);
+                                let entrance = motion::Entrance::swift(Id::unique(("settings-tab-enter", tab_key)));
+                                let opacity = entrance.opacity(ui.ctx());
+                                ui.scope(|ui| {
+                                    ui.multiply_opacity(opacity);
+                                    page_head(ui, state.tab, content_w, app.cfg.language, palette);
+                                    draw_tab(app, ui, state, content_w, palette);
+                                });
+                                let end = motion::mark(ui.ctx(), layer);
+                                // Keep the snapshot current only once the page has settled, so an
+                                // exit ghost always replays a complete frame rather than one caught
+                                // mid-entrance.
+                                if opacity >= 1.0 {
+                                    motion::remember_slide(
+                                        ui.ctx(),
+                                        Id::unique(("settings-tab-page", tab_key)),
+                                        layer,
+                                        start..end,
+                                        Vec2::new(0.0, -motion::RISE_FROM),
+                                        motion::SLIDE_SECONDS,
+                                    );
+                                }
+                                entrance.settle(
+                                    ui.ctx(),
+                                    layer,
+                                    start,
+                                    Vec2::new(0.0, state.tab_enter_sign * motion::RISE_FROM),
+                                );
                             });
                         });
                     });
@@ -2052,13 +2055,13 @@ fn page_head(ui: &mut Ui, tab: SettingsTab, width: f32, language: Language, pale
         let (rect, _) = ui.allocate_exact_size(Vec2::new(width, lede_h), Sense::hover());
         ui.painter().galley(rect.min, lede, Color32::PLACEHOLDER);
     }
-    ui.add_space(SECTION_GAP);
+    ui.add_space(SECTION_HEAD_GAP);
 }
 
 fn draw_tab(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width: f32, palette: Palette) {
     match state.tab {
         SettingsTab::General => draw_general_page(app, ui, state, width, palette),
-        SettingsTab::Appearance => draw_appearance_page(app, ui, state, width, palette),
+        SettingsTab::Appearance => draw_appearance_page(app, ui, width, palette),
         SettingsTab::Models => draw_models_page(app, ui, state, width, palette),
         SettingsTab::Shortcuts => draw_shortcuts_page(app, ui, width, palette),
         SettingsTab::Tools => draw_tools_page(app, ui, state, width, palette),
@@ -2079,7 +2082,7 @@ fn row_text_width(width: f32, control_width: f32) -> f32 {
     if row_stacked(width, control_width) {
         (width - ROW_PAD_X * 2.0).max(0.0)
     } else {
-        (width - ROW_PAD_X * 2.0 - control_width - ROW_GAP).max(0.0)
+        row_text_width_side_by_side(width, control_width)
     }
 }
 
@@ -2093,91 +2096,27 @@ fn row_text_width_side_by_side(width: f32, control_width: f32) -> f32 {
     (width - ROW_PAD_X * 2.0 - control_width - ROW_GAP).max(0.0)
 }
 
-fn measure_row(ui: &Ui, width: f32, spec: &RowSpec) -> f32 {
+/// Measure and paint the very same wrapped text, including the active palette.
+struct RowLayout {
+    title: Arc<egui::Galley>,
+    desc: Option<Arc<egui::Galley>>,
+    text_height: f32,
+    height: f32,
+}
+
+fn measure_row(ui: &Ui, width: f32, spec: &RowSpec, palette: Palette) -> RowLayout {
     let text_w = row_text_width(width, spec.control_width);
     let title = layout_text(
         ui.ctx(),
-        spec.title,
-        FontId::new(14.0, fonts::named(fonts::SEMIBOLD)),
-        Color32::WHITE,
-        text_w,
-        Some(19.6),
-    );
-    let mut h = title.size().y;
-    if let Some(desc) = spec.desc {
-        let desc = layout_text(
-            ui.ctx(),
-            desc,
-            FontId::new(13.0, fonts::regular()),
-            Color32::WHITE,
-            text_w,
-            Some(19.5),
-        );
-        h += 3.0 + desc.size().y;
-    }
-    if row_stacked(width, spec.control_width) {
-        (h + 10.0 + CONTROL_HEIGHT + ROW_PAD_Y * 2.0 + spec.extra_height).max(ROW_MIN)
-    } else {
-        (h + ROW_PAD_Y * 2.0 + spec.extra_height).max(ROW_MIN + spec.extra_height)
-    }
-}
-
-fn row_heights(ui: &Ui, width: f32, specs: &[RowSpec]) -> Vec<f32> {
-    specs.iter().map(|spec| measure_row(ui, width, spec)).collect()
-}
-
-/// Allocate a run of rows and paint its rounded card, returning each row's rect.
-fn allocate_run(ui: &mut Ui, width: f32, heights: &[f32], palette: Palette) -> Vec<Rect> {
-    if heights.is_empty() {
-        return Vec::new();
-    }
-    let total: f32 = heights.iter().sum();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, total), Sense::hover());
-    paint_run(ui, rect, heights, palette);
-    let mut out = Vec::with_capacity(heights.len());
-    let mut y = rect.top();
-    for height in heights {
-        out.push(Rect::from_min_size(
-            Pos2::new(rect.left(), y),
-            Vec2::new(width, *height),
-        ));
-        y += *height;
-    }
-    out
-}
-
-const FORM_FOOTER_GAP: f32 = 14.0;
-const FORM_FOOTER_PAD: f32 = 18.0;
-
-fn paint_run(ui: &Ui, rect: Rect, heights: &[f32], palette: Palette) {
-    let painter = ui.painter();
-    painter.rect_filled(rect, CARD_RADIUS, set_card(palette));
-    painter.rect_stroke(rect, CARD_RADIUS, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
-    let mut y = rect.top();
-    for height in heights.iter().take(heights.len().saturating_sub(1)) {
-        y += *height;
-        painter.rect_filled(
-            Rect::from_min_size(Pos2::new(rect.left(), y - 0.5), Vec2::new(rect.width(), 1.0)),
-            0.0,
-            palette.hair,
-        );
-    }
-}
-
-fn draw_row_text(ui: &Ui, row: Rect, spec: &RowSpec, palette: Palette) {
-    let ctx = ui.ctx();
-    let text_w = row_text_width(row.width(), spec.control_width);
-    let title_galley = layout_text(
-        ctx,
         spec.title,
         FontId::new(14.0, fonts::named(fonts::SEMIBOLD)),
         palette.ink,
         text_w,
         Some(19.6),
     );
-    let desc_galley = spec.desc.map(|desc| {
+    let desc = spec.desc.map(|desc| {
         layout_text(
-            ctx,
+            ui.ctx(),
             desc,
             FontId::new(13.0, fonts::regular()),
             palette.muted,
@@ -2185,32 +2124,121 @@ fn draw_row_text(ui: &Ui, row: Rect, spec: &RowSpec, palette: Palette) {
             Some(19.5),
         )
     });
-    let mut content_h = title_galley.size().y;
-    if let Some(desc) = &desc_galley {
-        content_h += 3.0 + desc.size().y;
-    }
-    let top = if row_stacked(row.width(), spec.control_width) {
-        row.top() + ROW_PAD_Y
+    let text_height = title.size().y + desc.as_ref().map_or(0.0, |desc| 3.0 + desc.size().y);
+    let height = if row_stacked(width, spec.control_width) {
+        (text_height + 10.0 + CONTROL_HEIGHT + ROW_PAD_Y * 2.0 + spec.extra_height).max(ROW_MIN)
     } else {
-        row.center().y - content_h * 0.5
+        // The extra height is a side panel hanging under the control, outside the row's own
+        // content block, so the text and the control keep sharing the block's centre line.
+        text_height.max(CONTROL_HEIGHT) + ROW_PAD_Y * 2.0 + spec.extra_height
     };
-    let painter = ui.painter();
-    painter.galley(
-        Pos2::new(row.left() + ROW_PAD_X, top),
-        title_galley.clone(),
-        Color32::PLACEHOLDER,
-    );
-    if let Some(desc) = desc_galley {
-        painter.galley(
-            Pos2::new(row.left() + ROW_PAD_X, top + title_galley.size().y + 3.0),
-            desc,
-            Color32::PLACEHOLDER,
-        );
+    RowLayout {
+        title,
+        desc,
+        text_height,
+        height,
     }
 }
 
+/// Paint one card and its labels. Return the control slots in the same order as the specs.
+fn draw_rows(ui: &mut Ui, width: f32, specs: &[RowSpec], palette: Palette) -> Vec<Rect> {
+    let layouts: Vec<_> = specs.iter().map(|spec| measure_row(ui, width, spec, palette)).collect();
+    let mut slots = allocate_run(ui, width, layouts.iter().map(|layout| layout.height), palette);
+    for ((slot, spec), layout) in slots.iter_mut().zip(specs).zip(layouts) {
+        draw_row_text(ui, *slot, spec, layout);
+        *slot = text_area_rect(*slot, spec.control_width, CONTROL_HEIGHT, spec.extra_height);
+    }
+    slots
+}
+
+/// Allocate a run of rows and paint its rounded card, returning each row's rect.
+fn allocate_run(
+    ui: &mut Ui,
+    width: f32,
+    heights: impl ExactSizeIterator<Item = f32> + Clone,
+    palette: Palette,
+) -> Vec<Rect> {
+    if heights.len() == 0 {
+        return Vec::new();
+    }
+    let total: f32 = heights.clone().sum();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, total), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CARD_RADIUS, set_card(palette));
+    painter.rect_stroke(rect, CARD_RADIUS, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
+    let mut out = Vec::with_capacity(heights.len());
+    let mut y = rect.top();
+    for (index, height) in heights.enumerate() {
+        if index != 0 {
+            painter.rect_filled(
+                Rect::from_min_size(Pos2::new(rect.left(), y - 0.5), Vec2::new(rect.width(), 1.0)),
+                0.0,
+                palette.hair,
+            );
+        }
+        out.push(Rect::from_min_size(Pos2::new(rect.left(), y), Vec2::new(width, height)));
+        y += height;
+    }
+    out
+}
+
+const FORM_FOOTER_GAP: f32 = 14.0;
+const FORM_FOOTER_PAD: f32 = 18.0;
+
+/// A wrapped header and the footer own their measured space even on a short viewport. Only
+/// the middle scrolls, so validation errors cannot move Save below the bottom of the window.
+fn form_scroll(ui: &Ui, max_height: f32) -> ScrollArea {
+    let remaining = ui.available_height() - CONTROL_HEIGHT - FORM_FOOTER_GAP - ui.spacing().item_spacing.y;
+    ScrollArea::vertical()
+        .max_height(remaining.max(0.0).min(max_height))
+        .min_scrolled_height(0.0)
+        .auto_shrink([false, true])
+        .scroll_bar_visibility(widgets::scroll_bar_visibility(ui.ctx()))
+}
+
+/// Preserve the left/right alignment while there is room. Once both actions would collide,
+/// fit them together instead of letting the destructive target overlap the primary one.
+fn footer_actions(row: Rect, left: f32, right: f32) -> [Rect; 2] {
+    if left + right + 8.0 > row.width() && left > 0.0 {
+        let slots = widgets::fitted_columns(row, &[left, right], 8.0);
+        return [slots[0], slots[1]];
+    }
+    [
+        Rect::from_min_size(row.min, Vec2::new(left, row.height())),
+        Rect::from_min_max(Pos2::new((row.right() - right).max(row.left()), row.top()), row.max),
+    ]
+}
+
+fn prompt_actions(row: Rect) -> [Rect; 3] {
+    let [reset, pair] = footer_actions(row, 112.0, 82.0 * 2.0 + 8.0);
+    let slots = widgets::filled_columns(pair, 8.0, 2);
+    [reset, slots[0], slots[1]]
+}
+
+fn draw_row_text(ui: &Ui, row: Rect, spec: &RowSpec, layout: RowLayout) {
+    let top = if row_stacked(row.width(), spec.control_width) {
+        row.top() + ROW_PAD_Y
+    } else {
+        row_axis_y(row, spec.extra_height) - layout.text_height * 0.5
+    };
+    let painter = ui.painter();
+    let x = row.left() + ROW_PAD_X;
+    let desc_top = top + layout.title.size().y + 3.0;
+    painter.galley(Pos2::new(x, top), layout.title, Color32::PLACEHOLDER);
+    if let Some(desc) = layout.desc {
+        painter.galley(Pos2::new(x, desc_top), desc, Color32::PLACEHOLDER);
+    }
+}
+
+/// The horizontal centre a row's text and control share. A row that reserves height under its
+/// control for a side panel keeps that panel outside the block the axis is centred in, so the
+/// control never drifts away from its label when the panel is tall.
+fn row_axis_y(row: Rect, extra_height: f32) -> f32 {
+    row.top() + (row.height() - extra_height).max(0.0) * 0.5
+}
+
 fn control_rect(row: Rect, control_width: f32) -> Rect {
-    text_area_rect(row, control_width, CONTROL_HEIGHT)
+    text_area_rect(row, control_width, CONTROL_HEIGHT, 0.0)
 }
 
 fn section_head(
@@ -2222,8 +2250,7 @@ fn section_head(
     lead: SectionLead,
     palette: Palette,
 ) -> bool {
-    let actions: Vec<_> = action.into_iter().collect();
-    section_head_actions(app, ui, width, title, &actions, lead, palette).is_some()
+    section_head_actions(app, ui, width, title, action.as_slice(), lead, palette).is_some()
 }
 
 fn section_top_space(lead: SectionLead) -> f32 {
@@ -2233,7 +2260,6 @@ fn section_top_space(lead: SectionLead) -> f32 {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn section_head_actions(
     app: &mut App,
     ui: &mut Ui,
@@ -2282,16 +2308,16 @@ fn section_head_actions(
         heading,
     );
     let mut clicked = None;
-    for (index, ((label, icon, id), btn)) in actions
+    for (index, (&action, btn)) in actions
         .iter()
         .zip(section_action_rects(row, &widths, stacked))
         .enumerate()
     {
-        if button_at(app, ui, btn, label, *icon, ButtonKind::Quiet, *id, palette) {
+        if action_button_at(app, ui, btn, action, ButtonKind::Quiet, palette) {
             clicked = Some(index);
         }
     }
-    ui.add_space(14.0);
+    ui.add_space(SECTION_HEAD_GAP);
     clicked
 }
 
@@ -2313,65 +2339,103 @@ fn section_action_rects(row: Rect, widths: &[f32], stacked: bool) -> Vec<Rect> {
     )
 }
 
+/// Text buttons: 10 px padding on each side, an 18 px glyph and an 8 px glyph-to-label gap. The
+/// width a button reserves and the geometry it paints with come from these one values, so a
+/// button's icon matches the icon buttons beside it and its label never clips.
+const BUTTON_PAD_X: f32 = 10.0;
+const BUTTON_ICON: f32 = 18.0;
+const BUTTON_ICON_GAP: f32 = 8.0;
+
 fn button_width(ui: &Ui, label: &str, icon: Option<&str>) -> f32 {
     let text = layout_text(
         ui.ctx(),
         label,
-        FontId::new(13.0, fonts::named(fonts::SEMIBOLD)),
+        FontId::new(barehand_ui::theme::CONTROL_FONT, fonts::named(fonts::SEMIBOLD)),
         Color32::WHITE,
         f32::INFINITY,
         None,
     );
-    32.0 + text.size().x + if icon.is_some() { 23.0 } else { 0.0 }
+    let content = text.size().x
+        + if icon.is_some() {
+            BUTTON_ICON + BUTTON_ICON_GAP
+        } else {
+            0.0
+        };
+    2.0 * BUTTON_PAD_X + content
 }
 
-#[allow(clippy::too_many_arguments)]
-fn button_at(
-    app: &mut App,
+fn button_at(ui: &Ui, rect: Rect, label: &str, kind: ButtonKind, id: Id, palette: Palette) -> bool {
+    button_at_enabled(ui, rect, label, kind, id, palette, true)
+}
+
+/// [`button_at`] for a control that is temporarily not available: the same paint and label
+/// geometry, but no click or hover cursor while `enabled` is false.
+fn button_at_enabled(
     ui: &Ui,
     rect: Rect,
     label: &str,
-    icon: Option<&str>,
     kind: ButtonKind,
     id: Id,
     palette: Palette,
+    enabled: bool,
 ) -> bool {
+    let response = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
+    let response = if enabled {
+        response.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        response
+    };
+    widgets::paint_button_label(
+        ui,
+        rect,
+        &response,
+        label,
+        FontId::new(barehand_ui::theme::CONTROL_FONT, fonts::named(fonts::SEMIBOLD)),
+        kind,
+        palette,
+    );
+    enabled && response.clicked()
+}
+
+/// Section actions may include a glyph. Plain labels use the shared text-button renderer.
+fn action_button_at(
+    app: &mut App,
+    ui: &Ui,
+    rect: Rect,
+    (label, icon, id): (&str, Option<&str>, Id),
+    kind: ButtonKind,
+    palette: Palette,
+) -> bool {
+    let Some(icon) = icon else {
+        return button_at(ui, rect, label, kind, id, palette);
+    };
     let response = ui
         .interact(rect, id, Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
-    let clicked = response.clicked();
-    let style = match kind {
-        ButtonKind::Normal => widgets::ButtonKind::Secondary,
-        ButtonKind::Quiet => widgets::ButtonKind::Quiet,
-        ButtonKind::Primary => widgets::ButtonKind::Primary,
-        ButtonKind::Danger => widgets::ButtonKind::Danger,
-    };
-    let fg = widgets::paint_button(ui, rect, &response, style, palette);
-    let icon_w = if icon.is_some() { 15.0 } else { 0.0 };
-    let gap = if icon.is_some() { 8.0 } else { 0.0 };
+    let fg = widgets::paint_button(ui, rect, &response, kind, palette);
     let text = widgets::truncated_line(
         ui.ctx(),
         label,
         FontId::new(barehand_ui::theme::CONTROL_FONT, fonts::named(fonts::SEMIBOLD)),
         Color32::WHITE,
-        (rect.width() - 20.0 - icon_w - gap).max(0.0),
+        (rect.width() - 2.0 * BUTTON_PAD_X - BUTTON_ICON - BUTTON_ICON_GAP).max(0.0),
     );
-    let total = icon_w + gap + text.size().x;
-    let mut x = rect.center().x - total * 0.5;
-    if let Some(icon) = icon {
-        app.icons.paint(
-            ui.ctx(),
-            ui.painter(),
-            icon,
-            Rect::from_min_size(Pos2::new(x, rect.center().y - 7.5), Vec2::new(15.0, 15.0)),
-            fg,
-        );
-        x += icon_w + gap;
-    }
+    let x = rect.center().x - (BUTTON_ICON + BUTTON_ICON_GAP + text.size().x) * 0.5;
+    app.icons.paint(
+        ui.ctx(),
+        ui.painter(),
+        icon,
+        Rect::from_center_size(
+            Pos2::new(x + BUTTON_ICON * 0.5, rect.center().y),
+            Vec2::splat(BUTTON_ICON),
+        ),
+        fg,
+    );
+    let x = x + BUTTON_ICON + BUTTON_ICON_GAP;
     ui.painter()
         .with_clip_rect(rect.intersect(ui.clip_rect()))
         .galley_with_override_text_color(widgets::text_band_centered_top(&text, x, rect.center().y), text, fg);
-    clicked
+    response.clicked()
 }
 
 /// A 30 x 30 caption-style icon button: rounded hover plate, brighter icon and tooltip.
@@ -2401,14 +2465,17 @@ fn caption_icon_button(
 }
 
 fn toggle_at(ui: &Ui, rect: Rect, on: bool, id: Id, palette: Palette) -> bool {
-    let response = ui
-        .interact(rect, id, Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand);
     // One shared progress drives both track colour and knob position so the knob never arrives
-    // before or after its track changes state. 40x24 track with a 20px knob at 2px inset travels
-    // from centre-8 to centre+8 (2px on the left, 2px on the right, matching FreeHand `.switch`).
-    let progress = motion::fraction(ui.ctx(), id.with("position"), f32::from(on));
+    // before or after its track changes state; a switch answers on the control clock like every
+    // other hover/press/switch in the app. 40x24 track with a 20px knob at 2px inset travels from
+    // centre-8 to centre+8 (2px on the left, 2px on the right, matching FreeHand `.switch`).
+    let progress = motion::toggle(ui.ctx(), id.with("position"), on);
     let track = Rect::from_center_size(rect.center(), Vec2::new(40.0, 24.0));
+    // The track is the whole control: the 34 px row slot has no painted surface above or below
+    // it, so the hit target is the painted switch and nothing else.
+    let response = ui
+        .interact(track, id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
     let painter = ui.painter();
     painter.rect_filled(
         track,
@@ -2417,54 +2484,47 @@ fn toggle_at(ui: &Ui, rect: Rect, on: bool, id: Id, palette: Palette) -> bool {
     );
     let knob = track.center() + Vec2::new(-8.0 + 16.0 * progress, 0.0);
     painter.circle_filled(knob, 10.0, Color32::WHITE);
-    if response.has_focus() {
-        painter.rect_stroke(
-            track.expand(2.0),
-            track.height() * 0.5 + 2.0,
-            Stroke::new(1.5, palette.accent),
-            StrokeKind::Inside,
-        );
-    }
+    barehand_ui::widgets::focus_ring(
+        ui,
+        id.with("focus"),
+        track.expand(2.0),
+        track.height() * 0.5 + 2.0,
+        response.has_focus(),
+        palette,
+    );
     response.clicked()
 }
 
-fn seg_width(ui: &Ui, options: &[SegOption], metrics: SegMetrics) -> f32 {
-    barehand_ui::widgets::seg_width(ui, options, metrics)
-}
-
 fn seg_at(app: &mut App, ui: &Ui, rect: Rect, control: SegControl, palette: Palette) -> Option<usize> {
-    let SegControl {
-        options,
-        selected,
-        metrics,
-        id,
-    } = control;
     widgets::paint_segmented(
         ui,
         rect,
-        options,
-        selected,
-        metrics,
+        control,
         palette,
-        Id::unique(id),
         Some(&mut app.icons),
         widgets::SegFit::Natural,
     )
 }
 
 fn select_at(
-    _app: &mut App,
     ui: &mut Ui,
     rect: Rect,
     id: &'static str,
     selected: &str,
-    options: &[String],
+    options: &[impl AsRef<str>],
     palette: Palette,
 ) -> Option<usize> {
-    crate::gui::dropdown::select(ui, rect, id, selected, options, palette, true, 280.0)
+    crate::gui::dropdown::select(
+        ui,
+        rect,
+        id,
+        selected,
+        options,
+        palette,
+        crate::gui::dropdown::SelectStyle::Form,
+    )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn text_input_at(
     ui: &mut Ui,
     rect: Rect,
@@ -2490,7 +2550,7 @@ fn text_input_at(
 /// A read-only field in the same surface as [`text_input_at`], used for an existing Provider ID
 /// so editing a profile can never strand its credential or conversation references.
 fn read_only_text_at(ui: &mut Ui, rect: Rect, id: Id, value: &str, palette: Palette) {
-    let mut text = value.to_owned();
+    let mut text = value;
     ui.put(
         rect,
         egui::TextEdit::singleline(&mut text)
@@ -2502,12 +2562,12 @@ fn read_only_text_at(ui: &mut Ui, rect: Rect, id: Id, value: &str, palette: Pale
     );
 }
 
-fn text_area_rect(row: Rect, control_width: f32, height: f32) -> Rect {
+fn text_area_rect(row: Rect, control_width: f32, height: f32, extra_height: f32) -> Rect {
     let width = control_width.max(0.0).min((row.width() - ROW_PAD_X * 2.0).max(0.0));
     let top = if row_stacked(row.width(), control_width) {
-        row.bottom() - ROW_PAD_Y - height
+        row.bottom() - ROW_PAD_Y - extra_height - height
     } else {
-        row.center().y - height * 0.5
+        row_axis_y(row, extra_height) - height * 0.5
     };
     Rect::from_min_size(
         Pos2::new(row.right() - ROW_PAD_X - width, top),
@@ -2541,12 +2601,6 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
         SectionLead::ColumnTop,
         palette,
     );
-    let editors = ["VS Code", "Cursor", "Windsurf", "Zed"];
-    let editor_values = ["code", "cursor", "windsurf", "zed"];
-    let editor_index = editor_values
-        .iter()
-        .position(|value| *value == app.cfg.editor)
-        .unwrap_or(0);
     let specs = [
         RowSpec {
             title: t(language, "Progress updates", "进度提示"),
@@ -2579,18 +2633,10 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
             extra_height: 0.0,
         },
     ];
-    let open_row = 1;
-    let name_row = 2;
-    let conversation = specs.as_slice();
-    let heights = row_heights(ui, width, conversation);
-    let rows = allocate_run(ui, width, &heights, palette);
-    for (index, spec) in conversation.iter().enumerate() {
-        draw_row_text(ui, rows[index], spec, palette);
-    }
-    let control = control_rect(rows[0], conversation[0].control_width);
+    let controls = draw_rows(ui, width, &specs, palette);
     if toggle_at(
         ui,
-        control,
+        controls[0],
         app.cfg.progress_updates,
         Id::unique("settings-progress-updates"),
         palette,
@@ -2598,23 +2644,30 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
         app.cfg.progress_updates = !app.cfg.progress_updates;
         app.save_config();
     }
-    let editor_options: Vec<String> = editors.iter().map(|label| (*label).to_owned()).collect();
+    // Keep an editor from a hand-written config selectable without allocating two lists.
+    let editors = ["code", "cursor", "windsurf", "zed"];
+    let labels = ["VS Code", "Cursor", "Windsurf", "Zed", app.cfg.editor.as_str()];
+    let selected = editors.iter().position(|id| *id == app.cfg.editor);
+    let options = if selected.is_some() {
+        &labels[..editors.len()]
+    } else {
+        &labels[..]
+    };
     if let Some(index) = select_at(
-        app,
         ui,
-        control_rect(rows[open_row], conversation[open_row].control_width),
+        controls[1],
         "settings-editor",
-        editors[editor_index],
-        &editor_options,
+        labels[selected.unwrap_or(editors.len())],
+        options,
         palette,
-    ) {
-        app.cfg.editor = editor_values[index].to_owned();
+    ) && let Some(editor) = editors.get(index)
+    {
+        app.cfg.editor = (*editor).to_owned();
         app.save_config();
     }
-    let control = control_rect(rows[name_row], conversation[name_row].control_width);
     if toggle_at(
         ui,
-        control,
+        controls[2],
         app.cfg.auto_titles,
         Id::unique("settings-auto-titles"),
         palette,
@@ -2665,42 +2718,20 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
             extra_height: 0.0,
         },
     ];
-    let heights = row_heights(ui, width, &specs);
-    let rows = allocate_run(ui, width, &heights, palette);
-    for (index, spec) in specs.iter().enumerate() {
-        draw_row_text(ui, rows[index], spec, palette);
+    let controls = draw_rows(ui, width, &specs, palette);
+    let notifications = &mut app.cfg.notifications;
+    let mut changed = false;
+    for (rect, (id, enabled)) in controls.into_iter().zip([
+        ("settings-notify-toast", &mut notifications.toast),
+        ("settings-notify-sound", &mut notifications.sound),
+        ("settings-notify-taskbar", &mut notifications.taskbar_flash),
+    ]) {
+        if toggle_at(ui, rect, *enabled, Id::unique(id), palette) {
+            *enabled = !*enabled;
+            changed = true;
+        }
     }
-    let toast_rect = control_rect(rows[0], specs[0].control_width);
-    if toggle_at(
-        ui,
-        toast_rect,
-        app.cfg.notifications.toast,
-        Id::unique("settings-notify-toast"),
-        palette,
-    ) {
-        app.cfg.notifications.toast = !app.cfg.notifications.toast;
-        app.save_config();
-    }
-    let sound_rect = control_rect(rows[1], specs[1].control_width);
-    if toggle_at(
-        ui,
-        sound_rect,
-        app.cfg.notifications.sound,
-        Id::unique("settings-notify-sound"),
-        palette,
-    ) {
-        app.cfg.notifications.sound = !app.cfg.notifications.sound;
-        app.save_config();
-    }
-    let taskbar_rect = control_rect(rows[2], specs[2].control_width);
-    if toggle_at(
-        ui,
-        taskbar_rect,
-        app.cfg.notifications.taskbar_flash,
-        Id::unique("settings-notify-taskbar"),
-        palette,
-    ) {
-        app.cfg.notifications.taskbar_flash = !app.cfg.notifications.taskbar_flash;
+    if changed {
         app.save_config();
     }
 
@@ -2714,19 +2745,11 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
         palette,
     );
     let leave_options = [
-        SegOption {
-            label: t(language, "Off", "关闭"),
-            glyph: None,
-        },
-        SegOption {
-            label: t(language, "Prevent sleep", "仅阻止睡眠"),
-            glyph: None,
-        },
-        SegOption {
-            label: t(language, "Keep awake", "屏幕常亮"),
-            glyph: None,
-        },
-    ];
+        t(language, "Off", "关闭"),
+        t(language, "Prevent sleep", "仅阻止睡眠"),
+        t(language, "Keep awake", "屏幕常亮"),
+    ]
+    .map(text_segment);
     let leave_selected = match app.cfg.leave_mode {
         LeaveMode::Off => 0,
         LeaveMode::PreventSleep => 1,
@@ -2775,21 +2798,21 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
             extra_height: 0.0,
         },
         RowSpec {
-            title: t(language, "Stream silence timeout", "响应流静默超时"),
+            title: t(language, "Stream silence timeout (ms)", "响应流静默超时（毫秒）"),
             desc: Some(t(
                 language,
-                "Milliseconds without response data before the stream is treated as interrupted.",
-                "多少毫秒收不到响应数据后，将流视为中断。",
+                "How long the stream may go without response data before it is treated as interrupted.",
+                "多久收不到响应数据后，将流视为中断。",
             )),
             control_width: 128.0,
             extra_height: 0.0,
         },
         RowSpec {
-            title: t(language, "Retry wait budget", "重试等待预算"),
+            title: t(language, "Retry wait budget (s)", "重试等待预算（秒）"),
             desc: Some(t(
                 language,
-                "Optional cap on accumulated retry waits per model call, in seconds. Leave empty for no cap.",
-                "单次模型调用累计重试等待的上限，单位为秒。留空表示不限制。",
+                "Optional cap on accumulated retry waits per model call. Leave empty for no cap.",
+                "单次模型调用累计重试等待的上限。留空表示不限制。",
             )),
             control_width: 128.0,
             extra_height: 0.0,
@@ -2805,16 +2828,11 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
             extra_height: 0.0,
         },
     ];
-    let heights = row_heights(ui, width, &specs);
-    let rows = allocate_run(ui, width, &heights, palette);
-    for (index, spec) in specs.iter().enumerate() {
-        draw_row_text(ui, rows[index], spec, palette);
-    }
-
+    let controls = draw_rows(ui, width, &specs, palette);
     if let Some(index) = seg_at(
         app,
         ui,
-        control_rect(rows[0], specs[0].control_width),
+        controls[0],
         SegControl {
             options: &leave_options,
             selected: leave_selected,
@@ -2829,73 +2847,53 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
             app.save_config();
         }
     }
-    let headless_rect = control_rect(rows[1], specs[1].control_width);
-    let changed = text_input_at(
-        ui,
-        headless_rect,
-        Id::unique("settings-headless"),
-        &mut state.headless_draft,
-        "1",
-        false,
-        palette,
-    );
-    let value = state.headless_draft.trim().parse::<u32>().ok();
-    if changed && let Some(value) = value.filter(|value| *value > 0 && *value != app.cfg.headless_max_instances) {
-        app.cfg.headless_max_instances = value;
+    let cfg = &mut app.cfg;
+    let mut edited = false;
+    for (rect, (id, draft, hint, range, saved)) in controls[1..5].iter().zip([
+        (
+            "settings-headless",
+            &mut state.headless_draft,
+            "1",
+            1..=u32::MAX,
+            &mut cfg.headless_max_instances,
+        ),
+        (
+            "settings-request-retries",
+            &mut state.request_retries_draft,
+            "4",
+            0..=100,
+            &mut cfg.request_max_retries,
+        ),
+        (
+            "settings-stream-retries",
+            &mut state.stream_retries_draft,
+            "5",
+            0..=100,
+            &mut cfg.stream_max_retries,
+        ),
+        (
+            "settings-stream-idle",
+            &mut state.idle_timeout_draft,
+            "300000",
+            1..=86_400_000,
+            &mut cfg.stream_idle_timeout_ms,
+        ),
+    ]) {
+        if text_input_at(ui, *rect, Id::unique(id), draft, hint, false, palette)
+            && let Ok(value) = draft.trim().parse::<u32>()
+            && range.contains(&value)
+            && value != *saved
+        {
+            *saved = value;
+            edited = true;
+        }
+    }
+    if edited {
         app.save_config();
     }
-    let request_rect = control_rect(rows[2], specs[2].control_width);
     let changed = text_input_at(
         ui,
-        request_rect,
-        Id::unique("settings-request-retries"),
-        &mut state.request_retries_draft,
-        "4",
-        false,
-        palette,
-    );
-    let value = state.request_retries_draft.trim().parse::<u32>().ok();
-    if changed && let Some(value) = value.filter(|value| *value <= 100 && *value != app.cfg.request_max_retries) {
-        app.cfg.request_max_retries = value;
-        app.save_config();
-    }
-    let stream_rect = control_rect(rows[3], specs[3].control_width);
-    let changed = text_input_at(
-        ui,
-        stream_rect,
-        Id::unique("settings-stream-retries"),
-        &mut state.stream_retries_draft,
-        "5",
-        false,
-        palette,
-    );
-    let value = state.stream_retries_draft.trim().parse::<u32>().ok();
-    if changed && let Some(value) = value.filter(|value| *value <= 100 && *value != app.cfg.stream_max_retries) {
-        app.cfg.stream_max_retries = value;
-        app.save_config();
-    }
-    let idle_rect = control_rect(rows[4], specs[4].control_width);
-    let changed = text_input_at(
-        ui,
-        idle_rect,
-        Id::unique("settings-stream-idle"),
-        &mut state.idle_timeout_draft,
-        "300000",
-        false,
-        palette,
-    );
-    let value = state.idle_timeout_draft.trim().parse::<u32>().ok();
-    if changed
-        && let Some(value) =
-            value.filter(|value| (1..=86_400_000).contains(value) && *value != app.cfg.stream_idle_timeout_ms)
-    {
-        app.cfg.stream_idle_timeout_ms = value;
-        app.save_config();
-    }
-    let budget_rect = control_rect(rows[5], specs[5].control_width);
-    let changed = text_input_at(
-        ui,
-        budget_rect,
+        controls[5],
         Id::unique("settings-retry-budget"),
         &mut state.retry_budget_draft,
         "None",
@@ -2921,10 +2919,9 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
             app.save_config();
         }
     }
-    let network_rect = control_rect(rows[6], specs[6].control_width);
     if toggle_at(
         ui,
-        network_rect,
+        controls[6],
         app.cfg.unbounded_connection_retries,
         Id::unique("settings-wait-network"),
         palette,
@@ -2959,16 +2956,12 @@ fn draw_side_chat_prompt(app: &mut App, ui: &mut Ui, state: &mut SettingsState, 
         control_width,
         extra_height: 0.0,
     };
-    let height = measure_row(ui, width, &spec);
-    let rows = allocate_run(ui, width, &[height], palette);
-    draw_row_text(ui, rows[0], &spec, palette);
+    let controls = draw_rows(ui, width, &[spec], palette);
     if button_at(
-        app,
         ui,
-        control_rect(rows[0], control_width),
+        controls[0],
         edit_label,
-        None,
-        ButtonKind::Normal,
+        ButtonKind::Secondary,
         Id::unique("settings-side-chat-edit"),
         palette,
     ) {
@@ -3020,7 +3013,7 @@ fn draw_side_prompt_editor(app: &mut App, ctx: &Context, state: &mut SettingsSta
     let cancel_label = t(language, "Cancel", "取消");
     let save_label = t(language, "Save", "保存");
     let input_id = Id::unique("settings-side-prompt-input");
-    let mut text = editor.text.clone();
+    let mut text = editor.text;
     let mut focus = editor.focus;
     let (action, dismissed) = pages::form_popup(
         ctx,
@@ -3047,19 +3040,23 @@ fn draw_side_prompt_editor(app: &mut App, ctx: &Context, state: &mut SettingsSta
             ));
             ui.add_space(12.0);
             let mut action = SidePromptDialogAction::Keep;
+            // The field's surface sits 20 px inside the 14 px rounded sheet: it takes the popover
+            // item radius rather than repeating the sheet's own corner.
             let card = egui::Frame::new()
                 .fill(palette.fill)
                 .stroke(Stroke::new(1.0, palette.hair))
-                .corner_radius(14.0)
+                .corner_radius(barehand_ui::theme::MENU_ITEM_RADIUS)
                 .inner_margin(egui::Margin::symmetric(14, 12));
             card.show(ui, |ui| {
                 if focus {
                     ctx.memory_mut(|memory| memory.request_focus(input_id));
                 }
+                let height = (ui.available_height() - 8.0 - CONTROL_HEIGHT).clamp(0.0, 200.0);
                 egui::ScrollArea::vertical()
                     .id_salt("settings-side-prompt-scroll")
-                    .max_height(200.0)
-                    .min_scrolled_height(200.0)
+                    .max_height(height)
+                    .min_scrolled_height(0.0)
+                    .scroll_bar_visibility(widgets::scroll_bar_visibility(ctx))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let response = ui.add(
@@ -3080,25 +3077,15 @@ fn draw_side_prompt_editor(app: &mut App, ctx: &Context, state: &mut SettingsSta
                 ui.add_space(8.0);
                 let row_width = ui.available_width();
                 let (row_rect, _) = ui.allocate_exact_size(Vec2::new(row_width, 34.0), Sense::hover());
-                let use_rect = Rect::from_min_size(row_rect.min, Vec2::new(112.0, 34.0));
-                let save_rect = Rect::from_min_size(
-                    Pos2::new(row_rect.right() - 82.0, row_rect.top()),
-                    Vec2::new(82.0, 34.0),
-                );
-                let cancel_rect = Rect::from_min_size(
-                    Pos2::new(save_rect.left() - 8.0 - 82.0, row_rect.top()),
-                    Vec2::new(82.0, 34.0),
-                );
-                let painter = ui.painter().clone();
-                if super::overlays::dialog_button(ui, &painter, ctx, use_rect, use_default_label, false, false, palette)
-                {
+                let [use_rect, cancel_rect, save_rect] = prompt_actions(row_rect);
+                if super::overlays::dialog_button(ui, use_rect, use_default_label, ButtonKind::Secondary, palette) {
                     text = super::side_chat::DEFAULT_PROMPT.to_owned();
                     focus = true;
                 }
-                if super::overlays::dialog_button(ui, &painter, ctx, cancel_rect, cancel_label, false, false, palette) {
+                if super::overlays::dialog_button(ui, cancel_rect, cancel_label, ButtonKind::Secondary, palette) {
                     action = SidePromptDialogAction::Cancel;
                 }
-                if super::overlays::dialog_button(ui, &painter, ctx, save_rect, save_label, true, false, palette) {
+                if super::overlays::dialog_button(ui, save_rect, save_label, ButtonKind::Primary, palette) {
                     action = SidePromptDialogAction::Save;
                 }
             });
@@ -3132,8 +3119,7 @@ fn draw_side_prompt_editor(app: &mut App, ctx: &Context, state: &mut SettingsSta
 /// The first category heading on the page stays "Interface" while the rail/tab is "Appearance".
 const APPEARANCE_SECTION: (&str, &str) = ("Interface", "界面");
 
-fn draw_appearance_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width: f32, palette: Palette) {
-    let _ = state;
+fn draw_appearance_page(app: &mut App, ui: &mut Ui, width: f32, palette: Palette) {
     let language = app.cfg.language;
     section_head(
         app,
@@ -3159,26 +3145,8 @@ fn draw_appearance_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, w
             glyph: Some("moon"),
         },
     ];
-    let density_options = [
-        SegOption {
-            label: t(language, "Comfortable", "宽松"),
-            glyph: None,
-        },
-        SegOption {
-            label: t(language, "Compact", "紧凑"),
-            glyph: None,
-        },
-    ];
-    let language_options = [
-        SegOption {
-            label: i18n::OPTIONS[0].0,
-            glyph: None,
-        },
-        SegOption {
-            label: i18n::OPTIONS[1].0,
-            glyph: None,
-        },
-    ];
+    let density_options = [t(language, "Comfortable", "宽松"), t(language, "Compact", "紧凑")].map(text_segment);
+    let language_options = i18n::OPTIONS.map(|(label, _)| text_segment(label));
     let font_options = [
         t(language, "System", "系统"),
         t(language, "Serif", "衬线"),
@@ -3235,15 +3203,11 @@ fn draw_appearance_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, w
             extra_height: 0.0,
         },
     ];
-    let heights = row_heights(ui, width, &specs);
-    let rows = allocate_run(ui, width, &heights, palette);
-    for (index, spec) in specs.iter().enumerate() {
-        draw_row_text(ui, rows[index], spec, palette);
-    }
+    let controls = draw_rows(ui, width, &specs, palette);
     if let Some(index) = seg_at(
         app,
         ui,
-        control_rect(rows[0], specs[0].control_width),
+        controls[0],
         SegControl {
             options: &theme_options,
             selected: theme_selected,
@@ -3259,7 +3223,7 @@ fn draw_appearance_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, w
     if let Some(index) = seg_at(
         app,
         ui,
-        control_rect(rows[1], specs[1].control_width),
+        controls[1],
         SegControl {
             options: &language_options,
             selected: language_selected,
@@ -3282,7 +3246,7 @@ fn draw_appearance_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, w
     if let Some(index) = seg_at(
         app,
         ui,
-        control_rect(rows[2], specs[2].control_width),
+        controls[2],
         SegControl {
             options: &density_options,
             selected: density_selected,
@@ -3295,6 +3259,8 @@ fn draw_appearance_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, w
         app.save_config();
     }
 
+    draw_sidebar_limits(app, ui, width, palette);
+
     section_head(
         app,
         ui,
@@ -3304,10 +3270,20 @@ fn draw_appearance_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, w
         SectionLead::BetweenSections,
         palette,
     );
-    let sizes = [12.0_f32, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 20.0, 22.0];
+    let sizes = [
+        (12.0_f32, "12 px"),
+        (13.0, "13 px"),
+        (14.0, "14 px"),
+        (15.0, "15 px"),
+        (16.0, "16 px"),
+        (17.0, "17 px"),
+        (18.0, "18 px"),
+        (20.0, "20 px"),
+        (22.0, "22 px"),
+    ];
     let size_selected = sizes
         .iter()
-        .position(|size| (*size - app.cfg.font_size).abs() < 0.01)
+        .position(|(size, _)| (*size - app.cfg.font_size).abs() < 0.01)
         .unwrap_or(2);
     let specs = [
         RowSpec {
@@ -3327,36 +3303,139 @@ fn draw_appearance_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, w
             extra_height: 0.0,
         },
     ];
-    let heights = row_heights(ui, width, &specs);
-    let rows = allocate_run(ui, width, &heights, palette);
-    for (index, spec) in specs.iter().enumerate() {
-        draw_row_text(ui, rows[index], spec, palette);
-    }
-    let options: Vec<String> = font_options.iter().map(|label| (*label).to_owned()).collect();
+    let controls = draw_rows(ui, width, &specs, palette);
     if let Some(index) = select_at(
-        app,
         ui,
-        control_rect(rows[0], specs[0].control_width),
+        controls[0],
         "settings-font",
         font_options[font_selected],
-        &options,
+        &font_options,
         palette,
     ) {
         app.cfg.font = [FontChoice::System, FontChoice::Serif, FontChoice::Mono][index];
         app.save_config();
     }
-    let size_options: Vec<String> = sizes.iter().map(|size| format!("{} px", *size as u32)).collect();
+    let size_options = sizes.map(|(_, label)| label);
     if let Some(index) = select_at(
-        app,
         ui,
-        control_rect(rows[1], specs[1].control_width),
+        controls[1],
         "settings-font-size",
-        &size_options[size_selected],
+        size_options[size_selected],
         &size_options,
         palette,
     ) {
-        app.cfg.font_size = sizes[index];
+        app.cfg.font_size = sizes[index].0;
         app.save_config();
+    }
+}
+
+fn draw_sidebar_limits(app: &mut App, ui: &mut Ui, width: f32, palette: Palette) {
+    use barehand_core::config::{SIDEBAR_LIMIT_MAX, SIDEBAR_LIMIT_MIN, SidebarLimits};
+    let language = app.cfg.language;
+    // Keep the heading height (and the stepper under the pointer) stable after the first edit.
+    let reset = Some((t(language, "Reset", "重置"), None, Id::unique("sidebar-limits-reset")));
+    if section_head(
+        app,
+        ui,
+        width,
+        t(language, "Sidebar", "侧边栏"),
+        reset,
+        SectionLead::BetweenSections,
+        palette,
+    ) && !app.cfg.sidebar_limits.is_default()
+    {
+        app.cfg.sidebar_limits = SidebarLimits::default();
+        app.save_config();
+    }
+    let specs = [
+        (
+            t(language, "Conversations", "对话"),
+            t(
+                language,
+                "Recent conversations outside projects",
+                "显示多少条不属于项目的最近对话",
+            ),
+        ),
+        (
+            t(language, "Sessions per project", "每个项目的会话"),
+            t(
+                language,
+                "Recent sessions in each expanded project",
+                "每个展开的项目显示多少条最近会话",
+            ),
+        ),
+        (
+            t(language, "Projects", "项目"),
+            t(
+                language,
+                "Projects shown before View all",
+                "点击「查看全部」前显示多少个项目",
+            ),
+        ),
+    ]
+    .map(|(title, desc)| RowSpec {
+        title,
+        desc: Some(desc),
+        control_width: 132.0,
+        extra_height: 0.0,
+    });
+    let controls = draw_rows(ui, width, &specs, palette);
+    let limits = &mut app.cfg.sidebar_limits;
+    let fields = [
+        ("conversations", &mut limits.conversations),
+        ("sessions", &mut limits.sessions),
+        ("projects", &mut limits.projects),
+    ];
+    let mut save = false;
+    for ((name, value), rect) in fields.into_iter().zip(controls) {
+        let id = Id::unique(("sidebar-limit", name));
+        let side = CONTROL_HEIGHT.min(rect.width() / 3.0);
+        let minus = Rect::from_min_size(rect.min, Vec2::new(side, CONTROL_HEIGHT));
+        let plus = minus.translate(Vec2::new(rect.width() - side, 0.0));
+        let field = rect.shrink2(Vec2::new(side + 6.0, 0.0));
+        let response = ui
+            .put(
+                field,
+                egui::DragValue::new(value)
+                    .range(SIDEBAR_LIMIT_MIN..=SIDEBAR_LIMIT_MAX)
+                    .min_size(field.size())
+                    .update_while_editing(false),
+            )
+            .on_hover_text(t(
+                language,
+                "Drag or click to enter a number from 1 to 60",
+                "拖动调整，或点击输入 1 到 60 之间的数字",
+            ));
+        // Reflect a drag immediately, but don't queue a config write on every frame.
+        save |= response.drag_stopped() || (response.changed() && !response.dragged());
+        if button_at_enabled(
+            ui,
+            minus,
+            "−",
+            ButtonKind::Secondary,
+            id.with("minus"),
+            palette,
+            *value > SIDEBAR_LIMIT_MIN,
+        ) {
+            *value -= 1;
+            save = true;
+        }
+        if button_at_enabled(
+            ui,
+            plus,
+            "+",
+            ButtonKind::Secondary,
+            id.with("plus"),
+            palette,
+            *value < SIDEBAR_LIMIT_MAX,
+        ) {
+            *value += 1;
+            save = true;
+        }
+    }
+    if save {
+        app.save_config();
+        ui.ctx().request_repaint();
     }
 }
 
@@ -3371,25 +3450,13 @@ fn models_view_key(view: ModelsView) -> &'static str {
     }
 }
 
-/// Replace the Models subpage's remembered exit snapshot with an invisible shape. Called whenever
-/// the Models tab is not the visible page (and when the sheet closes), so leaving the tab or the
-/// sheet cannot replay the page's contents as a ghost over the next surface.
-fn forget_models_subpage_snapshot(ctx: &Context, layer: egui::LayerId, state: &SettingsState) {
-    let Some(view) = state.models_view_last else {
-        return;
-    };
+/// Replace a remembered exit snapshot with an invisible shape so the ghost is released at once.
+fn forget_snapshot(ctx: &Context, layer: egui::LayerId, id: Id) {
     let painter = ctx.layer_painter(layer);
     let start = motion::mark(ctx, layer);
     painter.add(egui::Shape::Noop);
     let end = motion::mark(ctx, layer);
-    motion::remember_slide(
-        ctx,
-        Id::unique(("settings-models-page", models_view_key(view))),
-        layer,
-        start..end,
-        Vec2::ZERO,
-        motion::SLIDE_SECONDS,
-    );
+    motion::remember_slide(ctx, id, layer, start..end, Vec2::ZERO, motion::SLIDE_SECONDS);
 }
 
 fn draw_models_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width: f32, palette: Palette) {
@@ -3550,83 +3617,43 @@ fn draw_models_view(
 
 fn hero_info(app: &App) -> Option<HeroInfo> {
     let language = app.cfg.language;
-    if let Some(reference) = app.cfg.default_model()
-        && let Some(connection) = app
+    let default_pair = app.cfg.default_model().and_then(|reference| {
+        let connection = app.connections.iter().find(|c| c.id == reference.provider)?;
+        let model = connection.models.iter().find(|m| m.id == reference.model)?;
+        Some((connection, model))
+    });
+    let pair = default_pair.or_else(|| {
+        let connection = app
             .connections
             .iter()
-            .find(|connection| connection.id == reference.provider)
-        && let Some(model) = connection.models.iter().find(|model| model.id == reference.model)
-    {
-        let (status, ready) = connection_status(connection, language);
-        return Some(HeroInfo {
-            connection_id: connection.id.clone(),
-            service_id: connection.service.id.to_owned(),
-            model_id: model.id.clone(),
-            service_name: connection.label.clone(),
-            model_label: if model.label.trim().is_empty() {
-                model.id.clone()
-            } else {
-                model.label.clone()
-            },
-            status,
-            ready,
-        });
-    }
-    if let Some(connection) = app
-        .connections
-        .iter()
-        .find(|connection| connection.config.is_some() && connection.service.supported && !connection.models.is_empty())
-    {
+            .find(|c| c.config.is_some() && c.service.supported && !c.models.is_empty())
+            .or_else(|| {
+                app.connections
+                    .iter()
+                    .find(|c| c.service.supported && !c.models.is_empty())
+            })?;
         let model = connection
             .default_model
             .as_deref()
-            .and_then(|id| connection.models.iter().find(|model| model.id == id))
-            .or_else(|| connection.models.first());
-        if let Some(model) = model {
-            let (status, ready) = connection_status(connection, language);
-            return Some(HeroInfo {
-                connection_id: connection.id.clone(),
-                service_id: connection.service.id.to_owned(),
-                model_id: model.id.clone(),
-                service_name: connection.label.clone(),
-                model_label: if model.label.trim().is_empty() {
-                    model.id.clone()
-                } else {
-                    model.label.clone()
-                },
-                status,
-                ready,
-            });
-        }
-    }
-    for connection in app
-        .connections
-        .iter()
-        .filter(|connection| connection.service.supported && !connection.models.is_empty())
-    {
-        let model = connection
-            .default_model
-            .as_deref()
-            .and_then(|id| connection.models.iter().find(|model| model.id == id))
-            .or_else(|| connection.models.first());
-        if let Some(model) = model {
-            let (status, ready) = connection_status(connection, language);
-            return Some(HeroInfo {
-                connection_id: connection.id.clone(),
-                service_id: connection.service.id.to_owned(),
-                model_id: model.id.clone(),
-                service_name: connection.label.clone(),
-                model_label: if model.label.trim().is_empty() {
-                    model.id.clone()
-                } else {
-                    model.label.clone()
-                },
-                status,
-                ready,
-            });
-        }
-    }
-    None
+            .and_then(|id| connection.models.iter().find(|m| m.id == id))
+            .or_else(|| connection.models.first())?;
+        Some((connection, model))
+    })?;
+    let (connection, model) = pair;
+    let (status, ready) = connection_status(connection, language);
+    Some(HeroInfo {
+        connection_id: connection.id.clone(),
+        service_id: connection.service.id.to_owned(),
+        model_id: model.id.clone(),
+        service_name: connection.label.clone(),
+        model_label: if model.label.trim().is_empty() {
+            model.id.clone()
+        } else {
+            model.label.clone()
+        },
+        status,
+        ready,
+    })
 }
 
 struct HeroInfo {
@@ -3797,16 +3824,15 @@ fn draw_service_mark(
 ) {
     let mark = model
         .and_then(|(model_id, label)| super::model_picker::model_mark(model_id, label))
-        .map(|mark| (mark, palette.ink))
-        .or_else(|| service_mark(service_id, &palette));
-    if let Some((mark, color)) = mark {
+        .or_else(|| service_mark(service_id));
+    if let Some(mark) = mark {
         let size = if large { 34.0 } else { 24.0 };
         app.icons.paint_mark(
             ui.ctx(),
             ui.painter(),
             mark,
             Rect::from_center_size(box_rect.center(), Vec2::new(size, size)),
-            color,
+            palette.ink,
         );
         return;
     }
@@ -3832,13 +3858,12 @@ fn draw_service_mark(
         diameter,
         None,
     );
-    painter.galley(
-        Pos2::new(
-            box_rect.center().x - letter.size().x * 0.5,
-            box_rect.center().y - letter.size().y * 0.5,
-        ),
+    // The letter's line box, not its default-leading bounds, shares the circle's centre.
+    widgets::paint_galley_text_band_centered(
+        painter,
+        box_rect.center().x - letter.size().x * 0.5,
+        box_rect.center().y,
         letter,
-        Color32::PLACEHOLDER,
     );
 }
 
@@ -4017,7 +4042,8 @@ fn draw_connection_rows(
         f32::INFINITY,
         None,
     );
-    let badge_w = 8.0 + 13.0 + 5.0 + default_text_galley.size().x + 10.0;
+    // 8 px on each side of the check mark and its label: the badge's insets are symmetric.
+    let badge_w = 8.0 + 13.0 + 5.0 + default_text_galley.size().x + 8.0;
     let dot_galley = layout_text(
         ui.ctx(),
         "·",
@@ -4027,43 +4053,27 @@ fn draw_connection_rows(
         Some(19.5),
     );
     let dot_w = dot_galley.size().x;
-    let text_widths: Vec<f32> = rows
+    let galleys: Vec<_> = rows
         .iter()
-        .map(|row| connection_text_width(width, row.is_default, badge_w))
-        .collect();
-    let title_galleys: Vec<Arc<egui::Galley>> = rows
-        .iter()
-        .zip(&text_widths)
-        .map(|(row, text_width)| {
-            layout_text(
+        .map(|row| {
+            let text_width = connection_text_width(width, row.is_default, badge_w);
+            let title = layout_text(
                 ui.ctx(),
                 &row.name,
                 FontId::new(14.0, fonts::named(fonts::SEMIBOLD)),
                 palette.ink,
-                *text_width,
+                text_width,
                 Some(19.6),
-            )
-        })
-        .collect();
-    let status_galleys: Vec<Arc<egui::Galley>> = rows
-        .iter()
-        .map(|row| {
-            layout_text(
+            );
+            let status = layout_text(
                 ui.ctx(),
                 &row.status,
                 FontId::new(12.0, fonts::regular()),
                 if row.ready { palette.ok } else { palette.amber },
                 f32::INFINITY,
                 Some(18.0),
-            )
-        })
-        .collect();
-    let model_galleys: Vec<Option<Arc<egui::Galley>>> = rows
-        .iter()
-        .zip(&text_widths)
-        .zip(&status_galleys)
-        .map(|((row, text_width), status)| {
-            (!row.model_label.trim().is_empty()).then(|| {
+            );
+            let model = (!row.model_label.trim().is_empty()).then(|| {
                 let available = (text_width - status.size().x - dot_w - 16.0).max(20.0);
                 layout_text(
                     ui.ctx(),
@@ -4073,22 +4083,19 @@ fn draw_connection_rows(
                     available,
                     Some(19.5),
                 )
-            })
+            });
+            (title, status, model)
         })
         .collect();
-    let heights: Vec<f32> = (0..rows.len())
-        .map(|index| {
-            let status_h = status_galleys[index].size().y;
-            let detail_h = model_galleys[index]
-                .as_ref()
-                .map_or(status_h, |model| model.size().y.max(status_h));
-            connection_row_height(title_galleys[index].size().y, detail_h)
-        })
-        .collect();
-    let row_rects = allocate_run(ui, width, &heights, palette);
+    let heights = galleys.iter().map(|(title, status, model)| {
+        let detail_h = model
+            .as_ref()
+            .map_or(status.size().y, |model| model.size().y.max(status.size().y));
+        connection_row_height(title.size().y, detail_h)
+    });
+    let row_rects = allocate_run(ui, width, heights, palette);
     let mut clicked = None;
-    for (index, row) in rows.iter().enumerate() {
-        let rect = row_rects[index];
+    for (rect, (row, (title, status_galley, model_galley))) in row_rects.into_iter().zip(rows.iter().zip(&galleys)) {
         let response = ui
             .interact(
                 rect,
@@ -4120,10 +4127,7 @@ fn draw_connection_rows(
             None
         };
         let text_x = rect.left() + 20.0 + 28.0 + 14.0;
-        let title = &title_galleys[index];
-        let status_galley = &status_galleys[index];
-        let model_galley = model_galleys[index].as_ref();
-        let subtitle_h = model_galley.map_or(status_galley.size().y, |model| {
+        let subtitle_h = model_galley.as_ref().map_or(status_galley.size().y, |model| {
             model.size().y.max(status_galley.size().y)
         });
         let content_h = title.size().y + 2.0 + subtitle_h;
@@ -4211,22 +4215,14 @@ fn draw_connection_form(
         return;
     };
     let language = app.cfg.language;
-    let title = if service.id == "custom" {
-        if state.editing {
-            format!(
-                "{} {}",
-                t(language, "Edit", "编辑"),
-                connection_label(app, connection_id, service.name)
-            )
-        } else {
-            t(language, "Connect Your Custom Service", "连接你的自定义服务").to_owned()
-        }
-    } else if state.editing {
+    let title = if state.editing {
         format!(
             "{} {}",
             t(language, "Edit", "编辑"),
             connection_label(app, connection_id, service.name)
         )
+    } else if service.id == "custom" {
+        t(language, "Connect Your Custom Service", "连接你的自定义服务").to_owned()
     } else {
         format!("{} {}", t(language, "Connect", "连接"), service.name)
     };
@@ -4236,71 +4232,22 @@ fn draw_connection_form(
     let oauth = auth_owns_base(service);
     let minimal = add_form_is_sign_in_only(service, state.editing);
     let can_fetch = model_discovery::supports(service);
-    let discovery_base = {
-        let base = state.base_draft.trim();
-        if base.is_empty() {
-            service.default_base.trim().to_owned()
-        } else {
-            base.to_owned()
-        }
-    };
-    let discovery_style = if service.id == "custom" {
-        state.style_draft
-    } else {
-        app.cfg
-            .connections
-            .get(connection_id)
-            .and_then(|config| config.api_style)
-            .unwrap_or(service.api_style)
-    };
-    state.model_discovery.sync_target(&discovery_base, discovery_style);
-    if let Some(result) = state.model_discovery.poll() {
-        if service.id == "chatgpt" {
-            // A plan catalog request may have rotated and saved the refresh token.
-            app.refresh_runtime();
-        }
-        match result {
-            Ok(models) => {
-                let added = merge_discovered_models(service, &mut state.saved_models, &models);
-                let selected = select_first_default(service, &mut state.model_draft, &models);
-                let count = models.len();
-                let message = match (added > 0, selected) {
-                    (true, true) => format!(
-                        "Found {count} models. Added {added} to the saved list; the first is selected. Save the connection to keep them."
-                    ),
-                    (true, false) => format!(
-                        "Found {count} models. Added {added} to the saved list. Save the connection to keep them."
-                    ),
-                    (false, true) => {
-                        format!("Found {count} models. The first is selected. Save the connection to keep it.")
-                    }
-                    (false, false) => {
-                        format!("Found {count} models. No new saved models.")
-                    }
-                };
-                state.model_discovery.set_note(DiscoveryNoteTone::Ok, message);
-            }
-            Err(message) => {
-                state.model_discovery.set_note(DiscoveryNoteTone::Error, message);
-            }
-        }
-    }
 
     let fetch_label = if state.model_discovery.worker.is_some() {
         t(language, "Fetching models…", "正在获取模型…")
     } else {
         t(language, "Fetch models", "获取模型")
     };
-    let mut actions: Vec<(&str, Option<&str>, Id)> = Vec::new();
-    if can_fetch {
-        actions.push((
+    let actions = [
+        (
             fetch_label,
             Some("refresh"),
             Id::unique(("settings-fetch-models", service.id)),
-        ));
-    }
-    actions.push((t(language, "Cancel", "取消"), None, Id::unique("settings-form-cancel")));
-    let clicked = section_head_actions(app, ui, width, &title, &actions, SectionLead::ColumnTop, palette);
+        ),
+        (t(language, "Cancel", "取消"), None, Id::unique("settings-form-cancel")),
+    ];
+    let visible = &actions[usize::from(!can_fetch)..];
+    let clicked = section_head_actions(app, ui, width, &title, visible, SectionLead::ColumnTop, palette);
     if can_fetch && clicked == Some(0) && state.model_discovery.worker.is_none() {
         match discovery_target(app, service, state, connection_id) {
             Ok(target) => state.model_discovery.start(ui.ctx(), target),
@@ -4310,12 +4257,7 @@ fn draw_connection_form(
             }
         }
     }
-    let cancel_clicked = if can_fetch {
-        clicked == Some(1)
-    } else {
-        clicked == Some(0)
-    };
-    if cancel_clicked {
+    if clicked == Some(visible.len() - 1) {
         leave_form_to_list(state);
         return;
     }
@@ -4414,20 +4356,7 @@ fn draw_connection_form(
     } else {
         "Model ID".to_owned()
     };
-    let style_options = [
-        SegOption {
-            label: "Chat",
-            glyph: None,
-        },
-        SegOption {
-            label: "Responses",
-            glyph: None,
-        },
-        SegOption {
-            label: "Anthropic",
-            glyph: None,
-        },
-    ];
+    let style_options = ["Chat", "Responses", "Anthropic"].map(text_segment);
     let style_width = seg_width(ui, &style_options, SegMetrics::settings());
 
     let key_static;
@@ -4608,15 +4537,11 @@ fn draw_connection_form(
         });
         specs.len() - 1
     });
-    let heights = row_heights(ui, width, &specs);
-    let rows = allocate_run(ui, width, &heights, palette);
-    for (index, spec) in specs.iter().enumerate() {
-        draw_row_text(ui, rows[index], spec, palette);
-    }
+    let controls = draw_rows(ui, width, &specs, palette);
     if let Some(row) = name_row {
         text_input_at(
             ui,
-            control_rect(rows[row], specs[row].control_width),
+            controls[row],
             Id::unique("settings-connection-name"),
             &mut state.label_draft,
             &format!("e.g. {} work", service.name),
@@ -4625,7 +4550,7 @@ fn draw_connection_form(
         );
     }
     if let Some(row) = provider_id_row {
-        let rect = control_rect(rows[row], specs[row].control_width);
+        let rect = controls[row];
         if state.editing {
             read_only_text_at(
                 ui,
@@ -4644,61 +4569,34 @@ fn draw_connection_form(
             palette,
         ) {
             state.provider_id_touched = true;
+            state.model_discovery.discard();
         }
     }
     if service.auth == ServiceAuth::ApiKey {
         if text_input_at(
             ui,
-            control_rect(rows[key_row], specs[key_row].control_width),
+            controls[key_row],
             Id::unique("settings-key"),
             &mut state.key_draft,
             "Paste your API key",
             true,
             palette,
         ) {
-            state.model_discovery.reset();
+            state.model_discovery.discard();
         }
     } else if service.id == "copilot" {
-        // The sign-in keeps its device code panel under the button, so this row gives the
-        // control a slot that also holds the panel; the slot is centered in the row.
-        draw_copilot_sign_in(
-            app,
-            ui,
-            state,
-            text_area_rect(
-                rows[key_row],
-                specs[key_row].control_width,
-                CONTROL_HEIGHT + COPILOT_PANEL_EXTRA,
-            ),
-            connection_id,
-            language,
-            palette,
-        );
+        // The button sits on the row's shared axis; the device code panel hangs below it in the
+        // height the row reserves, so the label and its primary control never separate.
+        draw_copilot_sign_in(app, ui, state, controls[key_row], connection_id, language, palette);
     } else if service.id == "chatgpt" {
-        draw_chatgpt_sign_in(
-            app,
-            ui,
-            state,
-            control_rect(rows[key_row], specs[key_row].control_width),
-            connection_id,
-            language,
-            palette,
-        );
+        draw_chatgpt_sign_in(app, ui, state, controls[key_row], connection_id, language, palette);
     } else if matches!(service.id, "vertex" | "vertex-claude") {
-        draw_vertex_sign_in(
-            app,
-            ui,
-            state,
-            control_rect(rows[key_row], specs[key_row].control_width),
-            connection_id,
-            language,
-            palette,
-        );
+        draw_vertex_sign_in(app, ui, state, controls[key_row], connection_id, language, palette);
     }
     if let Some(row) = address_row {
         text_input_at(
             ui,
-            control_rect(rows[row], specs[row].control_width),
+            controls[row],
             Id::unique("settings-base"),
             &mut state.base_draft,
             &base_hint,
@@ -4709,7 +4607,7 @@ fn draw_connection_form(
     if let Some(row) = model_row {
         text_input_at(
             ui,
-            control_rect(rows[row], specs[row].control_width),
+            controls[row],
             Id::unique("settings-model"),
             &mut state.model_draft,
             &model_hint,
@@ -4728,7 +4626,7 @@ fn draw_connection_form(
         if let Some(index) = seg_at(
             app,
             ui,
-            control_rect(rows[row], specs[row].control_width),
+            controls[row],
             SegControl {
                 options: &style_options,
                 selected,
@@ -4743,7 +4641,7 @@ fn draw_connection_form(
     if let (Some(effort_row), Some(extra_row)) = (effort_row, extra_row) {
         text_input_at(
             ui,
-            control_rect(rows[effort_row], specs[effort_row].control_width),
+            controls[effort_row],
             Id::unique("settings-connection-effort"),
             &mut state.effort_draft,
             "none, minimal, low, medium, high, xhigh, max, ultra or persistent",
@@ -4752,7 +4650,7 @@ fn draw_connection_form(
         );
         text_input_at(
             ui,
-            control_rect(rows[extra_row], specs[extra_row].control_width),
+            controls[extra_row],
             Id::unique("settings-connection-extra"),
             &mut state.extra_draft,
             "e.g. {\"temperature\": 0.3}",
@@ -4763,7 +4661,7 @@ fn draw_connection_form(
     if let Some(row) = cache_interval_row {
         text_input_at(
             ui,
-            control_rect(rows[row], specs[row].control_width),
+            controls[row],
             Id::unique("settings-cache-keepalive"),
             &mut state.cache_keepalive_s_draft,
             "240",
@@ -4774,7 +4672,7 @@ fn draw_connection_form(
     if let Some(row) = cache_max_row {
         text_input_at(
             ui,
-            control_rect(rows[row], specs[row].control_width),
+            controls[row],
             Id::unique("settings-cache-keepalive-max"),
             &mut state.cache_keepalive_max_draft,
             "Auto",
@@ -4783,9 +4681,38 @@ fn draw_connection_form(
         );
     }
 
-    if model_discovery::supports(service)
-        && let Some((note, tone)) = state.model_discovery.note()
+    // Process edits before polling: a result already queued on this very frame belongs to
+    // the previous endpoint. An open model editor owns its row until Save or Cancel.
+    sync_discovery_target(state, service);
+    if state.model_editor.is_none()
+        && let Some(result) = state.model_discovery.poll()
     {
+        if service.id == "chatgpt" {
+            app.refresh_connection(connection_id);
+        }
+        match result {
+            Ok(models) => {
+                let changes = merge_discovered_models(service, &mut state.saved_models, &models);
+                let selected = select_first_default(service, &mut state.model_draft, &models);
+                let count = models.len();
+                let model_discovery::Merge { added, updated } = changes;
+                let mut message = match language {
+                    Language::English => format!("Found {count} models. Added {added}, updated {updated}."),
+                    Language::Chinese => format!("发现 {count} 个模型，新增 {added} 个，更新 {updated} 个。"),
+                };
+                if selected {
+                    message.push_str(t(language, " Selected the first model.", "已选中第一个模型。"));
+                }
+                if selected || added > 0 || updated > 0 {
+                    message.push_str(t(language, " Save the connection to keep changes.", "保存连接后生效。"));
+                }
+                state.model_discovery.set_note(DiscoveryNoteTone::Ok, message);
+            }
+            Err(message) => state.model_discovery.set_note(DiscoveryNoteTone::Error, message),
+        }
+        ui.ctx().request_repaint();
+    }
+    if can_fetch && let Some((note, tone)) = state.model_discovery.note() {
         ui.add_space(18.0);
         let color = match tone {
             DiscoveryNoteTone::Info => palette.muted,
@@ -4858,11 +4785,9 @@ fn draw_connection_form(
     if remove_w > 0.0 {
         let remove_rect = Rect::from_min_size(Pos2::new(left_x, actions_y), Vec2::new(remove_w, CONTROL_HEIGHT));
         if button_at(
-            app,
             ui,
             remove_rect,
             remove_label,
-            None,
             ButtonKind::Danger,
             Id::unique("settings-remove"),
             palette,
@@ -4884,12 +4809,10 @@ fn draw_connection_form(
         };
         let make_rect = Rect::from_min_size(Pos2::new(make_x, make_y), Vec2::new(make_w, CONTROL_HEIGHT));
         if button_at(
-            app,
             ui,
             make_rect,
             make_label,
-            None,
-            ButtonKind::Normal,
+            ButtonKind::Secondary,
             Id::unique("settings-make-default"),
             palette,
         ) {
@@ -4897,11 +4820,9 @@ fn draw_connection_form(
         }
     }
     if button_at(
-        app,
         ui,
         save_rect,
         save_label,
-        None,
         ButtonKind::Primary,
         Id::unique("settings-save-connection"),
         palette,
@@ -4935,7 +4856,6 @@ fn draw_connection_form(
 /// The Copilot row's control: start the GitHub sign-in, cancel it, or sign out. While the device
 /// flow is pending, or when it failed, the code and its actions stay visible under the button
 /// instead of living only in a fading toast.
-#[allow(clippy::too_many_arguments)]
 fn draw_copilot_sign_in(
     app: &mut App,
     ui: &mut Ui,
@@ -4952,9 +4872,7 @@ fn draw_copilot_sign_in(
         .and_then(|connection| connection.api_key.as_ref())
         .is_some()
         || state.signed_in_unsaved.as_deref() == Some(connection_id);
-    // The slot holds the control and its device code panel; the control sits at its top so the
-    // panel has the rest of the row.
-    let control = Rect::from_min_size(rect.min, Vec2::new(rect.width(), CONTROL_HEIGHT));
+    let control = rect;
     if let Some(mut flow) = state.copilot.take() {
         let finished = flow.poll();
         if let Some(code) = &flow.code {
@@ -4970,11 +4888,9 @@ fn draw_copilot_sign_in(
         }
         if !finished {
             if button_at(
-                app,
                 ui,
                 control,
                 t(language, "Cancel sign-in", "取消登录"),
-                None,
                 ButtonKind::Quiet,
                 Id::unique("settings-copilot-cancel"),
                 palette,
@@ -4990,19 +4906,7 @@ fn draw_copilot_sign_in(
         ui.ctx().request_repaint();
         match flow.done.take() {
             Some(Ok(_session)) => {
-                app.refresh_runtime();
-                state.model_discovery.reset();
-                state.remember_unsaved_sign_in(app, connection_id);
-                if let Some(service) = state
-                    .adding_service
-                    .clone()
-                    .as_deref()
-                    .and_then(|id| SERVICES.iter().find(|service| service.id == id))
-                    && model_discovery::supports(service)
-                    && let Ok(request) = discovery_target(app, service, state, connection_id)
-                {
-                    state.model_discovery.start(ui.ctx(), request);
-                }
+                signed_in_models(app, ui.ctx(), state, connection_id);
                 state.copilot_code = None;
                 state.copilot_error = None;
                 state.status =
@@ -5029,18 +4933,17 @@ fn draw_copilot_sign_in(
         state.copilot_code = None;
         let label = t(language, "Sign out", "退出登录");
         if button_at(
-            app,
             ui,
             control,
             label,
-            None,
             ButtonKind::Quiet,
             Id::unique("settings-copilot-sign-out"),
             palette,
         ) {
             match delete_api_key(connection_id) {
                 Ok(()) => {
-                    app.refresh_runtime();
+                    state.model_discovery.discard();
+                    app.refresh_connection(connection_id);
                     state.forget_unsaved_sign_in(connection_id);
                     state.status =
                         Some(t(language, "Signed out of GitHub Copilot.", "已退出 GitHub Copilot。").to_owned());
@@ -5052,12 +4955,10 @@ fn draw_copilot_sign_in(
         return;
     }
     if button_at(
-        app,
         ui,
         control,
         t(language, "Sign in with GitHub", "使用 GitHub 登录"),
-        None,
-        ButtonKind::Normal,
+        ButtonKind::Secondary,
         Id::unique("settings-copilot-sign-in"),
         palette,
     ) {
@@ -5087,7 +4988,6 @@ fn draw_copilot_sign_in(
 /// Open GitHub buttons, and the failure message in the danger colour. The code stays visible
 /// after the flow ends until the sign-in is cancelled or restarted. It rides `appear` on an id
 /// that carries the code itself, so a fresh code fades in on the shared swift curve.
-#[allow(clippy::too_many_arguments)]
 fn draw_copilot_device_code(
     app: &mut App,
     ui: &mut Ui,
@@ -5136,27 +5036,23 @@ fn draw_copilot_device_code(
             let open_label = t(language, "Open GitHub", "打开 GitHub");
             let copy_w = button_width(ui, copy_label, Some("copy"));
             let open_w = button_width(ui, open_label, Some("external"));
-            if button_at(
+            if action_button_at(
                 app,
                 ui,
                 Rect::from_min_size(Pos2::new(x, y), Vec2::new(copy_w, CONTROL_HEIGHT)),
-                copy_label,
-                Some("copy"),
-                ButtonKind::Normal,
-                Id::unique("settings-copilot-copy"),
+                (copy_label, Some("copy"), Id::unique("settings-copilot-copy")),
+                ButtonKind::Secondary,
                 palette,
             ) {
                 ui.ctx().copy_text(code.user_code.clone());
                 app.notify(t(language, "Code copied", "代码已复制"), 2.0, None);
             }
-            if button_at(
+            if action_button_at(
                 app,
                 ui,
                 Rect::from_min_size(Pos2::new(x + copy_w + 8.0, y), Vec2::new(open_w, CONTROL_HEIGHT)),
-                open_label,
-                Some("external"),
-                ButtonKind::Normal,
-                Id::unique("settings-copilot-open-github"),
+                (open_label, Some("external"), Id::unique("settings-copilot-open-github")),
+                ButtonKind::Secondary,
                 palette,
             ) {
                 let _ = barehand_platform::system::open_url(&code.verification_uri);
@@ -5178,7 +5074,6 @@ fn draw_copilot_device_code(
 }
 
 /// The ChatGPT row's control: open the browser sign-in, cancel it, or sign out.
-#[allow(clippy::too_many_arguments)]
 fn draw_chatgpt_sign_in(
     app: &mut App,
     ui: &mut Ui,
@@ -5199,11 +5094,9 @@ fn draw_chatgpt_sign_in(
         let finished = flow.poll();
         if !finished {
             if button_at(
-                app,
                 ui,
                 rect,
                 t(language, "Cancel sign-in", "取消登录"),
-                None,
                 ButtonKind::Quiet,
                 Id::unique("settings-chatgpt-cancel"),
                 palette,
@@ -5217,19 +5110,7 @@ fn draw_chatgpt_sign_in(
         ui.ctx().request_repaint();
         match flow.done.take() {
             Some(Ok(())) => {
-                app.refresh_runtime();
-                state.model_discovery.reset();
-                state.remember_unsaved_sign_in(app, connection_id);
-                if let Some(service) = state
-                    .adding_service
-                    .clone()
-                    .as_deref()
-                    .and_then(|id| SERVICES.iter().find(|service| service.id == id))
-                    && model_discovery::supports(service)
-                    && let Ok(request) = discovery_target(app, service, state, connection_id)
-                {
-                    state.model_discovery.start(ui.ctx(), request);
-                }
+                signed_in_models(app, ui.ctx(), state, connection_id);
                 state.status = Some(t(language, "Signed in with ChatGPT.", "已登录 ChatGPT。").to_owned());
                 app.notify(t(language, "ChatGPT signed in", "ChatGPT 已登录"), 4.0, Some("check"));
             }
@@ -5245,18 +5126,17 @@ fn draw_chatgpt_sign_in(
     }
     if signed_in {
         if button_at(
-            app,
             ui,
             rect,
             t(language, "Sign out", "退出登录"),
-            None,
             ButtonKind::Quiet,
             Id::unique("settings-chatgpt-sign-out"),
             palette,
         ) {
             match delete_api_key(connection_id) {
                 Ok(()) => {
-                    app.refresh_runtime();
+                    state.model_discovery.discard();
+                    app.refresh_connection(connection_id);
                     state.forget_unsaved_sign_in(connection_id);
                     state.status = Some(t(language, "Signed out of ChatGPT.", "已退出 ChatGPT。").to_owned());
                 }
@@ -5266,12 +5146,10 @@ fn draw_chatgpt_sign_in(
         return;
     }
     if button_at(
-        app,
         ui,
         rect,
         t(language, "Sign in with ChatGPT", "使用 ChatGPT 登录"),
-        None,
-        ButtonKind::Normal,
+        ButtonKind::Secondary,
         Id::unique("settings-chatgpt-sign-in"),
         palette,
     ) {
@@ -5295,7 +5173,6 @@ fn draw_chatgpt_sign_in(
 }
 
 /// The Vertex row's control: check Google Cloud credentials or forget the stored token.
-#[allow(clippy::too_many_arguments)]
 fn draw_vertex_sign_in(
     app: &mut App,
     ui: &mut Ui,
@@ -5316,11 +5193,9 @@ fn draw_vertex_sign_in(
         let finished = flow.poll();
         if !finished {
             let _ = button_at(
-                app,
                 ui,
                 rect,
                 t(language, "Checking…", "正在检查…"),
-                None,
                 ButtonKind::Quiet,
                 Id::unique("settings-vertex-checking"),
                 palette,
@@ -5359,11 +5234,9 @@ fn draw_vertex_sign_in(
     }
     if signed_in {
         if button_at(
-            app,
             ui,
             rect,
             t(language, "Forget token", "忘记令牌"),
-            None,
             ButtonKind::Quiet,
             Id::unique("settings-vertex-sign-out"),
             palette,
@@ -5381,12 +5254,10 @@ fn draw_vertex_sign_in(
         return;
     }
     if button_at(
-        app,
         ui,
         rect,
         t(language, "Check Google Cloud sign-in", "检查 Google Cloud 登录"),
-        None,
-        ButtonKind::Normal,
+        ButtonKind::Secondary,
         Id::unique("settings-vertex-sign-in"),
         palette,
     ) {
@@ -5419,6 +5290,24 @@ enum DiscoveryRequest {
     },
     /// The ChatGPT plan catalog is read with the stored account token.
     ChatGptPlan { connection_id: String, stored: String },
+}
+
+fn signed_in_models(app: &mut App, ctx: &Context, state: &mut SettingsState, connection_id: &str) {
+    app.refresh_connection(connection_id);
+    // Keep the form's normalized target. Resetting it here would immediately cancel the
+    // just-started fetch on the next frame, even if its answer was already waiting.
+    state.model_discovery.discard();
+    state.remember_unsaved_sign_in(app, connection_id);
+    if state.saved_models.is_empty()
+        && let Some(service) = state
+            .adding_service
+            .as_deref()
+            .and_then(|id| SERVICES.iter().find(|s| s.id == id))
+        && model_discovery::supports(service)
+        && let Ok(request) = discovery_target(app, service, state, connection_id)
+    {
+        state.model_discovery.start(ctx, request);
+    }
 }
 
 fn discovery_target(
@@ -5553,7 +5442,7 @@ fn draw_saved_models_section(
     }
     let title_font = FontId::new(14.0, fonts::named(fonts::SEMIBOLD));
     let subtitle_font = FontId::new(12.0, fonts::regular());
-    let text_width = (width - 44.0 - 62.0).max(0.0);
+    let text_width = (width - 44.0 - 8.0 - 62.0).max(0.0);
     let language = app.cfg.language;
     let layouts: Vec<(Arc<egui::Galley>, Arc<egui::Galley>)> = state
         .saved_models
@@ -5608,11 +5497,10 @@ fn draw_saved_models_section(
             (title, subtitle)
         })
         .collect();
-    let heights: Vec<f32> = layouts
+    let heights = layouts
         .iter()
-        .map(|(title, subtitle)| saved_model_row_height(title.size().y, subtitle.size().y))
-        .collect();
-    let row_rects = allocate_run(ui, width, &heights, palette);
+        .map(|(title, subtitle)| saved_model_row_height(title.size().y, subtitle.size().y));
+    let row_rects = allocate_run(ui, width, heights, palette);
     let mut edit = None;
     for (index, entry) in state.saved_models.iter().enumerate() {
         let row = row_rects[index];
@@ -5646,7 +5534,7 @@ fn draw_saved_models_section(
             ui,
             edit_rect,
             "pencil",
-            Id::unique(("settings-saved-model-edit", index)),
+            Id::unique(("settings-saved-model-edit", entry.id.as_str())),
             palette,
             t(language, "Edit saved model", "编辑已保存模型"),
         ) {
@@ -5698,13 +5586,10 @@ fn draw_model_editor(
         palette,
     );
     let mut remove_clicked = false;
-    egui::ScrollArea::vertical()
+    form_scroll(ui, max_body)
         .id_salt("settings-model-editor-body")
-        .max_height(max_body)
-        .auto_shrink([false, true])
-        .scroll_bar_visibility(barehand_ui::widgets::scroll_bar_visibility(ui.ctx()))
         .show(ui, |ui| {
-            ui.set_width(width);
+            let width = ui.available_width();
             let Some(editor) = state.model_editor.as_mut() else {
                 return;
             };
@@ -5766,7 +5651,6 @@ fn draw_model_editor(
                     extra_height: 0.0,
                 },
             ];
-            let heights = row_heights(ui, width, &specs);
             let error_galley = editor.error.as_deref().map(|error| {
                 layout_text(
                     ui.ctx(),
@@ -5777,69 +5661,38 @@ fn draw_model_editor(
                     Some(12.5 * 1.55),
                 )
             });
-            let rows = allocate_run(ui, width, &heights, palette);
-            for (index, spec) in specs.iter().enumerate() {
-                draw_row_text(ui, rows[index], spec, palette);
+            let controls = draw_rows(ui, width, &specs, palette);
+            for (rect, (id, value, hint)) in controls[..5].iter().zip([
+                ("settings-model-id", &mut editor.id, "model-id"),
+                (
+                    "settings-model-label",
+                    &mut editor.label,
+                    t(language, "Optional label", "可选名称"),
+                ),
+                (
+                    "settings-model-context",
+                    &mut editor.context_window,
+                    t(language, "e.g. 128000 or 128K", "例如 128000 或 128K"),
+                ),
+                (
+                    "settings-model-output",
+                    &mut editor.max_output,
+                    t(language, "e.g. 16000", "例如 16000"),
+                ),
+                (
+                    "settings-model-efforts",
+                    &mut editor.efforts,
+                    t(language, "e.g. low, medium, high", "例如 low, medium, high"),
+                ),
+            ]) {
+                text_input_at(ui, *rect, Id::unique(id), value, hint, false, palette);
             }
-            text_input_at(
-                ui,
-                control_rect(rows[0], specs[0].control_width),
-                Id::unique("settings-model-id"),
-                &mut editor.id,
-                "model-id",
-                false,
-                palette,
-            );
-            text_input_at(
-                ui,
-                control_rect(rows[1], specs[1].control_width),
-                Id::unique("settings-model-label"),
-                &mut editor.label,
-                t(language, "Optional label", "可选名称"),
-                false,
-                palette,
-            );
-            text_input_at(
-                ui,
-                control_rect(rows[2], specs[2].control_width),
-                Id::unique("settings-model-context"),
-                &mut editor.context_window,
-                t(language, "e.g. 128000 or 128K", "例如 128000 或 128K"),
-                false,
-                palette,
-            );
-            text_input_at(
-                ui,
-                control_rect(rows[3], specs[3].control_width),
-                Id::unique("settings-model-output"),
-                &mut editor.max_output,
-                t(language, "e.g. 16000", "例如 16000"),
-                false,
-                palette,
-            );
-            text_input_at(
-                ui,
-                control_rect(rows[4], specs[4].control_width),
-                Id::unique("settings-model-efforts"),
-                &mut editor.efforts,
-                t(language, "e.g. low, medium, high", "例如 low, medium, high"),
-                false,
-                palette,
-            );
             let input_options = [
-                SegOption {
-                    label: t(language, "Text", "文本"),
-                    glyph: None,
-                },
-                SegOption {
-                    label: t(language, "Text+Images", "文本+图片"),
-                    glyph: None,
-                },
-                SegOption {
-                    label: t(language, "Full modality", "全模态"),
-                    glyph: None,
-                },
-            ];
+                t(language, "Text", "文本"),
+                t(language, "Text+Images", "文本+图片"),
+                t(language, "Full modality", "全模态"),
+            ]
+            .map(text_segment);
             let selected = match editor.input_type {
                 InputType::Text => 0,
                 InputType::TextImages => 1,
@@ -5848,7 +5701,7 @@ fn draw_model_editor(
             if let Some(index) = seg_at(
                 app,
                 ui,
-                control_rect(rows[5], specs[5].control_width),
+                controls[5],
                 SegControl {
                     options: &input_options,
                     selected,
@@ -5876,32 +5729,27 @@ fn draw_model_editor(
     } else {
         t(language, "Add model", "添加模型")
     };
-    let save_w = button_width(ui, save_label, None);
-    let save_rect = Rect::from_min_size(
-        Pos2::new(footer.right() - save_w, footer.top()),
-        Vec2::new(save_w, CONTROL_HEIGHT),
-    );
+    let remove_label = t(language, "Remove model", "移除模型");
+    let remove_w = if editing {
+        button_width(ui, remove_label, None)
+    } else {
+        0.0
+    };
+    let [remove_rect, save_rect] = footer_actions(footer, remove_w, button_width(ui, save_label, None));
     if editing {
-        let remove_label = t(language, "Remove model", "移除模型");
-        let remove_w = button_width(ui, remove_label, None);
-        let remove_rect = Rect::from_min_size(footer.min, Vec2::new(remove_w, CONTROL_HEIGHT));
         remove_clicked = button_at(
-            app,
             ui,
             remove_rect,
             remove_label,
-            None,
             ButtonKind::Danger,
             Id::unique("settings-model-remove"),
             palette,
         );
     }
     let save_clicked = button_at(
-        app,
         ui,
         save_rect,
         save_label,
-        None,
         ButtonKind::Primary,
         Id::unique("settings-model-save"),
         palette,
@@ -5911,7 +5759,11 @@ fn draw_model_editor(
         if let Some(index) = state.model_editor.as_ref().and_then(|editor| editor.index)
             && index < state.saved_models.len()
         {
-            state.saved_models.remove(index);
+            state.model_discovery.discard();
+            let removed = state.saved_models.remove(index);
+            if state.model_draft.trim() == removed.id {
+                state.model_draft = state.saved_models.first().map(|m| m.id.clone()).unwrap_or_default();
+            }
         }
         state.model_editor = None;
         return true;
@@ -5928,9 +5780,13 @@ fn save_connection(app: &mut App, state: &mut SettingsState, connection_id: &str
     let Some(service) = SERVICES.iter().find(|service| service.id == service_id) else {
         return;
     };
-    let connection_id = match custom_connection_id(state, service, connection_id, |candidate| {
-        custom_provider_id_occupied(app, candidate)
-    }) {
+    let connection_id = match save_connection_id(
+        service,
+        state.editing,
+        &state.provider_id_draft,
+        connection_id,
+        |candidate| custom_provider_id_occupied(app, candidate),
+    ) {
         Ok(id) => id,
         Err(error) => {
             state.status = Some(error);
@@ -5996,8 +5852,10 @@ fn save_connection(app: &mut App, state: &mut SettingsState, connection_id: &str
             .and_then(|entry| entry.context_window)
             .or_else(|| {
                 service
-                    .find_model(app.cfg.connections.get(connection_id), model)
-                    .and_then(|entry| entry.context_window)
+                    .models
+                    .iter()
+                    .find(|m| m.id == model)
+                    .and_then(|m| m.context_window)
             });
         if context_window.is_none() {
             state.status = Some(
@@ -6060,13 +5918,12 @@ fn save_connection(app: &mut App, state: &mut SettingsState, connection_id: &str
         state.status = Some(error);
         return;
     }
-    let mut config = app
+    clear_removed_default(&mut app.cfg, connection_id, service, &state.saved_models);
+    let config = app
         .cfg
         .connections
-        .get(connection_id)
-        .cloned()
-        .unwrap_or_else(ConnectionConfig::enabled);
-    config.enabled = true;
+        .entry(connection_id.to_owned())
+        .or_insert_with(ConnectionConfig::enabled);
     config.service = (connection_id != service.id).then(|| service.id.to_owned());
     config.label = (!clean_label.is_empty()).then_some(clean_label);
     config.api_base = (!base.is_empty() && !auth_owns_base(service)).then(|| base.to_owned());
@@ -6083,14 +5940,11 @@ fn save_connection(app: &mut App, state: &mut SettingsState, connection_id: &str
         config.cache_keepalive_s = None;
         config.cache_keepalive_max = None;
     }
-    config.models = state.saved_models.clone();
-    app.cfg.connections.insert(connection_id.to_owned(), config);
+    config.models = std::mem::take(&mut state.saved_models);
     app.save_config();
-    app.refresh_runtime();
+    app.refresh_connection(connection_id);
     if service.auth == ServiceAuth::OAuth {
-        // The connection was just saved; fetch the account catalogue now instead of waiting
-        // for the next picker open.
-        app.refresh_auth_models(true);
+        app.refresh_auth_models(Some(connection_id));
     }
     state.key_draft.clear();
     state.status = None;
@@ -6099,7 +5953,6 @@ fn save_connection(app: &mut App, state: &mut SettingsState, connection_id: &str
     state.editing = false;
     state.pick_service = false;
     state.confirm_remove = false;
-    state.saved_models.clear();
     state.model_editor = None;
     state.stop_connection_work();
     app.notify(
@@ -6109,13 +5962,37 @@ fn save_connection(app: &mut App, state: &mut SettingsState, connection_id: &str
     );
 }
 
-fn merge_discovered_models(service: &ServiceDef, models: &mut Vec<ModelEntry>, discovered: &[ModelEntry]) -> usize {
-    let fresh: Vec<ModelEntry> = discovered
+// Resolution also inserts the global default into the picker. Do not resurrect a removed
+// saved model this way, or change a default belonging to a different profile or a builtin.
+fn clear_removed_default(
+    cfg: &mut barehand_core::config::Config,
+    id: &str,
+    service: &ServiceDef,
+    models: &[ModelEntry],
+) {
+    if let Some(reference) = cfg.default_model()
+        && reference.provider == id
+        && cfg
+            .connections
+            .get(id)
+            .is_some_and(|old| old.models.iter().any(|m| m.id == reference.model))
+        && !models.iter().any(|m| m.id == reference.model)
+        && !service.models.iter().any(|m| m.id == reference.model)
+    {
+        cfg.default_model = None;
+        cfg.default_effort = None;
+    }
+}
+
+fn merge_discovered_models(
+    service: &ServiceDef,
+    models: &mut Vec<ModelEntry>,
+    discovered: &[ModelEntry],
+) -> model_discovery::Merge {
+    let fresh = discovered
         .iter()
-        .filter(|model| !service.models.iter().any(|builtin| builtin.id == model.id))
-        .cloned()
-        .collect();
-    model_discovery::merge_models(models, &fresh)
+        .filter(|model| !service.models.iter().any(|builtin| builtin.id == model.id));
+    model_discovery::merge_models(models, fresh)
 }
 
 fn select_first_default(service: &ServiceDef, model_draft: &mut String, models: &[ModelEntry]) -> bool {
@@ -6135,7 +6012,10 @@ fn commit_model_editor(state: &mut SettingsState, service: &ServiceDef) -> Resul
         return Ok(());
     };
     match apply_model_editor(&editor, service, &mut state.saved_models, &mut state.model_draft) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            state.model_discovery.discard();
+            Ok(())
+        }
         Err(message) => {
             let mut editor = editor;
             editor.error = Some(message.clone());
@@ -6163,8 +6043,8 @@ fn apply_model_editor(
         *slot = entry;
     } else {
         saved_models.push(entry);
-        if let Some(entry) = saved_models.last().cloned() {
-            select_first_default(service, model_draft, &[entry]);
+        if let Some(entry) = saved_models.last() {
+            select_first_default(service, model_draft, std::slice::from_ref(entry));
         }
     }
     Ok(())
@@ -6271,8 +6151,7 @@ fn remove_connection(app: &mut App, state: &mut SettingsState, connection_id: &s
         app.cfg.default_model = None;
         app.cfg.default_effort = None;
     }
-    app.save_config();
-    app.refresh_runtime();
+    app.refresh_connection(connection_id);
     if app.cfg.default_model.is_none()
         && let Some(choice) = first_available_model(&app.connections)
     {
@@ -6302,6 +6181,19 @@ fn remove_connection(app: &mut App, state: &mut SettingsState, connection_id: &s
 
 // ---- Shortcuts, Context, MCP -------------------------------------------------------------------
 
+/// Key pills in the Shortcuts page: 12 px each side of the chord, never narrower than the 96 px
+/// column, and a 26 px capsule centred in the row with a 4 px inset above and below. One set of
+/// values serves both the remappable table and the read-only "Other keys" table so their columns
+/// line up.
+const KEY_PILL_PAD_X: f32 = 12.0;
+const KEY_PILL_MIN: f32 = 96.0;
+const KEY_PILL_INSET_Y: f32 = 4.0;
+
+fn key_pill_width(ui: &Ui, label: &str, font: &FontId) -> f32 {
+    let text = layout_text(ui.ctx(), label, font.clone(), Color32::WHITE, f32::INFINITY, None);
+    (text.size().x + 2.0 * KEY_PILL_PAD_X).max(KEY_PILL_MIN)
+}
+
 fn draw_shortcuts_page(app: &mut App, ui: &mut Ui, width: f32, palette: Palette) {
     let language = app.cfg.language;
     let mut bindings = KeyBindings::from_config(&app.cfg.shortcuts);
@@ -6317,7 +6209,6 @@ fn draw_shortcuts_page(app: &mut App, ui: &mut Ui, width: f32, palette: Palette)
                     app.cfg.shortcuts = bindings.overrides();
                     app.save_config();
                     app.shortcut_recording = None;
-                    bindings = KeyBindings::from_config(&app.cfg.shortcuts);
                 }
                 Err(message) => {
                     app.shortcut_recording = None;
@@ -6328,45 +6219,34 @@ fn draw_shortcuts_page(app: &mut App, ui: &mut Ui, width: f32, palette: Palette)
         }
     }
     let key_font = FontId::new(12.5, fonts::named(fonts::SEMIBOLD));
-    let mut specs = Vec::new();
-    for action in ShortcutAction::ALL {
-        let recording = app.shortcut_recording == Some(action);
-        let label = if recording {
-            t(language, "Press keys…", "请按下按键…").to_owned()
-        } else {
-            bindings.chord(action).label()
-        };
-        let key_w = layout_text(ui.ctx(), &label, key_font.clone(), Color32::WHITE, f32::INFINITY, None)
-            .size()
-            .x;
-        specs.push(RowSpec {
+    let recording_label = t(language, "Press keys…", "请按下按键…");
+    // Every row reserves the wider of its chord and the recording label, so clicking a row to
+    // record never resizes its pill or shifts the column.
+    let recording_w = key_pill_width(ui, recording_label, &key_font);
+    let labels = ShortcutAction::ALL.map(|action| bindings.chord(action).label());
+    let specs = std::array::from_fn::<_, { ShortcutAction::ALL.len() }, _>(|index| {
+        let action = ShortcutAction::ALL[index];
+        let chord_w = key_pill_width(ui, &labels[index], &key_font);
+        RowSpec {
             title: action.label(language),
             desc: None,
-            control_width: (key_w + 24.0).max(96.0),
+            control_width: recording_w.max(chord_w),
             extra_height: 0.0,
-        });
-    }
-    let heights = row_heights(ui, width, &specs);
-    let rows = allocate_run(ui, width, &heights, palette);
-    for (index, spec) in specs.iter().enumerate() {
-        draw_row_text(ui, rows[index], spec, palette);
+        }
+    });
+    for (index, control) in draw_rows(ui, width, &specs, palette).into_iter().enumerate() {
         let action = ShortcutAction::ALL[index];
         let recording = app.shortcut_recording == Some(action);
-        let label = if recording {
-            t(language, "Press keys…", "请按下按键…").to_owned()
-        } else {
-            bindings.chord(action).label()
-        };
-        let control = control_rect(rows[index], spec.control_width);
+        let label = if recording { recording_label } else { &labels[index] };
+        let pill = control.shrink2(Vec2::new(0.0, KEY_PILL_INSET_Y));
         let click = ui
-            .interact(control, Id::unique(("shortcut-row", action.id())), Sense::click())
+            .interact(pill, Id::unique(("shortcut-row", action.id())), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(t(
                 language,
                 "Choose, then press the new keys. Esc keeps this one.",
                 "选择后按下新的按键；按 Esc 保留当前按键。",
             ));
-        let pill = control.shrink2(Vec2::new(0.0, 4.0));
         let fill = if recording {
             palette.press
         } else if click.hovered() {
@@ -6386,8 +6266,8 @@ fn draw_shortcuts_page(app: &mut App, ui: &mut Ui, width: f32, palette: Palette)
         } else {
             palette.soft
         };
-        let text = layout_text(ui.ctx(), &label, key_font.clone(), color, f32::INFINITY, None);
-        ui.painter().galley(
+        let text = widgets::truncated_line(ui.ctx(), label, key_font.clone(), color, (pill.width() - 12.0).max(0.0));
+        ui.painter_at(pill).galley(
             Pos2::new(
                 control.center().x - text.size().x * 0.5,
                 barehand_ui::widgets::text_band_centered_top(&text, 0.0, control.center().y).y,
@@ -6405,11 +6285,9 @@ fn draw_shortcuts_page(app: &mut App, ui: &mut Ui, width: f32, palette: Palette)
     let (restore_row, _) = ui.allocate_exact_size(Vec2::new(width, CONTROL_HEIGHT), Sense::hover());
     let restore = Rect::from_min_size(restore_row.min, Vec2::new(restore_w, CONTROL_HEIGHT));
     if button_at(
-        app,
         ui,
         restore,
         restore_label,
-        None,
         ButtonKind::Quiet,
         Id::unique("shortcuts-restore"),
         palette,
@@ -6441,27 +6319,15 @@ fn draw_shortcuts_page(app: &mut App, ui: &mut Ui, width: f32, palette: Palette)
         (t(language, "Stop a reply", "停止回复"), "Esc"),
         (t(language, "Mention a file", "提及文件"), "@"),
     ];
-    let mut specs = Vec::new();
-    for (title, key) in entries {
-        let key_w = layout_text(ui.ctx(), key, key_font.clone(), Color32::WHITE, f32::INFINITY, None)
-            .size()
-            .x;
-        let control_w = key_w + 24.0;
-        specs.push(RowSpec {
-            title,
-            desc: None,
-            control_width: control_w,
-            extra_height: 0.0,
-        });
-    }
-    let heights = row_heights(ui, width, &specs);
-    let rows = allocate_run(ui, width, &heights, palette);
-    for (index, spec) in specs.iter().enumerate() {
-        draw_row_text(ui, rows[index], spec, palette);
-        let key = entries[index].1;
-        let control = control_rect(rows[index], spec.control_width);
+    let specs = entries.map(|(title, key)| RowSpec {
+        title,
+        desc: None,
+        control_width: key_pill_width(ui, key, &key_font),
+        extra_height: 0.0,
+    });
+    for (control, (_, key)) in draw_rows(ui, width, &specs, palette).into_iter().zip(entries) {
         ui.painter()
-            .rect_filled(control.shrink2(Vec2::new(0.0, 4.0)), 999.0, palette.fill);
+            .rect_filled(control.shrink2(Vec2::new(0.0, KEY_PILL_INSET_Y)), 999.0, palette.fill);
         let text = layout_text(
             ui.ctx(),
             key,
@@ -6488,10 +6354,7 @@ fn draw_shortcuts_page(app: &mut App, ui: &mut Ui, width: f32, palette: Palette)
         SectionLead::BetweenSections,
         palette,
     );
-    let mut commands: Vec<(String, String)> = super::slash::COMMANDS
-        .iter()
-        .map(|info| (info.name.to_owned(), info.detail.to_owned()))
-        .collect();
+    let mut commands = Vec::new();
     for command in app.user_commands.value.as_deref().into_iter().flatten() {
         let detail = if command.description.trim().is_empty() {
             "sent to the model".to_owned()
@@ -6500,20 +6363,90 @@ fn draw_shortcuts_page(app: &mut App, ui: &mut Ui, width: f32, palette: Palette)
         };
         commands.push((format!("/{}", command.name), detail));
     }
-    let command_specs: Vec<RowSpec<'_>> = commands
+    let command_specs: Vec<RowSpec<'_>> = super::slash::COMMANDS
         .iter()
+        .map(|info| (info.name, info.detail))
+        .chain(commands.iter().map(|(name, detail)| (name.as_str(), detail.as_str())))
         .map(|(name, detail)| RowSpec {
-            title: name.as_str(),
-            desc: Some(detail.as_str()),
+            title: name,
+            desc: Some(detail),
             control_width: 0.0,
             extra_height: 0.0,
         })
         .collect();
-    let heights = row_heights(ui, width, &command_specs);
-    let rows = allocate_run(ui, width, &heights, palette);
-    for (index, spec) in command_specs.iter().enumerate() {
-        draw_row_text(ui, rows[index], spec, palette);
+    draw_rows(ui, width, &command_specs, palette);
+}
+
+struct ServerCopy<'a> {
+    title: &'a str,
+    target: &'a str,
+    notice: Option<&'a str>,
+    error: Option<&'a str>,
+}
+
+/// A server's destination stays on one line; interactive sign-in notices and errors must be
+/// readable in full. Measure the same galleys we paint, then place the actions beside or below.
+fn server_row(ui: &mut Ui, width: f32, copy: ServerCopy<'_>, buttons: &[f32], palette: Palette) -> Vec<Rect> {
+    let controls = section_actions_width(buttons);
+    let stacked = row_stacked(width, controls);
+    let text_w = row_text_width(width, controls);
+    let title = layout_text(
+        ui.ctx(),
+        copy.title,
+        FontId::new(13.5, fonts::named(fonts::SEMIBOLD)),
+        palette.ink,
+        text_w,
+        Some(20.0),
+    );
+    let desc_font = FontId::new(12.5, fonts::regular());
+    let desc = if let Some(notice) = copy.notice {
+        layout_text(ui.ctx(), notice, desc_font, palette.soft, text_w, Some(18.0))
+    } else {
+        widgets::truncated_line(ui.ctx(), copy.target, desc_font, palette.muted, text_w)
+    };
+    let error = copy.error.map(|message| {
+        layout_text(
+            ui.ctx(),
+            message,
+            FontId::new(12.0, fonts::regular()),
+            palette.red,
+            (width - 2.0 * ROW_PAD_X).max(0.0),
+            Some(17.0),
+        )
+    });
+    let copy_h = title.size().y + 2.0 + desc.size().y.max(18.0);
+    let main_h = if stacked {
+        copy_h + 10.0 + CONTROL_HEIGHT
+    } else {
+        copy_h.max(CONTROL_HEIGHT)
+    };
+    let error_h = error.as_ref().map_or(0.0, |text| 6.0 + text.size().y);
+    let height = (main_h + 24.0).max(ROW_MIN) + error_h;
+    let (row, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let body = Rect::from_min_max(
+        row.min + Vec2::new(ROW_PAD_X, 12.0),
+        row.max - Vec2::new(ROW_PAD_X, 12.0 + error_h),
+    );
+    if ui.is_rect_visible(row) {
+        let painter = ui.painter().with_clip_rect(row);
+        widgets::card(&painter, row, CARD_RADIUS, set_card(palette), palette.hair);
+        let desc_pos = body.min + Vec2::new(0.0, title.size().y + 2.0);
+        painter.galley(body.min, title, Color32::PLACEHOLDER);
+        if desc.elided {
+            let slot = Rect::from_min_size(desc_pos, Vec2::new(text_w, desc.size().y));
+            ui.interact(
+                slot,
+                ui.make_persistent_id(("settings-mcp-target", copy.title)),
+                Sense::hover(),
+            )
+            .on_hover_text(copy.target);
+        }
+        painter.galley(desc_pos, desc, Color32::PLACEHOLDER);
+        if let Some(error) = error {
+            painter.galley(body.left_bottom() + Vec2::new(0.0, 6.0), error, Color32::PLACEHOLDER);
+        }
     }
+    section_action_rects(body, buttons, stacked)
 }
 
 fn draw_tools_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width: f32, palette: Palette) {
@@ -6528,9 +6461,7 @@ fn draw_tools_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width:
         control_width: 0.0,
         extra_height: 0.0,
     };
-    let heights = row_heights(ui, width, std::slice::from_ref(&spec));
-    let rows = allocate_run(ui, width, &heights, palette);
-    draw_row_text(ui, rows[0], &spec, palette);
+    draw_rows(ui, width, &[spec], palette);
     let add = Some((
         t(language, "Add server", "添加服务器"),
         Some("plus"),
@@ -6557,8 +6488,8 @@ fn draw_tools_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width:
             let has_oauth = spec.url.as_deref().is_some_and(|url| {
                 !url.trim().is_empty() && !spec.headers.keys().any(|key| key.eq_ignore_ascii_case("authorization"))
             });
-            let url = spec.url.clone().unwrap_or_default();
-            let signed_in = has_oauth && barehand_mcp::oauth::is_signed_in(name, &url);
+            let signed_in =
+                has_oauth && barehand_mcp::oauth::is_signed_in(name, spec.url.as_deref().unwrap_or_default());
             (name.clone(), spec.describe().replace('\n', " · "), has_oauth, signed_in)
         })
         .collect();
@@ -6595,20 +6526,17 @@ fn draw_tools_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width:
     let sign_in_w = button_width(ui, sign_in_label, None)
         .max(button_width(ui, sign_out_label, None))
         .max(button_width(ui, cancel_label, None));
-    let text_font = FontId::new(13.5, fonts::named(fonts::SEMIBOLD));
-    let desc_font = FontId::new(12.5, fonts::regular());
+    let all_buttons = [sign_in_w, edit_w, remove_w];
     let mut action: Option<(String, u8)> = None;
     for (name, target, has_oauth, signed_in) in &servers {
         let running_here = state.mcp_sign_in.as_ref().is_some_and(|flow| &flow.server == name);
         let busy_elsewhere = state.mcp_sign_in.is_some() && !running_here;
-        let buttons_w = edit_w + remove_w + 16.0 + if *has_oauth { sign_in_w + 8.0 } else { 0.0 };
-        let text_w = (width - ROW_PAD_X * 2.0 - buttons_w).max(80.0);
+        let buttons = &all_buttons[usize::from(!*has_oauth)..];
         let error_line = state
             .mcp_sign_in_error
             .as_ref()
             .filter(|(server, _)| server == name)
-            .map(|(_, message)| message.clone());
-        let error_h = error_line.as_ref().map_or(0.0, |_| 34.0);
+            .map(|(_, message)| message.as_str());
         let hint = if running_here {
             Some(
                 state
@@ -6620,64 +6548,25 @@ fn draw_tools_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width:
         } else {
             None
         };
-        let hint_h = hint.as_ref().map_or(0.0, |text| {
-            layout_text(
-                ui.ctx(),
-                text,
-                FontId::new(12.0, fonts::regular()),
-                palette.muted,
-                text_w,
-                Some(17.0),
-            )
-            .size()
-            .y + 6.0
-        });
-        let (row, _) = ui.allocate_exact_size(Vec2::new(width, ROW_MIN + error_h + hint_h), Sense::hover());
-        let painter = ui.painter();
-        painter.rect_filled(row, CARD_RADIUS, set_card(palette));
-        painter.rect_stroke(row, CARD_RADIUS, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
-        let title = if *signed_in {
-            format!("{name} · {}", t(language, "signed in", "已登录"))
-        } else {
-            name.clone()
-        };
-        let title = layout_text(ui.ctx(), &title, text_font.clone(), palette.ink, text_w, Some(20.0));
-        painter.galley(
-            Pos2::new(row.left() + ROW_PAD_X, row.top() + 12.0),
-            title,
-            Color32::PLACEHOLDER,
+        let signed_name = signed_in.then(|| format!("{name} · {}", t(language, "signed in", "已登录")));
+        let slots = server_row(
+            ui,
+            width,
+            ServerCopy {
+                title: signed_name.as_deref().unwrap_or(name),
+                target,
+                notice: hint.as_deref(),
+                error: error_line,
+            },
+            buttons,
+            palette,
         );
-        let target_line = hint.as_deref().unwrap_or(target.as_str());
-        let desc = layout_text(
-            ui.ctx(),
-            target_line,
-            desc_font.clone(),
-            if hint.is_some() { palette.soft } else { palette.muted },
-            text_w,
-            Some(18.0),
-        );
-        painter.galley(
-            Pos2::new(row.left() + ROW_PAD_X, row.top() + 36.0),
-            desc,
-            Color32::PLACEHOLDER,
-        );
-        let remove_rect = Rect::from_min_size(
-            Pos2::new(
-                row.right() - ROW_PAD_X - remove_w,
-                (row.top() + 32.0 - CONTROL_HEIGHT * 0.5).max(row.top() + 10.0),
-            ),
-            Vec2::new(remove_w, CONTROL_HEIGHT),
-        );
-        let edit_rect = Rect::from_min_size(
-            Pos2::new(remove_rect.left() - 8.0 - edit_w, remove_rect.top()),
-            Vec2::new(edit_w, CONTROL_HEIGHT),
-        );
+        let edit_rect = slots[slots.len() - 2];
+        let remove_rect = slots[slots.len() - 1];
         if button_at(
-            app,
             ui,
             edit_rect,
             edit_label,
-            None,
             ButtonKind::Quiet,
             Id::unique(("settings-mcp-edit", name)),
             palette,
@@ -6685,11 +6574,9 @@ fn draw_tools_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width:
             action = Some((name.to_owned(), 1));
         }
         if button_at(
-            app,
             ui,
             remove_rect,
             remove_label,
-            None,
             ButtonKind::Danger,
             Id::unique(("settings-mcp-remove", name)),
             palette,
@@ -6697,10 +6584,7 @@ fn draw_tools_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width:
             action = Some((name.to_owned(), 2));
         }
         if *has_oauth {
-            let sign_rect = Rect::from_min_size(
-                Pos2::new(edit_rect.left() - 8.0 - sign_in_w, remove_rect.top()),
-                Vec2::new(sign_in_w, CONTROL_HEIGHT),
-            );
+            let sign_rect = slots[0];
             let label = if running_here {
                 cancel_label
             } else if *signed_in {
@@ -6708,43 +6592,19 @@ fn draw_tools_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width:
             } else {
                 sign_in_label
             };
-            let response = ui.interact(
+            // Same button grammar, font and weight as Edit and Remove beside it; the only
+            // difference while another server signs in is that the click is refused.
+            if button_at_enabled(
+                ui,
                 sign_rect,
-                Id::unique(("settings-mcp-auth", name)),
-                if busy_elsewhere { Sense::hover() } else { Sense::click() },
-            );
-            widgets::paint_button(ui, sign_rect, &response, widgets::ButtonKind::Quiet, palette);
-            let galley = widgets::truncated_line(
-                ui.ctx(),
                 label,
-                FontId::new(12.5, fonts::regular()),
-                palette.soft,
-                (sign_rect.width() - 12.0).max(0.0),
-            );
-            widgets::paint_galley_text_band_centered(
-                &ui.painter().clone(),
-                sign_rect.center().x - galley.size().x * 0.5,
-                sign_rect.center().y,
-                galley,
-            );
-            if response.clicked() && !busy_elsewhere {
+                ButtonKind::Quiet,
+                Id::unique(("settings-mcp-auth", name)),
+                palette,
+                !busy_elsewhere,
+            ) {
                 action = Some((name.to_owned(), 3));
             }
-        }
-        if let Some(error) = error_line {
-            let galley = layout_text(
-                ui.ctx(),
-                &error,
-                FontId::new(12.0, fonts::regular()),
-                palette.red,
-                text_w,
-                Some(17.0),
-            );
-            painter.galley(
-                Pos2::new(row.left() + ROW_PAD_X, row.bottom() - error_h + 2.0),
-                galley,
-                Color32::PLACEHOLDER,
-            );
         }
         ui.add_space(ROW_GAP);
     }
@@ -6821,13 +6681,10 @@ fn draw_mcp_form(
     // See draw_model_editor: a Cancel click still paints the whole form this frame so the exit
     // replay keeps its last full frame.
     let cancel_clicked = section_head(app, ui, width, &title, cancel, SectionLead::ColumnTop, palette);
-    egui::ScrollArea::vertical()
+    form_scroll(ui, max_body)
         .id_salt("settings-mcp-form-body")
-        .max_height(max_body)
-        .auto_shrink([false, true])
-        .scroll_bar_visibility(barehand_ui::widgets::scroll_bar_visibility(ui.ctx()))
         .show(ui, |ui| {
-            ui.set_width(width);
+            let width = ui.available_width();
             if let Some(form) = state.mcp_form.as_mut() {
                 let specs = [
                     RowSpec {
@@ -6885,13 +6742,13 @@ fn draw_mcp_form(
                         extra_height: 0.0,
                     },
                 ];
-                let mut heights = row_heights(ui, width, &specs);
-                if row_stacked(width, specs[3].control_width) {
-                    heights[3] += 64.0 - CONTROL_HEIGHT;
-                    heights[4] += 64.0 - CONTROL_HEIGHT;
+                let mut layouts = specs.each_ref().map(|spec| measure_row(ui, width, spec, palette));
+                for (spec, layout) in specs[3..].iter().zip(&mut layouts[3..]) {
+                    if row_stacked(width, spec.control_width) {
+                        layout.height += 64.0 - CONTROL_HEIGHT;
+                    }
+                    layout.height = layout.height.max(78.0);
                 }
-                heights[3] = heights[3].max(78.0);
-                heights[4] = heights[4].max(78.0);
                 let error_galley = form.error.as_deref().map(|error| {
                     layout_text(
                         ui.ctx(),
@@ -6902,9 +6759,9 @@ fn draw_mcp_form(
                         Some(12.5 * 1.55),
                     )
                 });
-                let rows = allocate_run(ui, width, &heights, palette);
-                for (index, spec) in specs.iter().enumerate() {
-                    draw_row_text(ui, rows[index], spec, palette);
+                let rows = allocate_run(ui, width, layouts.iter().map(|layout| layout.height), palette);
+                for ((row, spec), layout) in rows.iter().zip(&specs).zip(layouts) {
+                    draw_row_text(ui, *row, spec, layout);
                 }
                 text_input_at(
                     ui,
@@ -6935,7 +6792,7 @@ fn draw_mcp_form(
                 );
                 text_area_at(
                     ui,
-                    text_area_rect(rows[3], specs[3].control_width, 64.0),
+                    text_area_rect(rows[3], specs[3].control_width, 64.0, 0.0),
                     Id::unique(("settings-mcp", "env")),
                     &mut form.env,
                     "TOKEN=${MY_TOKEN}",
@@ -6943,7 +6800,7 @@ fn draw_mcp_form(
                 );
                 text_area_at(
                     ui,
-                    text_area_rect(rows[4], specs[4].control_width, 64.0),
+                    text_area_rect(rows[4], specs[4].control_width, 64.0, 0.0),
                     Id::unique(("settings-mcp", "headers")),
                     &mut form.headers,
                     "Authorization=Bearer ${TOKEN}",
@@ -6965,11 +6822,9 @@ fn draw_mcp_form(
         Vec2::new(save_w, CONTROL_HEIGHT),
     );
     let save = button_at(
-        app,
         ui,
         save_rect,
         save_label,
-        None,
         ButtonKind::Primary,
         Id::unique("settings-mcp-save"),
         palette,
@@ -6985,7 +6840,7 @@ fn save_mcp_form(app: &mut App, state: &mut SettingsState) {
     let Some(form) = state.mcp_form.take() else {
         return;
     };
-    let (name, spec) = match build_mcp_spec(&form, app.cfg.language) {
+    let (name, mut spec) = match build_mcp_spec(&form, app.cfg.language) {
         Ok(value) => value,
         Err(error) => {
             state.mcp_form = Some(McpForm {
@@ -6995,14 +6850,10 @@ fn save_mcp_form(app: &mut App, state: &mut SettingsState) {
             return;
         }
     };
-    let spec = {
-        let mut spec = spec;
-        let source = form.original.as_deref().unwrap_or(&name);
-        if let Some(existing) = app.cfg.mcp_servers.get(source) {
-            spec.oauth = existing.oauth.clone();
-        }
-        spec
-    };
+    let source = form.original.as_deref().unwrap_or(&name);
+    if let Some(existing) = app.cfg.mcp_servers.get(source) {
+        spec.oauth = existing.oauth.clone();
+    }
     if let Some(original) = form.original.as_deref()
         && original != name
     {
@@ -7087,6 +6938,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn workspace_trim_requires_an_explicit_second_click_even_with_no_managed_folders() {
+        use crate::gui::app::tests::{click_at, test_app};
+        let (mut app, root) = test_app("trim-modal");
+        let ctx = Context::default();
+        fonts::install(&ctx);
+        motion::set_enabled(&ctx, false);
+        app.settings = Some(SettingsState::new(&app, SettingsTab::Workspaces));
+        let listing = crate::gui::storage::collect_workspaces(&app.store, &barehand_core::CancelToken::new()).unwrap();
+        app.storage.workspaces.value = Some(listing.into());
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(440.0, 580.0));
+        let frame = |app: &mut App, events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |_| draw(app, &ctx, screen),
+            )
+            .drop_without_applying_deltas();
+        };
+        let click = |app: &mut App, id| {
+            for _ in 0..3 {
+                frame(app, vec![]);
+            }
+            let rect = ctx.read_response(id).unwrap().rect;
+            assert!(screen.contains_rect(rect));
+            frame(app, click_at(rect.center()));
+        };
+        let open = Id::unique("settings-trim");
+        let dialog = Id::unique("settings-trim-dialog");
+        click(&mut app, open);
+        assert!(app.settings.as_ref().unwrap().workspace_trim && !app.storage.busy());
+        click(&mut app, dialog.with("cancel"));
+        assert!(!app.settings.as_ref().unwrap().workspace_trim && !app.storage.busy());
+        click(&mut app, open);
+        click(&mut app, dialog.with("confirm"));
+        assert!(app.storage.busy() && !app.settings.as_ref().unwrap().workspace_trim);
+        app.settings = None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.storage.busy() {
+            app.poll_storage(&ctx);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(app.storage.workspaces.value.is_none());
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn settings_sheet_fits_short_wide_and_offset_viewports() {
         for width in [420.0, 720.0, 1120.0, 1600.0] {
             for height in [200.0, 280.0, 440.0, 800.0, 1200.0] {
@@ -7097,6 +6999,79 @@ mod tests {
                 assert_eq!(panel.center(), screen.center());
             }
         }
+    }
+
+    #[test]
+    fn server_rows_reserve_measured_notice_error_and_action_bands() {
+        let ctx = Context::default();
+        barehand_ui::install(&ctx, false);
+        let title = "long-server-name-with-many-parts-".repeat(3);
+        let notice = "Sign in to continue. 登录后再试。".repeat(4);
+        let error = "The service is temporarily unavailable.\n".repeat(4);
+        let buttons = [84.0, 56.0, 80.0];
+        for dpi in [1.0, 1.25, 2.0] {
+            ctx.set_pixels_per_point(dpi);
+            for width in [192.0, 360.5, 720.0] {
+                let mut slots = Vec::new();
+                let mut card = Rect::NOTHING;
+                let mut output = ctx.run_ui(Default::default(), |ui| {
+                    ui.set_width(width);
+                    slots = server_row(
+                        ui,
+                        width,
+                        ServerCopy {
+                            title: &title,
+                            target: "destination",
+                            notice: Some(&notice),
+                            error: Some(&error),
+                        },
+                        &buttons,
+                        Palette::light(),
+                    );
+                    card = ui.min_rect();
+                });
+                output.textures_delta.clear();
+                assert_eq!(slots.len(), 3);
+                assert!(slots.windows(2).all(|pair| pair[0].right() < pair[1].left()));
+                assert!(slots.iter().all(|rect| card.contains_rect(*rect)));
+                let rows: Vec<_> = output
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(text) => Some(Rect::from_min_size(text.pos, text.galley.size())),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(rows.len(), 3);
+                assert!(rows.windows(2).all(|pair| pair[0].bottom() < pair[1].top()));
+                for row in rows {
+                    assert!(card.expand(0.5).contains_rect(row), "{dpi}x {row:?} outside {card:?}");
+                    assert!(slots.iter().all(|slot| !slot.intersects(row)), "{row:?} vs {slots:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn form_body_reserves_its_footer_below_the_normal_scroll_minimum() {
+        let ctx = Context::default();
+        barehand_ui::install(&ctx, false);
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            ui.set_width(189.5);
+            ui.set_max_height(143.0);
+            ui.add_space(60.0);
+            let body = form_scroll(ui, 150.0)
+                .id_salt("short-form")
+                .show(ui, |ui| ui.add_space(900.0));
+            assert!(body.inner_rect.height() > 0.0);
+            ui.add_space(FORM_FOOTER_GAP);
+            let (_, row) = ui.allocate_space(Vec2::new(189.5, CONTROL_HEIGHT));
+            assert!(row.bottom() <= 143.5, "footer at {row:?}");
+            let buttons = prompt_actions(row);
+            assert!(buttons.iter().all(|b| row.contains_rect(*b)));
+            assert!(buttons.windows(2).all(|pair| pair[0].right() < pair[1].left()));
+        });
+        output.textures_delta.clear();
     }
 
     #[test]
@@ -7124,12 +7099,213 @@ mod tests {
     }
 
     #[test]
+    fn settings_rail_rows_ease_their_label_weight_and_ink_with_the_plate() {
+        let ctx = Context::default();
+        fonts::install(&ctx);
+        motion::set_enabled(&ctx, true);
+        let palette = Palette::light();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 800.0));
+        let panel = settings_panel(screen);
+        let run = |time: f64, current: SettingsTab| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    predicted_dt: 1.0 / 60.0,
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = draw_nav_rows(ui, panel, current, Language::English, palette);
+                },
+            );
+            output.textures_delta.clear();
+            output.shapes
+        };
+        // Collect every painted text shape whose string matches from the nested shape tree.
+        fn labels(shapes: &[egui::epaint::ClippedShape], title: &str) -> Vec<(String, f32)> {
+            fn collect(shape: &egui::Shape, title: &str, out: &mut Vec<(String, f32)>) {
+                match shape {
+                    egui::Shape::Text(text) if text.galley.text() == title => {
+                        out.push((
+                            format!("{:?}", text.galley.job.sections[0].format.font_id.family),
+                            text.opacity_factor,
+                        ));
+                    }
+                    egui::Shape::Vec(items) => {
+                        for item in items {
+                            collect(item, title, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for clipped in shapes {
+                collect(&clipped.shape, title, &mut out);
+            }
+            out
+        }
+        let title = SettingsTab::General.title(Language::English);
+        let _ = run(0.0, SettingsTab::General);
+        let settled = labels(&run(10.0, SettingsTab::General), title);
+        assert_eq!(settled.len(), 1, "settled selected tab paints one face: {settled:?}");
+        assert!(
+            settled[0].0.contains("semibold") && settled[0].1 > 0.999,
+            "settled selected tab is semibold: {settled:?}"
+        );
+        // Switching tabs leaves both faces on screen while the weight cross-fades.
+        let fading = labels(&run(10.05, SettingsTab::Models), title);
+        let regular = fading
+            .iter()
+            .find(|(family, _)| family.contains("regular"))
+            .map(|(_, opacity)| *opacity);
+        let semibold = fading
+            .iter()
+            .find(|(family, _)| family.contains("semibold"))
+            .map(|(_, opacity)| *opacity);
+        assert!(semibold.is_some(), "the incoming face starts fading in: {fading:?}");
+        assert!(
+            regular.is_none_or(|opacity| opacity < 0.999),
+            "the outgoing face is already fading out or gone: {fading:?}"
+        );
+    }
+
+    fn catalogue_model(id: &str) -> ModelEntry {
+        ModelEntry {
+            id: id.into(),
+            context_window: Some(64_000),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn discovery_rejects_queued_results_after_profile_reuse_without_disturbing_other_work() {
+        let mut cfg = barehand_core::config::Config::default();
+        let mut catalogues = super::super::AuthCatalogues::default();
+        let now = Instant::now();
+        let stale = catalogues.begin("work", None, now).unwrap();
+        let other = catalogues.begin("home", None, now).unwrap();
+        assert!(catalogues.begin("work", None, now).is_none());
+        catalogues.invalidate("work");
+        let current = catalogues.begin("work", None, now).unwrap();
+        let mut deliver = |id: &str, cancel: &_, model| {
+            catalogues.apply(&mut cfg, id.into(), "copilot", cancel, Ok(vec![catalogue_model(model)]))
+        };
+        assert!(stale.is_cancelled());
+        assert!(!deliver("work", &stale, "obsolete"));
+        assert!(!current.is_cancelled());
+        assert!(deliver("work", &current, "replacement"));
+        assert!(!deliver("work", &current, "duplicate"));
+        assert!(deliver("home", &other, "independent"));
+        assert_eq!(cfg.connections["work"].models.len(), 1);
+        assert_eq!(cfg.connections["work"].models[0].id, "replacement");
+        assert_eq!(cfg.connections["work"].default_model.as_deref(), Some("replacement"));
+        assert_eq!(cfg.connections["home"].models[0].id, "independent");
+    }
+
+    #[test]
+    fn discovery_respects_saved_lists_across_restart_and_resumes_on_clear() {
+        let mut saved = ConnectionConfig::enabled();
+        saved.models.push(catalogue_model("mine"));
+        let mut catalogues = super::super::AuthCatalogues::default();
+        let now = Instant::now();
+        let stale = catalogues.begin("work", None, now).unwrap();
+        catalogues.invalidate("work");
+        assert!(stale.is_cancelled());
+        assert!(catalogues.begin("work", Some(&saved), now).is_none());
+        let mut saved: ConnectionConfig = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        let mut reopened = super::super::AuthCatalogues::default();
+        assert!(reopened.begin("work", Some(&saved), now).is_none());
+        saved.models.clear();
+        assert!(reopened.begin("work", Some(&saved), now).is_some());
+    }
+
+    #[test]
+    fn discovery_retries_failures_and_publishes_metadata_only_changes_once() {
+        use super::super::{AUTH_MODELS_FRESH, AUTH_MODELS_RETRY, AuthCatalogues};
+        let mut cfg = barehand_core::config::Config::default();
+        let mut catalogues = AuthCatalogues::default();
+        let now = Instant::now();
+        let failed = catalogues.begin("work", None, now).unwrap();
+        assert!(!catalogues.apply(&mut cfg, "work".into(), "copilot", &failed, Err("offline".into())));
+        assert!(!cfg.connections.contains_key("work"));
+        assert!(catalogues.begin("work", None, now).is_none());
+        let token = catalogues
+            .begin("work", None, Instant::now() + AUTH_MODELS_RETRY)
+            .unwrap();
+        let mut model = catalogue_model("same");
+        assert!(catalogues.apply(&mut cfg, "work".into(), "copilot", &token, Ok(vec![model.clone()])));
+        catalogues.pause_for_edit("work");
+        assert!(
+            catalogues
+                .begin("work", cfg.connections.get("work"), now + AUTH_MODELS_RETRY)
+                .is_none()
+        );
+        model.max_output = Some(8192);
+        let interrupted = catalogues
+            .begin("work", cfg.connections.get("work"), Instant::now() + AUTH_MODELS_FRESH)
+            .unwrap();
+        catalogues.pause_for_edit("work");
+        assert!(interrupted.is_cancelled());
+        for expected in [true, false] {
+            let token = catalogues
+                .begin("work", cfg.connections.get("work"), Instant::now() + AUTH_MODELS_FRESH)
+                .unwrap();
+            assert_eq!(
+                catalogues.apply(&mut cfg, "work".into(), "copilot", &token, Ok(vec![model.clone()])),
+                expected
+            );
+        }
+        assert_eq!(cfg.connections["work"].models.len(), 1);
+        assert_eq!(cfg.connections["work"].models[0].max_output, Some(8192));
+    }
+
+    #[test]
+    fn discovery_removed_model_does_not_reappear_as_a_new_conversation_default() {
+        let mut cfg = barehand_core::config::Config::default();
+        let service = SERVICES.iter().find(|s| s.id == "custom").unwrap();
+        let mut saved = ConnectionConfig::enabled();
+        saved.models.push(catalogue_model("mine"));
+        cfg.default_model = Some("work/mine".into());
+        cfg.default_effort = Some("high".into());
+        cfg.connections.insert("work".into(), saved);
+        clear_removed_default(&mut cfg, "home", service, &[]);
+        clear_removed_default(&mut cfg, "work", service, &[catalogue_model("mine")]);
+        assert_eq!(cfg.default_model.as_deref(), Some("work/mine"));
+        clear_removed_default(&mut cfg, "work", service, &[catalogue_model("other")]);
+        assert!(cfg.default_model.is_none());
+        assert!(cfg.default_effort.is_none());
+    }
+
+    #[test]
+    fn discovery_disconnect_releases_the_fetch_button_and_reports_once() {
+        let ctx = Context::default();
+        let (done, disconnected) = std::sync::mpsc::channel();
+        let worker = Worker::spawn(&ctx, "test-discovery-disconnect", move |_, sender| {
+            drop(sender);
+            done.send(()).unwrap();
+        })
+        .unwrap();
+        let mut state = ModelDiscoveryUi {
+            worker: Some(worker),
+            ..Default::default()
+        };
+        disconnected.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(state.poll().unwrap().is_err());
+        assert!(state.worker.is_none());
+        assert!(state.poll().is_none());
+    }
+
+    #[test]
     fn discovery_consumes_a_result_once_and_target_change_cancels_pending_work() {
         use std::sync::mpsc;
         let ctx = Context::default();
         let (sent, received) = mpsc::channel();
         let mut state = ModelDiscoveryUi::default();
         state.sync_target("https://form.invalid/v1/", ApiStyle::Chat);
+        state.set_note(DiscoveryNoteTone::Info, "old sign-in");
+        state.discard();
+        assert!(state.note().is_none());
         state.worker = Some(
             Worker::spawn(&ctx, "test-discovery-result", move |_, sender| {
                 sender
@@ -7347,6 +7523,17 @@ mod tests {
     }
 
     #[test]
+    fn tab_page_direction_follows_the_rail_order() {
+        assert_eq!(settings_tab_key(SettingsTab::General), "settings-tab-general");
+        assert_eq!(settings_tab_key(SettingsTab::About), "settings-tab-about");
+        assert_eq!(tab_enter_sign(None, SettingsTab::General), 1.0);
+        assert_eq!(tab_enter_sign(Some(SettingsTab::General), SettingsTab::Models), 1.0);
+        assert_eq!(tab_enter_sign(Some(SettingsTab::Models), SettingsTab::General), -1.0);
+        assert_eq!(tab_enter_sign(Some(SettingsTab::Trash), SettingsTab::About), 1.0);
+        assert_eq!(tab_enter_sign(Some(SettingsTab::About), SettingsTab::Models), -1.0);
+    }
+
+    #[test]
     fn models_subpage_switches_leave_a_short_exit_ghost_and_release_it() {
         use barehand_ui::motion;
 
@@ -7447,6 +7634,82 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_limits_are_live_independent_bounded_and_reset_together() {
+        use crate::gui::app::tests::{click_at, test_app};
+        use barehand_core::config::SidebarLimits;
+        let (mut app, root) = test_app("appearance-sidebar");
+        let ctx = Context::default();
+        barehand_ui::install(&ctx, false);
+        motion::set_enabled(&ctx, false);
+        app.cfg.language = Language::English;
+        let frame = |app: &mut App, width, events| {
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 1600.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    draw_appearance_page(app, ui, width, app.palette);
+                },
+            );
+            let headings: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if matches!(t.galley.text(), "Interface" | "Sidebar" | "Text") => {
+                        Some(t.galley.text())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(headings, ["Interface", "Sidebar", "Text"]);
+            out.drop_without_applying_deltas();
+        };
+        for width in [720.0, 364.0] {
+            for _ in 0..2 {
+                frame(&mut app, width, vec![]);
+            }
+            let click = |app: &mut App, id| {
+                let rect = ctx.read_response(id).unwrap().rect;
+                assert!(rect.left() >= 0.0 && rect.right() <= width);
+                frame(app, width, click_at(rect.center()));
+                frame(app, width, vec![]);
+                assert_eq!(rect, ctx.read_response(id).unwrap().rect);
+            };
+            let id = |name: &str| Id::unique(("sidebar-limit", name));
+            click(&mut app, id("conversations").with("plus"));
+            click(&mut app, id("sessions").with("minus"));
+            click(&mut app, id("projects").with("plus"));
+            assert_eq!(
+                app.cfg.sidebar_limits,
+                SidebarLimits {
+                    conversations: 4,
+                    sessions: 5,
+                    projects: 5
+                }
+            );
+            app.cfg.sidebar_limits.sessions = 1;
+            app.cfg.sidebar_limits.projects = 60;
+            frame(&mut app, width, vec![]);
+            click(&mut app, id("sessions").with("minus"));
+            click(&mut app, id("projects").with("plus"));
+            assert_eq!(
+                app.cfg.sidebar_limits,
+                SidebarLimits {
+                    conversations: 4,
+                    sessions: 1,
+                    projects: 60
+                }
+            );
+            click(&mut app, Id::unique("sidebar-limits-reset"));
+            assert!(app.cfg.sidebar_limits.is_default());
+        }
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn appearance_tab_is_named_appearance_while_first_category_is_interface() {
         assert_eq!(SettingsTab::Appearance.title(Language::English), "Appearance");
         assert_eq!(SettingsTab::Appearance.title(Language::Chinese), "外观");
@@ -7500,7 +7763,7 @@ mod tests {
                 },
             ],
         );
-        assert_eq!(added, 1);
+        assert_eq!(added, model_discovery::Merge { added: 1, updated: 1 });
         assert_eq!(models.len(), 2);
         assert_eq!(models[0].label, "My label");
         assert_eq!(models[0].context_window, Some(128_000));
@@ -7514,7 +7777,7 @@ mod tests {
                 ..ModelEntry::default()
             }],
         );
-        assert_eq!(added, 0);
+        assert_eq!(added, model_discovery::Merge::default());
         assert!(!models.iter().any(|model| model.id == "claude-opus-5-5"));
     }
 
@@ -7773,15 +8036,80 @@ mod tests {
             let row = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(width, 180.0));
             for preferred in [40.0, 160.0, 280.0, 600.0] {
                 for height in [CONTROL_HEIGHT, 64.0] {
-                    let field = text_area_rect(row, preferred, height);
+                    let field = text_area_rect(row, preferred, height, 0.0);
                     assert!(row.contains_rect(field));
                     assert!(field.width() <= width - ROW_PAD_X * 2.0);
                 }
                 assert_eq!(
                     control_rect(row, preferred),
-                    text_area_rect(row, preferred, CONTROL_HEIGHT)
+                    text_area_rect(row, preferred, CONTROL_HEIGHT, 0.0)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn card_controls_follow_wrapped_text_and_leave_room_for_a_panel() {
+        let ctx = Context::default();
+        barehand_ui::install(&ctx, false);
+        let specs = [
+            RowSpec {
+                title: "Title",
+                desc: Some("A description that can wrap on a narrow page."),
+                control_width: 240.0,
+                extra_height: 90.0,
+            },
+            RowSpec {
+                title: "Next",
+                desc: None,
+                control_width: 40.0,
+                extra_height: 0.0,
+            },
+        ];
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for width in [240.0, 720.0] {
+                let slots = draw_rows(ui, width, &specs, Palette::light());
+                assert_eq!(slots.len(), 2);
+                assert!(slots[0].bottom() + specs[0].extra_height + 2.0 * ROW_PAD_Y <= slots[1].top() + 0.01);
+                assert!((slots[0].right() - slots[1].right()).abs() < 0.01);
+                assert_eq!(slots[0].width(), 240.0_f32.min(width - 2.0 * ROW_PAD_X));
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn a_row_with_a_side_panel_keeps_its_control_on_the_text_axis() {
+        let ctx = Context::default();
+        barehand_ui::install(&ctx, false);
+        let spec = RowSpec {
+            title: "GitHub Copilot",
+            desc: Some(
+                "Sign in with your GitHub account; Barehand talks to Copilot through the account \
+                 endpoint and keeps the device code under the button until you finish.",
+            ),
+            control_width: COPILOT_CONTROL_WIDTH,
+            extra_height: COPILOT_PANEL_EXTRA,
+        };
+        let mut heights = Vec::new();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            heights.push(measure_row(ui, 720.0, &spec, Palette::light()).height);
+            heights.push(measure_row(ui, 300.0, &spec, Palette::light()).height);
+        });
+        output.textures_delta.clear();
+        for (width, height) in [(720.0_f32, heights[0]), (300.0, heights[1])] {
+            let row = Rect::from_min_size(Pos2::new(0.0, 10.0), Vec2::new(width, height));
+            let control = text_area_rect(row, spec.control_width, CONTROL_HEIGHT, COPILOT_PANEL_EXTRA);
+            if !row_stacked(width, spec.control_width) {
+                // The label block and the button share one centre line, and it is the block's
+                // centre rather than the centre of the row that also holds the panel.
+                assert!((control.center().y - row_axis_y(row, COPILOT_PANEL_EXTRA)).abs() < 0.001);
+                assert!(row_axis_y(row, COPILOT_PANEL_EXTRA) < row.center().y - 1.0);
+            }
+            // The whole device-code panel fits inside the row with its normal bottom padding.
+            let panel_bottom = control.bottom() + COPILOT_PANEL_EXTRA;
+            assert!(panel_bottom <= row.bottom() - ROW_PAD_Y + 0.001);
+            assert!(row.contains_rect(control));
         }
     }
 

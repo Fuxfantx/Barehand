@@ -6,7 +6,7 @@
 //! reuse `Label::new(text)`: passing the finished galley keeps the exact layout,
 //! syntax colours and math placeholders.
 
-use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::Arc;
 
 use egui::{Context, CursorIcon, Galley, Id, Label, LayerId, Pos2, Rect, Response, Ui, UiBuilder};
@@ -50,12 +50,27 @@ pub(super) struct WrappedLine {
 }
 
 pub(super) fn measure_lines(
-    rows: &mut Vec<WrappedLine>, text: &str, count: usize, mut height: impl FnMut(usize, &str) -> f32,
+    rows: &mut Vec<WrappedLine>,
+    text: &str,
+    count: usize,
+    mut height: impl FnMut(usize, &str) -> f32,
 ) {
-    if rows.len() == count { return; }
+    if rows.len() > count {
+        // A shorter replacement need not be a prefix. Truncation alone would
+        // leave byte offsets and heights from the old text in every retained row.
+        rows.clear();
+    }
+    if rows.len() == count {
+        return;
+    }
     // Retain the settled prefix. Restart one row back at a known byte boundary.
     let mut start = rows.pop().map_or(0, |last| last.start);
     let mut bottom = rows.last().map_or(0.0, |row| row.bottom);
+    if start > text.len() || !text.is_char_boundary(start) {
+        rows.clear();
+        start = 0;
+        bottom = 0.0;
+    }
     rows.reserve(count - rows.len());
     for line in text[start..].split('\n').take(count - rows.len()) {
         bottom += height(rows.len(), line.strip_suffix('\r').unwrap_or(line));
@@ -143,7 +158,9 @@ pub fn galley_at(ui: &mut Ui, pos: egui::Pos2, text: Arc<Galley>) -> Response {
 #[derive(Clone, Default)]
 struct ChromeText {
     active: bool,
-    shapes: HashSet<(LayerId, usize)>,
+    /// Disjoint, ascending `[start, end)` shape ranges per mark on one layer, merged as they
+    /// arrive instead of storing one hash entry per chrome shape.
+    spans: Vec<(LayerId, Range<usize>)>,
 }
 
 fn chrome_id() -> Id {
@@ -155,17 +172,12 @@ pub(super) fn begin_chrome_frame(ctx: &Context, active: bool) {
     ctx.data_mut(|data| {
         let state = data.get_temp_mut_or_default::<ChromeText>(chrome_id());
         state.active = active;
-        if active {
-            state.shapes.clear();
-        } else {
-            state.shapes = HashSet::new();
-        }
+        state.spans.clear();
     });
 }
 
 /// Shape index just before painting a piece of chrome text, or `None` when find is closed.
 pub(super) fn chrome_cursor(ui: &Ui) -> Option<usize> {
-    // get_temp clones the value, including the growing set of every preceding line number.
     let active = ui
         .ctx()
         .data_mut(|data| data.get_temp_mut_or_default::<ChromeText>(chrome_id()).active);
@@ -188,21 +200,51 @@ pub(super) fn mark_chrome(ui: &Ui, from: Option<usize>) {
     let to = ui
         .ctx()
         .graphics_mut(|graphics| graphics.get(layer).map_or(0, |list| list.next_idx().0));
+    if from >= to {
+        return;
+    }
     ui.ctx().data_mut(|data| {
         let state = data.get_temp_mut_or_default::<ChromeText>(chrome_id());
-        if state.active {
-            state.shapes.extend((from..to).map(|index| (layer, index)));
+        if !state.active {
+            return;
         }
+        let mut span = from..to;
+        while let Some((last_layer, last)) = state.spans.last()
+            && *last_layer == layer
+            && span.start <= last.end
+        {
+            span.start = span.start.min(last.start);
+            span.end = span.end.max(last.end);
+            state.spans.pop();
+        }
+        state.spans.push((layer, span));
     });
 }
 
-/// Snapshot of the chrome text shape indices (taken before reading the graphics list).
-pub(super) fn chrome_shapes(ctx: &Context) -> HashSet<(LayerId, usize)> {
+/// Ascending chrome ranges on `layer` for the current render's frame.
+pub(super) fn chrome_ranges(ctx: &Context, layer: LayerId) -> Vec<Range<usize>> {
     ctx.data(|data| {
-        data.get_temp::<ChromeText>(chrome_id())
+        data.get_temp_raw(egui::util::id_type_map::RawKey::new::<ChromeText>(chrome_id()))
+            .and_then(|value| value.downcast_ref::<ChromeText>())
             .filter(|state| state.active)
-            .map_or_else(HashSet::new, |state| state.shapes)
+            .map(|state| {
+                state
+                    .spans
+                    .iter()
+                    .filter(|(span_layer, _)| *span_layer == layer)
+                    .map(|(_, range)| range.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
     })
+}
+
+/// Whether shape `index` falls in any of the ascending disjoint chrome `ranges`.
+pub(super) fn in_chrome_ranges(ranges: &[Range<usize>], index: usize) -> bool {
+    let at = ranges.partition_point(|range| range.end <= index);
+    ranges
+        .get(at)
+        .is_some_and(|range| range.start <= index && index < range.end)
 }
 
 #[cfg(test)]
@@ -298,24 +340,55 @@ mod tests {
         let ctx = egui::Context::default();
         begin_chrome_frame(&ctx, false);
         assert!(
-            chrome_shapes(&ctx).is_empty(),
+            chrome_ranges(&ctx, LayerId::background()).is_empty(),
             "a closed find must not retain chrome text"
         );
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             begin_chrome_frame(ui.ctx(), true);
+            let layer = ui.layer_id();
+            ui.painter().add(egui::Shape::Noop);
             let from = chrome_cursor(ui).expect("find is open");
             let text = ui
                 .painter()
                 .layout_no_wrap("1".to_owned(), egui::FontId::monospace(14.0), egui::Color32::WHITE);
             ui.painter().galley(ui.cursor().min, text, egui::Color32::WHITE);
             mark_chrome(ui, Some(from));
-            let layer = ui.layer_id();
-            assert!(chrome_shapes(ui.ctx()).contains(&(layer, from)));
+            let ranges = chrome_ranges(ui.ctx(), layer);
+            assert!(in_chrome_ranges(&ranges, from));
+            assert!(!in_chrome_ranges(&ranges, from - 1));
+            assert!(!in_chrome_ranges(&ranges, from + 1));
+            mark_chrome(ui, Some(from - 1));
+            assert!(in_chrome_ranges(&chrome_ranges(ui.ctx(), layer), from - 1));
             begin_chrome_frame(ui.ctx(), false);
             assert!(chrome_cursor(ui).is_none());
-            assert!(chrome_shapes(ui.ctx()).is_empty(), "a closed find drops the record");
+            assert!(
+                chrome_ranges(ui.ctx(), layer).is_empty(),
+                "a closed find drops the record"
+            );
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn measure_lines_shrinks_and_recovers_when_a_row_boundary_leaves_the_text() {
+        let mut rows = Vec::new();
+        measure_lines(
+            &mut rows,
+            "alpha beta gamma delta\nsecond line\nthird line\nfourth",
+            4,
+            |_, _| 10.0,
+        );
+        assert_eq!(rows.len(), 4);
+        // Replacement text needs new offsets, not just a shorter row list.
+        measure_lines(&mut rows, "one\ntwo", 2, |_, _| 10.0);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].start, 4);
+        // A retained row whose byte start fell outside shorter replacement text restarts cleanly.
+        rows[1].start = 500;
+        measure_lines(&mut rows, "x\ny\nz", 3, |_, _| 10.0);
+        assert_eq!(rows.len(), 3);
+        assert_eq!((rows[0].start, rows[1].start, rows[2].start), (0, 2, 4));
+        assert_eq!(rows[2].bottom, 30.0);
     }
 
     #[test]

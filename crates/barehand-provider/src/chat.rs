@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 
-use barehand_core::time::now_secs;
 use barehand_http::SseEvent;
 use serde_json::Value;
 
@@ -49,33 +48,22 @@ impl ChatState {
         if data.is_empty() {
             return Ok(());
         }
-        let value: Value = serde_json::from_str(data).map_err(|_| {
-            ProviderError::new(
-                ProviderErrorKind::MalformedResponse,
-                format!(
-                    "the Chat Completions stream carried invalid JSON: {}",
-                    crate::error::sanitize(data, 200)
-                ),
-            )
-        })?;
-        self.absorb(&value, sink)
+        let value = crate::event_json(crate::ApiStyle::Chat, event, data)?;
+        self.absorb(&value, sink);
+        Ok(())
     }
 
-    fn absorb(&mut self, value: &Value, sink: &mut dyn StreamSink) -> Result<(), ProviderError> {
+    fn absorb(&mut self, value: &Value, sink: &mut dyn StreamSink) {
         if let Some(object) = value.as_object() {
-            if let Some(error) = object.get("error")
-                && !error.is_null()
-            {
-                return Err(crate::stream_error(crate::ApiStyle::Chat, None, value));
-            }
             if let Some(usage_value) = object.get("usage") {
                 usage::apply_chat(&mut self.usage, usage_value);
             }
-            let Some(choices) = object.get("choices").and_then(Value::as_array) else {
-                return Ok(());
-            };
-            let Some(choice) = choices.first() else {
-                return Ok(());
+            let Some(choice) = object
+                .get("choices")
+                .and_then(Value::as_array)
+                .and_then(|choices| choices.first())
+            else {
+                return;
             };
             if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
                 self.finish_reason = Some(reason.to_owned());
@@ -89,7 +77,6 @@ impl ChatState {
                 self.absorb_message(body, sink);
             }
         }
-        Ok(())
     }
 
     fn absorb_message(&mut self, body: &Value, sink: &mut dyn StreamSink) {
@@ -191,21 +178,16 @@ impl ChatState {
             )
             .retryable());
         }
-        let mut tool_calls = Vec::new();
-        for (index, call) in self.tools {
-            let arguments = call.arguments.trim();
+        let mut tool_calls = Vec::with_capacity(self.tools.len());
+        for call in self.tools.into_values() {
             tool_calls.push(ToolCall {
                 id: if call.id.is_empty() {
-                    format!("call_{}_{}", now_secs(), index)
+                    crate::fallback_call_id()
                 } else {
                     call.id
                 },
                 name: call.name,
-                arguments: if arguments.is_empty() {
-                    "{}".into()
-                } else {
-                    arguments.to_owned()
-                },
+                arguments: crate::tool_arguments(call.arguments),
             });
         }
         let reason = self
@@ -235,6 +217,7 @@ impl ChatState {
             text: self.text,
             reasoning: self.reasoning,
             reasoning_summary: String::new(),
+            summary_phases: 0,
             tool_calls,
             usage: self.usage,
             finish,
@@ -291,8 +274,23 @@ impl ChatState {
                 ));
             }
         }
+        // Validate refusal before emitting text or tool callbacks from a complete body,
+        // matching the Responses and Anthropic non-streaming paths.
+        let refusal = choice
+            .get("message")
+            .filter(|body| !body.is_null())
+            .or_else(|| choice.get("delta").filter(|body| !body.is_null()))
+            .and_then(|body| body.get("refusal"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !refusal.trim().is_empty() {
+            return Err(ProviderError::new(
+                ProviderErrorKind::Refusal,
+                format!("the provider refused: {}", refusal.trim()),
+            ));
+        }
         let mut state = Self::new();
-        state.absorb(value, sink)?;
+        state.absorb(value, sink);
         state.finish()
     }
 }
@@ -439,7 +437,6 @@ mod tests {
         let mut state = ChatState::new();
         let mut sink = Collect::default();
         let chunk = json!({"choices":[{"delta":{"text":"x","tool_calls":[{"index":0,"id":"call_1","function":{"name":"shell","arguments":"{\"command\":\"Write-Output 'tool-ok'; exit 3\"}"}}]}}]});
-        eprintln!("chunk: {chunk}");
         state.handle(&event(chunk), &mut sink).unwrap();
         state
             .handle(
@@ -503,6 +500,20 @@ mod tests {
         let done = ChatState::from_json(&complete, &mut sink).unwrap();
         assert_eq!(done.text, "done");
         assert_eq!(sink.text, "done");
+    }
+
+    #[test]
+    fn a_non_streaming_refusal_is_rejected_before_any_sink_callback() {
+        let mut sink = Collect::default();
+        let body = json!({"choices":[{"message":{
+            "content":"partial", "refusal":"cannot help",
+            "tool_calls":[{"id":"call_1","function":{"name":"shell","arguments":"{}"}}]
+        },"finish_reason":"stop"}]});
+        let error = ChatState::from_json(&body, &mut sink).unwrap_err();
+        assert_eq!(error.kind, ProviderErrorKind::Refusal);
+        assert!(!error.is_retryable());
+        assert!(sink.text.is_empty());
+        assert_eq!(sink.announced, 0);
     }
 
     #[test]

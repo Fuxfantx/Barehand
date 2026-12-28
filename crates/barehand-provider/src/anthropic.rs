@@ -2,12 +2,11 @@
 
 use std::collections::BTreeMap;
 
-use barehand_core::time::now_secs;
 use barehand_http::SseEvent;
 use serde_json::Value;
 
 use crate::usage;
-use crate::{Completion, FinishReason, ProviderError, ProviderErrorKind, StreamSink, ToolCall, Usage};
+use crate::{Completion, FinishReason, ProviderError, ProviderErrorKind, StreamSink, ToolCall};
 
 #[derive(Debug, Default)]
 struct ToolBuilder {
@@ -24,7 +23,7 @@ pub(crate) struct AnthropicState {
     text: String,
     reasoning: String,
     tools: BTreeMap<u64, ToolBuilder>,
-    usage: Usage,
+    usage: usage::AnthropicUsage,
     stop_reason: Option<String>,
     saw_stop: bool,
 }
@@ -45,15 +44,7 @@ impl AnthropicState {
         if data.is_empty() || data == "[DONE]" {
             return Ok(());
         }
-        let value: Value = serde_json::from_str(data).map_err(|_| {
-            ProviderError::new(
-                ProviderErrorKind::MalformedResponse,
-                format!(
-                    "the Anthropic stream carried invalid JSON: {}",
-                    crate::error::sanitize(data, 200)
-                ),
-            )
-        })?;
+        let value = crate::event_json(crate::ApiStyle::Anthropic, event, data)?;
         let kind = value
             .get("type")
             .and_then(Value::as_str)
@@ -64,7 +55,7 @@ impl AnthropicState {
                 if let Some(message) = value.get("message")
                     && let Some(usage_value) = message.get("usage")
                 {
-                    usage::apply_anthropic(&mut self.usage, usage_value);
+                    self.usage.update(usage_value);
                 }
             }
             "content_block_start" => {
@@ -141,14 +132,11 @@ impl AnthropicState {
                     self.stop_reason = Some(reason.to_owned());
                 }
                 if let Some(usage_value) = value.get("usage") {
-                    usage::apply_anthropic(&mut self.usage, usage_value);
+                    self.usage.update(usage_value);
                 }
             }
             "message_stop" => {
                 self.saw_stop = true;
-            }
-            "error" => {
-                return Err(crate::stream_error(crate::ApiStyle::Anthropic, Some(kind), &value));
             }
             _ => {}
         }
@@ -170,8 +158,9 @@ impl AnthropicState {
             text: self.text,
             reasoning: self.reasoning,
             reasoning_summary: String::new(),
+            summary_phases: 0,
             tool_calls: tools,
-            usage: self.usage,
+            usage: self.usage.finish(),
             finish,
         })
     }
@@ -184,14 +173,10 @@ impl AnthropicState {
                 "the Anthropic body is not an object",
             )
         })?;
-        if let Some(kind) = object.get("type").and_then(Value::as_str)
-            && kind == "error"
+        if object.get("type").and_then(Value::as_str) == Some("error")
+            || object.get("error").is_some_and(|error| !error.is_null())
         {
             return Err(crate::stream_error(crate::ApiStyle::Anthropic, None, value));
-        }
-        if let Some(error) = object.get("error").filter(|v| !v.is_null()) {
-            let wrapped = serde_json::json!({"error": error});
-            return Err(crate::stream_error(crate::ApiStyle::Anthropic, None, &wrapped));
         }
         if object
             .get("stop_reason")
@@ -209,7 +194,7 @@ impl AnthropicState {
         let mut reasoning = String::new();
         let mut tools = Vec::new();
         if let Some(blocks) = object.get("content").and_then(Value::as_array) {
-            for (position, block) in blocks.iter().enumerate() {
+            for block in blocks {
                 match block.get("type").and_then(Value::as_str).unwrap_or("") {
                     "text" => {
                         if let Some(part) = block.get("text").and_then(Value::as_str) {
@@ -225,8 +210,9 @@ impl AnthropicState {
                         let id = block
                             .get("id")
                             .and_then(Value::as_str)
+                            .filter(|id| !id.is_empty())
                             .map(str::to_owned)
-                            .unwrap_or_else(|| format!("call_{}_{}", now_secs(), position));
+                            .unwrap_or_else(crate::fallback_call_id);
                         let name = block.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
                         let arguments = match block.get("input") {
                             Some(input) if input.is_object() => input.to_string(),
@@ -238,10 +224,7 @@ impl AnthropicState {
                 }
             }
         }
-        let mut usage = Usage::default();
-        if let Some(usage_value) = object.get("usage") {
-            usage::apply_anthropic(&mut usage, usage_value);
-        }
+        let usage = object.get("usage").map(usage::anthropic).unwrap_or_default();
         if !text.is_empty() {
             sink.on_text(&text);
         }
@@ -256,6 +239,7 @@ impl AnthropicState {
             text,
             reasoning,
             reasoning_summary: String::new(),
+            summary_phases: 0,
             tool_calls: tools,
             usage,
             finish,
@@ -282,18 +266,15 @@ fn announce(call: &mut ToolBuilder, sink: &mut dyn StreamSink) {
 }
 
 fn finish_tools(tools: BTreeMap<u64, ToolBuilder>) -> Vec<ToolCall> {
-    let mut out = Vec::new();
-    for (index, call) in tools {
-        let mut arguments = call.partial_json.trim().to_owned();
-        if arguments.is_empty() {
-            arguments = match call.initial_input {
-                Some(input) => input.to_string(),
-                None => "{}".into(),
-            };
-        }
+    let mut out = Vec::with_capacity(tools.len());
+    for call in tools.into_values() {
+        let arguments = match call.initial_input {
+            Some(input) if call.partial_json.trim().is_empty() => input.to_string(),
+            _ => crate::tool_arguments(call.partial_json),
+        };
         out.push(ToolCall {
             id: if call.id.is_empty() {
-                format!("call_{}_{}", now_secs(), index)
+                crate::fallback_call_id()
             } else {
                 call.id
             },
@@ -355,6 +336,25 @@ mod tests {
         assert_eq!(done.usage.cached_tokens, 90);
         assert_eq!(done.usage.output_tokens, 20);
         assert_eq!(done.finish, FinishReason::ToolCalls);
+    }
+
+    #[test]
+    fn sparse_usage_snapshots_replace_only_present_components() {
+        let mut state = AnthropicState::new();
+        let mut sink = Collect::default();
+        for value in [
+            json!({"type":"message_start","message":{"usage":{"input_tokens":10,"cache_creation_input_tokens":20,"cache_read_input_tokens":90}}}),
+            json!({"type":"message_delta","usage":{"input_tokens":u64::MAX,"output_tokens":4}}),
+            json!({"type":"message_delta","usage":{"input_tokens":12,"output_tokens":6}}),
+            json!({"type":"message_delta","usage":{"cache_creation_input_tokens":0}}),
+            json!({"type":"message_stop"}),
+        ] {
+            state.handle(&event(value), &mut sink).unwrap();
+        }
+        let usage = state.finish().unwrap().usage;
+        assert_eq!(usage.input_tokens, 102);
+        assert_eq!(usage.cached_tokens, 90);
+        assert_eq!(usage.output_tokens, 6);
     }
 
     #[test]

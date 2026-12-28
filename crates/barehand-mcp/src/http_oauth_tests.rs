@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use barehand_core::config::McpServerConfig;
 
+use super::oauth_tests::TempStore;
 use super::oauth_tests_fake::{Fake, http_get};
 use crate::auth;
 use crate::oauth::TEST_STORE;
@@ -14,30 +15,21 @@ use crate::oauth::TEST_STORE;
 static SERIAL: Mutex<()> = Mutex::new(());
 
 /// Redirect the public API's store to a throwaway file for the length of one test.
-struct Store(std::path::PathBuf);
+struct Store {
+    _temp: TempStore,
+}
 
 impl Store {
     fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "barehand-mcp-http-oauth-{}-{tag}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|elapsed| elapsed.as_nanos())
-                .unwrap_or(0)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("mcp-oauth.json");
-        *TEST_STORE.lock().unwrap() = Some(path.clone());
-        Self(dir)
+        let temp = TempStore::new(tag);
+        *TEST_STORE.lock().unwrap() = Some(temp.path.clone());
+        Self { _temp: temp }
     }
 }
 
 impl Drop for Store {
     fn drop(&mut self) {
         *TEST_STORE.lock().unwrap() = None;
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

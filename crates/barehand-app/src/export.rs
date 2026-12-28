@@ -7,19 +7,23 @@
 //! lexer and the colors come from the GUI palettes. Each turn's work folds into a disclosure above
 //! its final reply.
 
+use std::fmt::Write;
+use std::io::{Read, Seek, SeekFrom};
+use std::iter::Take;
 use std::path::{Component, Path};
 use std::str::Lines;
 
 use barehand_core::paths::is_safe_component;
-use barehand_core::session::{JournalEvent, RunState, SessionFiles, SessionMeta, load_run_state, visit_journal};
+use barehand_core::session::{JournalEvent, RunState, SessionFiles, SessionMeta, load_run_state};
 use barehand_core::time::now_unix;
 use barehand_ui::theme::Palette;
 use egui::Color32;
-use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
 use serde_json::Value;
 
+use crate::format_count;
 use crate::gui::syntax::{self, SyntaxKind};
-use crate::math_render::{prepare_markdown, render_formula, restore_code_dollars};
+use crate::math_render::{markdown_options, prepare_markdown, render_formula, restore_code_dollars};
 use crate::sent_files::split_message_files;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,16 +54,17 @@ impl Format {
 /// costs one journal read and one result string rather than a journal-sized event list plus a
 /// second string per entry that is joined at the end.
 pub fn render_session(meta: &SessionMeta, files: &SessionFiles, format: Format) -> Result<String, String> {
-    let run = load_run_state(files).unwrap_or_default();
+    let saved = match load_run_state(files) {
+        Ok(run) => run,
+        Err(barehand_core::Error::Json { .. }) => RunState::default(),
+        Err(error) => return Err(error.to_string()),
+    };
     let mut writer = Writer {
         meta,
         files,
-        run,
+        run: RunState::default(),
         out: String::new(),
-        kind: match format {
-            Format::Markdown => Kind::Markdown,
-            Format::Html => Kind::Html,
-        },
+        kind: format,
         pending: None,
         console: None,
         tool_calls: 0,
@@ -67,14 +72,21 @@ pub fn render_session(meta: &SessionMeta, files: &SessionFiles, format: Format) 
         work: None,
         reply: None,
     };
-    visit_journal(files, |event| writer.event(event));
+    barehand_core::journal::try_visit(files, |event| writer.event(event)).map_err(|e| e.to_string())?;
+    // As in the runtime, the journal and saved counters overlap. Steps can restore a missing or
+    // stale checkpoint; saved usage also covers cache refreshes and calls predating a rewind.
+    let run = &mut writer.run;
+    run.turns = run.turns.max(saved.turns);
+    run.input_tokens = run.input_tokens.max(saved.input_tokens);
+    run.cached_tokens = run.cached_tokens.max(saved.cached_tokens).min(run.input_tokens);
+    run.output_tokens = run.output_tokens.max(saved.output_tokens);
     Ok(writer.finish())
 }
 
 /// The user's own message without the one-time environment block.
 fn user_text(text: &str) -> &str {
     let text = match text.strip_prefix("<context>") {
-        Some(rest) => rest.split_once("</context>").map_or("", |(_, after)| after),
+        Some(rest) => rest.split_once("</context>").map_or(text, |(_, after)| after),
         None => text,
     };
     text.trim()
@@ -89,7 +101,7 @@ fn tool_command(args: &Value) -> &str {
 /// otherwise the shell command (or another tool's JSON). This is the GUI tool header's summary.
 fn tool_summary(args: &Value, shell: bool) -> String {
     if let Some(description) = args.get("description").and_then(Value::as_str) {
-        let text = description.split_whitespace().collect::<Vec<_>>().join(" ");
+        let text = crate::compact_text(description);
         if !text.is_empty() {
             return text;
         }
@@ -105,8 +117,16 @@ fn tool_summary(args: &Value, shell: bool) -> String {
     }
 }
 
-/// The command output file's text, when the journal row points at a readable file in this session.
-fn output_file(files: &SessionFiles, output_path: Option<&str>) -> Option<String> {
+/// A capture is either complete, or just two bounded windows. In particular a command that
+/// produced one enormous line must not make an export allocate or scan the entire file.
+struct Capture {
+    head: String,
+    tail: Option<String>,
+}
+
+const CAPTURE_EDGE: usize = 128 * 1024;
+
+fn output_file(files: &SessionFiles, output_path: Option<&str>, command: &str) -> Option<Capture> {
     let relative = output_path?;
     let path = Path::new(relative);
     let safe = !path.is_absolute()
@@ -116,45 +136,115 @@ fn output_file(files: &SessionFiles, output_path: Option<&str>) -> Option<String
     if !safe {
         return None;
     }
-    std::fs::read_to_string(files.dir.join(path)).ok()
-}
-
-/// The output without the `$ command` line a capture file starts with.
-fn strip_command_prefix(text: &str) -> &str {
-    match text.strip_prefix("$ ") {
-        Some(rest) => rest.split_once('\n').map_or("", |(_, output)| output),
-        None => text,
+    let mut file = std::fs::File::open(files.dir.join(path)).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
     }
+    let len = metadata.len();
+    // Include the complete `$ command\r\n` prefix even for a multi-line command.
+    let first = CAPTURE_EDGE + command.len() + 4;
+    let large = len > (first + CAPTURE_EDGE) as u64;
+    let mut head = vec![0; if large { first } else { len as usize }];
+    file.read_exact(&mut head).ok()?;
+    let tail = if large {
+        file.seek(SeekFrom::Start(len - CAPTURE_EDGE as u64)).ok()?;
+        let mut tail = vec![0; CAPTURE_EDGE];
+        file.read_exact(&mut tail).ok()?;
+        // Discard only the incomplete UTF-8 characters at our artificial cuts. Other decoding
+        // failures, like I/O failures, should still use the journal's decoded preview.
+        if let Err(error) = std::str::from_utf8(&head)
+            && error.error_len().is_none()
+        {
+            head.truncate(error.valid_up_to());
+        }
+        let split = tail.iter().take(3).take_while(|&&b| b & 0xc0 == 0x80).count();
+        tail.drain(..split);
+        Some(String::from_utf8(tail).ok()?)
+    } else {
+        None
+    };
+    Some(Capture {
+        head: String::from_utf8(head).ok()?,
+        tail,
+    })
 }
 
-/// Walk a block from its first line to its last, skipping the middle when it is long.
-///
-/// Lines are produced one at a time, so a long command output never becomes a second string.
+/// Only the capture file has a `$ command` prefix. A journal fallback may itself start with `$ `.
+fn captured_output<'a>(file: Option<&'a str>, command: &str, fallback: &'a str) -> &'a str {
+    let Some(file) = file else { return fallback };
+    let Some(rest) = file.strip_prefix("$ ") else {
+        return file;
+    };
+    if let Some(after) = rest.strip_prefix(command)
+        && let Some(output) = after.strip_prefix('\n').or_else(|| after.strip_prefix("\r\n"))
+    {
+        return output;
+    }
+    rest.split_once('\n').map_or("", |(_, output)| output)
+}
+
+/// Iterate only the displayed lines, without copying them into another string.
+#[derive(Clone)]
 struct Clipped<'a> {
-    lines: Lines<'a>,
-    /// Lines still to show: the visible head and the visible tail.
-    keep: usize,
-    total: usize,
-    shown: usize,
+    head: Take<Lines<'a>>,
+    tail: Lines<'a>,
+    /// There is no exact line count when we sought past the middle of a large file.
+    omitted: Option<usize>,
 }
 
 impl<'a> Clipped<'a> {
+    /// Locate the tail from the end, not by walking the omitted middle again for each pass
+    /// (the Markdown fence needs to inspect the visible lines before writing them).
+    fn last_lines(text: &'a str, count: usize) -> Lines<'a> {
+        if count == 0 {
+            return "".lines();
+        }
+        let start = text.rmatch_indices('\n').nth(count - 1).map_or(0, |(i, _)| i + 1);
+        text[start..].lines()
+    }
+
     fn new(text: &'a str, max: usize) -> Self {
-        let total = if text.is_empty() {
-            0
-        } else {
-            text.trim_end_matches(['\r', '\n']).split('\n').count()
-        };
+        let text = text.trim_end_matches(['\r', '\n']);
+        let omitted = text.lines().count().saturating_sub(max);
+        let first = if omitted > 0 { max / 2 } else { max };
         Self {
-            lines: text.lines(),
-            keep: total.min(max),
-            total,
-            shown: 0,
+            head: text.lines().take(first),
+            tail: Self::last_lines(text, max - first),
+            omitted: Some(omitted),
         }
     }
 
-    fn omitted(&self) -> usize {
-        self.total - self.keep
+    fn output(file: Option<&'a Capture>, command: &str, fallback: &'a str, max: usize) -> Self {
+        let head = captured_output(file.map(|f| f.head.as_str()), command, fallback);
+        let Some(tail) = file.and_then(|f| f.tail.as_deref()) else {
+            return Self::new(head, max);
+        };
+        let tail = tail.trim_end_matches(['\r', '\n']);
+        let first = max / 2;
+        Self {
+            head: head.trim_end_matches('\r').lines().take(first),
+            tail: Self::last_lines(tail, max - first),
+            omitted: None,
+        }
+    }
+
+    fn write_to(self, out: &mut String, append: impl Fn(&mut String, &str)) {
+        let line = |out: &mut String, line: &str| {
+            append(out, line);
+            out.push('\n');
+        };
+        for text in self.head {
+            line(out, text);
+        }
+        match self.omitted {
+            Some(0) => {}
+            Some(omitted) => writeln!(out, "… {omitted} lines …").unwrap(),
+            None => out.push_str("… output omitted …\n"),
+        }
+        for text in self.tail {
+            line(out, text);
+        }
     }
 }
 
@@ -162,42 +252,15 @@ impl<'a> Iterator for Clipped<'a> {
     type Item = &'a str;
 
     fn next(&mut self) -> Option<&'a str> {
-        if self.shown == self.keep {
-            return None;
-        }
-        // Once the head is spent, jump over the omitted middle to the tail.
-        let line = if self.shown == self.keep / 2 && self.omitted() > 0 {
-            self.lines.nth(self.omitted())
-        } else {
-            self.lines.next()
-        };
-        self.shown += 1;
-        line
+        self.head.next().or_else(|| self.tail.next())
     }
-}
-
-fn omission(omitted: usize) -> String {
-    format!("… {omitted} lines …")
 }
 
 /// The fence around one Markdown console block: four backticks, or one more than the longest run
 /// of backticks in the block's command or output. A line of backticks as long as the fence would
 /// close the block early, and the rest of the output would then be read as document Markdown.
-fn console_fence(command: Option<&str>, output: &str) -> String {
-    let longest = |text: &str| {
-        let mut longest = 0usize;
-        let mut run = 0usize;
-        for ch in text.chars() {
-            if ch == '`' {
-                run += 1;
-                longest = longest.max(run);
-            } else {
-                run = 0;
-            }
-        }
-        longest
-    };
-    let needed = longest(command.unwrap_or_default()).max(longest(output)) + 1;
+fn console_fence<'a>(parts: impl IntoIterator<Item = &'a str>) -> String {
+    let needed = parts.into_iter().map(crate::backtick_run).max().unwrap_or_default() + 1;
     "`".repeat(needed.max(4))
 }
 
@@ -209,28 +272,19 @@ fn tool_label(args: &Value, shell: bool) -> String {
     }
 }
 
-/// One line of a tool summary for the HTML header; other lines join with a visible marker so
-/// none is dropped silently.
-fn single_line(text: &str) -> String {
-    text.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ⏎ ")
-}
-
 /// Write one HTML tool entry; its body is produced while writing and never retained.
 fn write_tool(out: &mut String, pending: &PendingTool, outcome: Option<&ToolOutcome>, files: &SessionFiles) {
     let shell = pending.tool == "shell";
     let command = tool_command(&pending.args);
-    let arg = single_line(&tool_summary(&pending.args, shell));
+    let summary = tool_summary(&pending.args, shell);
+    let arg = crate::single_line(&summary);
     let (side, bad) = tool_side(outcome);
     out.push_str(if bad {
         "<div class=\"entry\"><details class=\"tool bad\"><summary><span class=\"dot\">●</span><span class=\"name\">"
     } else {
         "<div class=\"entry\"><details class=\"tool\"><summary><span class=\"dot\">●</span><span class=\"name\">"
     });
-    out.push_str(&esc(if shell { "Shell" } else { pending.tool.as_str() }));
+    esc_into(out, if shell { "Shell" } else { pending.tool.as_str() });
     out.push_str("</span><span class=\"arg\">");
     esc_into(out, &arg);
     out.push_str("</span><span class=\"side\">");
@@ -250,19 +304,14 @@ fn write_tool(out: &mut String, pending: &PendingTool, outcome: Option<&ToolOutc
                 out.push_str("</pre>");
             }
         } else {
-            let file = output_file(files, outcome.output_path.as_deref());
-            let output = strip_command_prefix(file.as_deref().unwrap_or(&outcome.result));
-            let mut clipped = Clipped::new(output, 400);
-            if clipped.total > 0 {
+            let file = output_file(files, outcome.output_path.as_deref(), command);
+            if outcome.output_path.is_some() && file.is_none() {
+                out.push_str("<div class=\"note bad\">Saved output unavailable. Showing journal text.</div>");
+            }
+            let clipped = Clipped::output(file.as_ref(), command, &outcome.result, 400);
+            if clipped.omitted != Some(0) || clipped.clone().next().is_some() {
                 out.push_str("<pre class=\"out\">");
-                if clipped.omitted() > 0 {
-                    esc_into(out, &omission(clipped.omitted()));
-                    out.push('\n');
-                }
-                for line in clipped.by_ref() {
-                    esc_into(out, line);
-                    out.push('\n');
-                }
+                clipped.write_to(out, esc_into);
                 out.pop();
                 out.push_str("</pre>");
             }
@@ -283,7 +332,7 @@ fn tool_side(outcome: Option<&ToolOutcome>) -> (String, bool) {
         "done".to_owned()
     };
     if outcome.duration > 0.0 {
-        side.push_str(&format!(" · {:.1}s", outcome.duration));
+        write!(side, " · {:.1}s", outcome.duration).unwrap();
     }
     let bad = outcome.killed || outcome.exit_code.is_some_and(|code| code != 0);
     (side, bad)
@@ -293,16 +342,11 @@ fn tool_side(outcome: Option<&ToolOutcome>) -> (String, bool) {
 /// mail links do; relative paths, `file://` URLs and anchors keep their text but lose the anchor,
 /// because a standalone page cannot open the reader's editor.
 fn external_link(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
-}
-
-fn markdown_options() -> Options {
-    let mut options = Options::empty();
-    options.insert(Options::ENABLE_TABLES);
-    options.insert(Options::ENABLE_STRIKETHROUGH);
-    options.insert(Options::ENABLE_MATH);
-    options
+    let url = url.trim();
+    ["http://", "https://", "mailto:"].iter().any(|prefix| {
+        url.get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+    })
 }
 
 /// Render Markdown as HTML for the standalone export.
@@ -326,31 +370,31 @@ struct HtmlOut {
     newline: bool,
     /// One entry per open link: whether it emitted an anchor.
     links: Vec<bool>,
-    /// Image depth; text inside an image's alt description is not emitted.
-    images: usize,
     /// Whether the current table is in its header row.
     head: bool,
-    /// Skip the events of an image's alt description, whose start was not emitted.
-    skipping: Option<Skipped>,
-}
-
-/// An element whose start was not emitted and whose end must not be emitted either.
-enum Skipped {
-    Image,
 }
 
 impl HtmlOut {
-    fn run<'a>(&mut self, events: impl Iterator<Item = Event<'a>>) {
-        let mut events = events.peekable();
+    fn run<'a>(&mut self, mut events: impl Iterator<Item = Event<'a>>) {
+        let mut images = 0usize;
         while let Some(event) = events.next() {
-            if self.skipping.is_some() {
-                self.skip_event(event);
-                continue;
+            // An image description can itself contain images, links or formatting.
+            match event {
+                Event::Start(Tag::Image { .. }) => {
+                    images += 1;
+                    continue;
+                }
+                Event::End(TagEnd::Image) => {
+                    images -= 1;
+                    continue;
+                }
+                _ if images != 0 => continue,
+                _ => {}
             }
             if let Event::Start(Tag::CodeBlock(kind)) = &event {
                 let lang = match kind {
-                    CodeBlockKind::Indented => String::new(),
-                    CodeBlockKind::Fenced(info) => info.split_whitespace().next().unwrap_or_default().to_owned(),
+                    CodeBlockKind::Indented => "",
+                    CodeBlockKind::Fenced(info) => info.split_whitespace().next().unwrap_or_default(),
                 };
                 let mut code = String::new();
                 for inner in events.by_ref() {
@@ -360,7 +404,7 @@ impl HtmlOut {
                         _ => {}
                     }
                 }
-                self.code_block(&lang, &code);
+                self.code_block(lang, &code);
                 continue;
             }
             match event {
@@ -368,45 +412,32 @@ impl HtmlOut {
                 Event::End(tag) => self.end(tag),
                 Event::Text(text) => self.text(&text),
                 Event::Code(code) => {
-                    self.push("<code>");
+                    self.raw("<code>");
                     self.text(&restore_code_dollars(&code));
-                    self.push("</code>");
+                    self.raw("</code>");
                 }
                 Event::InlineMath(formula) => {
                     let html = math_html(&formula, false);
-                    self.push(&html);
+                    self.raw(&html);
                 }
                 Event::DisplayMath(formula) => {
                     let html = math_html(&formula, true);
-                    self.push(&html);
+                    self.raw(&html);
                 }
                 Event::Html(raw) | Event::InlineHtml(raw) => self.text(&raw),
                 Event::FootnoteReference(name) => {
-                    self.push("<sup>");
+                    self.raw("<sup>");
                     self.text(&name);
-                    self.push("</sup>");
+                    self.raw("</sup>");
                 }
-                Event::SoftBreak => {
-                    if self.images == 0 {
-                        self.out.push('\n');
-                        self.newline = true;
-                    }
-                }
-                Event::HardBreak => {
-                    if self.images == 0 {
-                        self.raw("<br>\n");
-                    }
-                }
+                Event::SoftBreak => self.raw("\n"),
+                Event::HardBreak => self.raw("<br>\n"),
                 Event::Rule => self.block("<hr>"),
-                Event::TaskListMarker(checked) => {
-                    if self.images == 0 {
-                        self.raw(if checked {
-                            "<input type=\"checkbox\" disabled checked> "
-                        } else {
-                            "<input type=\"checkbox\" disabled> "
-                        });
-                    }
-                }
+                Event::TaskListMarker(checked) => self.raw(if checked {
+                    "<input type=\"checkbox\" disabled checked> "
+                } else {
+                    "<input type=\"checkbox\" disabled> "
+                }),
             }
         }
     }
@@ -424,62 +455,53 @@ impl HtmlOut {
             esc_into(&mut self.out, lang);
             self.out.push_str("\">");
         }
-        for (line, spans) in syntax::highlight_lines(code, lang).into_iter().enumerate() {
-            if line > 0 {
-                self.out.push('\n');
-            }
-            for (text, kind) in spans {
-                let class = match kind {
-                    SyntaxKind::Keyword => "t-k",
-                    SyntaxKind::String => "t-s",
-                    SyntaxKind::Number => "t-n",
-                    SyntaxKind::Function => "t-f",
-                    SyntaxKind::Type => "t-t",
-                    SyntaxKind::Comment => "t-c",
-                    SyntaxKind::Plain | SyntaxKind::Punctuation => "",
-                };
-                if class.is_empty() {
-                    esc_into(&mut self.out, &text);
-                } else {
-                    self.out.push_str("<span class=\"");
-                    self.out.push_str(class);
-                    self.out.push_str("\">");
-                    esc_into(&mut self.out, &text);
-                    self.out.push_str("</span>");
+        if let Some(lexer) = syntax::Highlighter::new(lang, code) {
+            let mut state = syntax::LexState::default();
+            for (index, line) in code.split('\n').enumerate() {
+                if index != 0 {
+                    self.out.push('\n');
                 }
+                lexer.spans(line, &mut state, |text, kind| {
+                    let class = match kind {
+                        SyntaxKind::Keyword => "t-k",
+                        SyntaxKind::String => "t-s",
+                        SyntaxKind::Number => "t-n",
+                        SyntaxKind::Function => "t-f",
+                        SyntaxKind::Type => "t-t",
+                        SyntaxKind::Comment => "t-c",
+                        SyntaxKind::Plain | SyntaxKind::Punctuation => "",
+                    };
+                    if class.is_empty() {
+                        esc_into(&mut self.out, text);
+                    } else {
+                        self.out.push_str("<span class=\"");
+                        self.out.push_str(class);
+                        self.out.push_str("\">");
+                        esc_into(&mut self.out, text);
+                        self.out.push_str("</span>");
+                    }
+                });
             }
+        } else {
+            esc_into(&mut self.out, code);
         }
         self.out.push_str("</code></pre>\n");
         self.newline = true;
     }
 
-    fn skip_event(&mut self, event: Event<'_>) {
-        if matches!(&self.skipping, Some(Skipped::Image)) && matches!(event, Event::End(TagEnd::Image)) {
-            self.images = self.images.saturating_sub(1);
-            self.skipping = None;
-        }
-    }
-
     /// Inline HTML: written directly, without a separating newline.
     fn raw(&mut self, html: &str) {
-        if self.images > 0 {
-            return;
-        }
         self.out.push_str(html);
         self.newline = html.ends_with('\n');
     }
 
     /// Inline text: escaped, and dropped inside an image description.
     fn text(&mut self, text: &str) {
-        if self.images > 0 || text.is_empty() {
+        if text.is_empty() {
             return;
         }
         esc_into(&mut self.out, text);
         self.newline = text.ends_with('\n');
-    }
-
-    fn push(&mut self, html: &str) {
-        self.raw(html);
     }
 
     /// A block-level element on its own line.
@@ -495,9 +517,7 @@ impl HtmlOut {
     fn start(&mut self, tag: Tag<'_>) {
         match tag {
             Tag::Paragraph => self.open("<p>"),
-            Tag::Heading { level, .. } => {
-                self.open(&format!("<h{level}>"));
-            }
+            Tag::Heading { level, .. } => self.open(&format!("<{level}>")),
             Tag::BlockQuote(kind) => {
                 let class = match kind {
                     Some(kind) => {
@@ -508,7 +528,7 @@ impl HtmlOut {
                 };
                 self.block(&format!("<blockquote{class}>"));
             }
-            Tag::CodeBlock(_) => {}
+            Tag::CodeBlock(_) | Tag::Image { .. } => {}
             Tag::List(start) => match start {
                 Some(1) | None => self.block(if start.is_some() { "<ol>" } else { "<ul>" }),
                 Some(start) => self.block(&format!("<ol start=\"{start}\">")),
@@ -529,42 +549,28 @@ impl HtmlOut {
                 self.head = false;
                 self.open("<tr>");
             }
-            Tag::TableCell => {
-                let cell = if self.head { "th" } else { "td" };
-                self.push(&format!("<{cell}>"));
-            }
-            Tag::Emphasis => self.push("<em>"),
-            Tag::Strong => self.push("<strong>"),
-            Tag::Strikethrough => self.push("<del>"),
+            Tag::TableCell => self.raw(if self.head { "<th>" } else { "<td>" }),
+            Tag::Emphasis => self.raw("<em>"),
+            Tag::Strong => self.raw("<strong>"),
+            Tag::Strikethrough => self.raw("<del>"),
             Tag::Link { dest_url, title, .. } => {
-                if self.images > 0 {
-                    return;
-                }
                 // Only external links keep an anchor. A local link leaves its text in the page;
                 // the matching end knows nothing was opened because the stack tracks the kind.
                 if external_link(&dest_url) {
-                    self.push("<a href=\"");
-                    self.push(&esc_href(&dest_url));
+                    self.raw("<a href=\"");
+                    esc_href(&mut self.out, &dest_url);
                     if !title.is_empty() {
-                        self.push("\" title=\"");
-                        self.push(&esc(&title));
+                        self.raw("\" title=\"");
+                        esc_into(&mut self.out, &title);
                     }
-                    self.push("\" rel=\"noreferrer\">");
+                    self.raw("\" rel=\"noreferrer\">");
                     self.links.push(true);
                 } else {
                     self.links.push(false);
                 }
             }
-            Tag::Image { .. } => {
-                self.images += 1;
-                self.skipping = Some(Skipped::Image);
-            }
             Tag::HtmlBlock => self.open("<div class=\"raw\">"),
-            tag => {
-                // Other tags (definition lists, metadata) are not enabled for the export.
-                let _ = tag;
-                self.block("<div>");
-            }
+            _ => {}
         }
     }
 
@@ -580,22 +586,13 @@ impl HtmlOut {
             TagEnd::Table => self.close("</table>"),
             TagEnd::TableHead => self.close("</tr></thead>"),
             TagEnd::TableRow => self.close("</tr>"),
-            TagEnd::TableCell => {
-                let cell = if self.head { "th" } else { "td" };
-                self.push(&format!("</{cell}>"));
-            }
-            TagEnd::Emphasis => self.push("</em>"),
-            TagEnd::Strong => self.push("</strong>"),
-            TagEnd::Strikethrough => self.push("</del>"),
+            TagEnd::TableCell => self.raw(if self.head { "</th>" } else { "</td>" }),
+            TagEnd::Emphasis => self.raw("</em>"),
+            TagEnd::Strong => self.raw("</strong>"),
+            TagEnd::Strikethrough => self.raw("</del>"),
             TagEnd::Link => {
                 if self.links.pop().unwrap_or(false) {
-                    self.push("</a>");
-                }
-            }
-            TagEnd::Image => {
-                self.images = self.images.saturating_sub(1);
-                if self.skipping.is_some() {
-                    self.skipping = None;
+                    self.raw("</a>");
                 }
             }
             TagEnd::HtmlBlock => self.close("</div>"),
@@ -722,19 +719,13 @@ struct ToolOutcome {
     result: String,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Markdown,
-    Html,
-}
-
 /// A journal written out one event at a time into exactly one output string, as Markdown or HTML.
 struct Writer<'a> {
     meta: &'a SessionMeta,
     files: &'a SessionFiles,
     run: RunState,
     out: String,
-    kind: Kind,
+    kind: Format,
     pending: Option<PendingTool>,
     /// The Markdown export's open shell block: the command it will show, held until the block
     /// closes so the fence can outlast any run of backticks in the output still to come.
@@ -753,8 +744,6 @@ struct Work {
     started: f64,
     /// Timestamp of the last work item written, so the summary reads "Worked for Ns".
     ended: f64,
-    /// Whether the disclosure has been closed into the page.
-    closed: bool,
     /// The body of the upcoming disclosure, written only once the turn is finished so its
     /// summary can carry the whole duration.
     body: String,
@@ -762,14 +751,24 @@ struct Work {
 impl<'a> Writer<'a> {
     fn event(&mut self, event: JournalEvent) {
         match &event {
-            JournalEvent::ToolCall { tool, .. } if tool == "shell" => self.tool_calls += 1,
-            JournalEvent::ToolCall { .. } => {}
+            JournalEvent::Step {
+                input_tokens,
+                cached_tokens,
+                output_tokens,
+                ..
+            } => {
+                self.run.turns = self.run.turns.saturating_add(1);
+                self.run.input_tokens = self.run.input_tokens.saturating_add(input_tokens.unwrap_or_default());
+                self.run.cached_tokens = self.run.cached_tokens.saturating_add(cached_tokens.unwrap_or_default());
+                self.run.output_tokens = self.run.output_tokens.saturating_add(output_tokens.unwrap_or_default());
+            }
+            JournalEvent::ToolCall { .. } => self.tool_calls += 1,
             JournalEvent::Edit { .. } => self.edits += 1,
             _ => {}
         }
         match self.kind {
-            Kind::Markdown => self.markdown_event(&event),
-            Kind::Html => self.html_event(event),
+            Format::Markdown => self.markdown_event(&event),
+            Format::Html => self.html_event(event),
         }
     }
 
@@ -864,9 +863,10 @@ impl<'a> Writer<'a> {
                     return;
                 }
                 let command = self.console.take();
-                let file = output_file(self.files, output_path.as_deref());
-                let output = strip_command_prefix(file.as_deref().unwrap_or(result));
-                let fence = console_fence(command.as_deref(), output);
+                let cmd = command.as_deref().unwrap_or_default();
+                let file = output_file(self.files, output_path.as_deref(), cmd);
+                let output = Clipped::output(file.as_ref(), cmd, result, 60);
+                let fence = console_fence(command.as_deref().into_iter().chain(output.clone()));
                 self.out.push_str(&fence);
                 self.out.push_str("console\n");
                 if let Some(command) = &command {
@@ -874,15 +874,10 @@ impl<'a> Writer<'a> {
                     self.out.push_str(command);
                     self.nl();
                 }
-                let mut clipped = Clipped::new(output, 60);
-                if clipped.omitted() > 0 {
-                    self.out.push_str(&omission(clipped.omitted()));
-                    self.nl();
+                if output_path.is_some() && file.is_none() {
+                    self.out.push_str("[Saved output unavailable. Showing journal text.]\n");
                 }
-                for line in clipped.by_ref() {
-                    self.out.push_str(line);
-                    self.nl();
-                }
+                output.write_to(&mut self.out, String::push_str);
                 let status = if *killed {
                     "killed".to_owned()
                 } else if let Some(code) = exit_code {
@@ -890,7 +885,12 @@ impl<'a> Writer<'a> {
                 } else {
                     "stopped".to_owned()
                 };
-                self.out.push_str(&format!("[{status}, {duration_s:.1}s]\n"));
+                // A missing file falls back to the runtime's preview, which normally includes
+                // the status already. Never strip a similar-looking line from a real capture.
+                let status = format!("[{status}, {duration_s:.1}s]");
+                if file.is_some() || result.lines().next_back() != Some(status.as_str()) {
+                    writeln!(self.out, "{status}").unwrap();
+                }
                 self.out.push_str(&fence);
                 self.nl();
                 self.nl();
@@ -945,6 +945,8 @@ impl<'a> Writer<'a> {
 
     fn html_event(&mut self, event: JournalEvent) {
         match event {
+            // Metadata between a tool call and its result must not split the pair.
+            JournalEvent::Step { .. } | JournalEvent::Changes { .. } => {}
             JournalEvent::ToolCall { id, tool, args, .. } => {
                 self.flush_reply(false);
                 self.flush_pending();
@@ -994,14 +996,7 @@ impl<'a> Writer<'a> {
 
     /// Write a work item into the turn's disclosure body, or straight to the page without one.
     fn write_work(&mut self, write: impl FnOnce(&mut String)) {
-        let mut body = match &mut self.work {
-            Some(work) if !work.closed => std::mem::take(&mut work.body),
-            _ => return write(&mut self.out),
-        };
-        write(&mut body);
-        if let Some(work) = &mut self.work {
-            work.body = body;
-        }
+        write(self.work.as_mut().map_or(&mut self.out, |work| &mut work.body));
     }
 
     /// Extend the turn's duration to a work item's timestamp.
@@ -1021,26 +1016,16 @@ impl<'a> Writer<'a> {
         if rendered.trim().is_empty() {
             return;
         }
+        self.touch_work(ts);
         if final_reply {
             // The folded work comes before its answer.
-            self.touch_work(ts);
             self.close_work(true);
-            self.write_out("<div class=\"entry reply\">");
-            self.write_out(&rendered);
-            self.write_out("</div>\n");
-        } else {
-            self.write_work(|out| {
-                out.push_str("<div class=\"entry reply\">");
-                out.push_str(&rendered);
-                out.push_str("</div>\n");
-            });
-            self.touch_work(ts);
         }
-    }
-
-    /// Write finished page HTML, outside the folded work.
-    fn write_out(&mut self, html: &str) {
-        self.out.push_str(html);
+        self.write_work(|out| {
+            out.push_str("<div class=\"entry reply\">");
+            out.push_str(&rendered);
+            out.push_str("</div>\n");
+        });
     }
 
     fn flush_pending(&mut self) {
@@ -1057,7 +1042,7 @@ impl<'a> Writer<'a> {
         let Some(work) = self.work.take() else {
             return;
         };
-        if work.closed || work.body.trim().is_empty() {
+        if work.body.trim().is_empty() {
             return;
         }
         let elapsed = (work.ended - work.started).max(0.0);
@@ -1091,7 +1076,11 @@ impl<'a> Writer<'a> {
         }
         self.out.push_str("</div>");
         for name in images {
-            push_image_tag(&mut self.out, self.files, name);
+            if !push_image_tag(&mut self.out, self.files, name) {
+                self.out.push_str("<div class=\"chip\">Image unavailable · ");
+                esc_into(&mut self.out, name);
+                self.out.push_str("</div>");
+            }
         }
         for name in audio {
             self.out.push_str("<div class=\"chip\">Audio · ");
@@ -1117,13 +1106,8 @@ impl<'a> Writer<'a> {
             }
             for name in files {
                 // The GUI shows a file's base name, never its full path.
-                let display = Path::new(name)
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .filter(|name| !name.is_empty())
-                    .unwrap_or_else(|| name.clone());
                 self.out.push_str("<li>");
-                esc_into(&mut self.out, &display);
+                esc_into(&mut self.out, crate::file_label(name));
                 self.out.push_str("</li>");
             }
             self.out.push_str("</ul>");
@@ -1148,7 +1132,6 @@ impl<'a> Writer<'a> {
                 self.work = Some(Work {
                     started: ts,
                     ended: ts,
-                    closed: false,
                     body: String::new(),
                 });
             }
@@ -1167,7 +1150,6 @@ impl<'a> Writer<'a> {
                 self.work = Some(Work {
                     started: ts,
                     ended: ts,
-                    closed: false,
                     body: String::new(),
                 });
             }
@@ -1196,6 +1178,7 @@ impl<'a> Writer<'a> {
                 if text.trim().is_empty() {
                     return;
                 }
+                let text = barehand_core::transcript::display_note(text.into());
                 let note = format!("<div class=\"note\">{}</div>\n", esc(text.trim()));
                 self.write_work(|out| out.push_str(&note));
                 self.touch_work(ts);
@@ -1264,7 +1247,7 @@ impl<'a> Writer<'a> {
         let Some(command) = self.console.take() else {
             return;
         };
-        let fence = console_fence(Some(&command), "");
+        let fence = console_fence([command.as_str()]);
         self.out.push_str(&fence);
         self.out.push_str("console\n$ ");
         self.out.push_str(&command);
@@ -1275,10 +1258,11 @@ impl<'a> Writer<'a> {
     }
 
     fn finish(mut self) -> String {
+        self.flush_pending();
         self.flush_reply(false);
         self.close_work(false);
         match self.kind {
-            Kind::Markdown => {
+            Format::Markdown => {
                 self.close_console();
                 self.out.push_str("---");
                 self.nl();
@@ -1304,11 +1288,11 @@ impl<'a> Writer<'a> {
                 self.out.insert_str(0, &header);
                 self.out
             }
-            Kind::Html => self.html_finish(),
+            Format::Html => self.html_finish(),
         }
     }
 
-    fn html_finish(self) -> String {
+    fn html_finish(mut self) -> String {
         let title = esc(&export_title(self.meta));
         let now = now_unix();
         let mut head = format!(
@@ -1338,16 +1322,16 @@ impl<'a> Writer<'a> {
             esc_into(&mut head, item);
         }
         head.push_str("</div></header>\n");
-        // The finished entries are moved into the head instead of copied into a new string.
-        head.push_str(&self.out);
-        head.push_str("\n<footer>Exported from Barehand ");
-        esc_into(&mut head, env!("CARGO_PKG_VERSION"));
-        head.push_str(" on ");
-        esc_into(&mut head, &barehand_platform::system::local_datetime(now));
-        head.push_str(" · session ");
-        esc_into(&mut head, &self.meta.id);
-        head.push_str("</footer></main></body></html>\n");
-        head
+        self.out.reserve(head.len() + self.meta.id.len() + 160);
+        self.out.insert_str(0, &head);
+        self.out.push_str("\n<footer>Exported from Barehand ");
+        esc_into(&mut self.out, env!("CARGO_PKG_VERSION"));
+        self.out.push_str(" on ");
+        esc_into(&mut self.out, &barehand_platform::system::local_datetime(now));
+        self.out.push_str(" · session ");
+        esc_into(&mut self.out, &self.meta.id);
+        self.out.push_str("</footer></main></body></html>\n");
+        self.out
     }
 }
 
@@ -1371,20 +1355,8 @@ fn export_title(meta: &SessionMeta) -> String {
 fn percent(part: u64, whole: u64, empty: &str) -> String {
     match whole {
         0 => empty.to_owned(),
-        whole => format!("{}%", part * 100 / whole),
+        whole => format!("{}%", u128::from(part) * 100 / u128::from(whole)),
     }
-}
-
-fn format_count(value: u64) -> String {
-    let text = value.to_string();
-    let mut out = String::with_capacity(text.len() + text.len() / 3);
-    for (index, ch) in text.chars().enumerate() {
-        if index > 0 && (text.len() - index).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
 }
 
 /// Write escaped HTML text into `out`, so a long block never becomes an intermediate string.
@@ -1417,8 +1389,7 @@ fn esc(text: &str) -> String {
 /// link here (only external links reach this function). A `&` is written as `&amp;`, which the
 /// HTML parser reads back as the URL's own `&`; left bare it starts a character reference
 /// (`&copy` reads as `©`) and the link would point somewhere else.
-fn esc_href(url: &str) -> String {
-    let mut out = String::with_capacity(url.len());
+fn esc_href(out: &mut String, url: &str) {
     for ch in url.chars() {
         match ch {
             ' ' => out.push_str("%20"),
@@ -1429,7 +1400,6 @@ fn esc_href(url: &str) -> String {
             _ => out.push(ch),
         }
     }
-    out
 }
 fn hex(color: Color32) -> String {
     format!("#{:02x}{:02x}{:02x}", color.r(), color.g(), color.b())
@@ -1463,14 +1433,7 @@ fn palette_vars(p: &Palette) -> String {
 /// "Worked for 12s", "Worked for 2m 5s" or "Worked" for a sub-second turn.
 fn worked_label(elapsed: f64) -> String {
     if elapsed >= 1.0 {
-        let seconds = elapsed.round().max(0.0) as u64;
-        if seconds >= 3600 {
-            format!("Worked for {}h {}m", seconds / 3600, (seconds % 3600) / 60)
-        } else if seconds >= 60 {
-            format!("Worked for {}m {}s", seconds / 60, seconds % 60)
-        } else {
-            format!("Worked for {seconds}s")
-        }
+        format!("Worked for {}", crate::Elapsed(elapsed))
     } else {
         "Worked".to_owned()
     }
@@ -1628,6 +1591,57 @@ mod tests {
     }
 
     #[test]
+    fn step_totals_recover_missing_state_without_adding_overlapping_saved_usage() {
+        let session = TempSession::new();
+        let files = &session.files;
+        for event in [
+            JournalEvent::Step {
+                model: None,
+                input_tokens: Some(12),
+                cached_tokens: Some(5),
+                output_tokens: Some(3),
+            },
+            JournalEvent::Step {
+                model: None,
+                input_tokens: Some(8),
+                cached_tokens: None,
+                output_tokens: Some(4),
+            },
+            JournalEvent::ToolCall {
+                id: "1".into(),
+                tool: "clock.curr_time".into(),
+                args: serde_json::json!({}),
+                ts: 1.0,
+            },
+        ] {
+            append_journal(files, &event).unwrap();
+        }
+        let meta = SessionMeta::default();
+        let md = render_session(&meta, files, Format::Markdown).unwrap();
+        assert!(md.contains("2 model calls · 1 tool calls · input 20 tokens (25% cached) · output 7"));
+        let mut saved = RunState {
+            turns: 2,
+            input_tokens: 30,
+            cached_tokens: 15,
+            output_tokens: 7,
+            ..RunState::default()
+        };
+        save_run_state(files, &saved).unwrap();
+        let html = render_session(&meta, files, Format::Html).unwrap();
+        assert!(html.contains("2 model calls") && html.contains("1 tool calls"));
+        assert!(html.contains("30 input tokens (50% cached)") && html.contains("7 output tokens"));
+        saved.cached_tokens = u64::MAX;
+        save_run_state(files, &saved).unwrap();
+        assert!(
+            render_session(&meta, files, Format::Markdown)
+                .unwrap()
+                .contains("30 tokens (100% cached)")
+        );
+        std::fs::write(files.state_meta(), b"{").unwrap();
+        assert_eq!(render_session(&meta, files, Format::Markdown).unwrap(), md);
+    }
+
+    #[test]
     fn rewind_excludes_discarded_text_and_image_data_from_both_exports() {
         use barehand_core::transcript::{self, TranscriptDocument, user_message};
         let session = TempSession::new();
@@ -1647,13 +1661,39 @@ mod tests {
                 },
             )
             .unwrap();
+            append_journal(
+                files,
+                &JournalEvent::Step {
+                    model: None,
+                    input_tokens: Some(20),
+                    cached_tokens: Some(5),
+                    output_tokens: Some(1),
+                },
+            )
+            .unwrap();
         }
+        save_run_state(
+            files,
+            &RunState {
+                turns: 2,
+                input_tokens: 40,
+                cached_tokens: 10,
+                output_tokens: 2,
+                ..RunState::default()
+            },
+        )
+        .unwrap();
         crate::rewind::truncate_conversation(files, 1).unwrap();
         for format in [Format::Markdown, Format::Html] {
             let text = render_session(&SessionMeta::default(), files, format).unwrap();
             assert!(text.contains("kept"));
             assert!(!text.contains("discard") && !text.contains("data:image/png;base64,"));
+            // Rewinding display history does not undo the usage already billed to this session.
+            assert!(text.contains("2 model calls") && text.contains("25% cached"));
         }
+        save_run_state(files, &RunState::default()).unwrap();
+        let md = render_session(&SessionMeta::default(), files, Format::Markdown).unwrap();
+        assert!(md.contains("1 model calls · 0 tool calls · input 20 tokens (25% cached) · output 1"));
     }
 
     #[test]
@@ -1664,7 +1704,7 @@ mod tests {
         for event in [
             JournalEvent::User {
                 text: "<script>alert(1)</script>".into(),
-                images: vec!["0001.png".into()],
+                images: vec!["0001.png".into(), "missing&.png".into()],
                 audio: Vec::new(),
                 queued: false,
                 ts: 1.0,
@@ -1689,6 +1729,7 @@ mod tests {
         assert!(!text.contains("javascript:"));
         assert!(text.contains("href=\"https://example.com\""));
         assert!(text.contains("src=\"data:image/png;base64,"));
+        assert!(text.contains("Image unavailable · missing&amp;.png"));
         assert!(text.contains("Exported from Barehand"));
     }
 
@@ -1753,10 +1794,148 @@ mod tests {
     }
 
     #[test]
+    fn html_uses_matching_headings_task_markers_and_skips_entire_nested_image_descriptions() {
+        let html =
+            markdown_html("# Alpha\n\n### Beta\n\n- [x] checked\n- [ ] todo\n\n![*outer ![inner](a) leaked*](b) after");
+        assert!(
+            html.contains("<h1>Alpha</h1>") && html.contains("<h3>Beta</h3>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("disabled checked> checked") && html.contains("disabled> todo"),
+            "{html}"
+        );
+        assert!(
+            html.contains("after") && !html.contains("leaked") && !html.contains("</em>"),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn capture_prefix_and_clipping_do_not_lose_or_misplace_shell_output() {
+        assert_eq!(captured_output(None, "pwd", "$ real output"), "$ real output");
+        assert_eq!(captured_output(Some("$ one\ntwo\nresult"), "one\ntwo", ""), "result");
+        let mut out = String::new();
+        Clipped::new("<a>\r\nb\nc\nd\n<e>\n", 2).write_to(&mut out, esc_into);
+        assert_eq!(out, "&lt;a&gt;\n… 3 lines …\n&lt;e&gt;\n");
+        assert_eq!(Clipped::new("\r\n\n", 2).count(), 0);
+        assert_eq!(
+            Clipped::new("a\r\n\r\nc\nd\r\n\n", 3).collect::<Vec<_>>(),
+            ["a", "c", "d"]
+        );
+        assert_eq!(Clipped::new("a\nb\nc\n", 3).collect::<Vec<_>>(), ["a", "b", "c"]);
+        assert_eq!(console_fence(Clipped::new("first\n``````````\n````", 2)), "`````");
+        assert_eq!(percent(u64::MAX, u64::MAX, ""), "100%");
+        assert_eq!(user_text("<context>is literal"), "<context>is literal");
+    }
+
+    #[test]
+    fn export_reports_read_failures_and_keeps_unanswered_calls_at_eof() {
+        let session = TempSession::new();
+        let files = &session.files;
+        let meta = SessionMeta::default();
+        assert!(render_session(&meta, files, Format::Html).is_err());
+        for event in [
+            JournalEvent::ToolCall {
+                id: "1".into(),
+                tool: "shell".into(),
+                args: serde_json::json!({"command":"echo one"}),
+                ts: 1.0,
+            },
+            JournalEvent::Step {
+                model: None,
+                input_tokens: None,
+                cached_tokens: None,
+                output_tokens: None,
+            },
+            JournalEvent::ToolResult {
+                id: "1".into(),
+                tool: "shell".into(),
+                exit_code: Some(0),
+                killed: false,
+                duration_s: 0.1,
+                chars: 3,
+                output_path: Some("log/outputs/missing.txt".into()),
+                result: "$ <one>\n[exit 0, 0.1s]".into(),
+                ts: 2.0,
+            },
+            JournalEvent::ToolCall {
+                id: "2".into(),
+                tool: "shell".into(),
+                args: serde_json::json!({"command":"unfinished"}),
+                ts: 3.0,
+            },
+        ] {
+            append_journal(files, &event).unwrap();
+        }
+        let html = render_session(&meta, files, Format::Html).unwrap();
+        assert_eq!(html.matches("<details class=\"tool").count(), 2);
+        assert_eq!(html.matches("interrupted").count(), 1);
+        assert!(html.contains("unfinished"));
+        assert!(html.contains("Saved output unavailable") && html.contains("$ &lt;one&gt;"));
+        let md = render_session(&meta, files, Format::Markdown).unwrap();
+        assert!(md.contains("Saved output unavailable") && md.contains("$ <one>"));
+        assert_eq!(md.matches("[exit 0, 0.1s]").count(), 1);
+        std::fs::create_dir_all(files.state_meta()).unwrap();
+        assert!(
+            render_session(&meta, files, Format::Markdown)
+                .unwrap_err()
+                .contains("meta.json")
+        );
+    }
+
+    #[test]
+    fn large_capture_skips_the_middle_and_keeps_visible_edges_for_both_formats() {
+        let session = TempSession::new();
+        let files = &session.files;
+        let command = "echo one\necho two";
+        let mut bytes = format!("$ {command}\r\n").into_bytes();
+        let prefix = bytes.len();
+        let mut tail = String::new();
+        for i in 0..250 {
+            bytes.extend_from_slice(format!("first {i}\r\n").as_bytes());
+            writeln!(tail, "last {i}\r").unwrap();
+        }
+        // Both cuts land inside a UTF-8 character. Invalid bytes in the skipped middle must
+        // not cause a fallback, and neither edge should include a replacement character.
+        bytes.resize(prefix + CAPTURE_EDGE - 1, b'x');
+        bytes.extend_from_slice("界".as_bytes());
+        bytes.push(0xff);
+        bytes.extend_from_slice("界".as_bytes());
+        bytes.resize(bytes.len() + CAPTURE_EDGE - 1 - tail.len(), b'\n');
+        bytes.extend_from_slice(tail.as_bytes());
+        let path = "log/outputs/large.txt";
+        std::fs::write(files.dir.join(path), bytes).unwrap();
+        let file = output_file(files, Some(path), command).unwrap();
+        assert_eq!(file.head.len(), prefix + CAPTURE_EDGE - 1);
+        assert_eq!(file.tail.as_ref().unwrap().len(), CAPTURE_EDGE - 1);
+        for limit in [60, 400] {
+            let mut shown = String::new();
+            Clipped::output(Some(&file), command, "fallback", limit).write_to(&mut shown, String::push_str);
+            let half = limit / 2;
+            assert!(shown.starts_with("first 0\n") && shown.ends_with("last 249\n"));
+            assert!(shown.contains(&format!(
+                "first {}\n… output omitted …\nlast {}\n",
+                half - 1,
+                250 - half
+            )));
+            assert_eq!(shown.lines().count(), limit + 1);
+        }
+        // The byte limit still applies without any line breaks to use as cut points.
+        let line = format!("$ {command}\n<first>{}<last>", "界".repeat(CAPTURE_EDGE));
+        std::fs::write(files.dir.join(path), line).unwrap();
+        let file = output_file(files, Some(path), command).unwrap();
+        let mut html = String::new();
+        Clipped::output(Some(&file), command, "fallback", 400).write_to(&mut html, esc_into);
+        assert!(html.starts_with("&lt;first&gt;界") && html.ends_with("界&lt;last&gt;\n"));
+        assert!(html.contains("… output omitted …") && !html.contains('\u{fffd}'));
+    }
+
+    #[test]
     fn long_outputs_keep_their_first_and_last_lines() {
         let text = (0..1000).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
         let mut clipped = Clipped::new(&text, 60);
-        assert_eq!(clipped.omitted(), 940);
+        assert_eq!(clipped.omitted, Some(940));
         let kept: Vec<&str> = clipped.by_ref().collect();
         assert_eq!(kept.len(), 60);
         assert_eq!(kept[0], "line 0");
@@ -1764,7 +1943,7 @@ mod tests {
         assert_eq!(kept[30], "line 970");
         assert_eq!(kept[59], "line 999");
         let mut short = Clipped::new("a\nb\n", 60);
-        assert_eq!(short.omitted(), 0);
+        assert_eq!(short.omitted, Some(0));
         assert_eq!(short.by_ref().collect::<Vec<_>>(), ["a", "b"]);
     }
 
@@ -1847,10 +2026,9 @@ mod tests {
     fn an_external_link_keeps_its_own_ampersands() {
         // A bare `&` in an attribute value starts a character reference to the HTML parser, so
         // `&copy` would be read back as `©` and the link would point somewhere else.
-        assert_eq!(
-            esc_href("https://example.com/s?a=1&copy=2"),
-            "https://example.com/s?a=1&amp;copy=2"
-        );
+        let mut url = String::new();
+        esc_href(&mut url, "https://example.com/s?a=1&copy=2");
+        assert_eq!(url, "https://example.com/s?a=1&amp;copy=2");
         let html = markdown_html("[q](https://example.com/s?a=1&b=2)");
         assert!(html.contains("href=\"https://example.com/s?a=1&amp;b=2\""), "{html}");
     }
@@ -1920,6 +2098,7 @@ mod tests {
             JournalEvent::Reasoning {
                 text: "thinking...".into(),
                 summary: false,
+                phases: None,
                 ts: 11.0,
             },
             JournalEvent::Assistant {

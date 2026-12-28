@@ -6,24 +6,32 @@
 //! worker. An explicit write owns the panel state on a separate thread through completion;
 //! a long fetch never holds the UI thread or queues unrelated file reads behind a network wait.
 
+use barehand_platform::capture::{Capture, wait_bounded};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
 
 use barehand_core::config::Language;
 use barehand_ui::fonts;
 use barehand_ui::icons::IconCache;
-use barehand_ui::theme::Palette;
-use barehand_ui::widgets::{self, ButtonKind, layout_text, paint_galley, wash};
+use barehand_ui::motion;
+use barehand_ui::theme::{self, Palette};
+use barehand_ui::widgets::{self, ButtonKind, fold_body, layout_text, paint_galley, wash};
+use egui::epaint::ClippedShape;
 use egui::{Color32, CursorIcon, FontId, Id, Pos2, Rect, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2};
 
+use super::{
+    changes_diff::{RowCache, empty_panel, visible_rows},
+    selectable, workbench_header,
+};
 use crate::gui::background;
 use crate::gui::i18n::t;
-use super::workbench_header;
 
 const MAX_LOG: usize = 30;
 const MAX_PATCH_CHARS: usize = 400_000;
@@ -42,7 +50,13 @@ const GIT_HEADER_LEFT_INSET: f32 = workbench_header::LEFT_INSET;
 /// and no vertical inner inset. The content height must be floored explicitly inside the frame,
 /// because the app theme's 34 px `interact_size.y` would otherwise make the field 44 px tall.
 const GIT_FIELD_RADIUS: f32 = 10.0;
-const GIT_FIELD_INSET_X: i8 = 12;
+/// The frame's 1 px stroke is drawn inside the field, so an 11 px inner margin puts the text at
+/// the shared 12 px inset of the Files filter and Preview address field. The field's outer
+/// overhead is therefore 2 × (11 + 1) = 24 px; add the 1 px stroke on both sides of layouts that
+/// size fields from the row width (see GIT_FIELD_OVERHEAD_X).
+const GIT_FIELD_INSET_X: i8 = 11;
+/// Inner margin plus the hairline stroke on both sides: what a framed field adds to its content.
+const GIT_FIELD_OVERHEAD_X: f32 = 2.0 * (GIT_FIELD_INSET_X as f32 + 1.0);
 const GIT_FIELD_INSET_Y: i8 = 0;
 const GIT_FIELD_CONTENT_HEIGHT: f32 = 28.0;
 /// Create the child without a console window (`CREATE_NO_WINDOW`). The GUI subsystem has none.
@@ -69,9 +83,16 @@ pub(crate) struct GitState {
     ahead: u32,
     behind: u32,
     files: Vec<GitFile>,
+    /// The commit footer depends on the entire published list, not just its visible rows.
+    file_summary: Option<(bool, bool)>,
     chosen: HashSet<String>,
     selected: Option<Selected>,
     diff: Option<DiffView>,
+    /// Last painted selection, diff and discard path, retained so closing folds keep rendering
+    /// their real body after `state` clears them (file switch, selection clear, discard).
+    last_selected: Option<Selected>,
+    last_diff: Option<DiffView>,
+    last_discard_path: Option<String>,
     view: GitView,
     error: Option<String>,
     commits: Vec<CommitInfo>,
@@ -116,8 +137,7 @@ pub(crate) struct GitState {
     patch_stale: Option<Arc<AtomicBool>>,
     /// The Workspace overview's quick Git action. There is no repository read on the UI thread.
     quick: Option<QuickAction>,
-    quick_page: background::Slot<QuickAction>,
-    quick_pending: bool,
+    quick_read: Option<background::Worker<QuickAction>>,
     write: Option<background::Worker<Box<GitState>>>,
     created_worktree: Option<PathBuf>,
 }
@@ -143,10 +163,58 @@ struct Selected {
     staged: bool,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone)]
 struct DiffView {
-    text: String,
+    text: Arc<str>,
     cut: bool,
+    layout: RowCache,
+}
+
+impl PartialEq for DiffView {
+    fn eq(&self, other: &Self) -> bool {
+        self.cut == other.cut && self.text == other.text
+    }
+}
+
+impl Eq for DiffView {}
+
+/// A paint-only snapshot of the last ready Git panel body, kept in egui temp data so it survives
+/// `dispatch` moving `GitState` onto the worker. Replayed inside the closing `git-content` fold so
+/// ready → busy folds the real panel out with its content instead of an empty height.
+struct RetainedGitShapes {
+    shapes: Vec<ClippedShape>,
+    origin: Pos2,
+    height: f32,
+}
+
+fn retained_git_shapes_id() -> Id {
+    Id::unique("git-retained-content-shapes")
+}
+
+fn paint_retained_git_shapes(ui: &mut Ui, width: f32) {
+    let snapshot = ui
+        .ctx()
+        .data(|data| data.get_temp::<Arc<RetainedGitShapes>>(retained_git_shapes_id()));
+    let Some(snapshot) = snapshot else {
+        return;
+    };
+    if snapshot.shapes.is_empty() || !snapshot.height.is_finite() || snapshot.height <= 0.0 {
+        return;
+    }
+    let delta = ui.cursor().min - snapshot.origin;
+    let clip_limit = ui.clip_rect();
+    let mut painter = ui.painter().clone();
+    for clipped in &snapshot.shapes {
+        let clip = clipped.clip_rect.translate(delta).intersect(clip_limit);
+        if !clip.is_positive() {
+            continue;
+        }
+        let mut shape = clipped.shape.clone();
+        shape.translate(delta);
+        painter.set_clip_rect(clip);
+        painter.add(shape);
+    }
+    ui.allocate_space(Vec2::new(width, snapshot.height));
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -160,7 +228,7 @@ struct CommitInfo {
     subject: String,
 }
 
-/// What the Git panel needs the app to do after a draw; the panel itself has no project list.
+/// What the Git panel needs the app to do after a draw; the sidebar owns the project list.
 pub(crate) enum GitOutcome {
     /// Add this worktree to the sidebar and start a new conversation in it.
     OpenProject(PathBuf),
@@ -208,7 +276,7 @@ pub(crate) struct GitCatalog {
     /// The repository's top folder, or `None` when the working folder is not inside a repository.
     pub(crate) root: Option<PathBuf>,
     error: Option<String>,
-    /// The checked-out branch; empty on a detached HEAD, as the panel has always shown.
+    /// The checked-out branch; empty on a detached HEAD.
     pub(crate) branch: String,
     /// Local branches and remote HEADs, in `for-each-ref` order.
     reference_names: Vec<String>,
@@ -278,11 +346,9 @@ fn probes() -> std::sync::MutexGuard<'static, ProbeCache> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// One repository probe for every Git surface.
-///
-/// The tab used to spawn about ten `git` processes per refresh and the header chip four more for
-/// its own copy; both read this, cached per working folder. It runs on the workbench's background
-/// worker, so its filesystem, index and object work never blocks a frame.
+/// Shared repository probe for the Git tab and header chip, cached per working folder so both
+/// reuse one `git` read instead of spawning separate probes. It runs on the workbench's
+/// background worker, so its filesystem, index and object work never blocks a frame.
 pub(crate) fn probe_shared(cwd: &Path) -> Arc<GitCatalog> {
     let seq = {
         let mut cache = probes();
@@ -327,15 +393,16 @@ fn probe(cwd: &Path) -> GitCatalog {
     Arc::unwrap_or_clone(probe_shared(cwd))
 }
 
-/// The Workspace overview's quick action, computed entirely on the workbench worker.
-fn quick_probe(cwd: &Path) -> QuickAction {
+/// An overview is a fresh read, not a write: never invalidate the global repository cache.
+fn quick_probe(cwd: &Path, cancel: &barehand_core::CancelToken) -> QuickAction {
     let mut state = GitState {
         context: cwd.to_string_lossy().into_owned(),
         ..Default::default()
     };
-    invalidate(cwd);
-    state.accept(probe(cwd));
-    state.pr_open = state.open_pull_request();
+    state.accept(read_repository(cwd));
+    if !cancel.is_cancelled() {
+        state.pr_open = state.open_pull_request();
+    }
     state.quick_action()
 }
 
@@ -652,6 +719,7 @@ impl GitState {
         if same {
             *self = *panel;
         } else {
+            self.quick_read = panel.quick_read.take();
             self.ensure_context(current);
             self.needs_refresh = true;
         }
@@ -668,7 +736,12 @@ impl GitState {
     }
 
     pub(super) fn scroll_key(&self) -> Id {
-        Id::unique((self.view, &self.selected, &self.selected_commit))
+        // A selection made on a different tab must not reset this tab's scroll position.
+        match self.view {
+            GitView::Changes => Id::unique((self.view, &self.selected)),
+            GitView::History => Id::unique((self.view, &self.selected_commit)),
+            GitView::Branches | GitView::Worktrees => Id::unique(self.view),
+        }
     }
 
     /// Mark this panel's data stale; the next frame reads it on the worker.
@@ -842,16 +915,24 @@ impl GitState {
         });
     }
 
-    /// The Workspace overview opens on the next frame, not after Git. Take a finished read, use
-    /// the last one while a new read is queued, and never run `git`/`gh` on the UI thread when the
-    /// workbench worker is available.
-    pub(crate) fn quick_cached(&mut self, queue: Option<&mut background::Queue>) -> QuickAction {
+    /// A probe may include a slow `gh` call. Keep at most one in flight,
+    /// independent of the drawer queue, even across repository switches.
+    pub(crate) fn quick_cached(&mut self, ctx: &egui::Context) -> QuickAction {
         if self.busy() {
             return quick_hint("Git", "Git is still working…");
         }
-        if let Some(action) = self.quick_page.take() {
-            self.quick_pending = false;
-            self.quick = Some(action);
+        if let Some(reader) = &self.quick_read {
+            let result = match reader.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => return quick_hint("Git", "Reading the repository…"),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    quick_hint("Git", "The Git overview read stopped unexpectedly.")
+                }
+                Ok(action) => action,
+            };
+            if !reader.cancelled() {
+                self.quick = Some(result);
+            }
+            self.quick_read = None;
         }
         if let Some(action) = &self.quick {
             return action.clone();
@@ -859,23 +940,24 @@ impl GitState {
         let Some(cwd) = self.cwd().map(Path::to_path_buf) else {
             return quick_hint("Git", "No working folder for this conversation.");
         };
-        if let Some(queue) = queue {
-            if !self.quick_pending {
-                self.quick_pending = true;
-                let land = self.quick_page.fill();
-                queue.push(Box::new(move || land(quick_probe(&cwd))));
+        match background::Worker::spawn(ctx, "barehand-git-quick", move |cancel, tx| {
+            if !cancel.is_cancelled() {
+                let _ = tx.send(quick_probe(&cwd, cancel));
             }
-            return quick_hint("Git", "Reading the repository…");
+        }) {
+            Ok(worker) => self.quick_read = Some(worker),
+            Err(error) => self.quick = Some(quick_hint("Git", &format!("Could not start the Git reader: {error}"))),
         }
-        quick_hint("Git", "The background Git reader is unavailable.")
+        self.quick
+            .clone()
+            .unwrap_or_else(|| quick_hint("Git", "Reading the repository…"))
     }
 
-    /// A new Workspace overview asks for a fresh answer. Any in-flight read lands in the old slot
-    /// and is ignored.
     pub(crate) fn invalidate_quick(&mut self) {
         self.quick = None;
-        self.quick_pending = false;
-        self.quick_page = background::Slot::empty();
+        if let Some(reader) = &self.quick_read {
+            reader.cancel();
+        }
     }
 
     pub(crate) fn run_quick(&mut self, kind: QuickKind, message: &str) -> Result<String, String> {
@@ -939,29 +1021,20 @@ impl GitState {
         Ok(())
     }
 
-    /// Switch to another conversation's folder. Every view starts again from empty; the fields
-    /// the person is editing keep their drafts.
+    /// Switch to another conversation's folder. Every view starts again from empty, and the
+    /// repository-owned drafts (commit message, branch, worktree and remote names) are dropped:
+    /// confirming a form in the new repository must never use text written for the old one.
     pub(crate) fn ensure_context(&mut self, cwd: Option<&Path>) {
         if cwd == self.cwd() {
             return;
         }
         self.cancel_reads();
         let key = cwd.map(|path| path.to_string_lossy().into_owned()).unwrap_or_default();
-        let (new_branch, new_worktree, new_remote, new_remote_url) = (
-            std::mem::take(&mut self.new_branch),
-            std::mem::take(&mut self.new_worktree),
-            std::mem::take(&mut self.new_remote),
-            std::mem::take(&mut self.new_remote_url),
-        );
-        let message = std::mem::take(&mut self.message);
+        self.invalidate_quick();
         *self = Self {
             context: key,
+            quick_read: self.quick_read.take(),
             write: self.write.take(),
-            new_branch,
-            new_worktree,
-            new_remote,
-            new_remote_url,
-            message,
             ..Default::default()
         };
         self.needs_refresh = true;
@@ -1041,7 +1114,12 @@ impl GitState {
         }
         let land = self.patches.fill();
         let stale = queue.push_cancellable(Box::new(move || {
-            land(read_patches(&root, selected.as_ref(), commit.as_deref(), untracked));
+            let read =
+                std::panic::catch_unwind(|| read_patches(&root, selected.as_ref(), commit.as_deref(), untracked));
+            land(read.unwrap_or_else(|_| ReadPatches {
+                file: selected.map(|sel| (sel, Err("The file diff reader stopped unexpectedly.".to_owned()))),
+                commit: commit.map(|id| (id, Err("The commit diff reader stopped unexpectedly.".to_owned()))),
+            }));
         }));
         self.patch_stale = Some(stale);
     }
@@ -1065,8 +1143,15 @@ impl GitState {
     /// Drop the two large patch payloads while the drawer is closed. The selected file and
     /// commit stay; opening the drawer reads them again on the worker.
     pub(crate) fn release_payloads(&mut self) {
+        if let Some(stale) = self.patch_stale.take() {
+            stale.store(true, Ordering::Relaxed);
+        }
+        // A running read may already have passed its cancellation check. Detach its landing slot
+        // as well, so the next collect cannot reinstall the payload while the drawer is hidden.
+        self.patches = background::Slot::empty();
         self.diff = None;
         self.commit_diff = None;
+        self.last_diff = None;
         self.patch_wanted = true;
     }
 
@@ -1087,13 +1172,14 @@ impl GitState {
 
     /// Publish the patches a background read brought, each only while its selection is current.
     fn apply_patches(&mut self, patches: ReadPatches) {
+        let mut failed = None;
         if let Some((selected, result)) = patches.file
             && self.selected.as_ref() == Some(&selected)
         {
             match result {
-                Ok(diff) => self.diff = Some(diff),
+                Ok(diff) => publish(&mut self.diff, Some(diff)),
                 Err(error) => {
-                    self.error = Some(error);
+                    failed = Some(error);
                     self.diff = None;
                 }
             }
@@ -1103,14 +1189,19 @@ impl GitState {
         {
             match result {
                 Ok(patch) => {
-                    self.commit_diff = Some(patch);
-                    self.error = None;
+                    publish(&mut self.commit_diff, Some(patch));
                 }
                 Err(error) => {
                     self.commit_diff = None;
-                    self.error = Some(error);
+                    failed = Some(match failed {
+                        Some(file) => format!("{file}\n{error}"),
+                        None => error,
+                    });
                 }
             }
+        }
+        if failed.is_some() {
+            self.error = failed;
         }
     }
 
@@ -1172,14 +1263,17 @@ impl GitState {
         self.diff = None;
         self.patch_wanted = true;
         self.files = files;
+        self.file_summary = None;
         // Selections and confirmations describe files as they were; a different list retires them.
-        self.selected = self
-            .selected
-            .as_ref()
-            .filter(|selected| self.files.iter().any(|file| file.path == selected.path))
-            .cloned();
-        self.chosen
-            .retain(|path| self.files.iter().any(|file| &file.path == path));
+        if let Some(selected) = &self.selected
+            && !self.files.iter().any(|file| file.path == selected.path)
+        {
+            self.selected = None;
+        }
+        if !self.chosen.is_empty() {
+            let paths: HashSet<_> = self.files.iter().map(|f| f.path.as_str()).collect();
+            self.chosen.retain(|path| paths.contains(path.as_str()));
+        }
         self.confirm_commit = false;
         self.confirm_discard = None;
         true
@@ -1287,7 +1381,14 @@ impl GitState {
             self.error = Some("Write a commit message.".to_owned());
             return;
         }
-        let message = message.chars().take(10_000).collect::<String>();
+        // Never cut the message: an overlong one is refused before dispatch, keeping the form and
+        // saying why (the field shows the same explanation inline while the text is too long).
+        if commit_message_too_long(&self.message) {
+            self.confirm_commit = false;
+            self.error = Some(commit_message_too_long_text(Language::English).to_owned());
+            return;
+        }
+        let message = message.to_owned();
         self.confirm_commit = false;
         match git(&root, &["commit", "-m", &message]) {
             Ok(_) => {
@@ -1357,7 +1458,7 @@ impl GitState {
 
     /// Open a commit's patch in the History view.
     fn show_commit(&mut self, index: usize) {
-        let Some(commit) = self.commits.get(index).cloned() else {
+        let Some(commit) = self.commits.get(index) else {
             return;
         };
         self.selected_commit = Some(commit.hash.clone());
@@ -1750,7 +1851,11 @@ fn command_for(dir: &Path, args: &[&str], name: &str, pins: &[&str]) -> Command 
     command.current_dir(dir).args(pins).args(args).stdin(Stdio::null());
     if name == "Git" {
         for (key, _) in std::env::vars_os() {
-            if key.to_string_lossy().starts_with("GIT_") {
+            if key
+                .to_string_lossy()
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("GIT_"))
+            {
                 command.env_remove(key);
             }
         }
@@ -1768,97 +1873,41 @@ fn command_for(dir: &Path, args: &[&str], name: &str, pins: &[&str]) -> Command 
 
 fn run(dir: &Path, args: &[&str], name: &str, pins: &[&str]) -> Result<String, String> {
     let mut command = command_for(dir, args, name, pins);
-    let captured = Capture::new()?;
-    command
-        .stdout(captured.file("out.bin")?)
-        .stderr(captured.file("err.txt")?);
+    let captured = Capture::redirect(&mut command, &std::env::temp_dir())
+        .map_err(|error| format!("Could not capture {name} output: {error}"))?;
     let mut child = command
         .spawn()
         .map_err(|_| format!("Could not start {name}. Is {name} installed?"))?;
-    let status = wait_bounded(&mut child, BUDGET);
-    drop(child);
-    let Some(status) = status else {
+    drop(command);
+    let Some(status) =
+        wait_bounded(&mut child, BUDGET).map_err(|error| format!("Could not wait for {name}: {error}"))?
+    else {
         return Err(format!("{name} did not finish within {} seconds.", BUDGET.as_secs()));
     };
-    let output = captured.output(status)?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        let text = if stderr.is_empty() { stdout } else { stderr };
+    let output = captured
+        .read(MAX_CAPTURE_BYTES, MAX_DIAGNOSTIC_BYTES)
+        .map_err(|error| format!("Could not read {name} output: {error}"))?;
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let text = if stderr.trim().is_empty() {
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        } else {
+            stderr.trim().to_owned()
+        };
         return Err(if text.is_empty() {
             format!("{name} failed without a message.")
         } else {
             text
         });
     }
+    if args.first() == Some(&"status") && args.contains(&"-z") {
+        // A partial path must never become the target of a stage/discard action.
+        if output.truncated || (!output.stdout.is_empty() && !output.stdout.ends_with(&[0])) {
+            return Err("Git status output was incomplete. Narrow the working folder and refresh.".to_owned());
+        }
+        return String::from_utf8(output.stdout).map_err(|_| "Git status returned an unreadable path.".to_owned());
+    }
     Ok(String::from_utf8(output.stdout).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
-}
-/// One run's scratch output files. The guard removes them even when the child is killed.
-struct Capture {
-    dir: PathBuf,
-}
-
-impl Capture {
-    fn new() -> Result<Self, String> {
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("barehand-git-capture-{}-{seq}", std::process::id()));
-        std::fs::create_dir(&dir).map_err(|error| format!("Could not create {}: {error}", dir.display()))?;
-        Ok(Self { dir })
-    }
-
-    fn file(&self, name: &str) -> Result<Stdio, String> {
-        let file = std::fs::File::create(self.dir.join(name))
-            .map_err(|error| format!("Could not open {}: {error}", self.dir.join(name).display()))?;
-        Ok(Stdio::from(file))
-    }
-
-    /// The child exited: read what it wrote, capped so a pathological repository cannot exhaust memory.
-    fn output(&self, status: std::process::ExitStatus) -> Result<std::process::Output, String> {
-        Ok(std::process::Output {
-            status,
-            stdout: read_capped(&self.dir.join("out.bin"), MAX_CAPTURE_BYTES)?,
-            stderr: read_capped(&self.dir.join("err.txt"), MAX_DIAGNOSTIC_BYTES).unwrap_or_default(),
-        })
-    }
-}
-
-impl Drop for Capture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-/// Read at most `cap` bytes of a file; a missing file is empty output.
-fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
-    match std::fs::File::open(path) {
-        Ok(file) => {
-            let mut bytes = Vec::new();
-            file.take(cap)
-                .read_to_end(&mut bytes)
-                .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
-            Ok(bytes)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(format!("Could not read {}: {error}", path.display())),
-    }
-}
-
-/// Wait for a child under a deadline. `None` means it overran: it is then killed and reaped, so
-/// it cannot outlive the call holding its scratch output files (which the [`Capture`] guard
-/// removes on the way out) or a repository lock it took.
-fn wait_bounded(child: &mut std::process::Child, budget: Duration) -> Option<std::process::ExitStatus> {
-    let deadline = Instant::now() + budget;
-    while Instant::now() < deadline {
-        match child.try_wait() {
-            Ok(Some(status)) => return Some(status),
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(_) => break,
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    None
 }
 
 fn run_gh(root: &Path, args: &[&str]) -> Result<String, String> {
@@ -1870,8 +1919,8 @@ fn run_gh(root: &Path, args: &[&str]) -> Result<String, String> {
         }
     })
 }
-/// The GitHub web page for a remote, following upstream's two SSH/HTTPS forms
-/// (`gitflow.py:22-27`).
+/// The web page URL (`https://host/path`) for a remote's HTTP(S), SSH or SCP-style URL, if it
+/// names a valid host and repository path.
 fn pull_request_web_url(remote: &str) -> Option<String> {
     let remote = remote.trim();
     let (host, path) = if let Some(rest) = remote
@@ -1962,19 +2011,16 @@ fn publish<T: PartialEq>(target: &mut T, value: T) {
 /// The patch a diff view shows: capped at [`MAX_PATCH_CHARS`] characters, and an empty result
 /// says so instead of painting a blank block.
 fn trim_patch(text: String) -> DiffView {
-    let cut = text.chars().count() > MAX_PATCH_CHARS;
-    let text = if cut {
-        text.chars().take(MAX_PATCH_CHARS).collect()
-    } else {
-        text
-    };
+    let end = text.char_indices().nth(MAX_PATCH_CHARS).map(|(at, _)| at);
+    let prefix = &text[..end.unwrap_or(text.len())];
     DiffView {
-        text: if text.trim().is_empty() {
-            "No textual difference.".to_owned()
+        text: Arc::from(if prefix.trim().is_empty() {
+            "No textual difference."
         } else {
-            text
-        },
-        cut,
+            prefix
+        }),
+        cut: end.is_some(),
+        layout: RowCache::default(),
     }
 }
 
@@ -1993,14 +2039,26 @@ fn describe(root: &Path, path: &str, staged: bool, untracked: bool) -> Result<Di
             if meta.len() > MAX_UNTRACKED_BYTES {
                 return Err("This file is too large to show as a diff.".to_owned());
             }
-            let bytes = std::fs::read(&file).map_err(|error| format!("Could not read {path}: {error}"))?;
+            let mut bytes = Vec::with_capacity(meta.len() as usize + 1);
+            std::fs::File::open(&file)
+                .and_then(|file| file.take(MAX_UNTRACKED_BYTES + 1).read_to_end(&mut bytes))
+                .map_err(|error| format!("Could not read {path}: {error}"))?;
+            if bytes.len() as u64 > MAX_UNTRACKED_BYTES {
+                return Err("This file is too large to show as a diff.".to_owned());
+            }
             match String::from_utf8(bytes) {
-                Ok(text) => text
-                    .lines()
-                    .map(|line| format!("+{line}"))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                Err(_) => "Binary file. Open the file preview instead.".to_owned(),
+                Ok(text) if !text.contains('\0') => {
+                    let mut patch = String::with_capacity(text.len());
+                    for line in text.lines() {
+                        if !patch.is_empty() {
+                            patch.push('\n');
+                        }
+                        patch.push('+');
+                        patch.push_str(line);
+                    }
+                    patch
+                }
+                _ => "Binary file. Open the file preview instead.".to_owned(),
             }
         }
     } else {
@@ -2093,14 +2151,17 @@ fn parse_status(text: &str) -> Vec<GitFile> {
             continue;
         }
         let bytes = row.as_bytes();
-        if bytes.len() < 3 {
+        if bytes.len() <= 3 || bytes[2] != b' ' || !bytes[..2].is_ascii() {
             continue;
         }
         let index = bytes[0] as char;
         let worktree = bytes[1] as char;
         let path = row[3..].to_owned();
         let from = if matches!(index, 'R' | 'C') || matches!(worktree, 'R' | 'C') {
-            fields.next().filter(|old| !old.is_empty()).map(str::to_owned)
+            let Some(old) = fields.next().filter(|old| !old.is_empty()) else {
+                continue;
+            };
+            Some(old.to_owned())
         } else {
             None
         };
@@ -2262,19 +2323,87 @@ fn label_width(ui: &Ui, text: &str, size: f32) -> f32 {
         .x
 }
 
+/// The most characters a commit message may carry. Longer text is refused with an inline
+/// explanation before anything is dispatched (never truncated, and the form is kept).
+pub(crate) const MAX_COMMIT_MESSAGE_CHARS: usize = 10_000;
+
+fn commit_message_too_long(message: &str) -> bool {
+    message.chars().count() > MAX_COMMIT_MESSAGE_CHARS
+}
+
+fn commit_message_too_long_text(language: Language) -> &'static str {
+    t(
+        language,
+        "Commit messages can be at most 10,000 characters.",
+        "提交信息最多 10,000 个字符。",
+    )
+}
+
 fn small_button(ui: &mut Ui, label: &str, primary: bool, danger: bool, palette: Palette) -> bool {
     small_button_sized(ui, label, primary, danger, palette, 26.0)
 }
 
-fn small_button_sized(
-    ui: &mut Ui,
-    label: &str,
-    primary: bool,
-    danger: bool,
-    palette: Palette,
-    height: f32,
-) -> bool {
-    let width = label_width(ui, label, 12.0) + 20.0;
+/// Leave both list insets free, wrapping complete actions onto the next line before clipping them.
+fn action_row(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(GIT_HEADER_LEFT_INSET);
+        ui.scope(|ui| {
+            ui.set_width(width);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(4.0);
+                add(ui);
+            });
+        });
+    });
+}
+
+/// One text row at the list's 18 px inset, as tall as its wrapped text. A `paint_galley` at the
+/// cursor top inside `ui.horizontal` would sit at the top of the 34 px interact row with blank
+/// below, and the horizontal would add its own item spacing before the first widget.
+fn text_row(ui: &mut Ui, width: f32, text: &str, font: FontId, color: Color32, line_height: Option<f32>) {
+    let galley = layout_text(ui.ctx(), text, font, color, width, line_height);
+    let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), galley.size().y), Sense::hover());
+    paint_galley(
+        &ui.painter().clone(),
+        Pos2::new(row.left() + GIT_HEADER_LEFT_INSET, row.top()),
+        galley,
+    );
+}
+
+/// A compact segmented view segment: hover/selection wash and focus ring at the control radius.
+/// Unlike `paint_selection_row` (fixed list-row radius), `theme::control_radius` keeps the
+/// segment's corner radius consistent with neighbouring compact buttons.
+fn paint_segment(ui: &Ui, rect: Rect, response: &egui::Response, active: bool, palette: Palette) -> Color32 {
+    let radius = theme::control_radius(rect.height());
+    let hover = barehand_ui::motion::row_hover(
+        ui.ctx(),
+        response.id.with("row-hover"),
+        response.enabled() && (response.hovered() || response.has_focus()),
+    );
+    let selected = barehand_ui::motion::row_selected(ui.ctx(), response.id.with("row-selected"), active);
+    let fill = Color32::TRANSPARENT
+        .lerp_to_gamma(palette.hover, hover)
+        .lerp_to_gamma(palette.raised, selected);
+    ui.painter().rect_filled(rect, radius, fill);
+    let focus = barehand_ui::motion::row_hover(
+        ui.ctx(),
+        response.id.with("focus-ring"),
+        response.enabled() && response.has_focus(),
+    );
+    if focus > 0.0 {
+        ui.painter().rect_stroke(
+            rect.shrink(1.0),
+            radius,
+            Stroke::new(1.0, palette.accent.gamma_multiply(focus)),
+            StrokeKind::Inside,
+        );
+    }
+    palette.soft.lerp_to_gamma(palette.ink, hover.max(selected))
+}
+
+fn small_button_sized(ui: &mut Ui, label: &str, primary: bool, danger: bool, palette: Palette, height: f32) -> bool {
+    let width = (label_width(ui, label, 12.0) + 20.0).min(ui.max_rect().width());
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height.max(26.0)), Sense::click());
     let kind = match (primary, danger) {
         (true, true) => ButtonKind::DangerPrimary,
@@ -2296,37 +2425,73 @@ fn small_button_sized(
     clicked
 }
 
-
+/// Only the visible and selected rows need labels. Heights include all visual wraps, so the
+/// scrollbar and the retained fold keep their exact extent even on a resize.
+fn patch_rows(ui: &mut Ui, diff: &DiffView, width: f32, palette: Palette) {
+    let font = FontId::new(12.0, fonts::named(fonts::MONO));
+    let painter = ui.painter().clone();
+    let layout = |text: &str| {
+        let mut job = egui::text::LayoutJob::simple(text.to_owned(), font.clone(), palette.ink, width);
+        job.wrap.break_anywhere = true;
+        for section in &mut job.sections {
+            section.format.line_height = Some(18.0);
+        }
+        painter.layout_job(job)
+    };
+    let measured = diff.layout.get(ui, width, &font, || {
+        let mut rows = Vec::new();
+        let count = diff.text.split('\n').count();
+        selectable::measure_lines(&mut rows, &diff.text, count, |_, line| layout(line).size().y.max(18.0));
+        rows
+    });
+    let rows = &measured.rows;
+    let height = rows.last().map_or(0.0, |row| row.bottom);
+    let (_, rect) = ui.allocate_space(Vec2::new(width, height));
+    let mut next = 0;
+    for index in selectable::LayoutBands::new(ui).lines(rows, rect.top()) {
+        ui.skip_ahead_auto_ids(index - next);
+        next = index + 1;
+        let top = selectable::line_top(rows, index);
+        let line = diff.text[rows[index].start..].split('\n').next().unwrap_or_default();
+        let galley = layout(line.strip_suffix('\r').unwrap_or(line));
+        let line_rect = Rect::from_min_size(
+            Pos2::new(rect.left(), rect.top() + top),
+            Vec2::new(width, rows[index].bottom - top),
+        );
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(line_rect));
+        child.set_clip_rect(rect.intersect(ui.clip_rect()));
+        selectable::galley(&mut child, line_rect, galley);
+    }
+    ui.skip_ahead_auto_ids(rows.len() - next);
+}
 
 /// One read-only patch block. The Git Changes page's working diff and the History page's commit
 /// diff use the same block, inset and padding so switching views does not change the rhythm.
-fn patch_block(
-    ui: &mut Ui,
-    diff: &mut DiffView,
-    width: f32,
-    palette: Palette,
-    language: Language,
-) {
+fn patch_block(ui: &mut Ui, diff: &DiffView, width: f32, palette: Palette, language: Language) {
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
         ui.add_space(GIT_HEADER_LEFT_INSET);
-        ui.vertical(|ui| {
-            ui.set_max_width(width);
-            ui.add(
-                TextEdit::multiline(&mut diff.text)
-                    .font(FontId::new(12.0, fonts::named(fonts::MONO)))
-                    .background_color(palette.codebg)
-                    .text_color(palette.ink)
-                    .desired_width(width)
-                    .interactive(false),
-            );
-            if diff.cut {
-                ui.label(
-                    egui::RichText::new(t(language, "Diff truncated", "差异已截断"))
-                        .size(11.0)
-                        .color(palette.faint),
-                );
-            }
-        });
+        // The same card as the Changes diff: a codebg surface with the 8 px list-card radius and
+        // 10/8 padding. The TextEdit's own frame would take the 10 px input radius and the field
+        // fill, so the surface is painted here instead.
+        egui::Frame::new()
+            .fill(palette.codebg)
+            .corner_radius(theme::ROW_RADIUS)
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                    let inner = (width - 20.0).max(1.0);
+                    ui.set_width(inner);
+                    patch_rows(ui, diff, inner, palette);
+                    if diff.cut {
+                        ui.label(
+                            egui::RichText::new(t(language, "Diff truncated", "差异已截断"))
+                                .size(11.0)
+                                .color(palette.faint),
+                        );
+                    }
+                });
+            });
     });
 }
 
@@ -2338,16 +2503,16 @@ fn git_menu_item(ui: &mut Ui, icons: &mut IconCache, label: &str, icon: &str, pa
         ui.make_persistent_id(("git-menu-item", label)),
         label,
         false,
-        false,
         true,
-        Some(icon),
-        Some(icons),
+        Some((icon, icons)),
         palette,
     )
     .clicked()
 }
 
-fn git_menu_separator(ui: &mut Ui, palette: Palette) {
+/// The 9 px separator shared by every drawer popover: a hairline with 5 px side insets instead of
+/// egui's default separator row, which reserves the theme's 34 px interact height.
+pub(super) fn menu_separator(ui: &mut Ui, palette: Palette) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 9.0), Sense::hover());
     ui.painter().rect_filled(
         Rect::from_min_size(
@@ -2379,48 +2544,18 @@ fn menu_open_after_click(open: bool, clicked: bool) -> bool {
     if clicked { !open } else { open }
 }
 
-fn empty_message(ui: &mut Ui, icons: &mut IconCache, palette: Palette, icon: &str, title: &str, body: &str) {
-    let ctx = ui.ctx().clone();
-    let available = ui.available_size();
-    ui.add_space(((available.y - 130.0) * 0.5).max(24.0));
-    let width = (available.x - 36.0).max(120.0);
-    let left = ui.cursor().min.x + 18.0;
-    let painter = ui.painter().clone();
-    let top = ui.cursor().min.y;
-    icons.paint(
-        &ctx,
-        &painter,
-        icon,
-        Rect::from_center_size(Pos2::new(left + width * 0.5, top + 20.0), Vec2::splat(28.0)),
-        palette.muted,
-    );
-    let title_galley = layout_text(
-        &ctx,
-        title,
-        FontId::new(14.0, fonts::named(fonts::SEMIBOLD)),
-        palette.ink,
-        width,
-        Some(20.0),
-    );
-    paint_galley(
-        &painter,
-        Pos2::new(left + (width - title_galley.size().x).max(0.0) * 0.5, top + 46.0),
-        title_galley,
-    );
-    let body_galley = layout_text(
-        &ctx,
-        body,
-        FontId::new(12.5, fonts::regular()),
-        palette.muted,
-        (width - 30.0).max(100.0),
-        Some(18.0),
-    );
-    paint_galley(
-        &painter,
-        Pos2::new(left + (width - body_galley.size().x).max(0.0) * 0.5, top + 72.0),
-        body_galley,
-    );
-    ui.allocate_space(Vec2::new(available.x, 130.0));
+/// The busy / reading placeholder text. `kind` is 1 for a write in progress, 0 for the repository
+/// read; it is remembered across frames so a closing placeholder keeps its last wording.
+fn busy_placeholder_text(kind: u8, language: Language) -> &'static str {
+    if kind == 1 {
+        t(
+            language,
+            "Git is working… You can switch tabs.",
+            "Git 正在工作…可切换到其他标签页。",
+        )
+    } else {
+        t(language, "Reading the repository…", "正在读取仓库…")
+    }
 }
 
 /// The folders a Git panel reads: the working folder, where managed worktrees live and which
@@ -2446,45 +2581,133 @@ pub(crate) fn draw(
     } = scope;
     state.ensure_context(cwd);
     state.collect();
-    let width = (ui.available_width() - 36.0).max(120.0);
-    if state.busy() || (state.root.is_none() && state.reading.is_some()) {
-        let text = if state.busy() {
-            t(
-                language,
-                "Git is working… You can switch tabs.",
-                "Git 正在工作…可切换到其他标签页。",
-            )
-        } else {
-            t(language, "Reading the repository…", "正在读取仓库…")
-        };
-        empty_message(ui, icons, palette, "git", "Git", text);
-        return None;
-    }
-    if state.root.is_none() {
-        let message = state.error.clone().unwrap_or_else(|| {
+    let full_width = ui.available_width();
+    // Which placeholder is showing: 0 = reading the repository, 1 = Git is working. Remembered so
+    // the placeholder can keep its last wording while its height folds away.
+    let busy = state.busy() || (state.root.is_none() && state.reading.is_some());
+    let placeholder_kind = Id::unique("git-placeholder-kind");
+    let absent_body_id = Id::unique("git-absent-body");
+    if busy {
+        let kind = u8::from(state.busy());
+        ui.ctx().data_mut(|data| data.insert_temp(placeholder_kind, kind));
+    } else if state.root.is_none() {
+        let message = state.error.as_deref().unwrap_or_else(|| {
             t(
                 language,
                 "No working folder for this conversation.",
                 "此对话没有工作文件夹。",
             )
-            .to_owned()
         });
-        empty_message(
+        let absent_text = match language {
+            Language::Chinese => format!("{message} 在 Git 仓库中开始一个对话，就能在这里查看改动。"),
+            Language::English => {
+                format!("{message} Start a conversation in a Git repository to review changes here.")
+            }
+        };
+        ui.ctx().data_mut(|data| data.insert_temp(absent_body_id, absent_text));
+    }
+    // Every path registers all three folds every frame: the busy/reading placeholder, the absent
+    // repository message (itself an eased region, never drawn bare below a folding placeholder),
+    // and the real panel content. Outgoing bodies keep their last retained content while closing.
+    let available = ui.available_size();
+    fold_body(ui, Id::unique("git-placeholder"), busy, full_width, 0.0, true, |ui| {
+        let kind = ui.ctx().data(|data| data.get_temp::<u8>(placeholder_kind).unwrap_or(0));
+        empty_panel(
             ui,
             icons,
             palette,
             "git",
             "Git",
-            &match language {
-                Language::Chinese => format!("{message} 在 Git 仓库中开始一个对话，就能在这里查看改动。"),
-                Language::English => {
-                    format!("{message} Start a conversation in a Git repository to review changes here.")
-                }
-            },
+            busy_placeholder_text(kind, language),
+            available,
         );
-        return None;
+    });
+    let absent_open = !busy && state.root.is_none();
+    fold_body(ui, Id::unique("git-absent"), absent_open, full_width, 0.0, true, |ui| {
+        let absent_text = ui
+            .ctx()
+            .data(|data| data.get_temp::<String>(absent_body_id).unwrap_or_default());
+        empty_panel(ui, icons, palette, "git", "Git", &absent_text, available);
+    });
+
+    // The real panel opens from the placeholder's height on the slide clock and closes back when a
+    // write starts or a read removes the repository. While closing it replays its last painted
+    // shapes (paint-only, no widgets or clicks), so the panel never vanishes in one frame.
+    let mut outcome: Option<GitOutcome> = None;
+    let content_open = !busy && state.root.is_some();
+    let layer = ui.layer_id();
+    let animate = motion::enabled(ui.ctx());
+    let content = fold_body(
+        ui,
+        Id::unique("git-content"),
+        content_open,
+        full_width,
+        0.0,
+        true,
+        |ui| {
+            if content_open {
+                let body_origin = ui.cursor().min;
+                let body_mark = animate.then(|| motion::mark(ui.ctx(), layer));
+                outcome = draw_git_body(ui, state, worktrees_root, in_use, icons, palette, language);
+                let Some(body_mark) = body_mark else { return };
+                let body_end = motion::mark(ui.ctx(), layer);
+                let measured_height = ui.min_rect().height().max(1.0);
+                let previous = ui
+                    .ctx()
+                    .data(|data| data.get_temp::<Arc<RetainedGitShapes>>(retained_git_shapes_id()));
+                let captured = ui.ctx().graphics(|graphics| {
+                    let list = graphics.get(layer)?;
+                    let live = || {
+                        list.all_entries()
+                            .skip(body_mark)
+                            .take(body_end.saturating_sub(body_mark).min(4096))
+                            .filter(|clipped| !matches!(clipped.shape, egui::Shape::Noop))
+                    };
+                    if previous.as_ref().is_some_and(|snapshot| {
+                        snapshot.origin == body_origin
+                            && snapshot.height == measured_height
+                            && motion::same_shapes(&snapshot.shapes, live())
+                    }) {
+                        return None;
+                    }
+                    Some(live().cloned().collect::<Vec<_>>())
+                });
+                if let Some(shapes) = captured {
+                    let snapshot = RetainedGitShapes {
+                        shapes,
+                        origin: body_origin,
+                        height: measured_height,
+                    };
+                    ui.ctx()
+                        .data_mut(|data| data.insert_temp(retained_git_shapes_id(), Arc::new(snapshot)));
+                }
+            } else {
+                paint_retained_git_shapes(ui, full_width);
+            }
+        },
+    );
+    if !animate || content.is_none() {
+        ui.ctx()
+            .data_mut(|data| data.remove::<Arc<RetainedGitShapes>>(retained_git_shapes_id()));
     }
+    if ui.input(|input| input.pointer.any_click()) {
+        ui.ctx().request_repaint();
+    }
+    outcome
+}
+
+fn draw_git_body(
+    ui: &mut Ui,
+    state: &mut GitState,
+    worktrees_root: &Path,
+    in_use: &[barehand_core::session::SessionMeta],
+    icons: &mut IconCache,
+    palette: Palette,
+    language: Language,
+) -> Option<GitOutcome> {
+    let width = (ui.available_width() - 36.0).max(120.0);
     let mut refresh = false;
+    let mut outcome: Option<GitOutcome> = None;
     let mut remote_action: Option<&'static str> = None;
     let branch = if state.branch.is_empty() {
         t(language, "Detached HEAD", "游离 HEAD")
@@ -2499,13 +2722,15 @@ pub(crate) fn draw(
         t(language, "Up to date", "已是最新").to_owned()
     };
     let head = workbench_header::Header {
+        site: "git",
         title: branch,
         leading_icon: Some("branch"),
         subtitle: Some(&sync),
         text_action: None,
         icon: "more",
         tooltip: t(language, "Git actions", "Git 操作"),
-    }.draw(ui, icons, palette);
+    }
+    .draw(ui, icons, palette);
     let mut menu_open = menu_open_after_click(state.actions_menu, head.icon.clicked());
     let mut close_menu = false;
     let menu_out = crate::gui::dropdown::menu(
@@ -2533,12 +2758,12 @@ pub(crate) fn draw(
                     close_menu = true;
                 }
             }
-            git_menu_separator(ui, palette);
+            menu_separator(ui, palette);
             if git_menu_item(ui, icons, t(language, "Refresh", "刷新"), "refresh", palette) {
                 refresh = true;
                 close_menu = true;
             }
-            git_menu_separator(ui, palette);
+            menu_separator(ui, palette);
             if git_menu_item(
                 ui,
                 icons,
@@ -2550,18 +2775,8 @@ pub(crate) fn draw(
                 close_menu = true;
             }
             if state.stashes > 0 {
-                let pop_label = format!(
-                    "{} ({})",
-                    t(language, "Pop stash", "恢复最近的贮藏"),
-                    state.stashes
-                );
-                if git_menu_item(
-                    ui,
-                    icons,
-                    &pop_label,
-                    "restore",
-                    palette,
-                ) {
+                let pop_label = format!("{} ({})", t(language, "Pop stash", "恢复最近的贮藏"), state.stashes);
+                if git_menu_item(ui, icons, &pop_label, "restore", palette) {
                     remote_action = Some("pop");
                     close_menu = true;
                 }
@@ -2593,27 +2808,27 @@ pub(crate) fn draw(
     let mut cancel_pr = false;
     if pr_visible {
         ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.add_space(18.0);
-            let base = if state.default_branch.is_empty() {
-                t(language, "the default branch", "默认分支")
-            } else {
-                state.default_branch.as_str()
-            };
-            ui.label(
-                egui::RichText::new(match language {
-                    Language::Chinese => {
-                        format!("拉取请求 · {} 合入 {base}", state.branch)
-                    }
-                    Language::English => {
-                        format!("Pull request · {} into {base}", state.branch)
-                    }
-                })
-                .size(11.5)
-                .color(palette.muted),
-            );
-        });
+        let base = if state.default_branch.is_empty() {
+            t(language, "the default branch", "默认分支")
+        } else {
+            state.default_branch.as_str()
+        };
+        let heading = match language {
+            Language::Chinese => {
+                format!("拉取请求 · {} 合入 {base}", state.branch)
+            }
+            Language::English => {
+                format!("Pull request · {} into {base}", state.branch)
+            }
+        };
+        text_row(
+            ui,
+            width,
+            &heading,
+            FontId::new(11.5, fonts::regular()),
+            palette.muted,
+            Some(18.0),
+        );
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             ui.add_space(18.0);
@@ -2635,24 +2850,20 @@ pub(crate) fn draw(
             state.default_branch.as_str()
         };
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.add_space(18.0);
-            let warning = layout_text(
-                ui.ctx(),
-                &match language {
-                    Language::Chinese => {
-                        format!("推送 {} 并向 {base} 打开拉取请求吗？", state.branch)
-                    }
-                    Language::English => format!("Push {} and open a pull request into {base}?", state.branch),
-                },
-                FontId::new(12.0, fonts::regular()),
-                palette.soft,
-                width,
-                Some(18.0),
-            );
-            paint_galley(&ui.painter().clone(), ui.cursor().min, warning);
-        });
+        let warning = match language {
+            Language::Chinese => {
+                format!("推送 {} 并向 {base} 打开拉取请求吗？", state.branch)
+            }
+            Language::English => format!("Push {} and open a pull request into {base}?", state.branch),
+        };
+        text_row(
+            ui,
+            width,
+            &warning,
+            FontId::new(12.0, fonts::regular()),
+            palette.soft,
+            Some(18.0),
+        );
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             ui.add_space(18.0);
@@ -2679,33 +2890,25 @@ pub(crate) fn draw(
     }
     if let Some(error) = &state.error {
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.add_space(18.0);
-            let galley = layout_text(
-                ui.ctx(),
-                error,
-                FontId::new(12.0, fonts::regular()),
-                palette.red,
-                width,
-                Some(18.0),
-            );
-            paint_galley(&ui.painter().clone(), ui.cursor().min, galley);
-        });
+        text_row(
+            ui,
+            width,
+            error,
+            FontId::new(12.0, fonts::regular()),
+            palette.red,
+            Some(18.0),
+        );
     }
     if let Some(notice) = &state.notice {
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.add_space(18.0);
-            let galley = layout_text(
-                ui.ctx(),
-                notice,
-                FontId::new(12.0, fonts::regular()),
-                palette.ok,
-                width,
-                Some(18.0),
-            );
-            paint_galley(&ui.painter().clone(), ui.cursor().min, galley);
-        });
+        text_row(
+            ui,
+            width,
+            notice,
+            FontId::new(12.0, fonts::regular()),
+            palette.ok,
+            Some(18.0),
+        );
     }
     // View selector.
     ui.horizontal(|ui| {
@@ -2724,7 +2927,7 @@ pub(crate) fn draw(
         for ((view, label), natural) in views.into_iter().zip(widths) {
             let active = state.view == view;
             let (rect, response) = ui.allocate_exact_size(Vec2::new(natural * scale, 26.0), Sense::click());
-            let ink = widgets::paint_selection_row(ui, rect, &response, active, palette, palette.raised);
+            let ink = paint_segment(ui, rect, &response, active, palette);
             let galley = widgets::truncated_line(
                 ui.ctx(),
                 label,
@@ -2751,44 +2954,45 @@ pub(crate) fn draw(
     // The changed-file list and the sections below it use the same 12 px section gap on both
     // sides, so the list reads as one block between the view selector and Commit staged.
     ui.add_space(12.0);
-    let mut outcome = None;
     match state.view {
         GitView::Changes => draw_changes(ui, state, icons, palette, language),
         GitView::History => draw_history(ui, state, palette, language),
         GitView::Branches => draw_branches(ui, state, palette, language),
         GitView::Worktrees => draw_worktrees(ui, state, palette, worktrees_root, in_use, &mut outcome, language),
     }
-    // Actions run after the widgets that triggered them have already been drawn. Ask for one more
-    // frame so a remote/worktree action's cleared fields and refreshed list are visible without
-    // requiring the person to move the mouse or click again.
-    if ui.input(|input| input.pointer.any_click()) {
-        ui.ctx().request_repaint();
-    }
     outcome
 }
 
 fn draw_changes(ui: &mut Ui, state: &mut GitState, icons: &mut IconCache, palette: Palette, language: Language) {
-    let width = (ui.available_width() - 36.0).max(120.0);
+    let full_width = ui.available_width();
+    let width = (full_width - 36.0).max(1.0);
     if state.files.is_empty() {
-        empty_message(
+        let available = ui.available_size();
+        empty_panel(
             ui,
             icons,
             palette,
             "checkCircle",
             t(language, "Nothing to commit", "没有可提交的改动"),
             t(language, "Working tree clean.", "工作树是干净的。"),
+            available,
         );
+        // Even with no files left (for example after a discard), keep the selected-file folds
+        // registered while their retained bodies ease closed.
+        draw_selected_section(ui, state, palette, language, width);
     } else {
         let mut show: Option<(String, bool)> = None;
         let mut toggle: Option<String> = None;
-        for file in &state.files {
+        let staged_label = t(language, "Staged", "已暂存");
+        let staged_width = label_width(ui, staged_label, 10.5) + 12.0;
+        for (index, rect) in visible_rows(ui, state.files.len(), 28.0) {
+            let file = &state.files[index];
             let code = status_code(file);
             let staged = is_staged(file);
             let selected = state
                 .selected
                 .as_ref()
                 .is_some_and(|selected| selected.path == file.path && !selected.staged);
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::hover());
             // The list content starts at the shared 18 px inset; the hover/selection wash must use
             // that same inset as the History and branch rows instead of running to the panel edge.
             let row_rect = Rect::from_min_max(
@@ -2799,13 +3003,11 @@ fn draw_changes(ui: &mut Ui, state: &mut GitState, icons: &mut IconCache, palett
             if ui.is_rect_visible(row_rect) {
                 widgets::paint_selection_row(ui, row_rect, &row_response, selected, palette, palette.select);
             }
-            let checkbox_rect = Rect::from_center_size(
-                Pos2::new(rect.left() + 18.0 + 7.0, rect.center().y),
-                Vec2::splat(14.0),
-            );
+            let checkbox_rect =
+                Rect::from_center_size(Pos2::new(rect.left() + 18.0 + 7.0, rect.center().y), Vec2::splat(14.0));
             let checked = state.chosen.contains(&file.path);
             let checkbox = ui.interact(checkbox_rect, Id::unique(("git-check", &file.path)), Sense::click());
-            let painter = ui.painter().clone();
+            let painter = ui.painter().with_clip_rect(row_rect);
             let check = if ui.is_rect_visible(checkbox_rect) {
                 barehand_ui::motion::toggle(ui.ctx(), checkbox.id.with("checked"), checked)
             } else {
@@ -2839,43 +3041,50 @@ fn draw_changes(ui: &mut Ui, state: &mut GitState, icons: &mut IconCache, palett
                 None,
             );
             let (status_x, name_x) = changed_file_columns(checkbox_rect.right(), code_galley.size().x);
-            widgets::paint_galley_midline_centered(
-                &painter,
-                status_x,
-                rect.center().y,
-                code_galley,
-            );
+            widgets::paint_galley_midline_centered(&painter, status_x, rect.center().y, code_galley);
             let name = file.path.as_str();
+            // The name stops 8 px before the Staged chip when there is one, otherwise at the same
+            // 26 px chip gutter; the clickable name rect ends on the same edge as the text.
+            let name_right = if staged {
+                rect.right() - 26.0 - staged_width - 8.0
+            } else {
+                rect.right() - 34.0
+            };
             let name_galley = widgets::truncated_line(
                 ui.ctx(),
                 name,
                 FontId::new(12.5, fonts::regular()),
                 palette.ink,
-                (rect.right() - name_x - 120.0).max(60.0),
+                (name_right - name_x).max(0.0),
+            );
+            let name_rect = Rect::from_min_max(
+                Pos2::new(name_x - 2.0, rect.top()),
+                Pos2::new(name_right.max(name_x - 2.0), rect.bottom()),
             );
             widgets::paint_galley_midline_centered(
-                &painter,
+                &painter.with_clip_rect(name_rect),
                 name_x,
                 rect.center().y,
                 name_galley,
             );
             if staged {
-                let staged_label = t(language, "Staged", "已暂存");
-                let staged_width = label_width(ui, staged_label, 10.5) + 12.0;
                 let staged_rect = Rect::from_min_size(
                     Pos2::new(rect.right() - staged_width - 26.0, rect.top() + 4.0),
                     Vec2::new(staged_width, 20.0),
                 );
                 let staged_response = ui.interact(staged_rect, Id::unique(("git-staged", &file.path)), Sense::click());
+                // The chip eases between its resting and hover fill on the control clock instead
+                // of switching in one frame under the pointer.
+                let hover = barehand_ui::motion::hover(
+                    ui.ctx(),
+                    staged_response.id.with("chip-hover"),
+                    staged_response.hovered() || staged_response.has_focus(),
+                );
                 wash(
                     &painter,
                     staged_rect,
-                    5.0,
-                    if staged_response.hovered() {
-                        palette.hover
-                    } else {
-                        palette.fill
-                    },
+                    theme::control_radius(staged_rect.height()),
+                    palette.fill.lerp_to_gamma(palette.hover, hover),
                 );
                 let g = widgets::truncated_line(
                     ui.ctx(),
@@ -2894,17 +3103,18 @@ fn draw_changes(ui: &mut Ui, state: &mut GitState, icons: &mut IconCache, palett
                     show = Some((file.path.clone(), true));
                 }
             }
-            let name_rect = Rect::from_min_max(
-                Pos2::new(name_x - 2.0, rect.top()),
-                Pos2::new(rect.right() - 80.0, rect.bottom()),
-            );
             let name_response = ui.interact(name_rect, Id::unique(("git-file", &file.path)), Sense::click());
             let name_clicked = name_response.clicked();
-            let mut name_response = name_response.on_hover_text(match &file.from {
-                Some(from) => format!("{from} → {}", file.path),
-                None => file.path.clone(),
-            });
-            name_response = name_response.on_hover_cursor(CursorIcon::PointingHand);
+            name_response
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_ui(|ui| {
+                    ui.set_max_width(ui.spacing().tooltip_width);
+                    if let Some(from) = &file.from {
+                        ui.label(format!("{from} → {}", file.path));
+                    } else {
+                        ui.label(&file.path);
+                    }
+                });
             if name_clicked {
                 show = Some((file.path.clone(), false));
             }
@@ -2917,197 +3127,312 @@ fn draw_changes(ui: &mut Ui, state: &mut GitState, icons: &mut IconCache, palett
         if let Some((path, staged)) = show {
             state.show_file(&path, staged);
         }
-        if !state.chosen.is_empty() {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.add_space(18.0);
-                if small_button(ui, t(language, "Stage selected", "暂存所选项"), true, false, palette) {
-                    state.dispatch(ui.ctx(), GitState::stage_chosen);
+        // The selection action row eases in and out of the list on the slide clock instead of
+        // pushing the diff below it down in one frame.
+        fold_body(
+            ui,
+            Id::unique("git-stage-selected"),
+            !state.chosen.is_empty(),
+            full_width,
+            0.0,
+            true,
+            |ui| {
+                ui.add_space(6.0);
+                if state.chosen.is_empty() {
+                    ui.disable();
                 }
-                ui.add_space(4.0);
-                if small_button(ui, t(language, "Unstage", "取消暂存"), false, false, palette) {
-                    state.dispatch(ui.ctx(), GitState::unstage_chosen);
-                }
-            });
+                action_row(ui, width, |ui| {
+                    if small_button(ui, t(language, "Stage selected", "暂存所选项"), true, false, palette) {
+                        state.dispatch(ui.ctx(), GitState::stage_chosen);
+                    }
+                    if small_button(ui, t(language, "Unstage", "取消暂存"), false, false, palette) {
+                        state.dispatch(ui.ctx(), GitState::unstage_chosen);
+                    }
+                });
+            },
+        );
+        draw_selected_section(ui, state, palette, language, width);
+        ui.add_space(12.0);
+        let (staged, conflicts) = *state
+            .file_summary
+            .get_or_insert_with(|| (state.files.iter().any(is_staged), has_conflicts(&state.files)));
+        text_row(
+            ui,
+            width,
+            match (language, !staged) {
+                (Language::Chinese, true) => "提交已暂存（暂存区为空）",
+                (Language::Chinese, false) => "提交已暂存",
+                (Language::English, true) => "Commit staged (nothing staged)",
+                (Language::English, false) => "Commit staged",
+            },
+            FontId::new(11.5, fonts::named(fonts::SEMIBOLD)),
+            palette.muted,
+            Some(18.0),
+        );
+        ui.add_space(4.0);
+        let commit_label = t(language, "Commit", "提交");
+        if field_action(
+            ui,
+            width,
+            TextEdit::singleline(&mut state.message)
+                .id(Id::unique("git-commit-message"))
+                .hint_text(t(language, "Commit message", "提交信息")),
+            commit_label,
+            palette,
+        ) {
+            state.confirm_commit = true;
         }
-        if let Some(selected) = state.selected.clone() {
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.add_space(18.0);
-                let label = if selected.staged {
-                    match language {
-                        Language::Chinese => format!("已暂存 · {}", selected.path),
-                        Language::English => format!("Staged · {}", selected.path),
-                    }
-                } else {
-                    match language {
-                        Language::Chinese => format!("工作树 · {}", selected.path),
-                        Language::English => format!("Working tree · {}", selected.path),
-                    }
-                };
-                let galley = layout_text(
-                    ui.ctx(),
-                    &label,
-                    FontId::new(11.5, fonts::named(fonts::SEMIBOLD)),
-                    palette.muted,
+        // An overlong message is refused before dispatch with an inline explanation. Nothing is
+        // cut or cleared: the person sees why and can shorten it.
+        let overlong = commit_message_too_long(&state.message);
+        fold_body(
+            ui,
+            Id::unique("git-message-too-long"),
+            overlong,
+            full_width,
+            0.0,
+            true,
+            |ui| {
+                ui.add_space(4.0);
+                text_row(
+                    ui,
                     width,
+                    commit_message_too_long_text(language),
+                    FontId::new(12.0, fonts::regular()),
+                    palette.red,
                     Some(18.0),
                 );
-                paint_galley(&ui.painter().clone(), ui.cursor().min, galley);
-            });
+            },
+        );
+        // The commit confirmation eases open and closed on the slide clock so the sections below
+        // move with the fold instead of jumping.
+        fold_body(
+            ui,
+            Id::unique("git-confirm-commit"),
+            state.confirm_commit,
+            full_width,
+            0.0,
+            true,
+            |ui| {
+                ui.add_space(8.0);
+                if !state.confirm_commit {
+                    ui.disable();
+                }
+                text_row(
+                    ui,
+                    width,
+                    t(
+                        language,
+                        "Commit staged files? Git hooks and signing run as configured. Only the index is committed.",
+                        "要提交已暂存的文件吗？Git 钩子与签名按配置执行，只提交索引中的内容。",
+                    ),
+                    FontId::new(12.0, fonts::regular()),
+                    palette.soft,
+                    Some(18.0),
+                );
+                ui.add_space(4.0);
+                action_row(ui, width, |ui| {
+                    for (label, push) in [
+                        (commit_label, false),
+                        (t(language, "Commit & push", "提交并推送"), true),
+                    ] {
+                        if !small_button(ui, label, true, false, palette) {
+                            continue;
+                        }
+                        if overlong {
+                            state.error = Some(commit_message_too_long_text(language).to_owned());
+                        } else {
+                            state.dispatch(ui.ctx(), move |git| git.commit(push));
+                        }
+                    }
+                    if small_button(ui, t(language, "Cancel", "取消"), false, false, palette) {
+                        state.confirm_commit = false;
+                    }
+                });
+            },
+        );
+        if conflicts {
+            ui.add_space(8.0);
+            text_row(
+                ui,
+                width,
+                t(
+                    language,
+                    "Resolve conflicting files in your editor, then stage.",
+                    "请在编辑器中解决冲突文件，然后暂存。",
+                ),
+                FontId::new(11.5, fonts::regular()),
+                palette.muted,
+                None,
+            );
+        }
+    }
+}
+
+/// Selected-file heading, discard confirmation and selected-file diff: three folds registered on
+/// every frame of the Changes view (even when `state.selected` becomes `None`). Each keeps painting
+/// its last body while its height eases out, with closing controls disabled so fading buttons never
+/// answer clicks.
+fn draw_selected_section(ui: &mut Ui, state: &mut GitState, palette: Palette, language: Language, width: f32) {
+    let full_width = ui.available_width();
+    if state.selected.is_some() && state.selected != state.last_selected {
+        state.last_selected.clone_from(&state.selected);
+    }
+    if let Some(diff) = &state.diff
+        && state
+            .last_diff
+            .as_ref()
+            .is_none_or(|last| !Arc::ptr_eq(&last.text, &diff.text))
+    {
+        state.last_diff = Some(diff.clone());
+    }
+
+    let heading_open = state.selected.is_some();
+    let heading = fold_body(
+        ui,
+        Id::unique("git-selected-heading"),
+        heading_open,
+        full_width,
+        0.0,
+        true,
+        |ui| {
+            if !heading_open {
+                ui.disable();
+            }
+            let Some(selected) = &state.last_selected else {
+                return;
+            };
+            ui.add_space(10.0);
+            let label = if selected.staged {
+                match language {
+                    Language::Chinese => format!("已暂存 · {}", selected.path),
+                    Language::English => format!("Staged · {}", selected.path),
+                }
+            } else {
+                match language {
+                    Language::Chinese => format!("工作树 · {}", selected.path),
+                    Language::English => format!("Working tree · {}", selected.path),
+                }
+            };
+            text_row(
+                ui,
+                width,
+                &label,
+                FontId::new(11.5, fonts::named(fonts::SEMIBOLD)),
+                palette.muted,
+                Some(18.0),
+            );
             if !selected.staged {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
                     ui.add_space(18.0);
                     if small_button(ui, t(language, "Discard", "放弃改动"), false, true, palette) {
                         state.confirm_discard = Some(selected.path.clone());
                     }
                 });
             }
-        }
-        if let Some(path) = state.confirm_discard.clone() {
+        },
+    );
+    if heading.is_none() {
+        state.last_selected = None;
+    }
+
+    let discard_open = state.confirm_discard.is_some();
+    if discard_open && state.confirm_discard != state.last_discard_path {
+        state.last_discard_path.clone_from(&state.confirm_discard);
+    }
+    let mut discard = None;
+    let confirmation = fold_body(
+        ui,
+        Id::unique("git-confirm-discard"),
+        discard_open,
+        full_width,
+        0.0,
+        true,
+        |ui| {
+            if !discard_open {
+                ui.disable();
+            }
+            let Some(path) = &state.last_discard_path else {
+                return;
+            };
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.add_space(18.0);
-                let warning = layout_text(
-                    ui.ctx(),
-                    &match language {
-                        Language::Chinese => {
-                            format!("放弃对 {path} 的改动吗？此操作无法撤销。")
-                        }
-                        Language::English => {
-                            format!("Discard changes to {path}? This cannot be undone.")
-                        }
-                    },
-                    FontId::new(12.0, fonts::regular()),
-                    palette.soft,
-                    width,
-                    Some(18.0),
-                );
-                paint_galley(&ui.painter().clone(), ui.cursor().min, warning);
-            });
-            ui.horizontal(|ui| {
-                ui.add_space(18.0);
-                if small_button(ui, t(language, "Discard", "放弃改动"), false, true, palette) {
-                    state.dispatch(ui.ctx(), move |git| git.discard(&path));
+            let warning = match language {
+                Language::Chinese => {
+                    format!("放弃对 {path} 的改动吗？此操作无法撤销。")
                 }
-                ui.add_space(4.0);
+                Language::English => {
+                    format!("Discard changes to {path}? This cannot be undone.")
+                }
+            };
+            text_row(
+                ui,
+                width,
+                &warning,
+                FontId::new(12.0, fonts::regular()),
+                palette.soft,
+                Some(18.0),
+            );
+            action_row(ui, width, |ui| {
+                if small_button(ui, t(language, "Discard", "放弃改动"), false, true, palette) {
+                    discard = Some(path.clone());
+                }
                 if small_button(ui, t(language, "Cancel", "取消"), false, false, palette) {
                     state.confirm_discard = None;
                 }
             });
-        }
-        if let Some(diff) = state.diff.as_mut() {
-            ui.add_space(6.0);
-            patch_block(ui, diff, width, palette, language);
-        }
-        ui.add_space(12.0);
-        let staged_count = state.files.iter().filter(|file| is_staged(file)).count();
-        ui.horizontal(|ui| {
-            ui.add_space(18.0);
-            let galley = layout_text(
-                ui.ctx(),
-                match (language, staged_count == 0) {
-                    (Language::Chinese, true) => "提交已暂存（暂存区为空）",
-                    (Language::Chinese, false) => "提交已暂存",
-                    (Language::English, true) => "Commit staged (nothing staged)",
-                    (Language::English, false) => "Commit staged",
-                },
-                FontId::new(11.5, fonts::named(fonts::SEMIBOLD)),
-                palette.muted,
-                width,
-                Some(18.0),
-            );
-            paint_galley(&ui.painter().clone(), ui.cursor().min, galley);
-        });
-        ui.add_space(4.0);
-        let commit_label = t(language, "Commit", "提交");
-        let commit_w = label_width(ui, commit_label, 12.0) + 20.0;
-        field_row(ui, |ui| {
-            // The gaps below are explicit, so the row ends exactly on the panel's right inset.
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.add_space(18.0);
-            let framed = field_frame_show(palette, ui, |ui| {
-                ui.set_width((width - commit_w - 30.0).max(56.0));
-                ui.add(
-                    TextEdit::singleline(&mut state.message)
-                        .hint_text(t(language, "Commit message", "提交信息"))
-                        .font(FontId::new(12.5, fonts::regular()))
-                        .frame(egui::Frame::NONE)
-                    .desired_width(f32::INFINITY),
-                )
-            });
-            let field_height = framed.response.rect.height();
-            if framed.inner.has_focus() {
-                ui.painter().rect_stroke(
-                    framed.response.rect,
-                    GIT_FIELD_RADIUS,
-                    Stroke::new(1.0, palette.accent),
-                    StrokeKind::Inside,
-                );
+        },
+    );
+    if confirmation.is_none() {
+        state.last_discard_path = None;
+    }
+    if let Some(path) = discard {
+        state.dispatch(ui.ctx(), move |git| git.discard(&path));
+    }
+
+    // One stable fold region for the selected diff so clearing `selected` or switching files keeps
+    // the fold registered and keeps painting the last diff until its fold ends.
+    let diff_open = state.diff.is_some();
+    let shown_diff = state.diff.as_ref().or(state.last_diff.as_ref());
+    let body = fold_body(
+        ui,
+        Id::unique("git-file-diff"),
+        diff_open,
+        full_width,
+        0.0,
+        true,
+        |ui| {
+            if !diff_open {
+                ui.disable();
             }
+            let Some(diff) = shown_diff else {
+                return;
+            };
             ui.add_space(6.0);
-            if small_button_sized(ui, commit_label, true, false, palette, field_height) {
-                state.confirm_commit = true;
-            }
-        });
-        if state.confirm_commit {
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.add_space(18.0);
-                ui.vertical(|ui| {
-                    ui.set_max_width(width);
-                    let text = layout_text(
+            if diff_open {
+                let entry = match &state.selected {
+                    Some(selected) => motion::appear(
                         ui.ctx(),
-                        t(
-                            language,
-                            "Commit staged files? Git hooks and signing run as configured. Only the index is committed.",
-                            "要提交已暂存的文件吗？Git 钩子与签名按配置执行，只提交索引中的内容。",
-                        ),
-                        FontId::new(12.0, fonts::regular()),
-                        palette.soft,
-                        width,
-                        Some(18.0),
-                    );
-                    let text_size = text.size();
-                    paint_galley(&ui.painter().clone(), ui.cursor().min, text);
-                    ui.allocate_space(text_size);
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if small_button(ui, t(language, "Commit", "提交"), true, false, palette) {
-                            state.dispatch(ui.ctx(), |git| git.commit(false));
-                        }
-                        if small_button(
-                            ui,
-                            t(language, "Commit & push", "提交并推送"),
-                            true,
-                            false,
-                            palette,
-                        ) {
-                            state.dispatch(ui.ctx(), |git| git.commit(true));
-                        }
-                        if small_button(ui, t(language, "Cancel", "取消"), false, false, palette) {
-                            state.confirm_commit = false;
-                        }
-                    });
-                });
-            });
-        }
-        if has_conflicts(&state.files) {
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.add_space(18.0);
-                ui.label(
-                    egui::RichText::new(t(
-                        language,
-                        "Resolve conflicting files in your editor, then stage.",
-                        "请在编辑器中解决冲突文件，然后暂存。",
-                    ))
-                    .size(11.5)
-                    .color(palette.muted),
-                );
-            });
-        }
+                        Id::unique((
+                            "git-diff-enter",
+                            selected.path.as_str(),
+                            selected.staged,
+                            diff.text.len(),
+                        )),
+                    ),
+                    None => 1.0,
+                };
+                ui.multiply_opacity(entry);
+                if entry <= 0.0 {
+                    ui.disable();
+                }
+            }
+            patch_block(ui, diff, width, palette, language);
+        },
+    );
+    if body.is_none() {
+        state.last_diff = None;
     }
 }
 
@@ -3125,14 +3450,8 @@ fn draw_history(ui: &mut Ui, state: &mut GitState, palette: Palette, language: L
         return;
     }
     let mut choose: Option<usize> = None;
-    for (index, commit) in state.commits.iter().enumerate() {
-        // Allocate the row directly instead of inside `ui.horizontal`: the horizontal helper
-        // reserves `interact_size.y` (34 px in the app theme) for its layout, which made every
-        // History row taller than a Changes file row even though both painted a 28 px row.
-        let (outer, _) = ui.allocate_exact_size(
-            Vec2::new(ui.available_width(), 28.0),
-            Sense::hover(),
-        );
+    for (index, outer) in visible_rows(ui, state.commits.len(), 28.0) {
+        let commit = &state.commits[index];
         let rect = Rect::from_min_max(
             Pos2::new(outer.left() + GIT_HEADER_LEFT_INSET, outer.top()),
             Pos2::new(outer.right() - GIT_HEADER_LEFT_INSET, outer.bottom()),
@@ -3152,12 +3471,7 @@ fn draw_history(ui: &mut Ui, state: &mut GitState, palette: Palette, language: L
         );
         // The hash and subject share the row's optical midline even though the mono hash and
         // proportional subject have different line boxes.
-        widgets::paint_galley_midline_centered(
-            &ui.painter().clone(),
-            rect.left() + 18.0,
-            rect.center().y,
-            hash,
-        );
+        widgets::paint_galley_midline_centered(ui.painter(), rect.left() + 18.0, rect.center().y, hash);
         let subject = widgets::truncated_line(
             ui.ctx(),
             &commit.subject,
@@ -3165,12 +3479,7 @@ fn draw_history(ui: &mut Ui, state: &mut GitState, palette: Palette, language: L
             palette.ink,
             (width - 90.0).max(0.0),
         );
-        widgets::paint_galley_midline_centered(
-            &ui.painter().clone(),
-            rect.left() + 78.0,
-            rect.center().y,
-            subject,
-        );
+        widgets::paint_galley_midline_centered(ui.painter(), rect.left() + 78.0, rect.center().y, subject);
         let clicked = response.clicked();
         response
             .on_hover_cursor(CursorIcon::PointingHand)
@@ -3182,99 +3491,104 @@ fn draw_history(ui: &mut Ui, state: &mut GitState, palette: Palette, language: L
     if let Some(index) = choose {
         state.show_commit(index);
     }
-    if let Some(diff) = state.commit_diff.as_mut() {
+    if let Some(diff) = &state.commit_diff {
         ui.add_space(6.0);
         patch_block(ui, diff, width, palette, language);
     }
 }
 
 fn draw_branches(ui: &mut Ui, state: &mut GitState, palette: Palette, language: Language) {
-    let width = (ui.available_width() - 36.0).max(120.0);
+    let width = (ui.available_width() - 36.0).max(1.0);
     let mut switch: Option<String> = None;
     let mut delete: Option<String> = None;
-    for branch in &state.branches {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.add_space(18.0);
-            let current = branch == &state.branch;
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::hover());
-            let branch_galley = widgets::truncated_line(
+    let switch_label = t(language, "Switch", "切换");
+    let delete_label = t(language, "Delete", "删除");
+    let button_max = ((width - 4.0) * 0.5).max(0.0);
+    let switch_width = (label_width(ui, switch_label, 11.0) + 20.0).min(button_max);
+    let delete_width = (label_width(ui, delete_label, 11.0) + 20.0).min(button_max);
+    let action_width = switch_width + 4.0 + delete_width;
+    let stacked = width < action_width + 52.0;
+    let height = ui.spacing().interact_size.y.max(28.0) + if stacked { 22.0 } else { 0.0 };
+    for (index, outer) in visible_rows(ui, state.branches.len(), height) {
+        let branch = &state.branches[index];
+        let current = branch == &state.branch;
+        let center = outer.center() - Vec2::new(0.0, if stacked { 11.0 } else { 0.0 });
+        let rect = Rect::from_center_size(center, Vec2::new(width, 28.0));
+        let reserve = if current {
+            52.0
+        } else if stacked {
+            0.0
+        } else {
+            action_width + 6.0
+        };
+        let branch_galley = widgets::truncated_line(
+            ui.ctx(),
+            branch,
+            FontId::new(
+                12.5,
+                if current {
+                    fonts::named(fonts::SEMIBOLD)
+                } else {
+                    fonts::regular()
+                },
+            ),
+            if current { palette.ink } else { palette.soft },
+            (width - reserve).max(0.0),
+        );
+        let branch_width = branch_galley.size().x;
+        widgets::paint_galley_midline_centered(ui.painter(), rect.left(), rect.center().y, branch_galley);
+        if current {
+            let current_galley = layout_text(
                 ui.ctx(),
-                branch,
-                FontId::new(
-                    12.5,
-                    if current {
-                        fonts::named(fonts::SEMIBOLD)
-                    } else {
-                        fonts::regular()
-                    },
-                ),
-                if current { palette.ink } else { palette.soft },
-                (width - 150.0).max(0.0),
+                t(language, "current", "当前"),
+                FontId::new(10.5, fonts::regular()),
+                palette.faint,
+                f32::INFINITY,
+                None,
             );
-            let branch_width = branch_galley.size().x;
             widgets::paint_galley_midline_centered(
-                &ui.painter().clone(),
-                rect.left(),
+                ui.painter(),
+                rect.left() + branch_width + 6.0,
                 rect.center().y,
-                branch_galley,
+                current_galley,
             );
-            if current {
-                let current_galley = layout_text(
-                    ui.ctx(),
-                    t(language, "current", "当前"),
-                    FontId::new(10.5, fonts::regular()),
-                    palette.faint,
-                    f32::INFINITY,
-                    None,
-                );
-                widgets::paint_galley_midline_centered(
-                    &ui.painter().clone(),
-                    rect.left() + branch_width + 6.0,
-                    rect.center().y,
-                    current_galley,
-                );
-            } else {
-                let switch_label = t(language, "Switch", "切换");
-                let delete_label = t(language, "Delete", "删除");
-                let switch_width = label_width(ui, switch_label, 11.0) + 20.0;
-                let delete_width = label_width(ui, delete_label, 11.0) + 20.0;
-                let delete_rect = Rect::from_min_size(
-                    Pos2::new(rect.right() - delete_width, rect.top() + 3.0),
-                    Vec2::new(delete_width, 22.0),
-                );
-                let switch_rect = Rect::from_min_size(
-                    Pos2::new(delete_rect.left() - switch_width - 4.0, rect.top() + 3.0),
-                    Vec2::new(switch_width, 22.0),
-                );
-                let switch_response = ui.interact(switch_rect, Id::unique(("git-switch", branch)), Sense::click());
-                widgets::paint_button_label(
-                    ui,
-                    switch_rect,
-                    &switch_response,
-                    switch_label,
-                    FontId::new(11.0, fonts::regular()),
-                    ButtonKind::Quiet,
-                    palette,
-                );
-                let delete_response = ui.interact(delete_rect, Id::unique(("git-delete", branch)), Sense::click());
-                widgets::paint_button_label(
-                    ui,
-                    delete_rect,
-                    &delete_response,
-                    delete_label,
-                    FontId::new(11.0, fonts::regular()),
-                    ButtonKind::Danger,
-                    palette,
-                );
-                if switch_response.clicked() {
-                    switch = Some(branch.clone());
-                }
-                if delete_response.clicked() {
-                    delete = Some(branch.clone());
-                }
+        } else {
+            let button_top = if stacked { rect.bottom() } else { rect.top() + 3.0 };
+            let delete_rect = Rect::from_min_size(
+                Pos2::new(rect.right() - delete_width, button_top),
+                Vec2::new(delete_width, 22.0),
+            );
+            let switch_rect = Rect::from_min_size(
+                Pos2::new(delete_rect.left() - switch_width - 4.0, button_top),
+                Vec2::new(switch_width, 22.0),
+            );
+            let switch_response = ui.interact(switch_rect, Id::unique(("git-switch", branch)), Sense::click());
+            widgets::paint_button_label(
+                ui,
+                switch_rect,
+                &switch_response,
+                switch_label,
+                FontId::new(11.0, fonts::regular()),
+                ButtonKind::Quiet,
+                palette,
+            );
+            let delete_response = ui.interact(delete_rect, Id::unique(("git-delete", branch)), Sense::click());
+            widgets::paint_button_label(
+                ui,
+                delete_rect,
+                &delete_response,
+                delete_label,
+                FontId::new(11.0, fonts::regular()),
+                ButtonKind::Danger,
+                palette,
+            );
+            if switch_response.clicked() {
+                switch = Some(branch.clone());
             }
-        });
+            if delete_response.clicked() {
+                delete = Some(branch.clone());
+            }
+        }
     }
     if let Some(branch) = switch {
         state.dispatch(ui.ctx(), move |git| git.switch_branch(&branch));
@@ -3284,66 +3598,54 @@ fn draw_branches(ui: &mut Ui, state: &mut GitState, palette: Palette, language: 
     }
     if let Some(branch) = state.confirm_branch.clone() {
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.add_space(18.0);
-            ui.label(
-                egui::RichText::new(match language {
-                    Language::Chinese => {
-                        format!("删除 {branch} 吗？只能删除已合并的分支。")
-                    }
-                    Language::English => {
-                        format!("Delete {branch}? Only merged branches can be deleted.")
-                    }
-                })
-                .size(12.0)
-                .color(palette.soft),
-            );
-            ui.add_space(8.0);
+        // The sentence gets its own wrapped row: as an unwrapped label beside the buttons a long
+        // branch name can push Delete and Cancel off the panel.
+        let sentence = match language {
+            Language::Chinese => {
+                format!("删除 {branch} 吗？只能删除已合并的分支。")
+            }
+            Language::English => {
+                format!("Delete {branch}? Only merged branches can be deleted.")
+            }
+        };
+        text_row(
+            ui,
+            width,
+            &sentence,
+            FontId::new(12.0, fonts::regular()),
+            palette.soft,
+            Some(18.0),
+        );
+        action_row(ui, width, |ui| {
             if small_button(ui, t(language, "Delete", "删除"), false, true, palette) {
                 state.dispatch(ui.ctx(), move |git| git.delete_branch(&branch));
             }
-            ui.add_space(8.0);
             if small_button(ui, t(language, "Cancel", "取消"), false, false, palette) {
                 state.confirm_branch = None;
             }
         });
     }
     ui.add_space(12.0);
-    let create_label = t(language, "Create & switch", "创建并切换");
-    let create_w = label_width(ui, create_label, 12.0) + 20.0;
-    let branch_field_w = (width - create_w - 30.0).max(56.0);
-    field_row(ui, |ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.add_space(18.0);
-        let field = field_frame_show(palette, ui, |ui| {
-            ui.set_width(branch_field_w);
-            ui.add(
-                TextEdit::singleline(&mut state.new_branch)
-                    .hint_text(t(language, "New branch name", "新分支名称"))
-                    .font(FontId::new(12.5, fonts::regular()))
-                    .desired_width(branch_field_w)
-                    .frame(egui::Frame::NONE),
-            );
-        });
-        ui.add_space(6.0);
-        if small_button_sized(ui, create_label, true, false, palette, field.response.rect.height()) {
-            state.dispatch(ui.ctx(), GitState::create_branch);
-        }
-    });
+    if field_action(
+        ui,
+        width,
+        TextEdit::singleline(&mut state.new_branch)
+            .id(Id::unique("git-new-branch"))
+            .hint_text(t(language, "New branch name", "新分支名称")),
+        t(language, "Create & switch", "创建并切换"),
+        palette,
+    ) {
+        state.dispatch(ui.ctx(), GitState::create_branch);
+    }
     ui.add_space(12.0);
-    ui.horizontal(|ui| {
-        ui.add_space(18.0);
-        let heading = layout_text(
-            ui.ctx(),
-            t(language, "Remotes", "远程"),
-            FontId::new(11.5, fonts::named(fonts::SEMIBOLD)),
-            palette.muted,
-            width,
-            Some(18.0),
-        );
-        paint_galley(&ui.painter().clone(), ui.cursor().min, heading);
-    });
+    text_row(
+        ui,
+        width,
+        t(language, "Remotes", "远程"),
+        FontId::new(11.5, fonts::named(fonts::SEMIBOLD)),
+        palette.muted,
+        Some(18.0),
+    );
     ui.add_space(4.0);
     let mut remove_remote = None;
     if state.remotes.is_empty() {
@@ -3357,13 +3659,24 @@ fn draw_branches(ui: &mut Ui, state: &mut GitState, palette: Palette, language: 
             );
         });
     } else {
+        let remove_label = t(language, "Remove", "移除");
+        let remove_w = label_width(ui, remove_label, 12.0) + 20.0;
         for remote in &state.remotes {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.add_space(18.0);
-                ui.label(egui::RichText::new(remote).size(12.5).color(palette.ink));
+                // A long URL is elided so the Remove button always stays inside the panel.
+                let name = widgets::truncated_line(
+                    ui.ctx(),
+                    remote,
+                    FontId::new(12.5, fonts::regular()),
+                    palette.ink,
+                    (width - remove_w - 6.0).max(20.0),
+                );
+                let (slot, _) = ui.allocate_exact_size(name.size(), Sense::hover());
+                widgets::paint_galley_midline_centered(ui.painter(), slot.left(), slot.center().y, name);
                 ui.add_space(6.0);
-                if small_button(ui, t(language, "Remove", "移除"), false, true, palette) {
+                if small_button(ui, remove_label, false, true, palette) {
                     remove_remote = Some(remote.clone());
                 }
             });
@@ -3374,71 +3687,54 @@ fn draw_branches(ui: &mut Ui, state: &mut GitState, palette: Palette, language: 
     }
     if let Some(remote) = state.confirm_remote.clone() {
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.add_space(18.0);
-            ui.label(
-                egui::RichText::new(match language {
-                    Language::Chinese => {
-                        format!("移除远程 {remote} 吗？跟踪分支将失去对应的远程。")
-                    }
-                    Language::English => {
-                        format!("Remove remote {remote}? Tracking branches are left without a remote.")
-                    }
-                })
-                .size(11.5)
-                .color(palette.soft),
-            );
-            ui.add_space(8.0);
+        let sentence = match language {
+            Language::Chinese => {
+                format!("移除远程 {remote} 吗？跟踪分支将失去对应的远程。")
+            }
+            Language::English => {
+                format!("Remove remote {remote}? Tracking branches are left without a remote.")
+            }
+        };
+        text_row(
+            ui,
+            width,
+            &sentence,
+            FontId::new(11.5, fonts::regular()),
+            palette.soft,
+            Some(18.0),
+        );
+        action_row(ui, width, |ui| {
             if small_button(ui, t(language, "Remove", "移除"), false, true, palette) {
                 state.dispatch(ui.ctx(), move |git| git.remove_remote(&remote));
             }
-            ui.add_space(8.0);
             if small_button(ui, t(language, "Cancel", "取消"), false, false, palette) {
                 state.confirm_remote = None;
             }
         });
     }
     ui.add_space(8.0);
-    let mut add_remote = false;
     let add_label = t(language, "Add", "添加");
     let add_w = label_width(ui, add_label, 12.0) + 20.0;
-    let name_inner = 110.0;
-    let url_inner = (width - (name_inner + 24.0) - 4.0 - 4.0 - add_w - 24.0).max(56.0);
-    field_row(ui, |ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.add_space(18.0);
-        let name_field = field_frame_show(palette, ui, |ui| {
-            ui.set_width(name_inner);
-            ui.add(
-                TextEdit::singleline(&mut state.new_remote)
-                    .hint_text(t(language, "Remote name", "远程名称"))
-                    .font(FontId::new(12.0, fonts::regular()))
-                    .desired_width(name_inner)
-                    .frame(egui::Frame::NONE),
-            );
-        });
-        ui.add_space(4.0);
-        let url_field = field_frame_show(palette, ui, |ui| {
-            ui.set_width(url_inner);
-            ui.add(
-                TextEdit::singleline(&mut state.new_remote_url)
-                    .hint_text("URL")
-                    .font(FontId::new(12.0, fonts::regular()))
-                    .desired_width(url_inner)
-                    .frame(egui::Frame::NONE),
-            );
-        });
-        ui.add_space(4.0);
-        let field_height = name_field
-            .response
-            .rect
-            .height()
-            .max(url_field.response.rect.height());
-        if small_button_sized(ui, add_label, true, false, palette, field_height) {
-            add_remote = true;
-        }
-    });
+    let name = TextEdit::singleline(&mut state.new_remote)
+        .id(Id::unique("git-remote-name"))
+        .hint_text(t(language, "Remote name", "远程名称"));
+    let url = TextEdit::singleline(&mut state.new_remote_url)
+        .id(Id::unique("git-remote-url"))
+        .hint_text("URL");
+    let name_width = 110.0 + GIT_FIELD_OVERHEAD_X;
+    let url_width = width - name_width - 8.0 - add_w;
+    let add_remote = if url_width < MIN_FIELD_WIDTH {
+        field_row(ui, |ui| text_field(ui, width, name, palette));
+        field_action(ui, width, url, add_label, palette)
+    } else {
+        field_row(ui, |ui| {
+            text_field(ui, name_width, name, palette);
+            ui.add_space(4.0);
+            text_field(ui, url_width, url, palette);
+            ui.add_space(4.0);
+            small_button_sized(ui, add_label, true, false, palette, 30.0)
+        })
+    };
     if add_remote {
         state.dispatch(ui.ctx(), GitState::add_remote);
     }
@@ -3476,12 +3772,55 @@ fn field_frame_show<R>(
 /// A row whose only controls are 30 px fields (and their adjacent action buttons). Giving the
 /// row an explicit 30 px height avoids the theme's 34 px interact-height floor reserving two
 /// extra pixels above and below the row.
-fn field_row(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
+fn field_row<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
     ui.allocate_ui_with_layout(
         Vec2::new(ui.available_width(), 30.0),
         egui::Layout::left_to_right(egui::Align::Center),
-        add_contents,
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(GIT_HEADER_LEFT_INSET);
+            add_contents(ui)
+        },
+    )
+    .inner
+}
+
+const MIN_FIELD_WIDTH: f32 = GIT_FIELD_OVERHEAD_X + 56.0;
+
+fn text_field(ui: &mut Ui, width: f32, edit: TextEdit<'_>, palette: Palette) {
+    let field = field_frame_show(palette, ui, |ui| {
+        let inner = (width - GIT_FIELD_OVERHEAD_X).max(1.0);
+        ui.set_width(inner);
+        ui.add(
+            edit.font(FontId::new(12.5, fonts::regular()))
+                .desired_width(inner)
+                .frame(egui::Frame::NONE),
+        )
+    });
+    widgets::focus_ring(
+        ui,
+        field.inner.id,
+        field.response.rect,
+        GIT_FIELD_RADIUS,
+        field.inner.has_focus(),
+        palette,
     );
+}
+
+/// Stack the action rather than forcing a minimum-width input past the right inset. The edit's
+/// explicit id stays the same across a reflow, so resizing preserves the caret and keyboard focus.
+fn field_action(ui: &mut Ui, width: f32, edit: TextEdit<'_>, label: &str, palette: Palette) -> bool {
+    let inline_width = width - label_width(ui, label, 12.0) - 20.0 - 6.0;
+    if inline_width < MIN_FIELD_WIDTH {
+        field_row(ui, |ui| text_field(ui, width, edit, palette));
+        field_row(ui, |ui| small_button_sized(ui, label, true, false, palette, 30.0))
+    } else {
+        field_row(ui, |ui| {
+            text_field(ui, inline_width, edit, palette);
+            ui.add_space(6.0);
+            small_button_sized(ui, label, true, false, palette, 30.0)
+        })
+    }
 }
 
 fn draw_worktrees(
@@ -3493,36 +3832,31 @@ fn draw_worktrees(
     outcome: &mut Option<GitOutcome>,
     language: Language,
 ) {
-    let width = (ui.available_width() - 36.0).max(120.0);
-    ui.horizontal(|ui| {
-        ui.add_space(18.0);
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(
-                t(
-                    language,
-                    "Parallel conversations sharing a folder can overlap. A worktree isolates files and the Git index while sharing repository history.",
-                    "共用同一文件夹的并行对话可能互相干扰。工作树隔离文件与 Git 索引，同时共享仓库历史。",
-                ),
-                )
-                .size(11.5)
-                .color(palette.faint),
-            )
-            .wrap(),
-        );
-    });
+    let width = (ui.available_width() - 36.0).max(1.0);
+    text_row(
+        ui,
+        width,
+        t(
+            language,
+            "Parallel conversations sharing a folder can overlap. A worktree isolates files and the Git index while sharing repository history.",
+            "共用同一文件夹的并行对话可能互相干扰。工作树隔离文件与 Git 索引，同时共享仓库历史。",
+        ),
+        FontId::new(11.5, fonts::regular()),
+        palette.faint,
+        None,
+    );
     ui.add_space(6.0);
     let mut open = None;
     let mut confirm = None;
     for worktree in &state.worktrees {
         let label = if worktree.detached || worktree.branch.is_empty() {
-            t(language, "Detached HEAD", "游离 HEAD").to_owned()
+            t(language, "Detached HEAD", "游离 HEAD")
         } else {
-            worktree.branch.clone()
+            worktree.branch.as_str()
         };
         let label = widgets::truncated_line(
             ui.ctx(),
-            &label,
+            label,
             FontId::new(12.5, fonts::regular()),
             if worktree.current { palette.ink } else { palette.soft },
             (width - 80.0).max(0.0),
@@ -3553,17 +3887,12 @@ fn draw_worktrees(
                 .wrap(),
             );
         });
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.add_space(18.0);
+        action_row(ui, width, |ui| {
             if small_button(ui, t(language, "Open project", "打开项目"), false, false, palette) {
                 open = Some(worktree.path.clone());
             }
-            if !worktree.current {
-                ui.add_space(4.0);
-                if small_button(ui, t(language, "Remove", "移除"), false, true, palette) {
-                    confirm = Some(worktree.path.clone());
-                }
+            if !worktree.current && small_button(ui, t(language, "Remove", "移除"), false, true, palette) {
+                confirm = Some(worktree.path.clone());
             }
         });
         ui.add_space(8.0);
@@ -3591,64 +3920,41 @@ fn draw_worktrees(
                 }
             })
             .unwrap_or_else(|| t(language, "this worktree", "此工作树").to_owned());
-        ui.horizontal(|ui| {
-            ui.add_space(18.0);
-            ui.label(
-                egui::RichText::new(match language {
-                    Language::Chinese => format!("移除 {label} 吗？只有干净且没有对话的工作树才能移除；分支会保留。"),
-                    Language::English => format!(
-                        "Remove {label}? Only a clean worktree without conversations can be removed; \
-                         the branch is kept."
-                    ),
-                })
-                .size(11.5)
-                .color(palette.soft),
-            );
-        });
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.add_space(18.0);
+        let sentence = match language {
+            Language::Chinese => format!("移除 {label} 吗？只有干净且没有对话的工作树才能移除；分支会保留。"),
+            Language::English => format!(
+                "Remove {label}? Only a clean worktree without conversations can be removed; \
+                 the branch is kept."
+            ),
+        };
+        text_row(
+            ui,
+            width,
+            &sentence,
+            FontId::new(11.5, fonts::regular()),
+            palette.soft,
+            Some(18.0),
+        );
+        action_row(ui, width, |ui| {
             if small_button(ui, t(language, "Remove", "移除"), false, true, palette) {
                 let protected: Vec<_> = in_use.iter().map(|meta| PathBuf::from(&meta.cwd)).collect();
                 state.dispatch(ui.ctx(), move |git| git.remove_worktree(&path, &protected));
             }
-            ui.add_space(8.0);
             if small_button(ui, t(language, "Cancel", "取消"), false, false, palette) {
                 state.confirm_worktree = None;
             }
         });
         ui.add_space(8.0);
     }
-    let mut create = false;
-    let create_label = t(language, "Create worktree", "创建工作树");
-    let create_w = label_width(ui, create_label, 12.0) + 20.0;
-    let create_field_w = (width - create_w - 30.0).max(56.0);
-    field_row(ui, |ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.add_space(18.0);
-        let field = field_frame_show(palette, ui, |ui| {
-            ui.set_width(create_field_w);
-            ui.add(
-                TextEdit::singleline(&mut state.new_worktree)
-                    .hint_text(t(language, "New worktree branch", "新工作树分支"))
-                    .font(FontId::new(12.5, fonts::regular()))
-                    .desired_width(create_field_w)
-                    .frame(egui::Frame::NONE),
-            );
-        });
-        ui.add_space(6.0);
-        if small_button_sized(
-            ui,
-            create_label,
-            true,
-            false,
-            palette,
-            field.response.rect.height(),
-        ) {
-            create = true;
-        }
-    });
-    if create {
+    if field_action(
+        ui,
+        width,
+        TextEdit::singleline(&mut state.new_worktree)
+            .id(Id::unique("git-new-worktree"))
+            .hint_text(t(language, "New worktree branch", "新工作树分支")),
+        t(language, "Create worktree", "创建工作树"),
+        palette,
+    ) {
         let parent = worktrees_root.to_owned();
         state.dispatch(ui.ctx(), move |git| git.created_worktree = git.create_worktree(&parent));
     }
@@ -3703,13 +4009,36 @@ mod tests {
     }
 
     #[test]
+    fn quick_cached_uses_a_dedicated_thread_and_delivers_without_a_queue() {
+        let mut state = GitState::default();
+        state.at(Path::new(r"C:\barehand-nonexistent-quick-cwd"));
+        let ctx = egui::Context::default();
+        let first = state.quick_cached(&ctx);
+        assert_eq!(first.kind, QuickKind::Hint);
+        assert!(state.quick_read.is_some());
+        state.ensure_context(Some(Path::new(r"C:\barehand-nonexistent-next-cwd")));
+        assert!(state.quick_read.as_ref().unwrap().cancelled());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let action = loop {
+            let next = state.quick_cached(&ctx);
+            if state.quick_read.is_none() && state.quick.is_some() {
+                break next;
+            }
+            assert!(Instant::now() < deadline, "quick probe did not land without a Queue");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(action.kind, QuickKind::Hint);
+        assert!(state.quick_read.is_none());
+    }
+
+    #[test]
     fn quick_commit_works_without_ever_opening_the_drawer() {
         let Some(root) = temp_repo("closed-quick") else { return };
         std::fs::write(root.join("tracked.txt"), "a change\n").unwrap();
         let mut state = GitState::default();
         state.ensure_context(Some(&root));
         assert!(state.root.is_none());
-        let action = quick_probe(&root);
+        let action = quick_probe(&root, &barehand_core::CancelToken::new());
         assert_eq!(action.kind, QuickKind::Commit);
         state.dispatch_quick(&egui::Context::default(), action, "background commit".into());
         assert!(matches!(finish_write(&mut state, &root), WriteResult::Notice(_)));
@@ -3738,14 +4067,28 @@ mod tests {
         assert_ne!(working, state.scroll_key());
         state.selected.as_mut().unwrap().staged = false;
         assert_eq!(working, state.scroll_key());
+        state.selected_commit = Some("commit-a".into());
+        assert_eq!(working, state.scroll_key(), "History must not reset Changes");
+        state.view = GitView::History;
+        let history = state.scroll_key();
+        state.selected = None;
+        assert_eq!(history, state.scroll_key(), "Changes must not reset History");
+        state.selected_commit = Some("commit-b".into());
+        assert_ne!(history, state.scroll_key());
     }
 
     #[test]
     fn git_actions_button_toggles_its_popup() {
         assert!(menu_open_after_click(false, true), "a click opens a closed menu");
         assert!(!menu_open_after_click(true, true), "a click closes an open menu");
-        assert!(menu_open_after_click(true, false), "an idle frame preserves the open state");
-        assert!(!menu_open_after_click(false, false), "an idle frame preserves the closed state");
+        assert!(
+            menu_open_after_click(true, false),
+            "an idle frame preserves the open state"
+        );
+        assert!(
+            !menu_open_after_click(false, false),
+            "an idle frame preserves the closed state"
+        );
     }
 
     #[test]
@@ -3883,8 +4226,8 @@ mod tests {
         assert_eq!(title.galley.job.sections[0].format.font_id.size, 15.0);
         // 18 px left inset + 18 px icon slot + 8 px gap.
         assert!((title.pos.x - 44.0).abs() < 0.01, "{}", title.pos.x);
-        let title_axis = title.pos.y + widgets::midline_center(&title.galley);
-        let sync_axis = sync.pos.y + widgets::midline_center(&sync.galley);
+        let title_axis = title.pos.y + widgets::ink_bounds(&title.galley).center().y;
+        let sync_axis = sync.pos.y + widgets::ink_bounds(&sync.galley).center().y;
         assert!((title_axis - row_center).abs() < 0.1, "title axis {title_axis}");
         assert!((sync_axis - row_center).abs() < 0.1, "sync axis {sync_axis}");
         assert_eq!(icon_centers.len(), 2, "branch and overflow icons");
@@ -3894,7 +4237,11 @@ mod tests {
         // The 24 px row still contains the ink of the larger title and the smaller sync label.
         for (text, label) in [(&title, "title"), (&sync, "sync")] {
             let ink = widgets::ink_bounds(&text.galley).translate(text.pos.to_vec2());
-            assert!(ink.top() >= workbench_header::TOP_INSET, "{label} ink top {}", ink.top());
+            assert!(
+                ink.top() >= workbench_header::TOP_INSET,
+                "{label} ink top {}",
+                ink.top()
+            );
             assert!(
                 ink.bottom() <= workbench_header::TOP_INSET + workbench_header::ROW_HEIGHT,
                 "{label} ink bottom {}",
@@ -3977,10 +4324,8 @@ mod tests {
         {
             return None;
         }
-        let root = std::env::temp_dir().join(format!("barehand-git-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::test_support::temp_dir(name);
         invalidate(&root);
-        std::fs::create_dir_all(&root).unwrap();
         git(&root, &["init"]).ok()?;
         git(&root, &["config", "user.email", "test@example.com"]).ok()?;
         git(&root, &["config", "user.name", "Test User"]).ok()?;
@@ -4085,7 +4430,7 @@ mod tests {
 
             // Showing the link reads its target string, never the edited file behind it.
             let preview = describe(&root, "linkdir", false, true).unwrap();
-            assert_eq!(preview.text, format!("+{}", real.display()));
+            assert_eq!(preview.text.as_ref(), format!("+{}", real.display()));
 
             // Discarding another path below that link is refused before Git sees it.
             let mut state = GitState::default();
@@ -4114,7 +4459,7 @@ mod tests {
             return;
         }
         let preview = describe(&root, "link.md", false, true).unwrap();
-        assert_eq!(preview.text, "+target.md");
+        assert_eq!(preview.text.as_ref(), "+target.md");
         assert!(!preview.text.contains("private contents"));
         remove_link(&link);
         let _ = std::fs::remove_dir_all(&root);
@@ -4256,7 +4601,7 @@ mod tests {
             child.try_wait().unwrap().is_none(),
             "the fixture child must still be running"
         );
-        assert!(wait_bounded(&mut child, Duration::from_millis(50)).is_none());
+        assert!(wait_bounded(&mut child, Duration::from_millis(50)).unwrap().is_none());
         assert!(
             child.try_wait().unwrap().is_some(),
             "an overrunning child must not outlive the call"
@@ -4302,6 +4647,44 @@ mod tests {
 
     /// A click chooses a file and a commit; the worker reads both patches, so no frame runs
     /// `git diff` or `git show`.
+    #[test]
+    fn patch_errors_survive_an_unrelated_success_and_released_reads_cannot_land() {
+        let selected = Selected {
+            path: "file.txt".into(),
+            staged: false,
+        };
+        let mut state = GitState {
+            selected: Some(selected.clone()),
+            selected_commit: Some("hash".into()),
+            ..Default::default()
+        };
+        state.apply_patches(ReadPatches {
+            file: Some((selected.clone(), Err("file read failed".into()))),
+            commit: Some(("hash".into(), Ok(trim_patch("visible".into())))),
+        });
+        assert_eq!(state.error.as_deref(), Some("file read failed"));
+        assert!(state.commit_diff.is_some());
+        let land = state.patches.fill();
+        state.release_payloads();
+        land(ReadPatches {
+            file: Some((selected, Ok(trim_patch("late".into())))),
+            commit: None,
+        });
+        state.collect();
+        assert!(state.diff.is_none() && state.commit_diff.is_none());
+        assert!(state.patch_wanted);
+    }
+
+    #[test]
+    fn patch_views_share_text_and_clamp_on_unicode_boundaries() {
+        let diff = trim_patch("😀".repeat(MAX_PATCH_CHARS + 1));
+        assert!(diff.cut);
+        assert_eq!(diff.text.chars().count(), MAX_PATCH_CHARS);
+        assert!(Arc::ptr_eq(&diff.clone().text, &diff.text));
+        assert!(!trim_patch("a".repeat(MAX_PATCH_CHARS)).cut);
+        assert!(parse_status("😀\0?? \0R  path\0").is_empty());
+    }
+
     #[test]
     fn a_clicked_file_and_commit_are_read_on_the_worker_not_in_the_click() {
         let Some(root) = temp_repo("click") else {
@@ -4763,6 +5146,92 @@ mod tests {
     }
 
     #[test]
+    fn large_status_lists_only_paint_the_viewport_but_summarize_the_entire_catalog() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        motion::set_enabled(&ctx, false);
+        let mut icons = IconCache::default();
+        let mut state = GitState::default();
+        let mut catalog = absent(Path::new("."), String::new());
+        catalog.files = (0..10_000)
+            .map(|index| changed_file(&format!("file-{index}")))
+            .collect();
+        catalog.files[9999].index = 'U';
+        for expected in [true, false] {
+            if !expected {
+                catalog.files[9999].index = ' ';
+            }
+            state.publish(catalog.clone());
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(320.0);
+                ui.spacing_mut().item_spacing.y = 4.0;
+                let top = ui.cursor().min + Vec2::new(0.0, 9_000.0 * 32.0);
+                ui.set_clip_rect(Rect::from_min_size(top, Vec2::new(320.0, 64.0)));
+                draw_changes(ui, &mut state, &mut icons, Palette::dark(), Language::English);
+                assert!(ui.min_rect().height() > 320_000.0);
+            });
+            let paths: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text().starts_with("file-") => Some(text.galley.text()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(paths, ["file-9000", "file-9001"]);
+            assert_eq!(state.file_summary, Some((expected, expected)));
+            output.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn narrow_branch_and_remote_fields_keep_their_actions_in_bounds() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        theme::apply(&ctx, true);
+        motion::set_enabled(&ctx, false);
+        let mut state = GitState {
+            branches: vec!["very-long-branch-name-on-a-narrow-panel".into()],
+            ..Default::default()
+        };
+        for width in [166.0, 220.0, 420.0] {
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(width);
+                draw_branches(ui, &mut state, Palette::dark(), Language::English);
+                assert!(ui.min_rect().width() <= width + 0.5, "{:?}", ui.min_rect());
+            });
+            let mut actions = 0;
+            for shape in &output.shapes {
+                if let egui::Shape::Text(text) = &shape.shape
+                    && matches!(text.galley.text(), "Create & switch" | "Add" | "Switch" | "Delete")
+                {
+                    actions += 1;
+                    assert!(text.pos.x + text.galley.size().x <= width - GIT_HEADER_LEFT_INSET + 0.5);
+                }
+            }
+            assert_eq!(actions, 4);
+            output.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn a_clean_repository_inside_the_content_fold_uses_finite_viewport_height() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        motion::set_enabled(&ctx, false);
+        let cwd = Path::new("work");
+        let mut icons = IconCache::default();
+        let mut state = GitState {
+            context: "work".into(),
+            root: Some(cwd.to_path_buf()),
+            ..Default::default()
+        };
+        let (height, texts) = draw_git_page(&ctx, 0.0, &mut state, cwd, &mut icons, Palette::dark());
+        assert!(height.is_finite() && height <= 700.0, "{height}");
+        assert!(texts.iter().any(|(text, _)| text == "Nothing to commit"));
+    }
+
+    #[test]
     fn git_single_line_fields_use_the_compact_workbench_metrics() {
         let ctx = egui::Context::default();
         fonts::install(&ctx);
@@ -4794,8 +5263,7 @@ mod tests {
                 .iter()
                 .find_map(|shape| match &shape.shape {
                     egui::Shape::Rect(shape)
-                        if shape.fill == Palette::dark().fill
-                            && (shape.rect.height() - 30.0).abs() < 0.01 =>
+                        if shape.fill == Palette::dark().fill && (shape.rect.height() - 30.0).abs() < 0.01 =>
                     {
                         Some(shape.corner_radius)
                     }
@@ -4939,5 +5407,563 @@ mod tests {
             output.shapes.iter().any(|shape| matches!(shape.shape, Shape::Mesh(_))),
             "the download glyph did not render"
         );
+    }
+
+    #[test]
+    fn the_view_selector_segment_uses_the_compact_control_radius() {
+        use egui::Shape;
+
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::theme::apply(&ctx, true);
+        barehand_ui::motion::set_enabled(&ctx, false);
+        let palette = Palette::dark();
+        let rect = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(80.0, 26.0));
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let response = ui.interact(rect, Id::unique("test-segment"), Sense::click());
+            assert_eq!(paint_segment(ui, rect, &response, true, palette), palette.ink);
+        });
+        output.textures_delta.clear();
+        let radius = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Rect(painted)
+                    if (painted.rect.width() - rect.width()).abs() < 0.01
+                        && (painted.rect.height() - rect.height()).abs() < 0.01 =>
+                {
+                    Some(painted.corner_radius.nw)
+                }
+                _ => None,
+            })
+            .expect("the active segment was not painted");
+        assert_eq!(
+            radius,
+            theme::control_radius(rect.height()) as u8,
+            "a 26 px segment takes the compact 7 px radius, not the 8 px list-row radius"
+        );
+    }
+
+    #[test]
+    fn a_long_staged_file_name_stops_before_its_chip() {
+        use egui::Shape;
+
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::theme::apply(&ctx, true);
+        barehand_ui::motion::set_enabled(&ctx, false);
+        let palette = Palette::dark();
+        let mut icons = IconCache::new();
+        let long = "src/a-very-long-staged-path-that-has-to-be-elided/another/deep/folder/file.rs";
+        let mut state = GitState {
+            files: vec![GitFile {
+                index: 'M',
+                worktree: ' ',
+                path: long.to_owned(),
+                from: None,
+            }],
+            ..GitState::default()
+        };
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(420.0);
+            draw_changes(ui, &mut state, &mut icons, palette, Language::English);
+        });
+        output.textures_delta.clear();
+        let chip = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Rect(painted) if (painted.rect.height() - 20.0).abs() < 0.01 => Some(painted.rect),
+                _ => None,
+            })
+            .expect("the Staged chip was not painted");
+        assert_eq!(
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                Shape::Rect(painted) if (painted.rect.height() - 20.0).abs() < 0.01 => {
+                    Some(painted.corner_radius.nw)
+                }
+                _ => None,
+            }),
+            Some(theme::control_radius(20.0) as u8),
+            "the 20 px chip takes the 6 px control radius"
+        );
+        let name = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text() == long => Some(text),
+                _ => None,
+            })
+            .expect("the file name was not painted");
+        let right = name.pos.x + name.galley.size().x;
+        assert!(
+            right <= chip.left() - 8.0 + 0.01,
+            "the name ends at {right}, chip starts at {}",
+            chip.left()
+        );
+    }
+
+    /// The height the Git page allocated this frame, for measuring the busy/real swap.
+    fn draw_git_page(
+        ctx: &egui::Context,
+        time: f64,
+        state: &mut GitState,
+        cwd: &Path,
+        icons: &mut IconCache,
+        palette: Palette,
+    ) -> (f32, Vec<(String, f32)>) {
+        let mut height = 0.0_f32;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(520.0, 700.0))),
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_width(520.0);
+                let root = Path::new(r"C:\no-such-worktree-root");
+                let _ = draw(
+                    ui,
+                    state,
+                    GitScope {
+                        cwd: Some(cwd),
+                        worktrees_root: root,
+                        in_use: &[],
+                    },
+                    icons,
+                    palette,
+                    Language::English,
+                );
+                height = ui.min_rect().height();
+            },
+        );
+        let texts = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.opacity_factor)),
+                _ => None,
+            })
+            .collect();
+        output.textures_delta.clear();
+        (height, texts)
+    }
+
+    #[test]
+    fn the_reading_placeholder_swaps_with_the_real_git_panel_by_easing_height() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, true);
+        let cwd = Path::new(r"C:\barehand-git-swap-test");
+        let mut icons = IconCache::new();
+        let palette = Palette::dark();
+        // Reading the repository: the placeholder is on screen, the real panel is not.
+        let mut state = GitState {
+            context: cwd.to_string_lossy().into_owned(),
+            reading: Some((cwd.to_path_buf(), 0)),
+            ..GitState::default()
+        };
+        let mut now = 0.0_f64;
+        let mut step = |state: &mut GitState, icons: &mut IconCache| {
+            now += 0.02;
+            draw_git_page(&ctx, now, state, cwd, icons, palette)
+        };
+        let mut reading_height = 0.0;
+        for _ in 0..30 {
+            (reading_height, _) = step(&mut state, &mut icons);
+        }
+        let (_, reading_texts) = step(&mut state, &mut icons);
+        assert!(
+            reading_texts
+                .iter()
+                .any(|(text, _)| text.contains("Reading the repository")),
+            "the reading placeholder must be painted: {reading_texts:?}"
+        );
+        assert!(reading_height > 100.0, "the placeholder has height: {reading_height}");
+
+        // The read lands: the placeholder folds away and the real panel eases in.
+        let mut real = GitState {
+            context: cwd.to_string_lossy().into_owned(),
+            root: Some(cwd.to_path_buf()),
+            branch: "main".into(),
+            files: vec![changed_file("src/a.rs"), changed_file("src/b.rs")],
+            ..GitState::default()
+        };
+        let mut mid_heights = Vec::new();
+        let mut mid_placeholders = 0;
+        for _ in 0..4 {
+            let (height, texts) = step(&mut real, &mut icons);
+            mid_heights.push(height);
+            if texts.iter().any(|(text, _)| text.contains("Reading the repository")) {
+                mid_placeholders += 1;
+            }
+        }
+        let _ = &mut state;
+        let mut final_height = 0.0;
+        let mut final_texts = Vec::new();
+        for _ in 0..30 {
+            (final_height, final_texts) = step(&mut real, &mut icons);
+        }
+        assert!(
+            mid_placeholders > 0,
+            "the placeholder must stay painted while it folds away: {mid_heights:?}"
+        );
+        assert!(
+            mid_heights
+                .iter()
+                .any(|height| *height < reading_height - 0.5 && *height > final_height + 0.5),
+            "the swap must pass through an intermediate height, not snap: reading {reading_height}, mid {mid_heights:?}, final {final_height}"
+        );
+        assert!(
+            !final_texts
+                .iter()
+                .any(|(text, _)| text.contains("Reading the repository")),
+            "the placeholder is released once the fold ends: {final_texts:?}"
+        );
+        assert!(
+            final_texts.iter().any(|(text, _)| text == "src/a.rs")
+                && final_texts.iter().any(|(text, _)| text == "Commit message"),
+            "the real panel is painted: {final_texts:?}"
+        );
+    }
+
+    #[test]
+    fn an_overlong_commit_message_is_refused_before_dispatch_instead_of_cut() {
+        let long = "x".repeat(MAX_COMMIT_MESSAGE_CHARS + 1);
+        assert!(commit_message_too_long(&long));
+        assert!(!commit_message_too_long(&"x".repeat(MAX_COMMIT_MESSAGE_CHARS)));
+        let Some(root) = temp_repo("overlong-message") else {
+            return;
+        };
+        let mut state = GitState::default();
+        state.ensure_context(Some(&root));
+        state.root = Some(root.clone());
+        state.message = long.clone();
+        state.commit(false);
+        assert!(
+            state.message == long,
+            "the form keeps the overlong text instead of clearing it"
+        );
+        assert_eq!(
+            state.error.as_deref(),
+            Some("Commit messages can be at most 10,000 characters."),
+            "the refusal is explained inline"
+        );
+        assert!(!state.confirm_commit);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Step the Git page with motion enabled, returning `(page height, (galley text, first vertex
+    /// alpha, galley y) for every painted text shape)`. Transparent shapes become `Noop` and drop out.
+    fn git_step_detail(
+        ctx: &egui::Context,
+        time: f64,
+        state: &mut GitState,
+        cwd: &Path,
+        icons: &mut IconCache,
+        palette: Palette,
+    ) -> (f32, Vec<(String, u8, f32)>) {
+        let mut height = 0.0_f32;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(520.0, 700.0))),
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_width(520.0);
+                let _ = draw(
+                    ui,
+                    state,
+                    GitScope {
+                        cwd: Some(cwd),
+                        worktrees_root: Path::new(r"C:\no-such-worktree-root"),
+                        in_use: &[],
+                    },
+                    icons,
+                    palette,
+                    Language::English,
+                );
+                height = ui.min_rect().height();
+            },
+        );
+        let texts = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => text
+                    .galley
+                    .rows
+                    .first()
+                    .and_then(|row| row.row.visuals.mesh.vertices.first())
+                    .map(|vertex| (text.galley.text().to_owned(), vertex.color.a(), text.pos.y)),
+                _ => None,
+            })
+            .collect();
+        output.textures_delta.clear();
+        (height, texts)
+    }
+
+    fn git_alpha_of(texts: &[(String, u8, f32)], needle: &str) -> Option<u8> {
+        texts
+            .iter()
+            .find(|(text, _, _)| text.contains(needle))
+            .map(|(_, alpha, _)| *alpha)
+    }
+
+    #[test]
+    fn ready_to_busy_keeps_the_outgoing_git_body_painted_while_it_folds() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::theme::apply(&ctx, true);
+        barehand_ui::motion::set_enabled(&ctx, true);
+        let cwd = Path::new(r"C:\barehand-git-ready-busy-test");
+        let mut icons = IconCache::new();
+        let palette = Palette::dark();
+        let mut state = GitState {
+            context: cwd.to_string_lossy().into_owned(),
+            root: Some(cwd.to_path_buf()),
+            branch: "main".into(),
+            files: vec![changed_file("src/a.rs"), changed_file("src/b.rs")],
+            needs_refresh: false,
+            ..GitState::default()
+        };
+        let mut now = 0.0_f64;
+        let mut step = |state: &mut GitState, now: &mut f64, dt: f64| {
+            *now += dt;
+            git_step_detail(&ctx, *now, state, cwd, &mut icons, palette)
+        };
+        for _ in 0..30 {
+            step(&mut state, &mut now, 0.02);
+        }
+        let content_progress = Id::unique("git-content").with("progress");
+        assert!(barehand_ui::motion::fraction_at_rest(&ctx, content_progress, 1.0));
+        let (ready_height, ready_texts) = step(&mut state, &mut now, 0.02);
+        assert_eq!(git_alpha_of(&ready_texts, "src/a.rs"), Some(255));
+
+        // Real `dispatch` moves the populated `GitState` onto the worker and leaves a default
+        // `running` shell behind, so the outgoing body can only be painted from retention.
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        state.dispatch(&ctx, move |_panel| {
+            let _ = gate.recv_timeout(Duration::from_secs(5));
+        });
+        assert!(state.busy());
+        assert!(state.root.is_none(), "busy shell has no repository data of its own");
+
+        let mut saw_outgoing_partial = false;
+        let mut saw_placeholder = false;
+        let mut busy_heights = Vec::new();
+        // The filename has its own row clip at y=96. Sample the start of the fade while
+        // that row still intersects the shrinking panel, then check the clipped phase.
+        for _ in 0..4 {
+            let (height, texts) = step(&mut state, &mut now, 0.005);
+            busy_heights.push(height);
+            let alpha = git_alpha_of(&texts, "src/a.rs").expect("outgoing real panel body painted on busy frame");
+            assert!(alpha > 0, "outgoing body stays visible while its fold closes");
+            if alpha < 255 {
+                saw_outgoing_partial = true;
+            }
+        }
+        assert!(
+            saw_outgoing_partial,
+            "outgoing body fades/folds rather than vanishing: {busy_heights:?}"
+        );
+        let (_, clipped) = step(&mut state, &mut now, 0.025);
+        assert!(
+            git_alpha_of(&clipped, "src/a.rs").is_none(),
+            "closed rows must leave the clip"
+        );
+        assert!(!barehand_ui::motion::fraction_at_rest(&ctx, content_progress, 0.0));
+        for _ in 0..25 {
+            let (_, texts) = step(&mut state, &mut now, 0.02);
+            if git_alpha_of(&texts, "Git is working").is_some() {
+                saw_placeholder = true;
+            }
+        }
+        assert!(saw_placeholder, "busy placeholder painted during busy state");
+        let (_, busy_settled_texts) = step(&mut state, &mut now, 0.02);
+        assert!(
+            git_alpha_of(&busy_settled_texts, "src/a.rs").is_none(),
+            "settled busy panel releases the closed git-content body"
+        );
+        assert!(barehand_ui::motion::fraction_at_rest(&ctx, content_progress, 0.0));
+        assert!(ctx.data(|data| {
+            data.get_temp::<Arc<RetainedGitShapes>>(retained_git_shapes_id())
+                .is_none()
+        }));
+
+        release.send(()).unwrap();
+        let _ = finish_write(&mut state, cwd);
+        assert!(!state.busy());
+        let mut ready_again = Vec::new();
+        for _ in 0..30 {
+            let (_, texts) = step(&mut state, &mut now, 0.02);
+            ready_again = texts;
+        }
+        assert_eq!(
+            git_alpha_of(&ready_again, "src/a.rs"),
+            Some(255),
+            "panel returns after busy ends"
+        );
+        assert!(git_alpha_of(&ready_again, "Git is working").is_none());
+        assert!(ready_height > 100.0);
+    }
+
+    #[test]
+    fn reading_to_no_repository_eases_and_keeps_git_content_registered() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::theme::apply(&ctx, true);
+        barehand_ui::motion::set_enabled(&ctx, true);
+        let cwd = Path::new(r"C:\barehand-git-reading-absent-test");
+        let mut icons = IconCache::new();
+        let palette = Palette::dark();
+        let mut state = GitState {
+            context: cwd.to_string_lossy().into_owned(),
+            reading: Some((cwd.to_path_buf(), 0)),
+            ..GitState::default()
+        };
+        let mut now = 0.0_f64;
+        let mut step = |state: &mut GitState, now: &mut f64| {
+            *now += 0.02;
+            git_step_detail(&ctx, *now, state, cwd, &mut icons, palette)
+        };
+        for _ in 0..30 {
+            step(&mut state, &mut now);
+        }
+        assert!(git_alpha_of(&step(&mut state, &mut now).1, "Reading the repository").is_some());
+
+        // The read finishes with no repository: the placeholder must keep folding out and the
+        // error state itself must ease in inside its fold rather than popping at full size.
+        let land = state.page.fill();
+        land(Ok(absent(cwd, top_error())));
+        let mut saw_placeholder_mid = false;
+        let mut saw_error_partial = false;
+        let mut saw_error_open_step = false;
+        let mut prev_error_y: Option<f32> = None;
+        for _ in 0..8 {
+            let (_, texts) = step(&mut state, &mut now);
+            if git_alpha_of(&texts, "Reading the repository").is_some() {
+                saw_placeholder_mid = true;
+            }
+            if let Some((_, alpha, y)) = texts.iter().find(|(text, _, _)| text.contains("No Git repository")) {
+                if *alpha > 0 && *alpha < 255 {
+                    saw_error_partial = true;
+                }
+                if prev_error_y.is_some_and(|prev| (*y - prev).abs() > 0.1) {
+                    saw_error_open_step = true;
+                }
+                prev_error_y = Some(*y);
+            }
+        }
+        assert!(
+            saw_placeholder_mid,
+            "reading placeholder stays painted while folding out"
+        );
+        assert!(
+            saw_error_partial,
+            "no-repository message eases its opacity instead of popping"
+        );
+        assert!(
+            saw_error_open_step,
+            "no-repository message eases its position/height instead of jumping"
+        );
+        let content_progress = Id::unique("git-content").with("progress");
+        for _ in 0..30 {
+            step(&mut state, &mut now);
+        }
+        assert!(barehand_ui::motion::fraction_at_rest(&ctx, content_progress, 0.0));
+        assert!(barehand_ui::motion::fraction_at_rest(
+            &ctx,
+            Id::unique("git-absent").with("progress"),
+            1.0
+        ));
+        let (_, settled) = step(&mut state, &mut now);
+        assert!(git_alpha_of(&settled, "Reading the repository").is_none());
+        assert_eq!(git_alpha_of(&settled, "No Git repository in this folder"), Some(255));
+    }
+
+    #[test]
+    fn git_diff_discard_and_heading_keep_painting_when_selection_clears() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::theme::apply(&ctx, true);
+        barehand_ui::motion::set_enabled(&ctx, true);
+        let cwd = Path::new(r"C:\barehand-git-selection-close-test");
+        let mut icons = IconCache::new();
+        let palette = Palette::dark();
+        let mut state = GitState {
+            context: cwd.to_string_lossy().into_owned(),
+            root: Some(cwd.to_path_buf()),
+            branch: "main".into(),
+            files: vec![changed_file("src/a.rs")],
+            selected: Some(Selected {
+                path: "src/a.rs".into(),
+                staged: false,
+            }),
+            diff: Some(trim_patch("+marker diff line\n".to_owned())),
+            confirm_discard: Some("src/a.rs".to_owned()),
+            needs_refresh: false,
+            ..GitState::default()
+        };
+        let mut now = 0.0_f64;
+        let mut step = |state: &mut GitState| {
+            now += 0.02;
+            git_step_detail(&ctx, now, state, cwd, &mut icons, palette)
+        };
+        for _ in 0..35 {
+            step(&mut state);
+        }
+        let heading_fold = Id::unique("git-selected-heading").with("progress");
+        let discard_fold = Id::unique("git-confirm-discard").with("progress");
+        let diff_fold = Id::unique("git-file-diff").with("progress");
+        for fold in [heading_fold, discard_fold, diff_fold] {
+            assert!(barehand_ui::motion::fraction_at_rest(&ctx, fold, 1.0));
+        }
+        let (_, open_texts) = step(&mut state);
+        assert_eq!(git_alpha_of(&open_texts, "Working tree · src/a.rs"), Some(255));
+        assert_eq!(git_alpha_of(&open_texts, "Discard changes to src/a.rs?"), Some(255));
+        assert_eq!(git_alpha_of(&open_texts, "+marker diff line"), Some(255));
+
+        // Discard completion / selection removal clears all three at once. Every fold must stay
+        // registered and keep painting its retained body on the closing frames.
+        state.selected = None;
+        state.diff = None;
+        state.confirm_discard = None;
+        for close_frame in 0..3 {
+            let (_, texts) = step(&mut state);
+            assert!(
+                git_alpha_of(&texts, "Working tree · src/a.rs").is_some_and(|a| a > 0),
+                "heading body painted on close frame {close_frame}"
+            );
+            assert!(
+                git_alpha_of(&texts, "Discard changes to src/a.rs?").is_some_and(|a| a > 0),
+                "discard body painted on close frame {close_frame}"
+            );
+            assert!(
+                git_alpha_of(&texts, "+marker diff line").is_some_and(|a| a > 0),
+                "diff body painted on close frame {close_frame}"
+            );
+            for fold in [heading_fold, discard_fold, diff_fold] {
+                // On frame 0 `fraction` retargets at `started = now`, so `sample(now)` is still
+                // `from` (1.0); from frame 1 onward it must be easing between 0 and 1 (not frozen).
+                let still_open = barehand_ui::motion::fraction_at_rest(&ctx, fold, 1.0);
+                assert!(
+                    !barehand_ui::motion::fraction_at_rest(&ctx, fold, 0.0) && (close_frame == 0 || !still_open),
+                    "every fold is actively closing (registered and retargeted to 0), frame {close_frame}"
+                );
+            }
+        }
+        for _ in 0..25 {
+            step(&mut state);
+        }
+        for fold in [heading_fold, discard_fold, diff_fold] {
+            assert!(barehand_ui::motion::fraction_at_rest(&ctx, fold, 0.0));
+        }
+        let (_, settled) = step(&mut state);
+        assert!(state.last_selected.is_none() && state.last_discard_path.is_none() && state.last_diff.is_none());
+        assert!(git_alpha_of(&settled, "Working tree · src/a.rs").is_none());
+        assert!(git_alpha_of(&settled, "Discard changes to src/a.rs?").is_none());
+        assert!(git_alpha_of(&settled, "+marker diff line").is_none());
     }
 }

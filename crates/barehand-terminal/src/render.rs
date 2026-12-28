@@ -4,11 +4,11 @@
 //!
 //! The naive terminal renderer draws a `Label` per cell: on a 120×30 pane that is 3 600 galleys a frame,
 //! each with its own layout, each re-measuring the font. `@xterm/xterm` does not do that either — it
-//! rasterises a glyph atlas by cell — and neither does this: [`Line::row_runs`] collapses each row into the
+//! rasterises a glyph atlas by cell — and neither does this: [`crate::screen::Line::row_runs`] collapses each row into the
 //! maximal stretches of identical rendition (typically 2–5 on a shell prompt: colour, path, text), and each
 //! row becomes exactly **one** `LayoutJob` with one section per run. The job's sections are byte ranges of
-//! the row's own string, which is what `epaint` wants and what makes the whole pass allocation-light: two
-//! scratch buffers, reused across every row, and one galley per row.
+//! the row's own string, which is what `epaint` wants and what makes the whole pass allocation-light:
+//! one reusable run buffer and one galley per row.
 //!
 //! # Colours come in, they are not invented here
 //!
@@ -17,7 +17,7 @@
 //! `--term-fg` (`panels.css:34`). No hex literal appears in this file. The one
 //! exception is stated where it happens: the six *hue* slots of the base ANSI palette (red, green, yellow,
 //! blue, magenta, cyan and their brights) are part of the colour protocol a program addresses by number,
-//! not of FreeHand's theme, so they are computed from the xterm slot values in [`ansi16`]. The four neutral
+//! not of FreeHand's theme, so they are computed from the xterm slot values in [`Style::ansi16`]. The four neutral
 //! slots (0, 7, 8, 15) *are* theme colours and are read from the tokens.
 //!
 //! # What is drawn as data, not as a widget
@@ -28,17 +28,15 @@
 //! click opens a browser, and with what confirmation. Underlining a URL is a *promise* that clicking does
 //! something, and this crate cannot keep that promise by itself.
 
-use egui::text::{LayoutJob, TextFormat};
-use egui::{
-    Align, Color32, FontId, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, Vec2, WidgetText,
-};
+use egui::text::{ByteIndex, LayoutJob, LayoutSection, TextFormat};
+use egui::{Align, Color32, FontId, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, Vec2, WidgetText};
 
-use crate::cell::{Attrs, ColorWord, char_width, flag};
+use crate::cell::{Attrs, ColorWord, NO_LINK, Run, char_width, flag};
 use crate::screen::{CursorShape, FlatCell, Link, Screen, Selection};
 
 /// The default cell box, `(width, height)` in points: `12.5px` monospace at the dock's measured `1.35`
 /// line height (`.termdock .terminal-screen { font: 12.5px/1.35 }`), with
-/// 0.6 em as the advance a terminal mono face averages. Overridden by [`Style::measure`], which asks the
+/// 0.6 em as the advance a terminal mono face averages. Overridden by [`measure`], which asks the
 /// real font; these values exist for two things that must not need a UI: the `CSI 14 t` / `CSI 15 t`
 /// pixel-size answers, and a headless test that checks cell arithmetic.
 pub const DEFAULT_CELL: (f32, f32) = (7.5, 16.875);
@@ -83,10 +81,7 @@ pub struct Style {
 
 impl Default for Style {
     fn default() -> Self {
-        // The terminal dock's colours do not depend on the theme being dark or light — the spec measured
-        // `#111113` / `#e4e4e7` on `.termdock` for both (panels.css:34), which is why `unthemed` stores
-        // them as `both(…)`. `dark` is therefore an argument the caller may pass for symmetry, not a
-        // switch that changes the answer.
+        // The terminal dock's colours are the same in both themes (`#111113` / `#e4e4e7`, panels.css:34).
         Self::from_tokens(true)
     }
 }
@@ -174,11 +169,7 @@ impl Style {
     pub fn palette(&self, i: u8, bold: bool) -> Color32 {
         if i < 16 {
             let slot = if bold && i < 8 { i + 8 } else { i };
-            return self
-                .ansi16
-                .get(usize::from(slot))
-                .copied()
-                .unwrap_or(self.fg);
+            return self.ansi16.get(usize::from(slot)).copied().unwrap_or(self.fg);
         }
         xterm_256(i)
     }
@@ -199,11 +190,7 @@ pub fn measure(ui: &Ui, style: &Style) -> Vec2 {
         let height = f.row_height(&id).max(0.0);
         (advance, height)
     });
-    let cell_w = if w.is_finite() && w > 0.0 {
-        w
-    } else {
-        DEFAULT_CELL.0
-    };
+    let cell_w = if w.is_finite() && w > 0.0 { w } else { DEFAULT_CELL.0 };
     let cell_h = if h.is_finite() && h > 0.0 {
         h.max(style.font_id.size)
     } else {
@@ -232,7 +219,8 @@ impl Grid {
     /// The cell under a point, or `None` outside the grid.
     #[must_use]
     pub fn cell_at(&self, pos: Pos2) -> Option<FlatCell> {
-        if !self.rect().contains(pos) {
+        let rect = self.rect();
+        if !rect.contains(pos) || pos.x >= rect.max.x || pos.y >= rect.max.y {
             return None;
         }
         let dx = pos.x - self.origin.x;
@@ -242,7 +230,7 @@ impl Grid {
         let col = col.max(0.0).min(f32::from(self.cols.saturating_sub(1)));
         let row = row.max(0.0).min(f32::from(self.rows.saturating_sub(1)));
         Some(FlatCell {
-            row: self.top_row + row as usize,
+            row: self.top_row.checked_add(row as usize)?,
             col: col as u16,
         })
     }
@@ -252,8 +240,7 @@ impl Grid {
     pub fn rect_of(&self, row: usize, col: u16, span: u16) -> Rect {
         let x0 = self.origin.x + self.cell.x * f32::from(col);
         let y0 = self.origin.y + self.cell.y * row as f32;
-        let x1 = (self.origin.x + self.cell.x * f32::from(col.saturating_add(span)))
-            .min(self.rect().max.x);
+        let x1 = (self.origin.x + self.cell.x * f32::from(col.saturating_add(span))).min(self.rect().max.x);
         Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1.max(x0), y0 + self.cell.y))
     }
 
@@ -262,10 +249,7 @@ impl Grid {
     pub fn rect(&self) -> Rect {
         Rect::from_min_size(
             self.origin,
-            Vec2::new(
-                self.cell.x * f32::from(self.cols),
-                self.cell.y * f32::from(self.rows),
-            ),
+            Vec2::new(self.cell.x * f32::from(self.cols), self.cell.y * f32::from(self.rows)),
         )
     }
 }
@@ -322,12 +306,18 @@ impl Rendered {
     /// The cell under a point.
     #[must_use]
     pub fn cell_at(&self, pos: Pos2) -> Option<FlatCell> {
+        if !self.rect.contains(pos) {
+            return None;
+        }
         self.grid.cell_at(pos)
     }
 
     /// The link under a point, if any.
     #[must_use]
     pub fn link_at(&self, pos: Pos2) -> Option<&LinkRegion> {
+        if !self.rect.contains(pos) {
+            return None;
+        }
         // Reverse order: a later region that overlaps an earlier one is the one that was painted on top.
         self.links.iter().rev().find(|r| r.rect.contains(pos))
     }
@@ -358,8 +348,7 @@ pub fn caret_visible(screen: &Screen) -> bool {
 
 /// Paint a screen into `ui` and report the geometry as data.
 ///
-/// Allocates the row's text and runs once for the whole pane, not per row; the only per-row allocation is
-/// the `LayoutJob`'s text copy, which egui's galley cache then deduplicates.
+/// The job owns its row text directly; a single scratch vector holds the runs for every row.
 #[must_use = "a screen that is never painted is a buffer with no pixels"]
 pub fn render(ui: &mut Ui, screen: &Screen, style: &Style) -> Rendered {
     let area = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), f32::INFINITY));
@@ -370,13 +359,24 @@ pub fn render(ui: &mut Ui, screen: &Screen, style: &Style) -> Rendered {
 #[must_use = "a screen that is never painted is a buffer with no pixels"]
 pub fn render_in(ui: &mut Ui, screen: &Screen, style: &Style, area: Rect) -> Rendered {
     let cell = measure(ui, style);
+    render_measured(ui, screen, style, area, cell, true)
+}
+
+pub(crate) fn render_measured(
+    ui: &mut Ui,
+    screen: &Screen,
+    style: &Style,
+    area: Rect,
+    cell: Vec2,
+    blink_on: bool,
+) -> Rendered {
     let cols = screen.cols();
     let rows = screen.rows();
     let want = Vec2::new(cell.x * f32::from(cols), cell.y * f32::from(rows));
 
     // Claim the pane's box. `click_and_drag` because selection dragging is the shell's job and a terminal
     // pane that swallows the drag leaves the pointer unable to do anything at all.
-    let size = Vec2::new(want.x.min(area.width()), want.y);
+    let size = want.min(area.size()).max(Vec2::ZERO);
     let response = ui.allocate_rect(Rect::from_min_size(area.min, size), Sense::click_and_drag());
     // The allocator snaps to the pixel grid; the grid and the painting follow the rect it granted.
     let rect = response.rect;
@@ -385,18 +385,13 @@ pub fn render_in(ui: &mut Ui, screen: &Screen, style: &Style, area: Rect) -> Ren
         cell,
         cols,
         rows,
-        // The flat row at the pane's top edge, so a click maps to a selection row that stays correct while
-        // the user is scrolled back in history.
         top_row: screen.view_base(),
     };
 
-    let painter = ui.painter();
+    let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(rect, 0.0, style.bg);
 
-    // One buffer pair reused by every row: the painted text is copied into the galley, so nothing is
-    // retained past the row that produced it.
-    let mut text = String::with_capacity(usize::from(cols) * 2);
-    let mut runs: Vec<crate::cell::Run> = Vec::with_capacity(8);
+    let mut runs: Vec<Run> = Vec::with_capacity(8);
     let mut links: Vec<LinkRegion> = Vec::new();
     let mut jobs = 0u16;
     let cursor = screen.cursor();
@@ -406,7 +401,10 @@ pub fn render_in(ui: &mut Ui, screen: &Screen, style: &Style, area: Rect) -> Ren
         let Some(line) = screen.view_line(i) else {
             continue;
         };
-        text.clear();
+        if line.is_empty() {
+            continue;
+        }
+        let mut text = String::new();
         runs.clear();
         line.row_runs(0, &mut text, &mut runs);
 
@@ -422,70 +420,19 @@ pub fn render_in(ui: &mut Ui, screen: &Screen, style: &Style, area: Rect) -> Ren
             }
         }
 
-        if text.is_empty() {
+        collect_links(screen, &grid, i, &text, &runs, &mut links);
+        let Some(job) = row_job(style, text, &runs) else {
             continue;
-        }
-
-        // Pass 2: one job for the row, sections in the runs' byte order. Trailing blanks are left out: a
-        // cell that paints a space over no ground paints nothing, and a materialised blank tail (a row
-        // padded to the margin, an erased line) would otherwise make every such row a full-width galley.
-        let used = text.trim_end_matches(' ').len();
-        if used == 0 {
-            continue;
-        }
-        let mut job = LayoutJob {
-            break_on_newline: false,
-            justify: false,
-            ..LayoutJob::default()
         };
-        job.wrap.max_width = f32::INFINITY;
-        job.wrap.break_anywhere = false;
-        for r in &runs {
-            let shown = text
-                .get(r.bytes.start.min(used)..r.bytes.end.min(used))
-                .unwrap_or("")
-                .trim_end_matches(' ');
-            if shown.is_empty() {
-                continue;
-            }
-            job.append(shown, 0.0, format_of(style, &r.attrs, r));
-        }
         let at = Pos2::new(grid.origin.x, grid.origin.y + grid.cell.y * i as f32);
         let galley = painter.layout_job(job);
         jobs = jobs.saturating_add(1);
         painter.add(Shape::galley(at, galley, style.fg));
-
-        // Pass 3: links. An OSC-8 region wins over a recognised URL in the same columns, because the program
-        // said what it meant; otherwise the row's own text is searched for one, which a row that links
-        // nothing never pays for.
-        let linked = text.contains("://") || runs.iter().any(|r| screen.link(r.attrs.link).is_some());
-        for r in &runs {
-            if let Some(link) = screen.link(r.attrs.link) {
-                links.push(LinkRegion {
-                    rect: grid.rect_of(i, r.col, r.columns),
-                    url: link.url.clone(),
-                    id: link.id.clone(),
-                    source: LinkSource::Osc8,
-                });
-            } else if linked {
-                let slice = text.get(r.bytes.clone()).unwrap_or("");
-                for (start, end, url) in url_ranges(slice) {
-                    let c0 = columns_before(slice, start);
-                    let cw = columns_before(slice, end) - c0;
-                    links.push(LinkRegion {
-                        rect: grid.rect_of(i, r.col.saturating_add(c0), cw),
-                        url,
-                        id: None,
-                        source: LinkSource::Recognized,
-                    });
-                }
-            }
-        }
     }
 
     // The caret: a block, drawn last so it is never under a glyph. Its own glyph is re-drawn in the ground
     // colour, which is what a real terminal does and what keeps the character under it readable.
-    let cursor_rect = if caret_visible(screen) {
+    let cursor_rect = if caret_visible(screen) && (blink_on || !response.has_focus()) {
         let r = grid.rect_of(cursor_row, cursor.col, 1);
         match cursor.shape {
             CursorShape::Bar | CursorShape::BlinkBar => {
@@ -498,21 +445,16 @@ pub fn render_in(ui: &mut Ui, screen: &Screen, style: &Style, area: Rect) -> Ren
             }
             CursorShape::Underline | CursorShape::BlinkUnderline => {
                 painter.line_segment(
-                    [
-                        Pos2::new(r.min.x, r.max.y - 1.0),
-                        Pos2::new(r.max.x, r.max.y - 1.0),
-                    ],
+                    [Pos2::new(r.min.x, r.max.y - 1.0), Pos2::new(r.max.x, r.max.y - 1.0)],
                     Stroke::new(1.0, style.cursor),
                 );
             }
             CursorShape::Block | CursorShape::BlinkBlock => {
                 painter.rect_filled(r, 0.0, style.cursor);
-                if let Some(ch) = caret_glyph(screen, cursor_row, cursor.col) {
+                if let Some(txt) = caret_text(screen, cursor_row, cursor.col) {
                     // The glyph under the block is drawn again in the ground colour, so the caret reads as
-                    // an inverse cell rather than a cover. `encode_utf8` takes a 4-byte stack buffer and
-                    // allocates nothing, which matters because this runs every frame the caret is visible.
-                    let mut buf = [0u8; 4];
-                    let txt = ch.encode_utf8(&mut buf);
+                    // an inverse cell rather than a cover. Redrawing the base with its retained marks
+                    // keeps an accented character from losing its accent under a block caret.
                     let mut f = TextFormat::simple(style.font_id.clone(), style.cursor_text);
                     f.valign = Align::Min;
                     let mut j = LayoutJob {
@@ -520,7 +462,7 @@ pub fn render_in(ui: &mut Ui, screen: &Screen, style: &Style, area: Rect) -> Ren
                         ..LayoutJob::default()
                     };
                     j.wrap.max_width = f32::INFINITY;
-                    j.append(txt, 0.0, f);
+                    j.append(&txt, 0.0, f);
                     let g = painter.layout_job(j);
                     painter.galley(r.min, g, style.cursor_text);
                     jobs = jobs.saturating_add(1);
@@ -544,6 +486,72 @@ pub fn render_in(ui: &mut Ui, screen: &Screen, style: &Style, area: Rect) -> Ren
     }
 }
 
+/// Trim only the row's end. The space before a colour change (e.g. the one in a green `$ `)
+/// occupies a real column. Trimming each style run shifts every subsequent glyph to the left.
+fn row_job(style: &Style, mut text: String, runs: &[Run]) -> Option<LayoutJob> {
+    let used = text.trim_end_matches(' ').len();
+    if used == 0 {
+        return None;
+    }
+    text.truncate(used);
+    let mut job = LayoutJob {
+        text,
+        break_on_newline: false,
+        ..LayoutJob::default()
+    };
+    job.wrap.max_width = f32::INFINITY;
+    job.sections.reserve(runs.len());
+    for run in runs.iter().take_while(|r| r.bytes.start < used) {
+        job.sections.push(LayoutSection {
+            leading_space: 0.0,
+            byte_range: ByteIndex(run.bytes.start)..ByteIndex(run.bytes.end.min(used)),
+            format: format_of(style, &run.attrs),
+        });
+    }
+    Some(job)
+}
+
+/// Rendition changes need not break a URL. Merge adjacent runs by link identity, not colour,
+/// and advance over intervening text only once even when a row contains many URLs.
+fn collect_links(screen: &Screen, grid: &Grid, row: usize, text: &str, runs: &[Run], links: &mut Vec<LinkRegion>) {
+    if screen.link_count() == 0 && !text.contains("://") {
+        return;
+    }
+    for chunk in runs.chunk_by(|a, b| a.attrs.link == b.attrs.link) {
+        let (Some(first), Some(last)) = (chunk.first(), chunk.last()) else {
+            continue;
+        };
+        let mut col = first.col;
+        if let Some(link) = screen.link(first.attrs.link) {
+            links.push(LinkRegion {
+                rect: grid.rect_of(row, col, last.end_col().saturating_sub(col)),
+                url: link.url.clone(),
+                id: link.id.clone(),
+                source: LinkSource::Osc8,
+            });
+        } else if first.attrs.link == NO_LINK {
+            let slice = text.get(first.bytes.start..last.bytes.end).unwrap_or_default();
+            if !slice.contains("://") {
+                continue;
+            }
+            let mut prev = 0;
+            for (start, end, url) in url_ranges(slice) {
+                let gap = slice.get(prev..start).unwrap_or_default();
+                col = col.saturating_add(columns_before(gap, gap.len()));
+                let width = columns_before(&url, url.len());
+                links.push(LinkRegion {
+                    rect: grid.rect_of(row, col, width),
+                    url,
+                    id: None,
+                    source: LinkSource::Recognized,
+                });
+                prev = end;
+                col = col.saturating_add(width);
+            }
+        }
+    }
+}
+
 /// Paint a selection highlight under the text of an already-rendered pane.
 ///
 /// Separate from [`render`] because a drag changes the selection without changing the screen: keeping it out
@@ -552,41 +560,26 @@ pub fn paint_selection(ui: &Ui, screen: &Screen, style: &Style, grid: &Grid, sel
     let (r0, c0, r1, c1) = sel.bounds();
     let top = grid.top_row;
     let painter = ui.painter();
-    for flat in r0..=r1 {
-        let Some(row) = flat.checked_sub(top) else {
-            continue;
-        };
+    for flat in r0.max(top)..=r1 {
+        let row = flat - top;
         if row >= usize::from(grid.rows) {
             break;
         }
-        let from = if flat == r0 { usize::from(c0) } else { 0 };
-        let to = if flat == r1 {
-            usize::from(c1).saturating_add(1)
-        } else {
-            usize::from(grid.cols)
-        };
-        let span = to.saturating_sub(from);
-        if span == 0 {
-            continue;
+        let mut from = if flat == r0 { c0 } else { 0 };
+        let mut to = if flat == r1 { c1.saturating_add(1) } else { grid.cols };
+        if let Some(line) = screen.flat_line(flat) {
+            // Selecting either half copies the glyph, so highlight both physical columns too.
+            if line.cell(usize::from(from)).is_spacer() {
+                from = from.saturating_sub(1);
+            }
+            if line.cell(usize::from(to)).is_spacer() {
+                to = to.saturating_add(1);
+            }
         }
-        // The row's real width: a selection dragged past the end of a short line highlights only the text
-        // and the padding, never the whole pane.
-        let used = screen
-            .flat_line(flat)
-            .map(|l| l.cells.len())
-            .unwrap_or(0)
-            .max(if flat == r1 {
-                to
-            } else {
-                usize::from(grid.cols)
-            })
-            .min(usize::from(grid.cols));
-        let span = span.min(used.saturating_sub(from)).max(1);
-        painter.rect_filled(
-            grid.rect_of(row, from as u16, span as u16),
-            0.0,
-            style.selection,
-        );
+        let span = to.min(grid.cols).saturating_sub(from);
+        if span > 0 {
+            painter.rect_filled(grid.rect_of(row, from, span), 0.0, style.selection);
+        }
     }
 }
 
@@ -605,19 +598,20 @@ pub fn preview_cell(style: &Style, text: &str) -> WidgetText {
     WidgetText::from(job)
 }
 
-/// The glyph sitting under the caret, if any.
+/// The glyph sitting under the caret (base plus retained marks), if any.
 ///
 /// A space needs no redraw (the block *is* the glyph), and neither does a wide glyph's tail: half a CJK
-/// character inside a one-column box is worse than the block alone. Returning `char` rather than `&str` is
-/// what lets the caller encode into a stack buffer instead of leaking or allocating.
-fn caret_glyph(screen: &Screen, row: usize, col: u16) -> Option<char> {
+/// character inside a one-column box is worse than the block alone.
+fn caret_text(screen: &Screen, row: usize, col: u16) -> Option<String> {
     // Only the live pane's cursor is drawn, so the row index is screen-relative.
     let line = screen.visible_line(row)?;
     let cell = line.cells.get(usize::from(col))?;
-    if cell.is_spacer() || cell.ch == ' ' {
+    if cell.is_blank() || cell.attrs.has(flag::INVISIBLE) {
         return None;
     }
-    Some(cell.ch)
+    let mut text = String::with_capacity(cell.text_len());
+    cell.push_text(&mut text);
+    Some(text)
 }
 
 /// The ground colour a run paints, after `SGR 7` (swap) and `SGR 8` (invisible) are applied.
@@ -634,12 +628,13 @@ fn ground_of(style: &Style, attrs: &Attrs) -> Color32 {
 
 /// The `TextFormat` for one run: ink, italics, underline, strike, dim, faint.
 #[must_use]
-fn format_of(style: &Style, attrs: &Attrs, run: &crate::cell::Run) -> TextFormat {
+fn format_of(style: &Style, attrs: &Attrs) -> TextFormat {
     let bold = attrs.has(flag::BOLD);
-    let mut ink = style.color(attrs.fg, style.fg, bold);
-    if attrs.has(flag::REVERSE) {
-        ink = style.color(attrs.bg, style.bg, bold);
-    }
+    let mut ink = if attrs.has(flag::REVERSE) {
+        style.color(attrs.bg, style.bg, bold)
+    } else {
+        style.color(attrs.fg, style.fg, bold)
+    };
     if attrs.has(flag::INVISIBLE) {
         // The glyph is not drawn, but the cell keeps its ground and its column: that is what `SGR 8` means,
         // and blanking the column would reflow the row.
@@ -656,11 +651,6 @@ fn format_of(style: &Style, attrs: &Attrs, run: &crate::cell::Run) -> TextFormat
     }
     if attrs.has(flag::STRIKE) {
         f.strikethrough = Stroke::new(1.0, ink);
-    }
-    if attrs.has(flag::OVERLINE) || attrs.has(flag::FRAMED) {
-        // Framing is a shape, not a text format: the caller paints it from the run's rect. Reported via the
-        // `Run` so a host that wants the box can draw it; the overline rides the underline slot's twin.
-        let _ = run;
     }
     f
 }
@@ -756,20 +746,13 @@ pub fn url_ranges(text: &str) -> Vec<(usize, usize, String)> {
             i += 1;
             continue;
         }
-        // `find_map` over `(index, &byte)` rather than `find(|(_, &b)| …)`: the destructuring reference
-        // pattern is an error in edition 2024, and copying the byte out is what the test needs anyway.
-        let end = bytes
+        let host_start = i + if rest.starts_with(b"https://") { 8 } else { 7 };
+        let end = bytes[i..]
             .iter()
-            .enumerate()
-            .skip(i)
-            .find_map(|(j, &b)| {
-                let stop = b.is_ascii_whitespace()
-                    || matches!(b, b'"' | b'\'' | b'<' | b'>' | b'\\' | b'|' | 0x7F);
-                stop.then_some(j)
-            })
-            .unwrap_or(bytes.len());
+            .position(|&b| b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'<' | b'>' | b'\\' | b'|' | 0x7F))
+            .map_or(bytes.len(), |offset| i + offset);
         let mut cut = end;
-        while cut > i + 8
+        while cut > host_start
             && matches!(
                 bytes.get(cut - 1).copied(),
                 Some(b'.' | b',' | b';' | b':' | b')' | b']' | b'}' | b'!' | b'?')
@@ -777,7 +760,7 @@ pub fn url_ranges(text: &str) -> Vec<(usize, usize, String)> {
         {
             cut -= 1;
         }
-        if cut > i
+        if cut > host_start
             && let Some(s) = text.get(i..cut)
         {
             out.push((i, cut, s.to_owned()));
@@ -787,7 +770,8 @@ pub fn url_ranges(text: &str) -> Vec<(usize, usize, String)> {
     out
 }
 
-/// Columns occupied by the text before byte offset `at`, counting a wide glyph as two.
+/// Columns occupied by the text before byte offset `at`, counting a wide glyph as two and an attached
+/// zero-width mark as none.
 #[must_use]
 fn columns_before(text: &str, at: usize) -> u16 {
     let Some(s) = text.get(..at) else {
@@ -795,7 +779,7 @@ fn columns_before(text: &str, at: usize) -> u16 {
     };
     let mut c = 0u16;
     for ch in s.chars() {
-        c = c.saturating_add(char_width(ch).max(1));
+        c = c.saturating_add(char_width(ch));
     }
     c
 }
@@ -841,6 +825,39 @@ mod tests {
     }
 
     #[test]
+    fn only_the_whole_rows_trailing_spaces_are_trimmed() {
+        let mut t = Terminal::new(40, 3);
+        t.feed("\x1b[32m$ \x1b[31m  \x1b[0m漢e\u{301}  ".as_bytes());
+        let (mut text, mut runs) = (String::new(), Vec::new());
+        t.screen().visible_line(0).unwrap().row_runs(0, &mut text, &mut runs);
+        let job = row_job(&styled(), text, &runs).unwrap();
+        assert_eq!(job.text, "$   漢e\u{301}");
+        assert_eq!(job.sections.len(), 3);
+        let pieces: Vec<_> = job
+            .sections
+            .iter()
+            .map(|s| &job.text[s.byte_range.start.0..s.byte_range.end.0])
+            .collect();
+        assert_eq!(pieces, ["$ ", "  ", "漢e\u{301}"]);
+    }
+
+    #[test]
+    fn link_regions_follow_columns_and_not_colour_changes() {
+        let mut t = Terminal::new(100, 3);
+        t.feed("漢e\u{301} https://ex\x1b[31mample.test\x1b[0m http://b.test".as_bytes());
+        t.feed(b"\r\n\x1b]8;;https://a.test\x07one\x1b[1mtwo\x1b]8;;\x07");
+        let frame = one_frame(&t, &styled());
+        assert_eq!(frame.links.len(), 3);
+        assert_eq!(frame.links[0].url, "https://example.test");
+        assert_eq!(frame.links[0].rect, frame.grid.rect_of(0, 4, 20));
+        assert_eq!(frame.links[1].rect, frame.grid.rect_of(0, 25, 13));
+        assert_eq!(frame.links[2].rect, frame.grid.rect_of(1, 0, 6));
+        assert_eq!(frame.links[2].source, LinkSource::Osc8);
+        t.feed(b"\r\n\x1b[8mhidden\r");
+        assert!(caret_text(t.screen(), 2, 0).is_none());
+    }
+
+    #[test]
     fn a_frame_builds_one_layout_job_per_row_not_one_per_cell() {
         // The performance requirement, measured: 80x24 is 1 920 cells. A cell-at-a-time renderer emits 1 920
         // galleys; this must emit at most one per row. The margin is enormous on purpose — the number that
@@ -848,9 +865,7 @@ mod tests {
         let mut t = Terminal::new(80, 24);
         for i in 0..24 {
             // A blend of renditions per row, so several runs exist and the count is not trivially one.
-            t.feed(
-                format!("\x1b[32m$ \x1b[0mcommand {i} \x1b[1;31mwith\x1b[0m output\r\n").as_bytes(),
-            );
+            t.feed(format!("\x1b[32m$ \x1b[0mcommand {i} \x1b[1;31mwith\x1b[0m output\r\n").as_bytes());
         }
         let r = one_frame(&t, &styled());
         let cells = usize::from(t.screen().cols()) * usize::from(t.screen().rows());
@@ -887,7 +902,11 @@ mod tests {
             });
             full.drop_without_applying_deltas();
         }
-        assert!(jobs[0] >= 20, "one job per non-blank row, not one per cell: {}", jobs[0]);
+        assert!(
+            jobs[0] >= 20,
+            "one job per non-blank row, not one per cell: {}",
+            jobs[0]
+        );
         assert_eq!(jobs[0], jobs[1], "the job count must not depend on the frame number");
     }
 
@@ -910,11 +929,7 @@ mod tests {
         let r = one_frame(&t, &styled());
         let c = t.screen().cursor();
         let want = r.grid.rect_of(usize::from(c.row), c.col, 1);
-        assert_eq!(
-            r.cursor_rect,
-            Some(want),
-            "the caret block must sit on the caret cell"
-        );
+        assert_eq!(r.cursor_rect, Some(want), "the caret block must sit on the caret cell");
         // A frame with no cursor (DECTCEM off) reports no caret, and the shell can draw nothing.
         t.feed(b"\x1b[?25l");
         let r2 = one_frame(&t, &styled());
@@ -947,17 +962,8 @@ mod tests {
         // Six columns of link, then three of plain text.
         t.feed(b"\x1b]8;;https://a.test/x\x07LINKED\x1b]8;;\x07 tail");
         let r = one_frame(&t, &styled());
-        let osc: Vec<&LinkRegion> = r
-            .links
-            .iter()
-            .filter(|l| l.source == LinkSource::Osc8)
-            .collect();
-        assert_eq!(
-            osc.len(),
-            1,
-            "one region for one contiguous link: {:?}",
-            r.links
-        );
+        let osc: Vec<&LinkRegion> = r.links.iter().filter(|l| l.source == LinkSource::Osc8).collect();
+        assert_eq!(osc.len(), 1, "one region for one contiguous link: {:?}", r.links);
         assert_eq!(osc[0].url, "https://a.test/x");
         // Six cells wide, so the region must be six cells wide — not the whole row.
         let six = r.grid.cell.x * 6.0;
@@ -1017,10 +1023,7 @@ mod tests {
         assert_eq!(runs[1].attrs, Attrs::DEFAULT);
         // The rendered ground is the palette's green and the ink the palette's red, not the theme defaults.
         assert_eq!(ground_of(&style, &runs[0].attrs), style.ansi16[2]);
-        assert_eq!(
-            format_of(&style, &runs[0].attrs, &runs[0]).color,
-            style.ansi16[1]
-        );
+        assert_eq!(format_of(&style, &runs[0].attrs).color, style.ansi16[1]);
         // A wide glyph occupies two columns in the run, which is what keeps the pixels aligned.
         let mut t2 = Terminal::new(10, 2);
         t2.feed("\x1b[36m漢\x1b[0m".as_bytes());
@@ -1032,6 +1035,17 @@ mod tests {
             .row_runs(0, &mut text2, &mut runs2);
         assert_eq!(runs2[0].columns, 2);
         assert_eq!(text2, "漢");
+    }
+
+    #[test]
+    fn caret_and_link_column_math_keep_zero_width_marks_on_their_base() {
+        let mut t = Terminal::new(12, 2);
+        t.feed("e\u{301}\u{20dd}x".as_bytes());
+        let text = caret_text(t.screen(), 0, 0);
+        assert_eq!(text.as_deref(), Some("e\u{301}\u{20dd}"));
+        assert_eq!(caret_text(t.screen(), 0, 1), Some("x".to_owned()));
+        assert_eq!(columns_before("e\u{301}\u{20dd}x", "e\u{301}\u{20dd}".len()), 1);
+        assert_eq!(columns_before("漢\u{301}x", "漢\u{301}".len()), 2);
     }
 
     #[test]
@@ -1083,10 +1097,7 @@ mod tests {
         }
         t.screen_mut().set_scroll_top(2);
         let r = one_frame(&t, &styled());
-        assert_eq!(
-            r.cursor_rect, None,
-            "a scrolled-back pane must not claim a caret"
-        );
+        assert_eq!(r.cursor_rect, None, "a scrolled-back pane must not claim a caret");
         assert_eq!(r.grid.top_row, t.screen().view_base());
         assert_eq!(
             r.grid.top_row,

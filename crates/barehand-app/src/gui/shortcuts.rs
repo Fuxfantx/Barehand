@@ -58,7 +58,7 @@ impl ShortcutAction {
     /// Label in Settings → Shortcuts.
     pub fn label(self, language: Language) -> &'static str {
         match self {
-        Self::New => t(language, "New Conversation", "新对话"),
+            Self::New => t(language, "New Conversation", "新对话"),
             Self::Switcher => t(language, "Go anywhere", "快速跳转"),
             Self::Settings => t(language, "Settings", "设置"),
             Self::Find => t(language, "Find in conversation", "在对话中查找"),
@@ -116,18 +116,18 @@ pub struct Chord {
 impl Chord {
     /// Text shown in Settings and stored in `config.json`.
     pub fn label(self) -> String {
-        let mut parts = Vec::new();
+        let mut label = String::with_capacity(20);
         if self.modifiers.ctrl {
-            parts.push("Ctrl".to_owned());
+            label.push_str("Ctrl+");
         }
         if self.modifiers.alt {
-            parts.push("Alt".to_owned());
+            label.push_str("Alt+");
         }
         if self.modifiers.shift {
-            parts.push("Shift".to_owned());
+            label.push_str("Shift+");
         }
-        parts.push(self.key.symbol_or_name().to_owned());
-        parts.join("+")
+        label.push_str(self.key.symbol_or_name());
+        label
     }
 
     /// Parse the form produced by [`Chord::label`], such as `Ctrl+Alt+B`.
@@ -136,8 +136,8 @@ impl Chord {
         if text.is_empty() {
             return None;
         }
-        let (modifiers, key) = if let Some(prefix) = text.strip_suffix('+') {
-            (prefix.trim_end_matches('+'), "+")
+        let (modifiers, key) = if let Some(prefix) = text.strip_suffix("++") {
+            (prefix, "+")
         } else {
             let (modifiers, key) = text.rsplit_once('+')?;
             (modifiers, key.trim())
@@ -151,10 +151,9 @@ impl Chord {
         let mut shift = false;
         for part in modifiers.split('+') {
             match part.trim() {
-                "" => {}
-                "Ctrl" | "Control" | "Mod" => ctrl = true,
-                "Alt" => alt = true,
-                "Shift" => shift = true,
+                "Ctrl" | "Control" | "Mod" if !ctrl => ctrl = true,
+                "Alt" if !alt => alt = true,
+                "Shift" if !shift => shift = true,
                 _ => return None,
             }
         }
@@ -163,12 +162,7 @@ impl Chord {
     }
 
     fn from_press(modifiers: Modifiers, key: Key) -> Option<Self> {
-        let chord = chord(
-            modifiers.ctrl || modifiers.command,
-            modifiers.alt,
-            modifiers.shift,
-            key,
-        );
+        let chord = chord(modifiers.ctrl || modifiers.command, modifiers.alt, modifiers.shift, key);
         chord.is_allowed().then_some(chord)
     }
 
@@ -179,11 +173,7 @@ impl Chord {
         if !is_allowed_key(self.key) {
             return false;
         }
-        if self.modifiers.ctrl
-            && !self.modifiers.alt
-            && !self.modifiers.shift
-            && is_reserved_key(self.key)
-        {
+        if self.modifiers.ctrl && !self.modifiers.alt && !self.modifiers.shift && is_reserved_key(self.key) {
             return false;
         }
         !self.modifiers.mac_cmd
@@ -254,18 +244,7 @@ fn is_allowed_key(key: Key) -> bool {
 fn is_reserved_key(key: Key) -> bool {
     matches!(
         key,
-        Key::Q
-            | Key::W
-            | Key::R
-            | Key::L
-            | Key::T
-            | Key::C
-            | Key::V
-            | Key::X
-            | Key::Z
-            | Key::A
-            | Key::Y
-            | Key::Slash
+        Key::Q | Key::W | Key::R | Key::L | Key::T | Key::C | Key::V | Key::X | Key::Z | Key::A | Key::Y | Key::Slash
     )
 }
 
@@ -342,29 +321,43 @@ pub struct KeyBindings {
 
 impl Default for KeyBindings {
     fn default() -> Self {
-        let mut bindings = Self {
-            chords: [chord(true, false, false, Key::N); ShortcutAction::ALL.len()],
-        };
-        for action in ShortcutAction::ALL {
-            bindings.chords[action.index()] = action.default_chord();
+        Self {
+            chords: ShortcutAction::ALL.map(ShortcutAction::default_chord),
         }
-        bindings
     }
 }
 
 impl KeyBindings {
     /// Apply valid configured overrides over the defaults.
     pub fn from_config(overrides: &BTreeMap<String, String>) -> Self {
-        let mut bindings = Self::default();
-        for action in ShortcutAction::ALL {
-            if let Some(chord) = overrides
+        if overrides.is_empty() {
+            return Self::default();
+        }
+        let mut chords = ShortcutAction::ALL.map(|action| {
+            overrides
                 .get(action.id())
                 .and_then(|text| Chord::parse(text))
-            {
-                bindings.chords[action.index()] = chord;
+                .unwrap_or_else(|| action.default_chord())
+        });
+        // Resolve the entire map, not one override at a time: swapping two bindings is valid.
+        // Restoring a default can expose another collision, but each pass retires an override.
+        loop {
+            let mut changed = false;
+            for (i, action) in ShortcutAction::ALL.into_iter().enumerate() {
+                if chords[i] != action.default_chord()
+                    && chords
+                        .iter()
+                        .enumerate()
+                        .any(|(j, other)| i != j && *other == chords[i])
+                {
+                    chords[i] = action.default_chord();
+                    changed = true;
+                }
+            }
+            if !changed {
+                return Self { chords };
             }
         }
-        bindings
     }
 
     /// The chord currently assigned to an action.
@@ -429,8 +422,7 @@ pub fn take_pressed(input: &mut InputState, bindings: &KeyBindings) -> Option<Sh
 }
 
 /// The message shown for unmodified, duplicate, or reserved combinations.
-pub const INVALID_CHORD: &str =
-    "Choose a unique modified shortcut. Editing and system shortcuts are reserved.";
+pub const INVALID_CHORD: &str = "Choose a unique modified shortcut. Editing and system shortcuts are reserved.";
 
 #[cfg(test)]
 mod tests {
@@ -452,9 +444,7 @@ mod tests {
     fn overrides_only_store_non_defaults() {
         let mut bindings = KeyBindings::default();
         let chord = chord(false, true, false, Key::F);
-        bindings
-            .set_checked(ShortcutAction::Files, chord)
-            .unwrap();
+        bindings.set_checked(ShortcutAction::Files, chord).unwrap();
         let overrides = bindings.overrides();
         assert_eq!(overrides.len(), 1);
         assert_eq!(overrides.get("files").map(String::as_str), Some("Alt+F"));
@@ -463,31 +453,54 @@ mod tests {
     #[test]
     fn invalid_modifiers_duplicates_and_reserved_combos_are_rejected() {
         let mut bindings = KeyBindings::default();
-        assert!(bindings
-            .set_checked(ShortcutAction::Files, chord(false, false, false, Key::F))
-            .is_err());
-        assert!(bindings
-            .set_checked(ShortcutAction::Files, chord(false, false, true, Key::F))
-            .is_err());
-        assert!(bindings
-            .set_checked(ShortcutAction::Files, chord(true, false, false, Key::C))
-            .is_err());
-        assert!(bindings
-            .set_checked(ShortcutAction::Files, chord(true, false, false, Key::Slash))
-            .is_err());
-        assert!(bindings
-            .set_checked(ShortcutAction::Files, chord(true, false, false, Key::Y))
-            .is_err());
-        assert!(bindings
-            .set_checked(ShortcutAction::Files, chord(true, false, false, Key::N))
-            .is_err());
-        assert!(bindings
-            .set_checked(ShortcutAction::Files, chord(true, false, false, Key::F1))
-            .is_err());
-        assert_eq!(
-            bindings.chord(ShortcutAction::Files).label(),
-            "Alt+1"
+        assert!(
+            bindings
+                .set_checked(ShortcutAction::Files, chord(false, false, false, Key::F))
+                .is_err()
         );
+        assert!(
+            bindings
+                .set_checked(ShortcutAction::Files, chord(false, false, true, Key::F))
+                .is_err()
+        );
+        assert!(
+            bindings
+                .set_checked(ShortcutAction::Files, chord(true, false, false, Key::C))
+                .is_err()
+        );
+        assert!(
+            bindings
+                .set_checked(ShortcutAction::Files, chord(true, false, false, Key::Slash))
+                .is_err()
+        );
+        assert!(
+            bindings
+                .set_checked(ShortcutAction::Files, chord(true, false, false, Key::Y))
+                .is_err()
+        );
+        assert!(
+            bindings
+                .set_checked(ShortcutAction::Files, chord(true, false, false, Key::N))
+                .is_err()
+        );
+        assert!(
+            bindings
+                .set_checked(ShortcutAction::Files, chord(true, false, false, Key::F1))
+                .is_err()
+        );
+        assert_eq!(bindings.chord(ShortcutAction::Files).label(), "Alt+1");
+    }
+
+    #[test]
+    fn malformed_overrides_cannot_shadow_defaults_but_a_swap_is_valid() {
+        for malformed in ["Ctrl+", "Ctrl++K", "Ctrl+Ctrl+B", "Alt+Shift+Shift+X"] {
+            assert_eq!(Chord::parse(malformed), None);
+        }
+        assert_eq!(Chord::parse("Ctrl++"), Some(chord(true, false, false, Key::Plus)));
+        let mut overrides = BTreeMap::from([("new".into(), "Ctrl+K".into()), ("switcher".into(), "Ctrl+B".into())]);
+        assert!(KeyBindings::from_config(&overrides).overrides().is_empty());
+        overrides.insert("switcher".into(), "Ctrl+N".into());
+        assert_eq!(KeyBindings::from_config(&overrides).overrides(), overrides);
     }
 
     #[test]
@@ -554,25 +567,15 @@ mod tests {
         );
 
         let mut input = InputState::default();
-        input
-            .events
-            .push(press(Key::N, Modifiers::CTRL | Modifiers::SHIFT));
+        input.events.push(press(Key::N, Modifiers::CTRL | Modifiers::SHIFT));
         assert_eq!(take_pressed(&mut input, &KeyBindings::default()), None);
 
         let mut bindings = KeyBindings::default();
         bindings
-            .set_checked(
-                ShortcutAction::Files,
-                chord(true, false, true, Key::N),
-            )
+            .set_checked(ShortcutAction::Files, chord(true, false, true, Key::N))
             .unwrap();
         let mut input = InputState::default();
-        input
-            .events
-            .push(press(Key::N, Modifiers::CTRL | Modifiers::SHIFT));
-        assert_eq!(
-            take_pressed(&mut input, &bindings),
-            Some(ShortcutAction::Files)
-        );
+        input.events.push(press(Key::N, Modifiers::CTRL | Modifiers::SHIFT));
+        assert_eq!(take_pressed(&mut input, &bindings), Some(ShortcutAction::Files));
     }
 }

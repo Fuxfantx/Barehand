@@ -18,7 +18,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::index::SnapshotId;
 use crate::store::Store;
 
@@ -89,27 +89,66 @@ impl Patch {
 /// Per-file status/counts without generating a unified patch. Turn journaling only needs this
 /// summary; materializing changed file bodies there wastes CPU, capture disk and memory.
 ///
+/// A path with status `A` is omitted when the `from` checkpoint left it out because of ignore rules
+/// (`from` here is a turn's `before` commit): it existed before the turn, so it was not added by it.
+/// Old checkpoints have no such list and are unchanged.
+///
 /// # Errors
 /// Git runner failures or truncated structured listings.
 pub fn file_changes(store: &Store, from: &SnapshotId, to: &SnapshotId) -> Result<Vec<FileStatus>> {
+    Ok(listed_changes(store, from, to)?.0)
+}
+
+/// Keep the path records borrowed from Git's captures until we build the actual result. The flag
+/// says whether the unified diff needs a path filter too, not just the summary shown in the UI.
+fn listed_changes(store: &Store, from: &SnapshotId, to: &SnapshotId) -> Result<(Vec<FileStatus>, bool)> {
     // `--name-status` and `--numstat` with `-z`, in upstream's order (`snapshots.py:408-417`).
     let status = store
         .cmd([
             "diff",
             "--name-status",
             "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
             "-z",
             from.as_str(),
             to.as_str(),
+            "--",
         ])
         .run()?;
-    let numstat = store
-        .cmd(["diff", "--numstat", "--no-renames", "-z", from.as_str(), to.as_str()])
-        .run()?;
     status.require_complete(store.repo_dir())?;
+    let numstat = store
+        .cmd([
+            "diff",
+            "--numstat",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-z",
+            from.as_str(),
+            to.as_str(),
+            "--",
+        ])
+        .run()?;
     numstat.require_complete(store.repo_dir())?;
-    let statuses = parse_name_status(&crate::git::split_z(&status.stdout));
-    Ok(parse_numstat(&crate::git::split_z(&numstat.stdout), &statuses))
+    let invalid_path = |_| Error::Repo {
+        path: store.repo_dir().display().to_string(),
+        detail: "git diff returned a path that cannot be represented as UTF-8".into(),
+    };
+    let statuses = parse_name_status(std::str::from_utf8(&status.stdout).map_err(invalid_path)?);
+    let mut files = parse_numstat(std::str::from_utf8(&numstat.stdout).map_err(invalid_path)?, &statuses);
+    drop(statuses);
+    drop(status);
+    drop(numstat);
+    let total = files.len();
+    if files.iter().any(|f| f.status == 'A') {
+        let ignored = store.ignored_at(from)?;
+        if !ignored.is_empty() {
+            files.retain(|f| f.status != 'A' || !ignored.was_left_out(&f.path));
+        }
+    }
+    let filtered = files.len() != total;
+    Ok((files, filtered))
 }
 
 /// Diff two commits, including a bounded unified patch for the Changes view.
@@ -117,22 +156,47 @@ pub fn file_changes(store: &Store, from: &SnapshotId, to: &SnapshotId) -> Result
 /// # Errors
 /// Git runner failures or truncated structured listings.
 pub fn diff(store: &Store, from: &SnapshotId, to: &SnapshotId) -> Result<Patch> {
-    let files = file_changes(store, from, to)?;
-    let mut args = vec!["diff".to_owned()];
-    args.extend(DIFF_FLAGS.iter().map(|s| (*s).to_string()));
-    args.push(from.as_str().to_string());
-    args.push(to.as_str().to_string());
-    // Four UTF-8 bytes per character covers the displayed prefix without retaining 64 MiB.
-    let out = store.cmd(&args).stdout_limit((MAX_PATCH_CHARS * 4) as u64).run()?;
-    let mut patch = out.text();
-    let cut = truncate_chars(&mut patch, MAX_PATCH_CHARS) || out.over_limit;
+    let (files, filtered) = listed_changes(store, from, to)?;
+    let mut pending = files.as_slice();
+    let mut patch = String::new();
+    let mut over_capture_limit = false;
+    let mut cut = false;
+    while !pending.is_empty() {
+        let mut cmd = store
+            .cmd(["diff"])
+            .args(DIFF_FLAGS)
+            .args([from.as_str(), to.as_str(), "--"]);
+        if filtered {
+            // An ignored file that became visible during the turn must not appear in raw patch
+            // text when it was deliberately omitted from the changed-files listing.
+            let count = crate::store::path_batch_len(pending.iter().map(|f| f.path.as_str()));
+            let (batch, rest) = pending.split_at(count);
+            cmd = cmd.args(batch.iter().map(|f| format!(":(literal){}", f.path)));
+            pending = rest;
+        } else {
+            pending = &[];
+        }
+        // Four UTF-8 bytes per character covers the displayed prefix without retaining 64 MiB.
+        let out = cmd.stdout_limit((MAX_PATCH_CHARS * 4 - patch.len()) as u64).run()?;
+        over_capture_limit = out.over_limit;
+        let body = String::from_utf8(out.stdout).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+        if patch.is_empty() {
+            patch = body;
+        } else {
+            patch.push_str(&body);
+        }
+        if truncate_chars(&mut patch, MAX_PATCH_CHARS) || over_capture_limit {
+            cut = true;
+            break;
+        }
+    }
     Ok(Patch {
         from: from.clone(),
         to: to.clone(),
         files,
         patch,
         cut,
-        over_capture_limit: out.over_limit,
+        over_capture_limit,
     })
 }
 
@@ -178,27 +242,23 @@ pub fn diff_turns(store: &mut Store, turn_a: u32, turn_b: u32) -> Result<Patch> 
 
 /// `git diff --name-status --no-renames -z` fields: a flat `status NUL path NUL …` list
 /// (`snapshots.py:424-426` pairs them the same way).
-fn parse_name_status(fields: &[String]) -> BTreeMap<String, char> {
+fn parse_name_status(list: &str) -> BTreeMap<&str, char> {
     let mut out = BTreeMap::new();
-    let mut i = 0usize;
-    while i + 1 < fields.len() {
-        let Some(field) = fields.get(i) else { break };
+    let mut fields = list.split_terminator('\0');
+    while let (Some(field), Some(path)) = (fields.next(), fields.next()) {
         // A score-suffixed status (`R100`) cannot appear because renames are off, but the digit tail is
         // dropped anyway so a caller that turns them on does not mis-key the map.
         let letter = field.chars().next().unwrap_or('M');
-        if let Some(path) = fields.get(i + 1) {
-            out.insert(path.clone(), letter);
-        }
-        i += 2;
+        out.insert(path, letter);
     }
     out
 }
 
 /// `git diff --numstat --no-renames -z` records: `added TAB deleted TAB path`
 /// (`snapshots.py:412-413`).
-fn parse_numstat(rows: &[String], statuses: &BTreeMap<String, char>) -> Vec<FileStatus> {
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
+fn parse_numstat(list: &str, statuses: &BTreeMap<&str, char>) -> Vec<FileStatus> {
+    let mut out = Vec::with_capacity(statuses.len());
+    for row in list.split_terminator('\0') {
         // The second split must take the *remainder*. Splitting the first field again yields nothing,
         // which is how every listing came back empty while the patch text was fine — the shape is
         // asserted in `tests below` because git gives no error for it.
@@ -241,16 +301,10 @@ mod tests {
     /// Exactly the bytes measured from `git 2.56.0.windows.4` on a rename-shaped change.
     #[test]
     fn name_status_and_numstat_pair_up_the_measured_records() {
-        let statuses = parse_name_status(&[
-            "A".to_string(),
-            "new.txt".to_string(),
-            "D".to_string(),
-            "old.txt".to_string(),
-        ]);
+        let statuses = parse_name_status("A\0new.txt\0D\0old.txt\0");
         assert_eq!(statuses.get("new.txt"), Some(&'A'));
         assert_eq!(statuses.get("old.txt"), Some(&'D'));
-        let rows = vec!["2\t0\tnew.txt".to_string(), "0\t2\told.txt".to_string()];
-        let files = parse_numstat(&rows, &statuses);
+        let files = parse_numstat("2\t0\tnew.txt\x000\t2\told.txt\0", &statuses);
         assert_eq!(files.len(), 2, "the listing must not come back empty: {files:?}");
         assert_eq!(
             files[0],
@@ -268,8 +322,8 @@ mod tests {
 
     #[test]
     fn a_binary_row_is_dash_dash_and_keeps_its_status() {
-        let statuses = parse_name_status(&["M".to_string(), "logo.png".to_string()]);
-        let files = parse_numstat(&["-\t-\tlogo.png".to_string()], &statuses);
+        let statuses = parse_name_status("M\0logo.png\0");
+        let files = parse_numstat("-\t-\tlogo.png\0", &statuses);
         assert_eq!(files.len(), 1);
         let f = &files[0];
         assert!(f.binary);
@@ -279,9 +333,11 @@ mod tests {
 
     #[test]
     fn a_path_containing_tabs_and_spaces_is_not_invented() {
-        // `git status` quotes such names; `diff --numstat -z` does not, so the last tab is the split.
-        let statuses = parse_name_status(&["M".to_string(), "two words.txt".to_string()]);
-        let files = parse_numstat(&["1\t1\ttwo words.txt".to_string()], &statuses);
+        // With `-z` git prints `added TAB deleted TAB path` unquoted; `split_once` takes the
+        // remainder after the second tab, so spaces (and tabs, on volumes that allow them) in
+        // the path stay intact.
+        let statuses = parse_name_status("M\0two words.txt\0");
+        let files = parse_numstat("1\t1\ttwo words.txt\0", &statuses);
         assert_eq!(files[0].path, "two words.txt");
         assert_eq!(files[0].status, 'M');
     }
@@ -289,10 +345,10 @@ mod tests {
     #[test]
     fn ragged_records_are_skipped_rather_than_guessed() {
         let empty = BTreeMap::new();
-        assert!(parse_numstat(&["no tabs here".to_string()], &empty).is_empty());
-        assert!(parse_numstat(&["1\tonly-one-tab".to_string()], &empty).is_empty());
+        assert!(parse_numstat("no tabs here\0", &empty).is_empty());
+        assert!(parse_numstat("1\tonly-one-tab\0", &empty).is_empty());
         // A trailing status with no path leaves the map as it was.
-        assert!(parse_name_status(&["A".to_string()]).is_empty());
-        assert!(parse_name_status(&[]).is_empty());
+        assert!(parse_name_status("A\0").is_empty());
+        assert!(parse_name_status("").is_empty());
     }
 }

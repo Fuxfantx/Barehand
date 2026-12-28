@@ -6,33 +6,40 @@
 //! big patch never holds a frame; confirmed restores run on a separate worker. A 20,000-turn session
 //! keeps one `Entry` per row here — a label, two hashes and a time — not a patch per row.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::mpsc::TryRecvError;
 
 use barehand_core::config::Language;
-use barehand_snapshot::{Entry, Layout, Patch, Policy, Restore, Store, patch, preview, restore};
+use barehand_snapshot::{Entry, Layout, Patch, Policy, Store, patch, preview, restore};
 use barehand_ui::fonts;
 use barehand_ui::icons::IconCache;
+use barehand_ui::motion;
 use barehand_ui::theme::Palette;
-use barehand_ui::widgets::{self, ButtonKind, layout_text, paint_galley};
-use egui::{Color32, Context, CursorIcon, FontId, Pos2, Rect, Sense, Ui, Vec2};
+use barehand_ui::widgets::{self, ButtonKind, SegFit, SegMetrics, SegOption, fold_body, layout_text, paint_galley};
+use egui::{Color32, Context, CursorIcon, FontId, Id, Pos2, Rect, Sense, Ui, Vec2};
 
+use super::workbench_header;
 use crate::gui::background;
 use crate::gui::changes_diff::{self, FileDiff};
 use crate::gui::i18n::t;
-use super::workbench_header;
 
 /// Every list row (and its hover/selection wash) keeps the same 18 px inset as Git rows.
 const CHANGES_LIST_INSET: f32 = 18.0;
-/// The checkpoint row's labels keep their own 10 px inset inside the 18 px wash, so the title
-/// and Turn label never touch the rounded hover/selection edge. Ten is the same inner inset the
-/// expanded diff block uses, and less than the outer inset so the wash still reads as the row
-/// boundary; the page heading and refresh control stay on the 18 px outer edge.
+/// Inner label inset inside the 18 px row wash, matching the expanded diff block so labels never
+/// touch the rounded wash edge and the wash still reads as the row boundary.
 const CHANGES_ROW_INNER_INSET: f32 = 10.0;
-/// The checkpoint rows and the footer actions need a little air between them.
+/// Gap between the checkpoint rows and the footer actions.
 const CHANGES_ACTIONS_GAP: f32 = 16.0;
+/// Every file row and the table header above them share this height, so their labels sit on one
+/// horizontal centre instead of the header's smaller box floating above the rows.
+const CHANGES_ROW_HEIGHT: f32 = 28.0;
+/// Maximum receipts kept for the current and for each stashed conversation/folder context.
+const MAX_RECOVERIES: usize = 16;
+/// Saved conversation/folder pairs, evicted oldest-saved first so leaving a conversation does
+/// not lose its "Put it back" offer while the file still matches the reverted version.
+const MAX_SAVED_RECEIPT_CONTEXTS: usize = 8;
 
 /// "Turn 3" / "第 3 轮".
 fn turn_text(language: Language, turn: u32) -> String {
@@ -74,13 +81,13 @@ fn patch_fingerprint(patch: &str) -> (usize, u64) {
     (patch.len(), hash)
 }
 
-/// What a background preview answers: the plan plus the turn and policy it was computed for, so an
+/// What a background preview answers: the summary plus the turn and policy it was computed for, so an
 /// answer that was superseded while it ran (the person changed the policy or picked another turn)
 /// can never be shown as the current plan.
 struct PreviewOutcome {
     turn: u32,
     policy: Policy,
-    result: Result<Restore, String>,
+    result: Result<String, String>,
 }
 
 /// A preview running off the UI thread. Dropping it cancels its worker and ignores a late answer.
@@ -138,13 +145,26 @@ pub(crate) struct ChangesState {
     selected: Option<u32>,
     patch: Option<Patch>,
     diffs: Vec<FileDiff>,
+    /// The table of the turn that was just left, kept only while its departure plays out: a stale
+    /// ghost replays it for one exit instead of the whole table vanishing in the frame the
+    /// selection changed. Released when the exit clock ends, or when another departure replaces it.
+    leaving: Option<LeavingTurn>,
+    /// Last measured bounds of the live checkpoint table, so a departing ghost starts at the exact
+    /// place the table stood and its departure viewport never reaches the checkpoint list above it.
+    table_rect: Option<Rect>,
+    /// Viewport passed to `motion::remember_departure` on the last captured departure.
+    last_departure_viewport: Option<Rect>,
+    /// Last context that drew the panel, so `release_payloads` (which has no context argument) can
+    /// still cancel pending departure cache entries.
+    last_ctx: Option<Context>,
     /// Fingerprint of the released patch, so reopening the same checkpoint keeps expanded files
     /// without retaining the patch and parsed diffs while the drawer is closed.
     released_patch: Option<(Option<u32>, usize, u64)>,
     error: Option<String>,
     policy: Policy,
     confirm: Option<u32>,
-    plan: Option<Restore>,
+    /// The confirmation only displays a summary; the worker revalidates the checkpoint on apply.
+    plan: Option<String>,
     /// The preview currently being computed for `confirm`; `None` once its plan (or error) landed.
     preview: Option<PendingPreview>,
     result: Option<String>,
@@ -158,8 +178,40 @@ pub(crate) struct ChangesState {
     /// Pending single-file confirmation or recovery action, kept across redraws.
     file_action: Option<FileAction>,
     recoveries: std::collections::VecDeque<FileAction>,
+    /// Receipts for other conversation/folder pairs: leaving a conversation stashes them here and
+    /// returning restores them, so "Put it back" survives a switch while the file still matches.
+    saved_recoveries: HashMap<(PathBuf, PathBuf), std::collections::VecDeque<FileAction>>,
+    /// The same keys in the order they were last saved, so the cap drops the conversation left
+    /// longest ago instead of whichever key the map happens to yield first.
+    saved_recoveries_order: std::collections::VecDeque<(PathBuf, PathBuf)>,
     file_job: Option<PendingRestore>,
+    /// Last undo presentation painted (loading or plan summary), kept for the duration of the
+    /// confirmation fold so closing frames never measure an empty shell.
+    undo_retained: Option<(Language, String)>,
+    /// Eased crossfade between the loading line (0) and the plan summary (1).
+    undo_plan_mix: f32,
+    /// Last action result line, kept while its fold closes.
+    result_retained: Option<String>,
+    /// Last error line, kept while its fold closes.
+    error_retained: Option<String>,
 }
+
+/// A checkpoint table that is leaving after another turn was selected or the open turn was
+/// collapsed: the turn it belonged to, its data, and the time it was parked on.
+struct LeavingTurn {
+    turn: Option<u32>,
+    patch: Option<Patch>,
+    diffs: Vec<FileDiff>,
+    /// The measured bounds the live table occupied before it was parked.
+    rect: Option<Rect>,
+    /// The file bodies that were open on the table being left, so the ghost replays them open.
+    expanded: HashSet<usize>,
+    parked_at: f64,
+}
+
+/// How long a leaving checkpoint table is retained: the exit slide plus the entrance that
+/// follows it (`motion::DEPARTURE_EXIT_SECONDS` + `motion::DEPARTURE_ENTER_SECONDS`).
+const TURN_DEPARTURE_SECONDS: f32 = motion::DEPARTURE_EXIT_SECONDS + motion::DEPARTURE_ENTER_SECONDS;
 
 struct PendingRestore {
     session: PathBuf,
@@ -182,6 +234,10 @@ impl Default for ChangesState {
             selected: None,
             patch: None,
             diffs: Vec::new(),
+            leaving: None,
+            table_rect: None,
+            last_departure_viewport: None,
+            last_ctx: None,
             released_patch: None,
             error: None,
             policy: Policy::Merge,
@@ -195,7 +251,13 @@ impl Default for ChangesState {
             slot: background::Slot::empty(),
             file_action: None,
             recoveries: Default::default(),
+            saved_recoveries: Default::default(),
+            saved_recoveries_order: Default::default(),
             file_job: None,
+            undo_retained: None,
+            undo_plan_mix: 0.0,
+            result_retained: None,
+            error_retained: None,
         }
     }
 }
@@ -214,6 +276,7 @@ impl ChangesState {
         let slot_had_result = self.slot.pending();
         let heavy = self.patch.is_some()
             || !self.diffs.is_empty()
+            || self.leaving.is_some()
             || self.plan.is_some()
             || self.confirm.is_some()
             || self.preview.is_some();
@@ -226,12 +289,29 @@ impl ChangesState {
             self.released_patch = Some((self.selected, len, hash));
         }
         self.diffs.clear();
+        // A departure ghost belongs to the closed frame; the drawer has left.
+        self.cancel_departure();
+        self.table_rect = None;
+        self.last_departure_viewport = None;
         self.plan = None;
         self.confirm = None;
         self.preview = None;
         self.result = None;
+        self.undo_retained = None;
+        self.undo_plan_mix = 0.0;
+        self.result_retained = None;
         self.file_action = None;
         self.needs_refresh = true;
+    }
+
+    /// At most one table can be leaving. Retire its shapes with its data, even if a long frame
+    /// skips the last sample of the departure clock.
+    fn cancel_departure(&mut self) {
+        if let Some(leaving) = self.leaving.take()
+            && let Some(ctx) = &self.last_ctx
+        {
+            motion::cancel_departure(ctx, turn_departure_key(leaving.turn));
+        }
     }
 
     /// Refresh and open the undo confirmation for the latest checkpoint.
@@ -251,13 +331,56 @@ impl ChangesState {
         }
         // Bind the two paths as one key, before collecting results. Changing sessions in the
         // same working folder also changes snapshots.json and every pending confirmation.
+        self.cancel_departure();
+        let mut saved = std::mem::take(&mut self.saved_recoveries);
+        let mut order = std::mem::take(&mut self.saved_recoveries_order);
+        if let (Some(old_session), Some(old_workdir)) = (&self.session, &self.requested_for)
+            && !self.recoveries.is_empty()
+        {
+            Self::remember_recoveries(
+                &mut saved,
+                &mut order,
+                (old_session.clone(), old_workdir.clone()),
+                std::mem::take(&mut self.recoveries),
+            );
+        }
+        let recoveries = match (session, workdir) {
+            (Some(session), Some(workdir)) => {
+                let key = (session.to_path_buf(), workdir.to_path_buf());
+                order.retain(|known| known != &key);
+                saved.remove(&key)
+            }
+            _ => None,
+        };
         *self = Self {
             session: session.map(Path::to_owned),
             requested_for: workdir.map(Path::to_owned),
             policy: self.policy,
             file_job: self.file_job.take(),
+            recoveries: recoveries.unwrap_or_default(),
+            saved_recoveries: saved,
+            saved_recoveries_order: order,
             ..Default::default()
         };
+    }
+
+    /// Stash `receipts` under the conversation/folder pair the person has left, then drop the
+    /// least recently saved pair when the cap is reached.
+    fn remember_recoveries(
+        saved: &mut HashMap<(PathBuf, PathBuf), std::collections::VecDeque<FileAction>>,
+        order: &mut std::collections::VecDeque<(PathBuf, PathBuf)>,
+        key: (PathBuf, PathBuf),
+        receipts: std::collections::VecDeque<FileAction>,
+    ) {
+        order.retain(|known| known != &key);
+        order.push_back(key.clone());
+        saved.insert(key, receipts);
+        while saved.len() > MAX_SAVED_RECEIPT_CONTEXTS {
+            let Some(oldest) = order.pop_front() else {
+                break;
+            };
+            saved.remove(&oldest);
+        }
     }
 
     /// Read the manifest and the patch of `selected` (the latest checkpoint when `None`).
@@ -275,19 +398,18 @@ impl ChangesState {
                 None => (None, None),
             };
             let entries = std::mem::take(&mut store.manifest_mut().entries);
-            // Parsing the (already bounded) patch here keeps the UI thread out of the work.
-            let diffs = patch
-                .as_ref()
-                .map(|patch| changes_diff::parse(&patch.patch))
-                .unwrap_or_default();
-            Ok::<_, String>((entries, turn, patch, diffs, error))
+            Ok::<_, String>((entries, turn, patch, error))
         });
         match outcome {
-            Ok((entries, selected, patch, diffs, error)) => Readout {
+            Ok((entries, selected, patch, error)) => Readout {
                 entries,
                 selected,
+                // Inline character comparisons are worker work, but need no repository lock.
+                diffs: patch
+                    .as_ref()
+                    .map(|p| changes_diff::parse(&p.patch))
+                    .unwrap_or_default(),
                 patch,
-                diffs,
                 error,
             },
             Err(error) => Readout {
@@ -339,15 +461,25 @@ impl ChangesState {
                         (None, None) => true,
                         (Some(_), None) => false,
                     };
+                if !same_patch {
+                    // A new file can occupy the old index after a refresh. Do not reveal a different
+                    // file or leave a pending destructive action attached to the wrong disclosure.
+                    self.expanded.retain(|&index| {
+                        let old = self.patch.as_ref().and_then(|p| p.files.get(index));
+                        let new = readout.patch.as_ref().and_then(|p| p.files.get(index));
+                        old.zip(new).is_some_and(|(a, b)| a.path == b.path)
+                    });
+                    self.file_action = None;
+                }
+                if !same_patch || self.patch.is_none() {
+                    // Equal refreshes retain the parsed payload and its measured wrap heights.
+                    self.diffs = readout.diffs;
+                }
                 self.entries = readout.entries;
                 self.selected = readout.selected;
                 self.patch = readout.patch;
-                self.diffs = readout.diffs;
                 self.released_patch = None;
                 self.error = readout.error;
-                if !same_patch {
-                    self.expanded.clear();
-                }
             }
             Some(Err(error)) => {
                 self.clear();
@@ -362,11 +494,16 @@ impl ChangesState {
         self.selected = None;
         self.patch = None;
         self.diffs.clear();
+        self.cancel_departure();
+        self.table_rect = None;
         self.released_patch = None;
         self.expanded.clear();
         self.confirm = None;
         self.plan = None;
         self.preview = None;
+        self.undo_retained = None;
+        self.undo_plan_mix = 0.0;
+        self.result_retained = None;
         self.file_action = None;
     }
 
@@ -376,12 +513,41 @@ impl ChangesState {
         self.slot = background::Slot::empty();
     }
 
+    /// Park the table currently on screen as the departure ghost before it is replaced. Called
+    /// just before the selection changes, with the frame time, so the old turn's heading, file
+    /// rows and expanded diffs replay for one exit instead of vanishing in a frame.
+    fn park_leaving(&mut self, now: f64) {
+        self.cancel_departure();
+        if self.patch.is_none() && self.diffs.is_empty() {
+            return;
+        }
+        self.leaving = Some(LeavingTurn {
+            turn: self.selected,
+            patch: self.patch.take(),
+            diffs: std::mem::take(&mut self.diffs),
+            rect: self.table_rect.take(),
+            expanded: std::mem::take(&mut self.expanded),
+            parked_at: now,
+        });
+    }
+
+    /// Drop the parked table once its exit clock has run out, so a stale ghost is not retained
+    /// past the transition (nor kept showing if the panel draws nothing for a while).
+    fn expire_leaving(&mut self, now: f64) {
+        if let Some(leaving) = &self.leaving
+            && now - leaving.parked_at >= f64::from(TURN_DEPARTURE_SECONDS)
+        {
+            self.cancel_departure();
+        }
+    }
+
     /// Show one turn's patch; the worker diffs it.
-    fn select(&mut self, turn: u32) {
+    fn select(&mut self, turn: u32, now: f64) {
         // A readout for the turn being left may already have landed; `collect` runs before the
         // next `request`, so leaving it in the slot would publish the old turn again.
         self.drop_queued_read();
         self.auto_confirm = false;
+        self.park_leaving(now);
         self.selected = Some(turn);
         self.confirm = None;
         self.plan = None;
@@ -391,10 +557,24 @@ impl ChangesState {
         // The patch on screen belongs to the turn being left; the heading is painted from the
         // new selection, so keeping it would label the old turn's files with the new turn.
         self.patch = None;
-        self.diffs.clear();
         self.released_patch = None;
+        // The new turn's file indices have nothing to do with the old turn's open files.
         self.expanded.clear();
         self.needs_refresh = true;
+    }
+
+    /// The open turn was clicked again: close it, keeping its table as the departure ghost so it
+    /// fades and sinks instead of disappearing in the click frame.
+    fn collapse(&mut self, now: f64) {
+        self.drop_queued_read();
+        self.park_leaving(now);
+        self.selected = None;
+        self.confirm = None;
+        self.plan = None;
+        self.preview = None;
+        self.result = None;
+        self.expanded.clear();
+        self.file_action = None;
     }
 
     /// Open the confirmation for `turn` immediately and compute its plan on a background worker.
@@ -418,7 +598,11 @@ impl ChangesState {
                 preview(&mut store, turn, policy).map_err(|error| error.to_string())
             });
             // The receiver may already be gone (the panel was closed); the outcome is then moot.
-            let _ = sender.send(PreviewOutcome { turn, policy, result });
+            let _ = sender.send(PreviewOutcome {
+                turn,
+                policy,
+                result: result.map(|plan| plan.summary()),
+            });
         });
         match started {
             Ok(worker) => {
@@ -433,7 +617,7 @@ impl ChangesState {
     }
 
     /// Take the preview's answer if it landed. A result for a turn or policy that is no longer
-    /// current is dropped; a failure closes the confirmation exactly as the synchronous preview did.
+    /// current is dropped; a failure closes the confirmation and reports the error.
     fn poll_preview(&mut self) {
         let Some(pending) = self.preview.as_mut() else {
             return;
@@ -454,6 +638,7 @@ impl ChangesState {
         match outcome.result {
             Ok(plan) => {
                 self.plan = Some(plan);
+                self.undo_retained = None;
                 self.error = None;
             }
             Err(error) => {
@@ -573,9 +758,24 @@ impl ChangesState {
                 if same {
                     self.recoveries.retain(|item| Some(&item.path) != job.path.as_ref());
                 }
-                if same && let Some(receipt) = receipt {
-                    self.recoveries.push_front(receipt);
-                    self.recoveries.truncate(16);
+                if let Some(receipt) = receipt {
+                    if same {
+                        self.recoveries.push_front(receipt);
+                        self.recoveries.truncate(MAX_RECOVERIES);
+                    } else {
+                        // The restore finished after the person left that conversation: keep the
+                        // receipt under its own folder so returning still offers "Put it back".
+                        let key = (job.session.clone(), job.workdir.clone());
+                        let mut entry = self.saved_recoveries.remove(&key).unwrap_or_default();
+                        entry.push_front(receipt);
+                        entry.truncate(MAX_RECOVERIES);
+                        Self::remember_recoveries(
+                            &mut self.saved_recoveries,
+                            &mut self.saved_recoveries_order,
+                            key,
+                            entry,
+                        );
+                    }
                 }
                 Ok(None)
             }
@@ -595,6 +795,27 @@ fn load_patch(store: &Store, entries: &[Entry], turn: u32) -> (Option<Patch>, Op
         Err(error) => (None, Some(error.to_string())),
     }
 }
+
+/// One 18 px status/notice line at the list's 18 px inset. `ui.weak` and a painted galley at the
+/// cursor top both inherit a 34 px horizontal row, which would leave 16 px of blank below a
+/// one-line message.
+fn status_line(ui: &mut Ui, width: f32, text: &str, color: Color32) {
+    let galley = layout_text(
+        ui.ctx(),
+        text,
+        FontId::new(12.0, fonts::regular()),
+        color,
+        width,
+        Some(18.0),
+    );
+    let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), galley.size().y), Sense::hover());
+    paint_galley(
+        &ui.painter().clone(),
+        Pos2::new(row.left() + CHANGES_LIST_INSET, row.top()),
+        galley,
+    );
+}
+
 fn label_width(ui: &Ui, text: &str, size: f32) -> f32 {
     ui.painter()
         .layout_no_wrap(text.to_owned(), FontId::new(size, fonts::regular()), Color32::WHITE)
@@ -638,19 +859,8 @@ fn policy_controls(ui: &mut Ui, width: f32, policy: Policy, palette: Palette, la
                 if small_button(ui, t(language, "Undo these", "撤销这些"), true, false, palette) {
                     undo = true;
                 }
-                let merge = policy == Policy::Merge;
-                let force = policy == Policy::Force;
-                if small_button(
-                    ui,
-                    t(language, "Keep my later edits", "保留我后来的修改"),
-                    merge,
-                    false,
-                    palette,
-                ) {
-                    next = Policy::Merge;
-                }
-                if small_button(ui, t(language, "Overwrite", "覆盖"), force, false, palette) {
-                    next = Policy::Force;
+                if let Some(choice) = policy_segment(ui, policy, palette, language) {
+                    next = choice;
                 }
             });
         });
@@ -658,54 +868,46 @@ fn policy_controls(ui: &mut Ui, width: f32, policy: Policy, palette: Palette, la
     (undo, next)
 }
 
-fn empty(ui: &mut Ui, icons: &mut IconCache, palette: Palette, title: &str, body: &str) {
-    let ctx = ui.ctx().clone();
-    let available = ui.available_size();
-    ui.add_space(((available.y - 130.0) * 0.5).max(24.0));
-    let width = (available.x - 36.0).max(120.0);
-    let left = ui.cursor().min.x + 18.0;
-    let top = ui.cursor().min;
-    let painter = ui.painter().clone();
-    icons.paint(
-        &ctx,
-        &painter,
-        "rewind",
-        Rect::from_center_size(Pos2::new(left + width * 0.5, top.y + 20.0), Vec2::splat(28.0)),
-        palette.muted,
-    );
-    let title_galley = layout_text(
-        &ctx,
-        title,
-        FontId::new(14.0, fonts::named(fonts::SEMIBOLD)),
-        palette.ink,
-        width,
-        Some(20.0),
-    );
-    paint_galley(
-        &painter,
-        Pos2::new(left + (width - title_galley.size().x).max(0.0) * 0.5, top.y + 46.0),
-        title_galley,
-    );
-    let body_galley = layout_text(
-        &ctx,
-        body,
-        FontId::new(12.5, fonts::regular()),
-        palette.muted,
-        (width - 30.0).max(100.0),
-        Some(18.0),
-    );
-    paint_galley(
-        &painter,
-        Pos2::new(left + (width - body_galley.size().x).max(0.0) * 0.5, top.y + 72.0),
-        body_galley,
-    );
-    ui.allocate_space(Vec2::new(available.x, 130.0));
+/// The undo policy as the shared segmented pill: its inner plate slides between "Keep my later
+/// edits" and "Overwrite" on the row clock instead of one button changing its kind in a frame.
+/// A pill narrower than the row hugs its right edge (the Settings grammar); on a narrow row it
+/// wraps under "Undo these" and stretches across the row, so both labels stay readable.
+fn policy_segment(ui: &mut Ui, policy: Policy, palette: Palette, language: Language) -> Option<Policy> {
+    let metrics = SegMetrics {
+        padding_x: 10.0,
+        ..SegMetrics::compact()
+    };
+    let labels = [
+        t(language, "Keep my later edits", "保留我后来的修改"),
+        t(language, "Overwrite", "覆盖"),
+    ];
+    let options = labels.map(|label| SegOption { label, glyph: None });
+    let natural = widgets::seg_width(ui, &options, metrics);
+    // The pill spans the content width when it does not fit beside the Undo button, and otherwise
+    // keeps its measured width, right-aligned to the row edge.
+    let available = ui.available_width().max(0.0);
+    let pill_width = natural.min(available);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(pill_width.max(1.0), 28.0), Sense::hover());
+    let selected = usize::from(policy == Policy::Force);
+    let clicked = widgets::paint_segmented(
+        ui,
+        rect,
+        widgets::SegControl {
+            options: &options,
+            selected,
+            metrics,
+            id: "changes-undo-policy",
+        },
+        palette,
+        None,
+        SegFit::Natural,
+    )?;
+    Some(if clicked == 0 { Policy::Merge } else { Policy::Force })
 }
 
 fn checkpoint_labels(ui: &Ui, rect: Rect, title: &str, turn: &str, palette: Palette) {
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-    // The caller has already inset the row (and its wash) by 18 px; this second, inner inset
-    // keeps the text off the wash edge without moving the wash itself.
+    // Inset the text inside the already-inset row wash without moving the wash itself.
     let inset = CHANGES_ROW_INNER_INSET.min(rect.width() * 0.5);
     let inner = Rect::from_min_max(
         Pos2::new(rect.left() + inset, rect.top()),
@@ -741,16 +943,17 @@ fn checkpoint_row_rect(outer: Rect) -> Rect {
 }
 
 fn changes_columns(width: f32) -> [f32; 3] {
-    let status = 26.0;
-    let counts = 86.0;
-    // The right-hand disclosure gutter belongs to every file row, so reserve it in the path column
-    // rather than letting the chevron sit on top of the change counts.
-    let disclosure = 18.0;
-    let path = (width - status - counts - disclosure - 14.0).max(40.0);
+    // Preserve the wide layout. On narrow drawers release the 14px breathing room first,
+    // then share the remainder without ever painting counts under the disclosure chevron.
+    let available = (width - 18.0).max(0.0);
+    let status = (available * 0.2).min(26.0);
+    let counts = ((available - status) * 0.55).min(86.0);
+    let free = available - status - counts;
+    let path = free - (free - 40.0).clamp(0.0, 14.0);
     [status, path, counts]
 }
 
-fn changes_header_label(ui: &mut Ui, x: f32, column: f32, y: f32, text: &str, palette: Palette) {
+fn changes_header_label(ui: &mut Ui, x: f32, column: f32, y: f32, text: &str, palette: Palette, right_aligned: bool) {
     let galley = widgets::truncated_line(
         ui.ctx(),
         text,
@@ -758,32 +961,49 @@ fn changes_header_label(ui: &mut Ui, x: f32, column: f32, y: f32, text: &str, pa
         palette.faint,
         (column - 6.0).max(0.0),
     );
+    // The counts below are right-aligned in their column; the "Change" heading follows them.
+    let text_x = if right_aligned {
+        x + column - 6.0 - galley.size().x
+    } else {
+        x
+    };
     widgets::paint_galley_text_band_centered(
-        &ui.painter()
-            .with_clip_rect(Rect::from_min_size(Pos2::new(x, y), Vec2::new(column, 22.0))),
-        x,
-        y + 11.0,
+        &ui.painter().with_clip_rect(Rect::from_min_size(
+            Pos2::new(x, y),
+            Vec2::new(column, CHANGES_ROW_HEIGHT),
+        )),
+        text_x,
+        y + CHANGES_ROW_HEIGHT * 0.5,
         galley,
     );
 }
 
+/// Keep the horizontal row's vertical centring without creating a child Ui for every file.
+fn table_row_rect(ui: &mut Ui, width: f32) -> Rect {
+    let height = ui.spacing().interact_size.y.max(CHANGES_ROW_HEIGHT);
+    let (_, slot) = ui.allocate_space(Vec2::new(ui.available_width(), height));
+    Rect::from_min_size(
+        Pos2::new(
+            slot.left() + CHANGES_LIST_INSET,
+            slot.center().y - CHANGES_ROW_HEIGHT * 0.5,
+        ),
+        Vec2::new(width, CHANGES_ROW_HEIGHT),
+    )
+}
+
 fn changes_table_header(ui: &mut Ui, width: f32, palette: Palette, language: Language) {
+    let rect = table_row_rect(ui, width);
     let columns = changes_columns(width);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.add_space(18.0);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
-        // The status glyph is a one-character column and cannot show a readable heading. Leaving
-        // that header cell empty is better than a permanent `St…` ellipsis.
-        let mut x = rect.left() + columns[0];
-        for (label, column) in [
-            (t(language, "File", "文件"), columns[1]),
-            (t(language, "Change", "改动"), columns[2]),
-        ] {
-            changes_header_label(ui, x, column, rect.top(), label, palette);
-            x += column;
-        }
-    });
+    // The status glyph is a one-character column and cannot show a readable heading. Leaving
+    // that header cell empty is better than a permanent `St…` ellipsis.
+    let mut x = rect.left() + columns[0];
+    for (label, column, right_aligned) in [
+        (t(language, "File", "文件"), columns[1], false),
+        (t(language, "Change", "改动"), columns[2], true),
+    ] {
+        changes_header_label(ui, x, column, rect.top(), label, palette, right_aligned);
+        x += column;
+    }
 }
 
 fn changes_file_row(
@@ -795,6 +1015,10 @@ fn changes_file_row(
     palette: Palette,
     language: Language,
 ) -> bool {
+    let rect = table_row_rect(ui, width);
+    if !ui.is_rect_visible(rect) {
+        return false;
+    }
     let columns = changes_columns(width);
     let status_color = match file.status {
         'A' => palette.ok,
@@ -803,67 +1027,62 @@ fn changes_file_row(
         _ => palette.muted,
     };
     let row_id = ui.make_persistent_id(("changes-file-row", index));
-    let mut clicked = false;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.add_space(18.0);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::hover());
-        let response = ui.interact(rect, row_id, Sense::click());
-        widgets::paint_row(ui, rect, &response, false, palette);
-        let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-        if ui.is_rect_visible(rect) {
-            let status = layout_text(
-                ui.ctx(),
-                &file.status.to_string(),
-                FontId::new(11.0, fonts::named(fonts::MONO)),
-                status_color,
-                columns[0],
-                None,
-            );
-            // Status, path, binary/count label and the disclosure chevron all share the row's
-            // optical midline; ink-centering the text would lift labels with descenders off it.
-            widgets::paint_galley_midline_centered(&painter, rect.left(), rect.center().y, status);
-            let name = widgets::truncated_line(
-                ui.ctx(),
-                &file.path,
-                FontId::new(12.0, fonts::regular()),
-                palette.ink,
-                (columns[1] - 8.0).max(20.0),
-            );
-            widgets::paint_galley_midline_centered(&painter, rect.left() + columns[0], rect.center().y, name);
-            let counts = if file.binary {
-                t(language, "binary", "二进制").to_owned()
-            } else {
-                format!("+{} −{}", file.added, file.deleted)
-            };
-            let counts = widgets::truncated_line(
-                ui.ctx(),
-                &counts,
-                FontId::new(11.0, fonts::regular()),
-                palette.faint,
-                (columns[2] - 4.0).max(20.0),
-            );
-            widgets::paint_galley_midline_centered(
-                &painter,
-                rect.left() + columns[0] + columns[1],
-                rect.center().y,
-                counts,
-            );
-            widgets::disclosure(
-                ui,
-                ui.painter(),
-                response.id.with("changes-file-disclosure"),
-                Pos2::new(rect.right() - 11.0, rect.center().y),
-                open,
-                palette.faint,
-            );
-        }
-        clicked = response
+    let response = ui.is_enabled().then(|| ui.interact(rect, row_id, Sense::click()));
+    if let Some(response) = &response {
+        widgets::paint_row(ui, rect, response, false, palette);
+    }
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    let status = layout_text(
+        ui.ctx(),
+        &file.status.to_string(),
+        FontId::new(11.0, fonts::named(fonts::MONO)),
+        status_color,
+        columns[0],
+        None,
+    );
+    // Status, path, binary/count label and the disclosure chevron all share the row's
+    // optical midline; ink-centering the text would lift labels with descenders off it.
+    widgets::paint_galley_midline_centered(&painter, rect.left(), rect.center().y, status);
+    let name = widgets::truncated_line(
+        ui.ctx(),
+        &file.path,
+        FontId::new(12.0, fonts::regular()),
+        palette.ink,
+        (columns[1] - 6.0).max(0.0),
+    );
+    widgets::paint_galley_midline_centered(&painter, rect.left() + columns[0], rect.center().y, name);
+    let counts = if file.binary {
+        t(language, "binary", "二进制").to_owned()
+    } else {
+        format!("+{} −{}", file.added, file.deleted)
+    };
+    let counts = widgets::truncated_line(
+        ui.ctx(),
+        &counts,
+        FontId::new(11.0, fonts::regular()),
+        palette.faint,
+        (columns[2] - 6.0).max(0.0),
+    );
+    widgets::paint_galley_midline_centered(
+        &painter,
+        rect.left() + columns[0] + columns[1] + columns[2] - 6.0 - counts.size().x,
+        rect.center().y,
+        counts,
+    );
+    widgets::disclosure(
+        ui,
+        ui.painter(),
+        row_id.with("changes-file-disclosure"),
+        Pos2::new(rect.right() - 11.0, rect.center().y),
+        open,
+        palette.faint,
+    );
+    response.is_some_and(|response| {
+        response
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(t(language, "Show or hide this file's diff", "展开或收起此文件的差异"))
-            .clicked();
-    });
-    clicked
+            .clicked()
+    })
 }
 
 pub(crate) fn draw(
@@ -876,30 +1095,40 @@ pub(crate) fn draw(
     language: Language,
 ) {
     state.set_context(session, workdir);
+    state.last_ctx = Some(ui.ctx().clone());
+    let now = ui.input(|input| input.time);
+    state.expire_leaving(now);
     // A preview may have landed since `collect` ran (or the caller drew without collecting): take
     // it before deciding what the confirmation shows this frame.
     state.poll_preview();
     if state.auto_confirm && !state.needs_refresh && !state.slot.pending() && !state.busy() {
         state.auto_confirm = false;
         if let (Some(session), Some(workdir)) = (session, workdir)
-            && let Some(turn) = state.entries.last().map(|entry| entry.turn)
+            && let Some(turn) = state.selected
+            && state.entries.last().is_some_and(|entry| entry.turn == turn)
+            && state.patch.is_some()
         {
-            state.selected = Some(turn);
+            // request_undo_latest cleared the old selection before reading. The incoming patch
+            // is the live confirmation target, not a departing table.
             state.open_confirm(turn, session, workdir, ui.ctx());
         }
     }
-    let width = (ui.available_width() - 36.0).max(120.0);
+    let full_width = ui.available_width();
+    let width = (full_width - 36.0).max(1.0);
     let (Some(session), Some(workdir)) = (session, workdir) else {
-        empty(
+        let available = ui.available_size();
+        changes_diff::empty_panel(
             ui,
             icons,
             palette,
+            "rewind",
             t(language, "No conversation", "没有对话"),
             t(
                 language,
                 "Start a conversation to record per-turn checkpoints here.",
                 "开始一个对话后，这里会记录每轮的检查点。",
             ),
+            available,
         );
         return;
     };
@@ -909,357 +1138,717 @@ pub(crate) fn draw(
         t(language, "Changes · checkpoints", "改动 · 检查点")
     };
     let head = workbench_header::Header {
+        site: "changes",
         title: title_text,
         leading_icon: None,
         subtitle: None,
         text_action: None,
         icon: "refresh",
         tooltip: t(language, "Refresh checkpoints", "刷新检查点"),
-    }.draw(ui, icons, palette);
+    }
+    .draw(ui, icons, palette);
     if head.icon.clicked() {
         state.request_refresh();
     }
-    if state.busy() {
-        ui.weak(t(language, "Restoring files…", "正在恢复文件…"));
-    }
-    if let Some(error) = &state.error {
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.add_space(18.0);
-            let galley = layout_text(
-                ui.ctx(),
-                error,
-                FontId::new(12.0, fonts::regular()),
-                palette.red,
+    // The restoring line eases in and out of the layout on the slide clock instead of pushing the
+    // list down in one frame. The closed target is registered every frame so a restore opens from
+    // zero rather than jumping open.
+    fold_body(
+        ui,
+        Id::unique("changes-restoring"),
+        state.busy(),
+        full_width,
+        0.0,
+        true,
+        |ui| {
+            status_line(
+                ui,
                 width,
-                Some(18.0),
-            );
-            let size = galley.size();
-            paint_galley(&ui.painter().clone(), ui.cursor().min, galley);
-            ui.allocate_space(size);
-        });
-        ui.add_space(6.0);
-    }
-    if state.entries.is_empty() {
-        if state.slot.pending() || state.needs_refresh {
-            ui.weak(t(language, "Reading checkpoints…", "正在读取检查点…"));
-            return;
-        }
-        empty(
-            ui,
-            icons,
-            palette,
-            t(language, "No checkpoints yet", "还没有检查点"),
-            t(
-                language,
-                "Start a turn in this conversation to record a checkpoint.",
-                "在此对话中运行一轮后就会记录检查点。",
-            ),
-        );
-        return;
-    }
-    let mut choose_undo: Option<u32> = None;
-    let mut choose_select: Option<u32> = None;
-    let mut collapse = false;
-    for entry in state.entries.iter().rev() {
-        let selected = state.selected == Some(entry.turn);
-        let (outer, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
-        // Match the file rows and header: the wash and the clickable row are inset by 18 px, not
-        // run to the panel edges.
-        let rect = checkpoint_row_rect(outer);
-        let response = ui.interact(
-            rect,
-            ui.make_persistent_id(("changes-checkpoint", entry.turn)),
-            Sense::click(),
-        );
-        widgets::paint_row(ui, rect, &response, selected, palette);
-        let turn = turn_text(language, entry.turn);
-        let title = if entry.label.is_empty() { &turn } else { &entry.label };
-        checkpoint_labels(ui, rect, title, &turn, palette);
-        let clicked = response.clicked();
-        response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(title);
-        if clicked {
-            if selected {
-                collapse = true;
-            } else {
-                choose_select = Some(entry.turn);
-            }
-        }
-    }
-    if let Some(turn) = choose_select {
-        state.select(turn);
-    }
-    if collapse {
-        state.drop_queued_read();
-        state.selected = None;
-        state.patch = None;
-        state.confirm = None;
-        state.plan = None;
-        state.preview = None;
-        state.result = None;
-        state.diffs.clear();
-        state.expanded.clear();
-        state.file_action = None;
-    }
-    let Some(selected) = state.selected else {
-        return;
-    };
-    ui.add_space(10.0);
-    if let Some(patch) = &state.patch {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.add_space(18.0);
-            let heading = match language {
-                Language::Chinese => {
-                    format!("{} 个文件 · 第 {selected} 轮", patch.files.len())
-                }
-                Language::English => format!(
-                    "{} file{} · Turn {selected}",
-                    patch.files.len(),
-                    if patch.files.len() == 1 { "" } else { "s" }
-                ),
-            };
-            let galley = layout_text(
-                ui.ctx(),
-                &heading,
-                FontId::new(11.5, fonts::named(fonts::SEMIBOLD)),
+                t(language, "Restoring files…", "正在恢复文件…"),
                 palette.muted,
-                width,
-                Some(18.0),
             );
-            let size = galley.size();
-            paint_galley(&ui.painter().clone(), ui.cursor().min, galley);
-            ui.allocate_space(size);
-        });
-        ui.add_space(6.0);
-        changes_table_header(ui, width, palette, language);
-        let truncated_global = patch.cut || patch.over_capture_limit;
-        let mut toggle_file: Option<usize> = None;
-        let mut execute = None;
-        for (index, file) in patch.files.iter().enumerate() {
-            let open = state.expanded.contains(&index);
-            if changes_file_row(ui, file, index, open, width, palette, language) {
-                toggle_file = Some(index);
+        },
+    );
+    // The header error line eases open and shut on the slide clock, keeping its last text while
+    // its fold closes (for example when a failed undo preview cancels its confirmation).
+    if state.error.is_some() && state.error != state.error_retained {
+        state.error_retained.clone_from(&state.error);
+    }
+    fold_body(
+        ui,
+        Id::unique("changes-error"),
+        state.error.is_some(),
+        full_width,
+        0.0,
+        true,
+        |ui| {
+            if let Some(error) = &state.error_retained {
+                ui.add_space(6.0);
+                status_line(ui, width, error, palette.red);
+                ui.add_space(6.0);
             }
-            if open {
-                // Destructive actions live inside the expanded file, never on top of
-                // its counts, disclosure or click target. Keep confirmation beside it.
-                if state.confirm.is_none() && matches!(file.status, 'A' | 'D' | 'M') {
-                    ui.push_id(("file-action", index), |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 0.0;
-                            ui.add_space(CHANGES_LIST_INSET);
-                            ui.vertical(|ui| {
-                                ui.set_width(width);
-                                if let Some(job) = &state.file_job {
-                                    if job.path.as_deref() == Some(file.path.as_str()) {
-                                        ui.weak(t(language, "Updating file…", "正在更新文件…"));
-                                    }
-                                    return;
-                                }
-                                if let Some(receipt) = state.recoveries.iter().find(|r| r.path == file.path && r.expected == patch.from) {
-                                    ui.weak(t(language, "File reverted", "已还原文件"));
-                                    if small_button(ui, t(language, "Put it back", "找回改动"), false, false, palette) {
-                                        execute = Some(receipt.clone());
-                                    }
-                                    return;
-                                }
-                                let (label, warning) = match file.status {
-                                    'A' => (t(language, "Delete file", "删除文件"), t(language, "This deletes the whole file, including any manual edits.", "将删除整个文件，包括你手动做的修改。")),
-                                    'D' => (t(language, "Restore file", "恢复文件"), t(language, "Restore the file as it was before this turn?", "要将文件恢复到本轮开始之前吗？")),
-                                    _ => (t(language, "Revert entire file", "还原整个文件"), t(language, "Replace the entire file with its version before this turn? This discards later edits, including your own.", "要将整个文件还原到本轮开始之前吗？之后的改动（包括手动修改）将丢失。")),
-                                };
-                                if state.file_action.as_ref().is_some_and(|a| a.path == file.path && a.from == patch.from && a.expected == patch.to) {
-                                    ui.label(egui::RichText::new(&file.path).strong());
-                                    ui.label(warning);
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 8.0;
-                                        if small_button(ui, label, true, true, palette) {
-                                            execute = state.file_action.take();
-                                        }
-                                        if small_button(ui, t(language, "Cancel", "取消"), false, false, palette) {
-                                            state.file_action = None;
-                                        }
-                                    });
-                                } else if small_button(ui, label, false, true, palette) {
-                                    state.file_action = Some(FileAction {
-                                        turn: Some(selected), from: patch.from.clone(), expected: patch.to.clone(), path: file.path.clone(),
-                                    });
-                                }
-                            });
-                        });
-                    });
-                }
-                let section = state.diffs.get(index);
-                // A cut patch can lose a whole tail of file sections, or stop part-way through the
-                // final section it did emit. Both are reported in that file's expanded body.
-                let section_truncated = truncated_global && (section.is_none() || index + 1 >= state.diffs.len());
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.add_space(18.0);
-                    egui::Frame::new()
-                        .fill(palette.codebg)
-                        .corner_radius(6.0)
-                        .inner_margin(egui::Margin::symmetric(10, 8))
-                        .show(ui, |ui| {
-                            let inner = (width - 20.0).max(80.0);
-                            ui.set_width(inner);
-                            changes_diff::draw(ui, section, section_truncated, inner, palette, language);
-                        });
-                });
-                ui.add_space(2.0);
-            }
-        }
-        if let Some(index) = toggle_file
-            && !state.expanded.remove(&index)
-        {
-            state.expanded.insert(index);
-        }
-        if truncated_global {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                ui.add_space(18.0);
-                let galley = layout_text(
-                    ui.ctx(),
+        },
+    );
+    // "Reading checkpoints…" stands in for the list while the first read is on its way and folds
+    // away on the same eased height the list arrives on, so the swap is a height change rather
+    // than a frame jump.
+    let reading = state.entries.is_empty() && (state.slot.pending() || state.needs_refresh);
+    fold_body(
+        ui,
+        Id::unique("changes-reading"),
+        reading,
+        full_width,
+        0.0,
+        true,
+        |ui| {
+            status_line(
+                ui,
+                width,
+                t(language, "Reading checkpoints…", "正在读取检查点…"),
+                palette.muted,
+            );
+        },
+    );
+    // The list (or the empty state) eases in on the same clock the placeholder folds away on, so
+    // the swap between "Reading checkpoints…" and the checkpoints is a height change.
+    let entries_open = !reading;
+    let available = ui.available_size();
+    fold_body(
+        ui,
+        Id::unique("changes-entries"),
+        entries_open,
+        full_width,
+        0.0,
+        true,
+        |ui| {
+            if state.entries.is_empty() {
+                // Keep painting the last empty state while `changes-entries` folds out so an already
+                // displayed empty state eases away with the reading placeholder instead of vanishing.
+                changes_diff::empty_panel(
+                    ui,
+                    icons,
+                    palette,
+                    "rewind",
+                    t(language, "No checkpoints yet", "还没有检查点"),
                     t(
                         language,
-                        "Diff truncated — the stored patch is capped at 400,000 characters.",
-                        "差异已截断 — 存储的差异最多 400,000 字符。",
+                        "Start a turn in this conversation to record a checkpoint.",
+                        "在此对话中运行一轮后就会记录检查点。",
                     ),
-                    FontId::new(11.0, fonts::regular()),
-                    palette.faint,
-                    width,
-                    Some(18.0),
+                    available,
                 );
-                let size = galley.size();
-                paint_galley(&ui.painter().clone(), ui.cursor().min, galley);
-                ui.allocate_space(size);
-            });
-        }
-        ui.add_space(CHANGES_ACTIONS_GAP);
-        let (undo, policy) = policy_controls(ui, width, state.policy, palette, language);
-        if policy != state.policy {
-            state.policy = policy;
-            if state.confirm.is_some() {
-                state.open_confirm(selected, session, workdir, ui.ctx());
+                return;
             }
-        }
-        if let Some(action) = execute {
-            state.start_file_action(ui.ctx(), action, session, workdir);
-        } else if undo && state.file_job.is_none() {
-            state.file_action = None;
-            state.open_confirm(selected, session, workdir, ui.ctx());
-        }
-        let preview_running = state.confirm == Some(selected) && state.preview.is_some();
-        let summary_text = if state.confirm == Some(selected) {
-            state.plan.as_ref().map(|plan| match language {
-                Language::Chinese => format!("计划：{}", plan.summary()),
-                Language::English => format!("Plan: {}", plan.summary()),
-            })
-        } else {
-            None
-        };
-        if preview_running {
-            // The confirmation is already open, but nothing is written and Rewind stays hidden
-            // until the worker's plan lands. Cancel closes it and cancels the worker.
-            ui.add_space(10.0);
-            let mut cancel_plan = false;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                ui.add_space(18.0);
-                ui.vertical(|ui| {
-                    ui.set_max_width(width);
-                    let loading = layout_text(
-                        ui.ctx(),
-                        t(
-                            language,
-                            "Preparing undo — checking what would change…",
-                            "正在准备撤销 — 正在检查会改动哪些文件…",
-                        ),
-                        FontId::new(12.0, fonts::regular()),
-                        palette.muted,
-                        width,
-                        Some(18.0),
-                    );
-                    let size = loading.size();
-                    paint_galley(&ui.painter().clone(), ui.cursor().min, loading);
-                    ui.allocate_space(size);
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        if small_button(ui, t(language, "Cancel", "取消"), false, false, palette) {
-                            cancel_plan = true;
-                        }
-                    });
-                });
-            });
-            if cancel_plan {
-                state.cancel_confirm();
-            }
-        } else if let Some(summary_text) = summary_text {
-            ui.add_space(10.0);
-            let mut cancel_plan = false;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                ui.add_space(18.0);
-                ui.vertical(|ui| {
-                    ui.set_max_width(width);
-                    let summary = layout_text(
-                        ui.ctx(),
-                        &summary_text,
-                        FontId::new(12.0, fonts::regular()),
-                        palette.soft,
-                        width,
-                        Some(18.0),
-                    );
-                    let size = summary.size();
-                    paint_galley(&ui.painter().clone(), ui.cursor().min, summary);
-                    ui.allocate_space(size);
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        if small_button(ui, t(language, "Undo", "撤销"), true, false, palette) {
-                            choose_undo = Some(selected);
-                        }
-                        ui.add_space(8.0);
-                        if small_button(ui, t(language, "Cancel", "取消"), false, false, palette) {
-                            cancel_plan = true;
-                        }
-                    });
-                });
-            });
-            if cancel_plan {
-                state.cancel_confirm();
-            }
-        }
-        if let Some(result) = &state.result {
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.add_space(18.0);
-                let galley = layout_text(
-                    ui.ctx(),
-                    result,
-                    FontId::new(12.0, fonts::regular()),
-                    palette.muted,
-                    width,
-                    Some(18.0),
+            let mut choose_undo: Option<u32> = None;
+            let mut choose_select: Option<u32> = None;
+            let mut collapse = false;
+            for (index, outer) in changes_diff::visible_rows(ui, state.entries.len(), 34.0) {
+                let entry = &state.entries[state.entries.len() - index - 1];
+                let selected = state.selected == Some(entry.turn);
+                // Match the file rows and header: the wash and the clickable row are inset by 18 px, not
+                // run to the panel edges.
+                let rect = checkpoint_row_rect(outer);
+                let response = ui.interact(
+                    rect,
+                    ui.make_persistent_id(("changes-checkpoint", entry.turn)),
+                    Sense::click(),
                 );
-                paint_galley(&ui.painter().clone(), ui.cursor().min, galley);
-            });
-        }
+                widgets::paint_row(ui, rect, &response, selected, palette);
+                let turn = turn_text(language, entry.turn);
+                let title = if entry.label.is_empty() { &turn } else { &entry.label };
+                checkpoint_labels(ui, rect, title, &turn, palette);
+                let clicked = response.clicked();
+                response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(title);
+                if clicked {
+                    if selected {
+                        collapse = true;
+                    } else {
+                        choose_select = Some(entry.turn);
+                    }
+                }
+            }
+            if let Some(turn) = choose_select {
+                state.select(turn, now);
+            }
+            if collapse {
+                state.collapse(now);
+            }
+            // The table of the turn being left replays as a ghost (it sinks while it fades) and the next
+            // turn's table arrives on the entrance clock keyed by its turn once the ghost is gone. The
+            // ghost is keyed by the turn that departed, so it does not depend on the next read landing.
+            let departure_key = state.leaving.as_ref().map(|leaving| turn_departure_key(leaving.turn));
+            let stage = departure_key.and_then(|key| motion::departure_progress(ui.ctx(), key));
+            let Some(selected) = state.selected else {
+                // Nothing selected: the ghost (if any) is the only thing left to paint.
+                paint_changes_departure(ui, state, departure_key, stage, palette, language, width);
+                return;
+            };
+            ui.add_space(10.0);
+            if let Some(patch) = &state.patch {
+                // Only sample the entrance clock once a patch is here to paint, and only once the ghost
+                // has finished leaving. Keyed by turn and patch identity, so a slow (>0.18 s) diff read
+                // starts its fade on the first frame it actually paints.
+                let ghost_leaving = stage.is_some_and(|stage| stage.leaving < 1.0);
+                let opacity = if ghost_leaving {
+                    0.0
+                } else {
+                    motion::appear(
+                        ui.ctx(),
+                        Id::unique(("changes-table-enter", selected, patch.from.as_str(), patch.to.as_str())),
+                    )
+                };
+                let table_scope = ui.scope(|ui| {
+                    // Borrow only during the table pass; actions below may mutate the rest of the state.
+                    let Some(patch) = &state.patch else { return };
+                    ui.multiply_opacity(opacity);
+                    if opacity <= 0.0 || ghost_leaving {
+                        // An invisible incoming table under the ghost never answers a pointer.
+                        ui.disable();
+                    }
+                    table_heading(ui, patch, selected, width, palette, language);
+                    let truncated_global = patch.cut || patch.over_capture_limit;
+                    let mut toggle_file: Option<usize> = None;
+                    let mut execute = None;
+                    for (index, file) in patch.files.iter().enumerate() {
+                        let open = state.expanded.contains(&index);
+                        if changes_file_row(ui, file, index, open, width, palette, language) {
+                            toggle_file = Some(index);
+                        }
+                        // The diff, its file actions and the files below move on the disclosure's eased
+                        // height instead of appearing in one frame. The body is rendered while it closes
+                        // too, so collapsing is the same clip and fade in reverse.
+                        let fold_id = Id::unique(("changes-file", selected, index));
+                        // Register the closed endpoint on the click frame. Otherwise
+                        // the first open starts at 1 and jumps straight to full height.
+                        if open
+                            || toggle_file == Some(index)
+                            || !motion::fraction_at_rest(ui.ctx(), fold_id.with("progress"), 0.0)
+                        {
+                            fold_body(ui, fold_id, open, full_width, 0.0, true, |ui| {
+                                if !open {
+                                    ui.disable();
+                                }
+                                // Destructive actions live inside the expanded file, never on top of
+                                // its counts, disclosure or click target. Keep confirmation beside it.
+                                if state.confirm.is_none() && matches!(file.status, 'A' | 'D' | 'M') {
+                                    ui.push_id(("file-action", index), |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 0.0;
+                                            ui.add_space(CHANGES_LIST_INSET);
+                                            ui.vertical(|ui| {
+                                                ui.set_width(width);
+                                                if let Some(job) = &state.file_job {
+                                                    if job.path.as_deref() == Some(file.path.as_str()) {
+                                                        ui.weak(t(language, "Updating file…", "正在更新文件…"));
+                                                    }
+                                                    return;
+                                                }
+                                                if let Some(receipt) = state
+                                                    .recoveries
+                                                    .iter()
+                                                    .find(|r| r.path == file.path && r.expected == patch.from)
+                                                {
+                                                    ui.weak(t(language, "File reverted", "已还原文件"));
+                                                    if small_button(
+                                                        ui,
+                                                        t(language, "Put it back", "找回改动"),
+                                                        false,
+                                                        false,
+                                                        palette,
+                                                    ) {
+                                                        execute = Some(receipt.clone());
+                                                    }
+                                                    return;
+                                                }
+                                                if let Some(action) = file_confirmation(
+                                                    ui,
+                                                    patch,
+                                                    selected,
+                                                    index,
+                                                    &mut state.file_action,
+                                                    palette,
+                                                    language,
+                                                ) {
+                                                    execute = Some(action);
+                                                }
+                                            });
+                                        });
+                                    });
+                                }
+                                file_diff(ui, &state.diffs, index, truncated_global, width, palette, language);
+                            });
+                        }
+                    }
+                    if let Some(index) = toggle_file
+                        && !state.expanded.remove(&index)
+                    {
+                        state.expanded.insert(index);
+                    }
+                    if truncated_global {
+                        ui.add_space(4.0);
+                        let galley = layout_text(
+                            ui.ctx(),
+                            t(
+                                language,
+                                "Diff truncated — the stored patch is capped at 400,000 characters.",
+                                "差异已截断 — 存储的差异最多 400,000 字符。",
+                            ),
+                            FontId::new(11.0, fonts::regular()),
+                            palette.faint,
+                            width,
+                            Some(18.0),
+                        );
+                        let (row, _) =
+                            ui.allocate_exact_size(Vec2::new(ui.available_width(), galley.size().y), Sense::hover());
+                        paint_galley(
+                            &ui.painter().clone(),
+                            Pos2::new(row.left() + CHANGES_LIST_INSET, row.top()),
+                            galley,
+                        );
+                    }
+                    // The layout's own item spacing already adds 4 px after the last row.
+                    ui.add_space((CHANGES_ACTIONS_GAP - ui.spacing().item_spacing.y).max(0.0));
+                    let (undo, policy) = policy_controls(ui, width, state.policy, palette, language);
+                    if policy != state.policy {
+                        state.policy = policy;
+                        if state.confirm.is_some() {
+                            state.open_confirm(selected, session, workdir, ui.ctx());
+                        }
+                    }
+                    if let Some(action) = execute {
+                        state.start_file_action(ui.ctx(), action, session, workdir);
+                    } else if undo && state.file_job.is_none() {
+                        state.file_action = None;
+                        state.open_confirm(selected, session, workdir, ui.ctx());
+                    }
+                    let preview_running = state.confirm == Some(selected) && state.preview.is_some();
+                    let has_plan = state.confirm == Some(selected) && state.plan.is_some();
+                    // The confirmation block is one region that eases open when "Undo these" starts the
+                    // preview and closes when the plan is accepted, the policy changes or Cancel is
+                    // pressed. Its two states — the loading line and the plan summary with its Undo
+                    // button — crossfade on one shared `motion::fraction` clock (the slide clock), and
+                    // the last rendered body is retained for the fold's closing frames so Cancel never
+                    // overwrites `fold_body`'s stored height with an empty shell's residual height.
+                    let confirm_open = preview_running || has_plan;
+                    if confirm_open {
+                        if preview_running {
+                            state.undo_retained = None;
+                        } else if let Some(summary) = &state.plan
+                            && state.undo_retained.as_ref().is_none_or(|(lang, _)| *lang != language)
+                        {
+                            let prefix = t(language, "Plan: ", "计划：");
+                            state.undo_retained = Some((language, format!("{prefix}{summary}")));
+                        }
+                        state.undo_plan_mix =
+                            motion::fraction(ui.ctx(), Id::unique("changes-undo-plan-mix"), f32::from(has_plan));
+                    }
+                    let plan_mix = state.undo_plan_mix;
+                    let mut cancel_plan = false;
+                    fold_body(
+                        ui,
+                        Id::unique("changes-undo-confirm"),
+                        confirm_open,
+                        full_width,
+                        0.0,
+                        true,
+                        |ui| {
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                ui.add_space(18.0);
+                                ui.vertical(|ui| {
+                                    ui.set_max_width(width);
+                                    if let Some((_, summary)) = &state.undo_retained {
+                                        let loading_alpha = (1.0 - plan_mix).max(0.0);
+                                        if loading_alpha > 0.0 {
+                                            // Outgoing loading body overlaps the incoming plan at the
+                                            // exact cursor origin. It is paint-only while it fades.
+                                            let origin = ui.cursor().min;
+                                            let mut overlay = ui.new_child(
+                                                egui::UiBuilder::new()
+                                                    .id_salt("changes-undo-loading-overlay")
+                                                    .max_rect(Rect::from_min_size(origin, Vec2::new(width, 120.0)))
+                                                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                                            );
+                                            overlay.set_clip_rect(ui.clip_rect());
+                                            overlay.multiply_opacity(loading_alpha);
+                                            overlay.disable();
+                                            let _ = draw_undo_body(&mut overlay, width, None, palette, language);
+                                        }
+                                        let scope = ui.scope(|ui| {
+                                            ui.multiply_opacity(plan_mix);
+                                            if !confirm_open || plan_mix <= 0.0 {
+                                                ui.disable();
+                                            }
+                                            draw_undo_body(ui, width, Some(summary), palette, language)
+                                        });
+                                        if confirm_open {
+                                            cancel_plan |= scope.inner.cancel;
+                                            if scope.inner.undo {
+                                                choose_undo = Some(selected);
+                                            }
+                                        }
+                                    } else {
+                                        // Loading presentation (also retained while Cancel closes it).
+                                        let scope = ui.scope(|ui| {
+                                            if !confirm_open {
+                                                ui.disable();
+                                            }
+                                            draw_undo_body(ui, width, None, palette, language)
+                                        });
+                                        if confirm_open {
+                                            cancel_plan |= scope.inner.cancel;
+                                        }
+                                    }
+                                });
+                            });
+                        },
+                    );
+                    if cancel_plan {
+                        state.cancel_confirm();
+                    }
+                });
+                // Opacity-only entrance: hit rectangles and painted positions stay identical.
+                state.table_rect = Some(table_scope.response.rect);
+            }
+            // The action's result line eases in and out on the slide clock, keeping its last text while
+            // closing so starting another action does not cut it off in one frame.
+            if state.result.is_some() && state.result != state.result_retained {
+                state.result_retained.clone_from(&state.result);
+            }
+            fold_body(
+                ui,
+                Id::unique("changes-result"),
+                state.result.is_some(),
+                full_width,
+                0.0,
+                true,
+                |ui| {
+                    if let Some(result) = &state.result_retained {
+                        ui.add_space(10.0);
+                        status_line(ui, width, result, palette.muted);
+                    }
+                },
+            );
+            paint_changes_departure(ui, state, departure_key, stage, palette, language, width);
+            if let Some(turn) = choose_undo {
+                state.confirm = Some(turn);
+                state.undo(ui.ctx(), session, workdir);
+            }
+        },
+    );
+}
+
+/// Only the currently confirmed path can consume the pending action. A closing confirmation
+/// may still be painted after the user has already picked a different file.
+fn file_confirmation(
+    ui: &mut Ui,
+    patch: &Patch,
+    turn: u32,
+    index: usize,
+    pending: &mut Option<FileAction>,
+    palette: Palette,
+    language: Language,
+) -> Option<FileAction> {
+    let file = &patch.files[index];
+    let (label, warning) = match file.status {
+        'A' => (
+            t(language, "Delete file", "删除文件"),
+            t(
+                language,
+                "This deletes the whole file, including any manual edits.",
+                "将删除整个文件，包括你手动做的修改。",
+            ),
+        ),
+        'D' => (
+            t(language, "Restore file", "恢复文件"),
+            t(
+                language,
+                "Restore the file as it was before this turn?",
+                "要将文件恢复到本轮开始之前吗？",
+            ),
+        ),
+        _ => (
+            t(language, "Revert entire file", "还原整个文件"),
+            t(
+                language,
+                "Replace the entire file with its version before this turn? This discards later edits, including your own.",
+                "要将整个文件还原到本轮开始之前吗？之后的改动（包括手动修改）将丢失。",
+            ),
+        ),
+    };
+    let confirming = pending.as_ref().is_some_and(|action| {
+        action.turn == Some(turn)
+            && action.path == file.path
+            && action.from == patch.from
+            && action.expected == patch.to
+    });
+    if !confirming && small_button(ui, label, false, true, palette) {
+        *pending = Some(FileAction {
+            turn: Some(turn),
+            from: patch.from.clone(),
+            expected: patch.to.clone(),
+            path: file.path.clone(),
+        });
     }
-    if let Some(turn) = choose_undo {
-        state.confirm = Some(turn);
-        state.undo(ui.ctx(), session, workdir);
+    let mut execute = None;
+    let width = ui.available_width();
+    fold_body(
+        ui,
+        Id::unique(("changes-file-action", turn, index)),
+        confirming,
+        width,
+        0.0,
+        true,
+        |ui| {
+            if !confirming {
+                ui.disable();
+            }
+            ui.label(egui::RichText::new(&file.path).strong());
+            ui.label(warning);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if small_button(ui, label, true, true, palette) && confirming {
+                    execute = pending.take();
+                }
+                if small_button(ui, t(language, "Cancel", "取消"), false, false, palette) && confirming {
+                    *pending = None;
+                }
+            });
+        },
+    );
+    execute
+}
+
+/// The departure cache key of a checkpoint table, keyed by the turn that left.
+fn turn_departure_key(turn: Option<u32>) -> Id {
+    Id::unique(("changes-table-departure", turn.unwrap_or(u32::MAX)))
+}
+
+#[derive(Default)]
+struct UndoClicks {
+    cancel: bool,
+    undo: bool,
+}
+
+/// One inner body of the undo confirmation: `summary: None` paints the loading line and its
+/// Cancel row; `Some(text)` paints the plan summary with `Undo` and `Cancel`. Both share the same
+/// line and button geometry so crossfading them at a shared origin never jitters the layout.
+fn draw_undo_body(ui: &mut Ui, width: f32, summary: Option<&str>, palette: Palette, language: Language) -> UndoClicks {
+    let mut clicks = UndoClicks::default();
+    let text = summary.unwrap_or_else(|| {
+        t(
+            language,
+            "Preparing undo — checking what would change…",
+            "正在准备撤销 — 正在检查会改动哪些文件…",
+        )
+    });
+    let color = if summary.is_some() { palette.soft } else { palette.muted };
+    let galley = layout_text(
+        ui.ctx(),
+        text,
+        FontId::new(12.0, fonts::regular()),
+        color,
+        width,
+        Some(18.0),
+    );
+    let size = galley.size();
+    paint_galley(&ui.painter().clone(), ui.cursor().min, galley);
+    ui.allocate_space(size);
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        if summary.is_some() {
+            if small_button(ui, t(language, "Undo", "撤销"), true, false, palette) {
+                clicks.undo = true;
+            }
+            ui.add_space(8.0);
+        }
+        if small_button(ui, t(language, "Cancel", "取消"), false, false, palette) {
+            clicks.cancel = true;
+        }
+    });
+    clicks
+}
+
+/// Replay the table of the turn that was left: the first frame paints it in place and captures it
+/// (`remember_departure`), later frames replay the capture through `paint_departure` so it sinks
+/// and fades over the next table. Paint-only: the ghost never answers a pointer. The ghost is drawn
+/// at the exact origin of the live table it replaces, and the departure viewport is that ghost's
+/// own finite bounds — never `fold_body`'s infinite `max_rect`, which would paint an opaque cover
+/// over the checkpoint list above the table.
+fn paint_changes_departure(
+    ui: &mut Ui,
+    state: &mut ChangesState,
+    key: Option<Id>,
+    stage: Option<motion::DepartureStage>,
+    palette: Palette,
+    language: Language,
+    width: f32,
+) {
+    let Some(key) = key else {
+        return;
+    };
+    if !motion::enabled(ui.ctx()) {
+        // Reduced motion: the table leaves at once, no ghost and nothing to replay.
+        state.cancel_departure();
+        return;
+    }
+    let layer = ui.layer_id();
+    if let Some(stage) = stage {
+        // The replay: `paint_departure` paints the captured table fading and sinking over the new.
+        if stage.leaving < 1.0 {
+            motion::paint_departure(ui.ctx(), key, layer);
+        }
+        return;
+    }
+    // The frame the table left: paint the old table where it stood and capture it for the replay
+    // that runs from the next frame on. Once captured, later frames only replay.
+    let Some(leaving) = state.leaving.as_ref() else {
+        return;
+    };
+    if leaving.patch.is_none() {
+        return;
+    }
+    if leaving.rect.is_some_and(|rect| !rect.intersects(ui.clip_rect())) {
+        state.cancel_departure();
+        return;
+    }
+    let start = motion::mark(ui.ctx(), layer);
+    // The ghost is an overlay at the table's exact old origin: `new_child` paints it without
+    // allocating space in the flow, so the list below does not grow for a leaving table. The
+    // fallback keeps the 10 px gap above a live table for the first paint.
+    let fallback_origin = Pos2::new(ui.cursor().min.x, ui.cursor().min.y + 10.0);
+    let origin = leaving.rect.map_or(fallback_origin, |rect| rect.min);
+    let mut ghost_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("changes-ghost")
+            .max_rect(Rect::from_min_size(
+                origin,
+                Vec2::new(ui.available_width(), f32::INFINITY),
+            ))
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    ghost_ui.set_clip_rect(ui.clip_rect());
+    ghost_ui.disable();
+    ghost_ui.set_opacity(ui.opacity());
+    paint_changes_table(&mut ghost_ui, leaving, width, palette, language);
+    let viewport = leaving
+        .rect
+        .unwrap_or_else(|| ghost_ui.min_rect())
+        .intersect(ui.clip_rect());
+    let end = motion::mark(ui.ctx(), layer);
+    if motion::remember_departure(
+        ui.ctx(),
+        key,
+        layer,
+        start..end,
+        viewport,
+        palette.bg,
+        Vec2::new(0.0, motion::SINK_TO),
+    ) {
+        if let Some(leaving) = state.leaving.as_mut() {
+            // Subsequent frames replay shapes, never the parsed patch or its wrap cache.
+            leaving.patch = None;
+            leaving.diffs = Vec::new();
+            leaving.expanded = HashSet::new();
+        }
+        state.last_departure_viewport = Some(viewport);
+    }
+}
+
+fn table_heading(ui: &mut Ui, patch: &Patch, turn: u32, width: f32, palette: Palette, language: Language) {
+    let heading = match language {
+        Language::Chinese => format!("{} 个文件 · 第 {turn} 轮", patch.files.len()),
+        Language::English => format!(
+            "{} file{} · Turn {turn}",
+            patch.files.len(),
+            if patch.files.len() == 1 { "" } else { "s" }
+        ),
+    };
+    let galley = layout_text(
+        ui.ctx(),
+        &heading,
+        FontId::new(11.5, fonts::named(fonts::SEMIBOLD)),
+        palette.muted,
+        width,
+        Some(18.0),
+    );
+    let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), galley.size().y), Sense::hover());
+    paint_galley(
+        &ui.painter().clone(),
+        Pos2::new(row.left() + CHANGES_LIST_INSET, row.top()),
+        galley,
+    );
+    ui.add_space(6.0);
+    changes_table_header(ui, width, palette, language);
+}
+
+fn file_diff(
+    ui: &mut Ui,
+    diffs: &[FileDiff],
+    index: usize,
+    cut: bool,
+    width: f32,
+    palette: Palette,
+    language: Language,
+) {
+    // A cut can lose entire file sections or stop part-way through the final section emitted.
+    let truncated = cut && index + 1 >= diffs.len();
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(CHANGES_LIST_INSET);
+        egui::Frame::new()
+            .fill(palette.codebg)
+            .corner_radius(barehand_ui::theme::ROW_RADIUS)
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                let inner = (width - 20.0).max(1.0);
+                ui.set_width(inner);
+                changes_diff::draw(ui, diffs.get(index), truncated, inner, palette, language);
+            });
+    });
+    ui.add_space(2.0);
+}
+
+/// Paint one leaving table from its own data (a ghost: callers disable interaction).
+fn paint_changes_table(ui: &mut Ui, leaving: &LeavingTurn, width: f32, palette: Palette, language: Language) {
+    let Some(patch) = &leaving.patch else {
+        return;
+    };
+    let turn = leaving.turn.unwrap_or_default();
+    let full_width = ui.available_width();
+    table_heading(ui, patch, turn, width, palette, language);
+    for (index, file) in patch.files.iter().enumerate() {
+        let open = leaving.expanded.contains(&index);
+        let _ = changes_file_row(ui, file, index, open, width, palette, language);
+        fold_body(
+            ui,
+            Id::unique(("changes-ghost-file", turn, index)),
+            open,
+            full_width,
+            0.0,
+            true,
+            |ui| {
+                file_diff(
+                    ui,
+                    &leaving.diffs,
+                    index,
+                    patch.cut || patch.over_capture_limit,
+                    width,
+                    palette,
+                    language,
+                );
+            },
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use barehand_snapshot::Restore;
 
     #[test]
     fn the_changes_head_title_matches_the_context_head_metrics() {
@@ -1321,8 +1910,8 @@ mod tests {
             })
             .expect("Changes title");
         let axis = workbench_header::TOP_INSET + workbench_header::ROW_HEIGHT * 0.5;
-        assert!((shape.pos.y + widgets::midline_center(&shape.galley) - axis).abs() < 0.1);
         let ink = widgets::ink_bounds(&shape.galley).translate(shape.pos.to_vec2());
+        assert!((ink.center().y - axis).abs() < 0.1);
         assert!(ink.top() >= workbench_header::TOP_INSET, "title ink top {}", ink.top());
         assert!(
             ink.bottom() <= workbench_header::TOP_INSET + workbench_header::ROW_HEIGHT,
@@ -1397,6 +1986,58 @@ mod tests {
                 output.textures_delta.clear();
             }
         }
+    }
+
+    #[test]
+    fn the_undo_policy_pill_selects_overwrite_on_a_click() {
+        use egui::Shape;
+
+        let ctx = egui::Context::default();
+        barehand_ui::fonts::install(&ctx);
+        barehand_ui::theme::apply(&ctx, true);
+        barehand_ui::motion::set_enabled(&ctx, false);
+        let mut now = 0.0_f64;
+        let mut frame = |events: Vec<egui::Event>, policy: Policy| {
+            now += 0.02;
+            let mut picked = policy;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(now),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(536.0);
+                    let (_undo, next) = policy_controls(ui, 500.0, policy, Palette::dark(), Language::English);
+                    if next != policy {
+                        picked = next;
+                    }
+                },
+            );
+            output.textures_delta.clear();
+            (output, picked)
+        };
+        let (first, _) = frame(Vec::new(), Policy::Merge);
+        let overwrite = first
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text() == "Overwrite" => Some(text.pos + text.galley.size() * 0.5),
+                _ => None,
+            })
+            .expect("the Overwrite segment was painted");
+        // Press and release on the Overwrite segment: the pill reports Policy::Force.
+        let button = |pressed| egui::Event::PointerButton {
+            pos: overwrite,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(overwrite)], Policy::Merge);
+        let (_, still) = frame(vec![button(true)], Policy::Merge);
+        assert_eq!(still, Policy::Merge, "pressing alone does not change the policy");
+        let (_, picked) = frame(vec![button(false)], Policy::Merge);
+        assert_eq!(picked, Policy::Force, "clicking Overwrite selects the overwrite policy");
     }
 
     #[test]
@@ -1488,25 +2129,38 @@ mod tests {
         };
         let mut state = checkpoint_state(session, workdir, patch);
         let mut icons = IconCache::default();
+        let mut now = 0.0_f64;
         let mut run = |state: &mut ChangesState| {
-            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                ui.set_width(520.0);
-                draw(
-                    ui,
-                    state,
-                    Some(session),
-                    Some(workdir),
-                    &mut icons,
-                    Palette::dark(),
-                    Language::English,
-                );
-            });
+            now += 0.05;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(now),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(520.0);
+                    draw(
+                        ui,
+                        state,
+                        Some(session),
+                        Some(workdir),
+                        &mut icons,
+                        Palette::dark(),
+                        Language::English,
+                    );
+                },
+            );
             let texts = painted_texts(&output);
             output.textures_delta.clear();
             texts
         };
 
-        let texts = run(&mut state);
+        // The selected turn's table enters on the entrance clock keyed by the turn, so give it a
+        // few frames to arrive before checking the table's rows.
+        let mut texts = run(&mut state);
+        for _ in 0..8 {
+            texts = run(&mut state);
+        }
         assert!(texts.iter().any(|text| text == "src/added.rs"), "{texts:?}");
         assert!(texts.iter().any(|text| text == "src/changed.rs"), "{texts:?}");
         assert!(!texts.iter().any(|text| text.contains("+first line")), "{texts:?}");
@@ -1517,7 +2171,9 @@ mod tests {
         );
 
         state.expanded.insert(1);
-        let texts = run(&mut state);
+        for _ in 0..8 {
+            texts = run(&mut state);
+        }
         assert!(
             texts.iter().any(|text| text.contains("+second line")),
             "the opened file's diff was not painted: {texts:?}"
@@ -1533,7 +2189,14 @@ mod tests {
         assert!(texts.iter().any(|text| text == "src/added.rs"), "{texts:?}");
 
         state.expanded.clear();
-        let texts = run(&mut state);
+        texts = run(&mut state);
+        assert!(
+            texts.iter().any(|text| text.contains("+second line")),
+            "a closing file body must stay while its height eases out: {texts:?}"
+        );
+        for _ in 0..8 {
+            texts = run(&mut state);
+        }
         assert!(!texts.iter().any(|text| text.contains("+second line")), "{texts:?}");
     }
 
@@ -1543,6 +2206,8 @@ mod tests {
 
         let ctx = egui::Context::default();
         barehand_ui::fonts::install(&ctx);
+        // A single frame at rest: the table entrance is covered by its own test.
+        barehand_ui::motion::set_enabled(&ctx, false);
         let session = Path::new("session");
         let workdir = Path::new("work");
         let commit = "a".repeat(40);
@@ -1611,6 +2276,33 @@ mod tests {
                 .any(|text| text.contains("Diff truncated — the stored patch is capped at 400,000 characters.")),
             "{texts:?}"
         );
+    }
+
+    #[test]
+    fn narrow_changes_columns_reserve_the_disclosure_without_overflow() {
+        for width in [24.0, 50.0, 90.0, 120.0, 150.0, 210.0, 380.0] {
+            let columns = changes_columns(width);
+            assert!(columns.iter().all(|w| *w >= 0.0));
+            assert!(columns.iter().sum::<f32>() + 18.0 <= width + 0.01);
+        }
+        assert_eq!(changes_columns(380.0), [26.0, 236.0, 86.0]);
+    }
+
+    #[test]
+    fn replacing_a_file_at_the_same_index_retires_the_old_disclosure() {
+        let mut state = checkpoint_state(Path::new("session"), Path::new("work"), patch_for_path("old.rs"));
+        state.expanded.insert(0);
+        let patch = patch_for_path("new.rs");
+        let readout = Readout {
+            entries: state.entries.clone(),
+            selected: state.selected,
+            diffs: changes_diff::parse(&patch.patch),
+            patch: Some(patch),
+            error: None,
+        };
+        state.slot.fill()(Ok(readout));
+        state.collect();
+        assert!(state.expanded.is_empty());
     }
 
     #[test]
@@ -1684,7 +2376,7 @@ mod tests {
         let mut state = checkpoint_state(Path::new("session"), Path::new("work"), one_file_patch());
         let land = state.slot.fill();
         land(Ok(readout_of(&state)));
-        state.select(2);
+        state.select(2, 0.0);
         state.collect();
         assert_eq!(
             state.selected,
@@ -1767,7 +2459,7 @@ mod tests {
             let _ = sender.send(PreviewOutcome {
                 turn,
                 policy,
-                result: result(),
+                result: result().map(|plan| plan.summary()),
             });
         })
         .unwrap();
@@ -1790,6 +2482,8 @@ mod tests {
     fn the_undo_confirmation_opens_with_a_loading_state_until_its_plan_is_ready() {
         let ctx = egui::Context::default();
         fonts::install(&ctx);
+        // Each phase is checked on one frame at rest; the crossfade itself is covered by its own test.
+        barehand_ui::motion::set_enabled(&ctx, false);
         let session = Path::new("session");
         let workdir = Path::new("work");
         let mut state = checkpoint_state(session, workdir, one_file_patch());
@@ -2041,12 +2735,74 @@ mod tests {
     }
 
     #[test]
+    fn the_table_header_shares_the_file_row_axis_and_the_counts_right_edge() {
+        use barehand_snapshot::FileStatus;
+        use egui::Shape;
+
+        let ctx = egui::Context::default();
+        barehand_ui::fonts::install(&ctx);
+        barehand_ui::theme::apply(&ctx, true);
+        let palette = Palette::dark();
+        let width = 444.0;
+        let file = FileStatus {
+            path: "src/one.rs".to_owned(),
+            status: 'M',
+            added: 12,
+            deleted: 3,
+            binary: false,
+        };
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(width + 36.0);
+            changes_table_header(ui, width, palette, Language::English);
+            ui.add_space(4.0);
+            let _ = changes_file_row(ui, &file, 0, false, width, palette, Language::English);
+        });
+        output.textures_delta.clear();
+        let text = |label: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    Shape::Text(text) if text.galley.text() == label => Some((text, shape.clip_rect)),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{label:?} was not painted"))
+        };
+        let axis = |text: &egui::epaint::TextShape| {
+            text.pos.y + widgets::text_band(&text.galley).expect("one-line band").center()
+        };
+        let header = text("Change");
+        let path = text("src/one.rs");
+        let counts = text("+12 −3");
+        // Both the heading and the row label are centred in a box of this height; their own clip
+        // rects are those boxes, so the off-box axis must match.
+        let header_axis = axis(header.0) - header.1.top();
+        let row_axis = axis(path.0) - path.1.top();
+        assert!(
+            (header_axis - row_axis).abs() < 0.01,
+            "Change heading axis {header_axis} below its box top vs file row axis {row_axis}"
+        );
+        let columns = changes_columns(width);
+        let right = CHANGES_LIST_INSET + columns[0] + columns[1] + columns[2] - 6.0;
+        for label in [header, counts] {
+            let edge = label.0.pos.x + label.0.galley.size().x;
+            assert!(
+                (edge - right).abs() < 0.01,
+                "{:?} ends at {edge}, expected the column's right edge {right}",
+                label.0.galley.text()
+            );
+        }
+    }
+
+    #[test]
     fn changes_action_row_clears_the_file_list() {
         use egui::Shape;
 
         let ctx = egui::Context::default();
         barehand_ui::fonts::install(&ctx);
         barehand_ui::theme::apply(&ctx, true);
+        // A single frame at rest: the table entrance is covered by its own test.
+        barehand_ui::motion::set_enabled(&ctx, false);
         let palette = Palette::dark();
         let mut icons = IconCache::default();
         let mut state = checkpoint_state(Path::new("session"), Path::new("work"), one_file_patch());
@@ -2100,14 +2856,7 @@ mod tests {
         String,
         String,
     ) {
-        let root = std::env::temp_dir().join(format!(
-            "barehand-changes-file-revert-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
+        let root = crate::test_support::temp_dir("changes-file-revert");
         let work = root.join("work");
         let session = root.join("session");
         std::fs::create_dir_all(&work).unwrap();
@@ -2123,6 +2872,42 @@ mod tests {
         store.finish_turn(0).unwrap();
         let end = store.manifest().entry(0).unwrap().end.clone().unwrap();
         (root, work, session, before.as_str().to_owned(), end.as_str().to_owned())
+    }
+
+    #[test]
+    fn undo_latest_previews_the_loaded_table_instead_of_parking_it_as_a_ghost() {
+        let (root, work, session, _, _) = file_revert_fixture();
+        let mut state = ChangesState::default();
+        state.set_context(Some(&session), Some(&work));
+        state.request_undo_latest();
+        state.needs_refresh = false;
+        let land = state.slot.fill();
+        land(Ok(ChangesState::read(session.clone(), work.clone(), state.selected)));
+        state.collect();
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        motion::set_enabled(&ctx, false);
+        let mut icons = IconCache::default();
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(520.0);
+            draw(
+                ui,
+                &mut state,
+                Some(&session),
+                Some(&work),
+                &mut icons,
+                Palette::dark(),
+                Language::English,
+            );
+        });
+        output.drop_without_applying_deltas();
+        settle_preview(&mut state);
+        assert_eq!(state.confirm, Some(0), "{:?}", state.error);
+        assert!(state.plan.is_some());
+        assert!(state.patch.is_some() && state.table_rect.is_some());
+        assert!(state.leaving.is_none());
+        assert_eq!(std::fs::read_to_string(work.join("a.txt")).unwrap(), "agent\n");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2147,5 +2932,888 @@ mod tests {
             assert_eq!(std::fs::read_to_string(work.join(name)).ok().as_deref(), new);
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn file_restore_receipts_survive_a_conversation_switch() {
+        let commit = "a".repeat(40);
+        let end = "b".repeat(40);
+        let receipt = FileAction {
+            turn: None,
+            from: barehand_snapshot::SnapshotId::parse(&commit).unwrap(),
+            expected: barehand_snapshot::SnapshotId::parse(&end).unwrap(),
+            path: "src/one.rs".to_owned(),
+        };
+        let mut state = ChangesState::default();
+        state.set_context(Some(Path::new("session-a")), Some(Path::new("work")));
+        state.recoveries.push_front(receipt);
+        state.set_context(Some(Path::new("session-b")), Some(Path::new("work")));
+        assert!(
+            state.recoveries.is_empty(),
+            "another conversation in the same folder must not inherit the offer"
+        );
+        state.set_context(Some(Path::new("session-a")), Some(Path::new("work")));
+        assert_eq!(state.recoveries.len(), 1, "returning restores the Put it back offer");
+        assert_eq!(state.recoveries[0].path, "src/one.rs");
+        assert_eq!(state.recoveries[0].expected.as_str(), end);
+        // The saved map stays bounded: one entry per conversation/folder pair.
+        assert!(state.saved_recoveries.len() <= MAX_SAVED_RECEIPT_CONTEXTS);
+    }
+
+    #[test]
+    fn saved_receipts_evict_the_conversation_left_longest_ago() {
+        let receipt = |name: &str| FileAction {
+            turn: None,
+            from: barehand_snapshot::SnapshotId::parse(&"a".repeat(40)).unwrap(),
+            expected: barehand_snapshot::SnapshotId::parse(&"b".repeat(40)).unwrap(),
+            path: name.to_owned(),
+        };
+        let mut state = ChangesState::default();
+        let count = MAX_SAVED_RECEIPT_CONTEXTS + 2;
+        for index in 0..count {
+            let session = format!("session-{index}");
+            state.set_context(Some(Path::new(&session)), Some(Path::new("work")));
+            state.recoveries.push_front(receipt(&format!("file-{index}.rs")));
+        }
+        // Leaving the last one stashes it too, which pushes the cap over by one.
+        state.set_context(Some(Path::new("session-elsewhere")), Some(Path::new("work")));
+        let key = |name: &str| (PathBuf::from(name), PathBuf::from("work"));
+        assert_eq!(state.saved_recoveries.len(), MAX_SAVED_RECEIPT_CONTEXTS);
+        assert!(
+            !state.saved_recoveries.contains_key(&key("session-0")),
+            "the pair left longest ago is the one dropped"
+        );
+        assert!(!state.saved_recoveries.contains_key(&key("session-1")));
+        assert!(state.saved_recoveries.contains_key(&key("session-2")));
+        assert_eq!(state.saved_recoveries_order.len(), state.saved_recoveries.len());
+    }
+
+    /// The alpha a text label was painted at (after the painter's opacity), or `None` when the
+    /// shape was dropped (fully transparent).
+    fn text_alpha(output: &egui::FullOutput, label: &str) -> Option<u8> {
+        use egui::Shape;
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            Shape::Text(text) if text.galley.job.text == label => text
+                .galley
+                .rows
+                .first()
+                .and_then(|row| row.row.visuals.mesh.vertices.first())
+                .map(|vertex| vertex.color.a()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn an_open_turn_table_eases_in_on_the_entrance_clock() {
+        let ctx = egui::Context::default();
+        barehand_ui::fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, true);
+        let session = Path::new("session");
+        let workdir = Path::new("work");
+        let mut state = checkpoint_state(session, workdir, one_file_patch());
+        let mut icons = IconCache::default();
+        let mut now = 0.0_f64;
+        let mut frame = |state: &mut ChangesState| {
+            now += 0.02;
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(now),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(520.0);
+                    draw(
+                        ui,
+                        state,
+                        Some(session),
+                        Some(workdir),
+                        &mut icons,
+                        Palette::dark(),
+                        Language::English,
+                    );
+                },
+            );
+            let alpha = text_alpha(&output, "src/one.rs");
+            let mut output = output;
+            output.textures_delta.clear();
+            alpha
+        };
+        // First frame: the table's entrance starts at nothing, so the file row is not yet visible.
+        assert_eq!(frame(&mut state), None, "the turn's table eases in from transparent");
+        let mut saw_partial = false;
+        let mut last = None;
+        for _ in 0..14 {
+            last = frame(&mut state);
+            if let Some(alpha) = last {
+                assert!(alpha > 0, "an intermediate frame must be faintly visible");
+                if alpha < 255 {
+                    saw_partial = true;
+                }
+            }
+        }
+        assert!(
+            saw_partial,
+            "the entrance must pass through a translucent frame, not snap"
+        );
+        assert_eq!(last, Some(255), "the table settles opaque");
+    }
+
+    #[test]
+    fn collapsing_a_turn_keeps_its_table_as_a_ghost_that_sinks_and_fades() {
+        let ctx = egui::Context::default();
+        barehand_ui::fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, true);
+        let session = Path::new("session");
+        let workdir = Path::new("work");
+        let mut state = checkpoint_state(session, workdir, one_file_patch());
+        let mut icons = IconCache::default();
+        let now = std::cell::Cell::new(0.0_f64);
+        let mut frame = |state: &mut ChangesState| {
+            now.set(now.get() + 0.02);
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(now.get()),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(520.0);
+                    draw(
+                        ui,
+                        state,
+                        Some(session),
+                        Some(workdir),
+                        &mut icons,
+                        Palette::dark(),
+                        Language::English,
+                    );
+                },
+            );
+            let alpha = text_alpha(&output, "src/one.rs");
+            output.textures_delta.clear();
+            alpha
+        };
+        for _ in 0..12 {
+            frame(&mut state);
+        }
+        // Click the open turn: its table leaves and the ghost replays it.
+        state.collapse(now.get() + 0.02);
+        let mut alphas = Vec::new();
+        for _ in 0..24 {
+            alphas.push(frame(&mut state));
+        }
+        assert_eq!(
+            alphas[0],
+            Some(255),
+            "the ghost's first frame shows the old table whole"
+        );
+        assert!(
+            alphas.iter().flatten().any(|alpha| *alpha > 0 && *alpha < 255),
+            "the ghost fades through translucent frames instead of vanishing: {alphas:?}"
+        );
+        assert!(state.selected.is_none(), "the turn is closed");
+        assert!(
+            state.leaving.is_none(),
+            "the leaving table is released once its exit ends"
+        );
+        assert_eq!(alphas[23], None, "the ghost is gone once the exit clock ends");
+    }
+
+    #[test]
+    fn the_undo_confirmation_crossfades_from_loading_to_plan_instead_of_swapping() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, true);
+        let session = Path::new("session");
+        let workdir = Path::new("work");
+        let mut state = checkpoint_state(session, workdir, one_file_patch());
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        start_preview(&mut state, &ctx, 1, Policy::Merge, move || {
+            gate.recv().unwrap();
+            Ok(empty_plan())
+        });
+        let mut icons = IconCache::default();
+        let mut now = 0.0_f64;
+        let plan_text = format!("Plan: {}", empty_plan().summary());
+        let mut frame = |state: &mut ChangesState| {
+            now += 0.05;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(now),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(520.0);
+                    draw(
+                        ui,
+                        state,
+                        Some(session),
+                        Some(workdir),
+                        &mut icons,
+                        Palette::dark(),
+                        Language::English,
+                    );
+                },
+            );
+            let texts = painted_texts(&output);
+            let loading = text_alpha(&output, "Preparing undo — checking what would change…");
+            let plan = text_alpha(&output, &plan_text);
+            output.textures_delta.clear();
+            (texts, loading, plan)
+        };
+        let mut saw_loading = false;
+        for _ in 0..6 {
+            let (texts, loading, _) = frame(&mut state);
+            if texts.iter().any(|text| text.contains("Preparing undo")) && loading.is_some() {
+                saw_loading = true;
+            }
+        }
+        assert!(saw_loading, "the loading line must be visible while the preview runs");
+        // The plan lands: the block crossfades from the loading line to the plan.
+        release.send(()).unwrap();
+        settle_preview(&mut state);
+        let (_, _, plan) = frame(&mut state);
+        assert!(
+            plan.is_none_or(|alpha| alpha < 255),
+            "the plan fades in instead of appearing at once"
+        );
+        let mut saw_partial = false;
+        let mut settled = None;
+        for _ in 0..10 {
+            let (_, _, plan) = frame(&mut state);
+            if let Some(alpha) = plan {
+                if alpha > 0 && alpha < 255 {
+                    saw_partial = true;
+                }
+                settled = Some(alpha);
+            }
+        }
+        assert!(saw_partial, "the plan must pass through a translucent frame");
+        assert_eq!(settled, Some(255), "the plan settles opaque");
+    }
+
+    #[test]
+    fn the_reading_placeholder_folds_away_as_the_checkpoint_list_arrives() {
+        let ctx = egui::Context::default();
+        barehand_ui::fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, true);
+        let session = Path::new("session");
+        let workdir = Path::new("work");
+        let mut state = ChangesState::default();
+        state.set_context(Some(session), Some(workdir));
+        state.needs_refresh = true;
+        let patch = one_file_patch();
+        let commit = "a".repeat(40);
+        let end = "b".repeat(40);
+        let entry: Entry = serde_json::from_value(serde_json::json!({
+            "turn": 1, "commit": commit, "end": end, "label": "Checkpoint", "time": 1.0
+        }))
+        .unwrap();
+        let readout = Readout {
+            entries: vec![entry],
+            selected: Some(1),
+            patch: Some(patch.clone()),
+            diffs: changes_diff::parse(&patch.patch),
+            error: None,
+        };
+        let mut icons = IconCache::default();
+        let mut now = 0.0_f64;
+        let mut frame = |state: &mut ChangesState| {
+            now += 0.02;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(now),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(520.0);
+                    draw(
+                        ui,
+                        state,
+                        Some(session),
+                        Some(workdir),
+                        &mut icons,
+                        Palette::dark(),
+                        Language::English,
+                    );
+                },
+            );
+            let texts = painted_texts(&output);
+            let height = output.shapes.iter().fold(0.0_f32, |bottom, shape| {
+                bottom.max(shape.shape.visual_bounding_rect().bottom())
+            });
+            output.textures_delta.clear();
+            (texts, height)
+        };
+        let mut placeholders = 0;
+        let mut before = 0.0;
+        for _ in 0..6 {
+            let (texts, height) = frame(&mut state);
+            if texts.iter().any(|text| text.contains("Reading checkpoints")) {
+                placeholders += 1;
+            }
+            before = height;
+        }
+        assert!(placeholders == 6, "the placeholder shows while the first read runs");
+        // The read lands: the placeholder folds out while the list arrives.
+        let land = state.slot.fill();
+        land(Ok(readout));
+        state.collect();
+        let (mut texts, mut heights) = (Vec::new(), Vec::new());
+        for _ in 0..4 {
+            let (frame_texts, height) = frame(&mut state);
+            texts = frame_texts;
+            heights.push(height);
+        }
+        assert!(
+            heights.iter().any(|height| *height > before + 0.5),
+            "the list must ease in below the folding placeholder: before {before}, {heights:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "src/one.rs"),
+            "the list is painted: {texts:?}"
+        );
+        for _ in 0..14 {
+            frame(&mut state);
+        }
+        let (texts, _) = frame(&mut state);
+        assert!(
+            !texts.iter().any(|text| text.contains("Reading checkpoints")),
+            "the placeholder is released: {texts:?}"
+        );
+        let (texts, _) = frame(&mut state);
+        assert!(
+            texts.iter().any(|text| text == "src/one.rs"),
+            "the list settles: {texts:?}"
+        );
+    }
+
+    fn entry_for_turn(turn: u32, label: &str) -> Entry {
+        serde_json::from_value(serde_json::json!({
+            "turn": turn,
+            "commit": "a".repeat(40),
+            "end": "b".repeat(40),
+            "label": label,
+            "time": f64::from(turn)
+        }))
+        .unwrap()
+    }
+
+    fn patch_for_path(path: &str) -> Patch {
+        use barehand_snapshot::{FileStatus, SnapshotId};
+        Patch {
+            from: SnapshotId::parse(&"c".repeat(40)).unwrap(),
+            to: SnapshotId::parse(&"d".repeat(40)).unwrap(),
+            files: vec![FileStatus {
+                path: path.to_owned(),
+                status: 'M',
+                added: 1,
+                deleted: 1,
+                binary: false,
+            }],
+            patch: format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-old\n+new\n"),
+            cut: false,
+            over_capture_limit: false,
+        }
+    }
+
+    fn find_text_pos(output: &egui::FullOutput, label: &str) -> Option<Pos2> {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == label => Some(text.pos),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_departure_ghost_never_covers_the_checkpoint_list_and_starts_at_the_old_origin() {
+        use egui::Shape;
+
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, true);
+        let session = Path::new("session");
+        let workdir = Path::new("work");
+        let palette = Palette::dark();
+        let mut state = checkpoint_state(session, workdir, one_file_patch());
+        state.entries = vec![entry_for_turn(1, "Checkpoint one"), entry_for_turn(2, "Checkpoint two")];
+        let mut icons = IconCache::default();
+        let now = std::cell::Cell::new(0.0_f64);
+        let mut frame = |state: &mut ChangesState| {
+            now.set(now.get() + 0.02);
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(now.get()),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(520.0);
+                    draw(
+                        ui,
+                        state,
+                        Some(session),
+                        Some(workdir),
+                        &mut icons,
+                        palette,
+                        Language::English,
+                    );
+                },
+            );
+            let pos = find_text_pos(&output, "src/one.rs");
+            let checkpoint_bottom = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    Shape::Text(text)
+                        if matches!(
+                            text.galley.job.text.as_str(),
+                            "Checkpoint one" | "Checkpoint two" | "Turn 1" | "Turn 2"
+                        ) =>
+                    {
+                        Some(text.pos.y + text.galley.size().y)
+                    }
+                    _ => None,
+                })
+                .fold(0.0_f32, f32::max);
+            let shapes = std::mem::take(&mut output.shapes);
+            output.textures_delta.clear();
+            (pos, checkpoint_bottom, shapes)
+        };
+        let mut live_pos = None;
+        let mut checkpoint_bottom = 0.0_f32;
+        for _ in 0..15 {
+            let (pos, bottoms, _) = frame(&mut state);
+            live_pos = pos;
+            checkpoint_bottom = bottoms;
+        }
+        let live_pos = live_pos.expect("live file row painted before collapse");
+        let table_rect = state.table_rect.expect("live table bounds measured");
+        assert!(checkpoint_bottom < table_rect.top());
+
+        state.collapse(now.get() + 0.02);
+        let (first_pos, _, _) = frame(&mut state);
+        let first_pos = first_pos.expect("ghost paints on the first collapse frame");
+        assert!(
+            (first_pos.x - live_pos.x).abs() < 0.05 && (first_pos.y - live_pos.y).abs() < 0.05,
+            "ghost starts at exact old table origin: first {first_pos:?}, live {live_pos:?}"
+        );
+        let viewport = state.last_departure_viewport.expect("departure viewport recorded");
+        let leaving = state.leaving.as_ref().expect("departure clock still active");
+        assert!(
+            leaving.patch.is_none() && leaving.diffs.is_empty(),
+            "only shapes survive capture"
+        );
+        assert!(viewport.is_positive() && viewport.height().is_finite() && viewport.height() < 2000.0);
+        assert!(
+            viewport.top() >= table_rect.top() - 0.05,
+            "departure viewport {viewport:?} starts at or below the table top {}",
+            table_rect.top()
+        );
+        assert!(
+            viewport.top() > checkpoint_bottom,
+            "departure viewport {viewport:?} never reaches checkpoint labels ending at {checkpoint_bottom}"
+        );
+        assert!(
+            viewport.width() <= table_rect.width() + 0.5 && viewport.height() <= table_rect.height() + 0.5,
+            "departure viewport {viewport:?} is contained in the table rect {table_rect:?}"
+        );
+
+        // Second frame replays `paint_departure`, which fills its recorded viewport with an opaque
+        // backdrop. Verify that backdrop is finite and stays below every checkpoint label.
+        let (_, _, replay_shapes) = frame(&mut state);
+        let replay_cover = replay_shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::Rect(rect) if rect.fill == palette.bg => Some(rect.rect),
+                _ => None,
+            })
+            .find(|rect| (rect.width() - viewport.width()).abs() < 2.0);
+        let replay_cover = replay_cover.expect("opaque departure backdrop painted on replay frame");
+        assert!(replay_cover.height().is_finite() && replay_cover.height() < 2000.0);
+        assert!(
+            replay_cover.top() > checkpoint_bottom,
+            "departure backdrop top {} covers checkpoint list ending at {checkpoint_bottom}",
+            replay_cover.top()
+        );
+    }
+
+    #[test]
+    fn a_delayed_checkpoint_patch_still_fades_in_on_arrival() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, true);
+        let session = Path::new("session");
+        let workdir = Path::new("work");
+        let mut state = checkpoint_state(session, workdir, one_file_patch());
+        state.patch = None;
+        state.diffs.clear();
+        state.needs_refresh = false;
+        let mut icons = IconCache::default();
+        let mut now = 0.0_f64;
+        let mut frame = |state: &mut ChangesState| {
+            now += 0.05;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(now),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(520.0);
+                    draw(
+                        ui,
+                        state,
+                        Some(session),
+                        Some(workdir),
+                        &mut icons,
+                        Palette::dark(),
+                        Language::English,
+                    );
+                },
+            );
+            let alpha = text_alpha(&output, "src/one.rs");
+            output.textures_delta.clear();
+            alpha
+        };
+        for _ in 0..12 {
+            assert_eq!(frame(&mut state), None, "no patch has arrived, so nothing is painted");
+        }
+        let patch = one_file_patch();
+        state.diffs = changes_diff::parse(&patch.patch);
+        state.patch = Some(patch);
+        assert!(
+            frame(&mut state).is_none_or(|alpha| alpha < 255),
+            "the patch fades in from transparent on the first frame it paints"
+        );
+        let mut saw_partial = false;
+        let mut last = None;
+        for _ in 0..10 {
+            last = frame(&mut state);
+            if let Some(alpha) = last
+                && alpha > 0
+                && alpha < 255
+            {
+                saw_partial = true;
+            }
+        }
+        assert!(saw_partial, "delayed patch passes through translucent frames");
+        assert_eq!(last, Some(255), "delayed patch settles opaque");
+    }
+
+    #[test]
+    fn an_invisible_incoming_table_does_not_take_clicks_under_the_ghost() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::theme::apply(&ctx, true);
+        barehand_ui::motion::set_enabled(&ctx, true);
+        let session = Path::new("session");
+        let workdir = Path::new("work");
+        let mut state = checkpoint_state(session, workdir, one_file_patch());
+        state.entries = vec![entry_for_turn(1, "Checkpoint one"), entry_for_turn(2, "Checkpoint two")];
+        let mut icons = IconCache::default();
+        let now = std::cell::Cell::new(0.0_f64);
+        let mut frame_with = |state: &mut ChangesState, events: Vec<egui::Event>| {
+            now.set(now.get() + 0.01);
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(now.get()),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(520.0);
+                    draw(
+                        ui,
+                        state,
+                        Some(session),
+                        Some(workdir),
+                        &mut icons,
+                        Palette::dark(),
+                        Language::English,
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            output
+        };
+        for _ in 0..20 {
+            frame_with(&mut state, Vec::new());
+        }
+        let settled = frame_with(&mut state, Vec::new());
+        let row_pos = settled
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.job.text == "src/one.rs" => Some(t.pos + t.galley.size() * 0.5),
+                _ => None,
+            })
+            .expect("settled file row painted");
+
+        // Switch to turn 2 and hand it a patch immediately (a cached/fast read) while turn 1's
+        // ghost is still covering the slot. The incoming table is invisible and disabled.
+        state.select(2, now.get());
+        let incoming = patch_for_path("src/incoming.rs");
+        state.diffs = changes_diff::parse(&incoming.patch);
+        state.patch = Some(incoming);
+        state.needs_refresh = false;
+
+        let click = |pressed: bool| egui::Event::PointerButton {
+            pos: row_pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let first = frame_with(&mut state, vec![egui::Event::PointerMoved(row_pos)]);
+        assert!(
+            text_alpha(&first, "src/incoming.rs").is_none_or(|alpha| alpha == 0),
+            "incoming table stays invisible while the ghost is leaving"
+        );
+        let _ = frame_with(&mut state, vec![click(true)]);
+        let _ = frame_with(&mut state, vec![click(false)]);
+        assert!(
+            !state.expanded.contains(&0),
+            "clicking under the ghost must not toggle a file row in the invisible incoming table"
+        );
+
+        // Once the ghost is gone and the incoming table has faded in, a click expands its file row.
+        for _ in 0..35 {
+            frame_with(&mut state, Vec::new());
+        }
+        let settled = frame_with(&mut state, Vec::new());
+        let target = settled
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.job.text == "src/incoming.rs" => Some(t.pos + t.galley.size() * 0.5),
+                _ => None,
+            })
+            .expect("incoming file row painted after ghost exit");
+        let click_at = |pos: Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame_with(&mut state, vec![egui::Event::PointerMoved(target)]);
+        frame_with(&mut state, vec![click_at(target, true)]);
+        frame_with(&mut state, vec![click_at(target, false)]);
+        assert!(state.expanded.contains(&0), "the settled incoming table is interactive");
+    }
+
+    #[test]
+    fn the_changes_empty_state_keeps_painting_while_the_entries_fold_closes() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, true);
+        let session = Path::new("session");
+        let workdir = Path::new("work");
+        let mut state = ChangesState {
+            needs_refresh: false,
+            ..ChangesState::default()
+        };
+        state.set_context(Some(session), Some(workdir));
+        state.needs_refresh = false;
+        let mut icons = IconCache::default();
+        let mut now = 0.0_f64;
+        let mut frame = |state: &mut ChangesState| {
+            now += 0.02;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(now),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(520.0);
+                    draw(
+                        ui,
+                        state,
+                        Some(session),
+                        Some(workdir),
+                        &mut icons,
+                        Palette::dark(),
+                        Language::English,
+                    );
+                },
+            );
+            let texts = painted_texts(&output);
+            output.textures_delta.clear();
+            texts
+        };
+        for _ in 0..16 {
+            frame(&mut state);
+        }
+        assert!(frame(&mut state).iter().any(|text| text == "No checkpoints yet"));
+        let progress_id = Id::unique("changes-entries").with("progress");
+        assert!(barehand_ui::motion::fraction_at_rest(&ctx, progress_id, 1.0));
+
+        state.request_refresh();
+        let texts = frame(&mut state);
+        assert!(
+            texts.iter().any(|text| text == "No checkpoints yet"),
+            "the displayed empty state stays painted as the refresh starts: {texts:?}"
+        );
+        // `fold_body` opens the placeholder from stored height 0, so its text paints from the next
+        // eased frame onward; while it is arriving, the outgoing empty state is still folding out.
+        let texts = frame(&mut state);
+        assert!(
+            texts.iter().any(|text| text == "No checkpoints yet")
+                && texts.iter().any(|text| text.contains("Reading checkpoints")),
+            "both bodies overlap mid-fold rather than cutting in one frame: {texts:?}"
+        );
+        assert!(!barehand_ui::motion::fraction_at_rest(&ctx, progress_id, 0.0));
+    }
+
+    #[test]
+    fn undo_loading_and_plan_crossfade_and_cancel_keeps_the_retained_height() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, true);
+        let session = Path::new("session");
+        let workdir = Path::new("work");
+        let mut state = checkpoint_state(session, workdir, one_file_patch());
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        start_preview(&mut state, &ctx, 1, Policy::Merge, move || {
+            gate.recv().unwrap();
+            Ok(empty_plan())
+        });
+        let mut icons = IconCache::default();
+        let mut now = 0.0_f64;
+        let plan_text = format!("Plan: {}", empty_plan().summary());
+        let loading_text = "Preparing undo — checking what would change…";
+        let mut frame = |state: &mut ChangesState| {
+            now += 0.03;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(now),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(520.0);
+                    draw(
+                        ui,
+                        state,
+                        Some(session),
+                        Some(workdir),
+                        &mut icons,
+                        Palette::dark(),
+                        Language::English,
+                    );
+                },
+            );
+            let loading = text_alpha(&output, loading_text);
+            let plan = text_alpha(&output, &plan_text);
+            output.textures_delta.clear();
+            (loading, plan)
+        };
+        for _ in 0..8 {
+            frame(&mut state);
+        }
+        release.send(()).unwrap();
+        settle_preview(&mut state);
+        let mut saw_both_partial = false;
+        for _ in 0..10 {
+            let (loading, plan) = frame(&mut state);
+            if let (Some(loading), Some(plan)) = (loading, plan)
+                && loading > 0
+                && loading < 255
+                && plan > 0
+                && plan < 255
+            {
+                saw_both_partial = true;
+            }
+        }
+        assert!(
+            saw_both_partial,
+            "loading and plan overlap at partial alphas during the crossfade"
+        );
+
+        for _ in 0..10 {
+            frame(&mut state);
+        }
+        let fold_id = Id::unique("changes-undo-confirm");
+        let height_id = fold_id.with("height");
+        let progress_id = fold_id.with("progress");
+        let full_height = ctx
+            .data(|data| data.get_temp::<f32>(height_id))
+            .expect("fold measured its open height");
+        assert!(
+            full_height > 40.0,
+            "open confirmation has its full body height: {full_height}"
+        );
+
+        state.cancel_confirm();
+        let (_, first_plan_alpha) = frame(&mut state);
+        let stored_after_cancel = ctx
+            .data(|data| data.get_temp::<f32>(height_id))
+            .expect("stored height retained");
+        assert!(
+            (stored_after_cancel - full_height).abs() < 0.5,
+            "Cancel must not overwrite stored height with a residual shell: {full_height} -> {stored_after_cancel}"
+        );
+        assert!(
+            first_plan_alpha.is_some_and(|alpha| alpha > 0),
+            "plan text still painted on first Cancel frame"
+        );
+        assert!(!barehand_ui::motion::fraction_at_rest(&ctx, progress_id, 0.0));
+        for _ in 0..25 {
+            frame(&mut state);
+        }
+        assert!(barehand_ui::motion::fraction_at_rest(&ctx, progress_id, 0.0));
+        assert_eq!(frame(&mut state).1, None, "closed confirmation releases its body");
+    }
+
+    #[test]
+    fn changes_error_and_result_lines_ease_out_with_their_last_text() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, true);
+        let session = Path::new("session");
+        let workdir = Path::new("work");
+        let mut state = checkpoint_state(session, workdir, one_file_patch());
+        state.error = Some("header boom".to_owned());
+        state.result = Some("Restored cleanly".to_owned());
+        let mut icons = IconCache::default();
+        let mut now = 0.0_f64;
+        let mut frame = |state: &mut ChangesState| {
+            now += 0.02;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(now),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(520.0);
+                    draw(
+                        ui,
+                        state,
+                        Some(session),
+                        Some(workdir),
+                        &mut icons,
+                        Palette::dark(),
+                        Language::English,
+                    );
+                },
+            );
+            let texts = painted_texts(&output);
+            output.textures_delta.clear();
+            texts
+        };
+        for _ in 0..16 {
+            frame(&mut state);
+        }
+        state.error = None;
+        state.result = None;
+        let first_close = frame(&mut state);
+        assert!(
+            first_close.iter().any(|text| text == "header boom"),
+            "error line stays painted while its fold closes: {first_close:?}"
+        );
+        assert!(
+            first_close.iter().any(|text| text == "Restored cleanly"),
+            "result line stays painted while its fold closes: {first_close:?}"
+        );
+        for _ in 0..20 {
+            frame(&mut state);
+        }
+        let settled = frame(&mut state);
+        assert!(!settled.iter().any(|text| text == "header boom"));
+        assert!(!settled.iter().any(|text| text == "Restored cleanly"));
     }
 }

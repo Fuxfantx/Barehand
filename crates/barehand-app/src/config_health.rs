@@ -31,27 +31,34 @@ pub(crate) fn backup_file(paths: &Paths) -> PathBuf {
 
 /// Load the GUI settings, preserving an unreadable file and restoring the last backup when
 /// possible.
-pub(crate) fn load(paths: &Paths) -> (Config, Option<Recovery>) {
-    match Config::load(paths) {
-        Ok(config) => {
-            let _ = refresh_backup(paths);
-            (config, None)
+pub(crate) fn load(paths: &Paths) -> (Config, Option<Recovery>, Version) {
+    match Config::load_snapshot(paths) {
+        Ok((config, source)) => {
+            if let Some(bytes) = source.as_deref() {
+                let backup = backup_file(paths);
+                if !std::fs::read(&backup).is_ok_and(|previous| previous == bytes) {
+                    let _ = atomic_write(&backup, bytes);
+                }
+            }
+            (config, None, Version(source))
         }
         Err(error) => {
             let quarantine = preserve_unreadable(paths);
             let mut used_backup = false;
             let mut config = Config::default();
             let mut restore_error = None;
+            let mut version = Version::default();
             if let Some(backup) = read_backup(paths) {
                 config = backup;
                 used_backup = true;
-                // Make the backup the active file again, so a later restart does not need to
-                // recover it a second time.
-                match config.save(paths) {
-                    Ok(()) => {
-                        let _ = refresh_backup(paths);
+                // Do not overwrite an original that could not be preserved.
+                if quarantine.is_some() {
+                    match config.save_snapshot(paths) {
+                        Ok(bytes) => version.0 = Some(bytes),
+                        Err(error) => restore_error = Some(error.to_string()),
                     }
-                    Err(error) => restore_error = Some(error.to_string()),
+                } else {
+                    restore_error = Some("The original file could not be preserved.".into());
                 }
             }
             (
@@ -62,21 +69,57 @@ pub(crate) fn load(paths: &Paths) -> (Config, Option<Recovery>) {
                     used_backup,
                     restore_error,
                 }),
+                version,
             )
         }
     }
 }
 
-/// Persist the settings and refresh the backup used by the next startup.
-pub(crate) fn save(config: &Config, paths: &Paths) -> barehand_core::Result<()> {
-    config.save(paths)?;
-    let _ = refresh_backup(paths);
-    Ok(())
-}
+/// The serial writer owns the previous file while saving. Compare the actual bytes rather
+/// than timestamps: editors can replace a file with a same-length document within one tick.
+#[derive(Default)]
+pub(crate) struct Version(Option<Vec<u8>>);
 
-fn refresh_backup(paths: &Paths) -> std::io::Result<()> {
-    let bytes = std::fs::read(paths.config_file())?;
-    atomic_write(&backup_file(paths), &bytes)
+impl Version {
+    pub(crate) fn save(&mut self, config: &Config, paths: &Paths) -> barehand_core::Result<()> {
+        let path = paths.config_file();
+        let current = match std::fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(barehand_core::Error::io(&path, error)),
+        };
+        if current != self.0 {
+            return Err(barehand_core::Error::invalid(
+                "config.json changed outside Barehand. Restart to use the external settings; they have not been overwritten.",
+            ));
+        }
+        drop(current);
+        let bytes = config.save_snapshot(paths)?;
+        let _ = atomic_write(&backup_file(paths), &bytes);
+        self.0 = Some(bytes);
+        Ok(())
+    }
+
+    /// Exclusive creation keeps an existing settings file available for manual repair.
+    pub(crate) fn prepare_editor(&mut self, paths: &Paths) -> std::io::Result<PathBuf> {
+        use std::io::{Error, ErrorKind, Write};
+        std::fs::create_dir_all(paths.root())?;
+        let path = paths.config_file();
+        match std::fs::File::create_new(&path) {
+            Ok(mut file) => {
+                let bytes = b"{}\n";
+                file.write_all(bytes)?;
+                self.0 = Some(bytes.to_vec());
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                if !std::fs::symlink_metadata(&path)?.is_file() {
+                    return Err(Error::new(ErrorKind::InvalidInput, "config.json is not a regular file"));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(path)
+    }
 }
 
 fn read_backup(paths: &Paths) -> Option<Config> {
@@ -142,13 +185,27 @@ mod tests {
     }
 
     #[test]
+    fn editor_creates_a_missing_profile_but_never_replaces_a_file_in_need_of_repair() {
+        let parent = temp_paths("editor");
+        let paths = Paths::rooted(parent.root().join("new"));
+        let mut version = Version::default();
+        let path = version.prepare_editor(&paths).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}\n");
+        std::fs::write(&path, b"{unfinished").unwrap();
+        assert_eq!(version.prepare_editor(&paths).unwrap(), path);
+        assert!(version.save(&Config::default(), &paths).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{unfinished");
+        cleanup(&parent);
+    }
+
+    #[test]
     fn saving_refreshes_the_backup() {
         let paths = temp_paths("save");
         let config = Config {
             editor: "zed".to_owned(),
             ..Config::default()
         };
-        save(&config, &paths).expect("save settings");
+        Version::default().save(&config, &paths).expect("save settings");
         assert!(paths.config_file().is_file());
         assert!(backup_file(&paths).is_file());
         assert_eq!(Config::load(&paths).expect("load settings").editor, "zed");
@@ -162,11 +219,11 @@ mod tests {
             editor: "zed".to_owned(),
             ..Config::default()
         };
-        save(&config, &paths).expect("save settings");
+        Version::default().save(&config, &paths).expect("save settings");
 
         let broken = b"{ not valid settings ";
         std::fs::write(paths.config_file(), broken).expect("write broken settings");
-        let (loaded, recovery) = load(&paths);
+        let (loaded, recovery, _) = load(&paths);
         let recovery = recovery.expect("recovery is reported");
         assert!(recovery.used_backup);
         assert_eq!(loaded.editor, "zed");
@@ -174,7 +231,7 @@ mod tests {
         assert_eq!(std::fs::read(&preserved).expect("read preserved file"), broken);
         assert_eq!(Config::load(&paths).expect("load restored settings").editor, "zed");
 
-        let (again, recovery) = load(&paths);
+        let (again, recovery, _) = load(&paths);
         assert!(recovery.is_none());
         assert_eq!(again.editor, "zed");
         cleanup(&paths);
@@ -185,13 +242,30 @@ mod tests {
         let paths = temp_paths("defaults");
         let broken = b"not json";
         std::fs::write(paths.config_file(), broken).expect("write broken settings");
-        let (loaded, recovery) = load(&paths);
+        let (loaded, recovery, _) = load(&paths);
         let recovery = recovery.expect("recovery is reported");
         assert!(!recovery.used_backup);
         assert_eq!(loaded, Config::default());
         let preserved = recovery.quarantine.expect("unreadable file is preserved");
         assert_eq!(std::fs::read(&preserved).expect("read preserved file"), broken);
         assert!(!backup_file(&paths).exists());
+        cleanup(&paths);
+    }
+
+    #[test]
+    fn a_current_backup_is_not_rewritten_on_startup() {
+        let paths = temp_paths("unchanged-backup");
+        Version::default().save(&Config::default(), &paths).unwrap();
+        let path = backup_file(&paths);
+        let stamp = UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        assert!(load(&paths).1.is_none());
+        assert_eq!(std::fs::metadata(path).unwrap().modified().unwrap(), stamp);
         cleanup(&paths);
     }
 
@@ -204,7 +278,7 @@ mod tests {
         };
         config.save(&paths).expect("write settings");
         let _ = std::fs::remove_file(backup_file(&paths));
-        let (loaded, recovery) = load(&paths);
+        let (loaded, recovery, _) = load(&paths);
         assert!(recovery.is_none());
         assert_eq!(loaded.editor, "windsurf");
         assert!(backup_file(&paths).is_file());

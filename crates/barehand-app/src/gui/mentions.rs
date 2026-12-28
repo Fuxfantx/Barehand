@@ -1,12 +1,12 @@
 //! Composer `@file` completion.
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path};
 use std::sync::mpsc;
 
-use crate::gui::background::Worker;
 use super::char_to_byte;
+use crate::gui::background::Worker;
 use barehand_core::CancelToken;
 use barehand_ui::fonts;
 use barehand_ui::icons::IconCache;
@@ -246,6 +246,10 @@ fn token_at(text: &str, caret_char: usize) -> Option<Token> {
 /// A bounded recursive listing of the project's files, relative with `/` separators.
 fn project_files(root: &str, extra: &[String], cancel: &CancelToken) -> Vec<String> {
     let mut files = Vec::new();
+    // One entry per file, however many listed folders reach it: a folder at or under the working
+    // folder is already walked above. Windows compares these paths without case or separator
+    // differences, and so does the key.
+    let mut seen = HashSet::new();
     let mut remaining = extra.len() + 1;
     for (index, dir) in std::iter::once(root)
         .chain(extra.iter().map(String::as_str))
@@ -257,13 +261,19 @@ fn project_files(root: &str, extra: &[String], cancel: &CancelToken) -> Vec<Stri
             break;
         }
         let mut batch = collect_files(Path::new(dir), limit, cancel);
-        if index != 0 {
-            let prefix = dir.trim_end_matches(['/', '\\']).replace('\\', "/");
-            for path in &mut batch {
-                *path = format!("{prefix}/{path}");
+        let base = dir.trim_end_matches(['/', '\\']).replace('\\', "/");
+        for path in &mut batch {
+            // The working folder's files are offered relative to it; a further folder's files are
+            // offered by their full path, which is also what the key compares.
+            let full = format!("{base}/{path}");
+            if !seen.insert(folder_key(&full)) {
+                continue;
             }
+            if index != 0 {
+                *path = full;
+            }
+            files.push(std::mem::take(path));
         }
-        files.extend(batch);
     }
     files
 }
@@ -744,12 +754,56 @@ mod tests {
         assert_eq!(filter_files(&indexed, "read", MAX_CANDIDATES), vec!["README.md"]);
         let extra = root.join("src").to_string_lossy().into_owned();
         let indexed = project_files(&root.to_string_lossy(), std::slice::from_ref(&extra), &cancel);
-        assert!(indexed.contains(&format!("{}/main.rs", extra.replace('\\', "/"))));
+        // A folder under the working folder is already covered by its walk: one entry, not two.
+        assert!(indexed.contains(&"src/main.rs".to_owned()));
+        assert_eq!(indexed.iter().filter(|file| file.ends_with("main.rs")).count(), 1);
         assert!(indexed.contains(&"README.md".to_owned()));
         assert_eq!(folder_key("C:\\Work\\"), folder_key("c:/work"));
         cancel.cancel();
         assert!(project_files(&root.to_string_lossy(), &[extra], &cancel).is_empty());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_file_reached_from_two_folders_is_listed_once() {
+        let stamp = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(format!("barehand-mentions-root-{stamp}"));
+        let other = std::env::temp_dir().join(format!("barehand-mentions-other-{stamp}"));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(other.join("lib")).unwrap();
+        std::fs::write(root.join("notes.txt"), "notes").unwrap();
+        std::fs::write(root.join("src").join("local.rs"), "fn local() {}").unwrap();
+        std::fs::write(other.join("lib").join("shared.js"), "export {}").unwrap();
+        let nested = root.join("src").to_string_lossy().into_owned();
+        let elsewhere = other.to_string_lossy().into_owned();
+        let files = project_files(
+            &root.to_string_lossy(),
+            &[elsewhere.clone(), elsewhere.clone(), nested],
+            &CancelToken::new(),
+        );
+        let shown = |suffix: &str| files.iter().filter(|file| file.ends_with(suffix)).count();
+        assert_eq!(
+            shown("local.rs"),
+            1,
+            "a folder under the working folder adds no duplicate"
+        );
+        assert_eq!(
+            shown("shared.js"),
+            1,
+            "the same extra folder named twice adds no duplicate"
+        );
+        assert_eq!(shown("notes.txt"), 1);
+        assert!(files.contains(&"src/local.rs".to_owned()));
+        assert!(files.contains(&format!("{}/lib/shared.js", elsewhere.replace('\\', "/"))));
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(other);
     }
 
     #[test]

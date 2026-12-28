@@ -77,19 +77,22 @@ pub fn parse_with(args: &[String], language: Language) -> CliAction {
     let mut index = 0usize;
     while index < args.len() {
         let arg = &args[index];
-        let (flag, inline) = if let Some((name, value)) = arg.split_once('=') {
-            (name, Some(value.to_owned()))
-        } else {
-            (arg.as_str(), None)
+        let (flag, inline) = match arg.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (arg.as_str(), None),
         };
-        let is_value_flag = matches!(flag, "-d" | "--delegate" | "-m" | "--model" | "-e" | "--effort");
-        if !is_value_flag {
-            return usage(
-                language,
-                || format!("unexpected argument `{arg}`; run `barehand -h` for usage"),
-                || format!("无法识别的参数 `{arg}`；运行 `barehand -h` 查看用法"),
-            );
-        }
+        let (slot, label_en, label_zh) = match flag {
+            "-d" | "--delegate" => (&mut transcript, "transcript", "transcript"),
+            "-m" | "--model" => (&mut model, "model", "模型"),
+            "-e" | "--effort" => (&mut effort, "effort", "effort"),
+            _ => {
+                return usage(
+                    language,
+                    || format!("unexpected argument `{arg}`; run `barehand -h` for usage"),
+                    || format!("无法识别的参数 `{arg}`；运行 `barehand -h` 查看用法"),
+                );
+            }
+        };
         let value = match inline {
             Some(value) => {
                 if value.is_empty() {
@@ -99,7 +102,7 @@ pub fn parse_with(args: &[String], language: Language) -> CliAction {
                         || format!("`{flag}` 需要一个值"),
                     );
                 }
-                value
+                value.to_owned()
             }
             None => {
                 let Some(next) = args.get(index + 1).filter(|value| !value.is_empty()) else {
@@ -148,35 +151,8 @@ pub fn parse_with(args: &[String], language: Language) -> CliAction {
                 next.clone()
             }
         };
-        match flag {
-            "-d" | "--delegate" => {
-                if transcript.replace(value).is_some() {
-                    return usage(
-                        language,
-                        || "the transcript was given more than once".into(),
-                        || "transcript 被指定了多次".into(),
-                    );
-                }
-            }
-            "-m" | "--model" => {
-                if model.replace(value).is_some() {
-                    return usage(
-                        language,
-                        || "the model was given more than once".into(),
-                        || "模型被指定了多次".into(),
-                    );
-                }
-            }
-            "-e" | "--effort" => {
-                if effort.replace(value).is_some() {
-                    return usage(
-                        language,
-                        || "the effort was given more than once".into(),
-                        || "effort 被指定了多次".into(),
-                    );
-                }
-            }
-            _ => unreachable!("value flags were matched above"),
+        if slot.replace(value).is_some() {
+            return duplicate_value(language, label_en, label_zh);
         }
         index += 1;
     }
@@ -192,6 +168,17 @@ pub fn parse_with(args: &[String], language: Language) -> CliAction {
             || "delegate 需要 transcript：`barehand -d <TRANSCRIPT>`；运行 `barehand -h` 查看用法".into(),
         ),
     }
+}
+
+fn duplicate_value(language: Language, en: &str, zh: &str) -> CliAction {
+    usage(
+        language,
+        || format!("the {en} was given more than once"),
+        || {
+            let separator = if zh.is_ascii() { " " } else { "" };
+            format!("{zh}{separator}被指定了多次")
+        },
+    )
 }
 
 /// A usage error in the requested language.
@@ -211,10 +198,9 @@ fn parse_acp(args: &[String], language: Language) -> CliAction {
     let mut index = 0usize;
     while index < args.len() {
         let arg = &args[index];
-        let (flag, inline) = if let Some((name, value)) = arg.split_once('=') {
-            (name, Some(value.to_owned()))
-        } else {
-            (arg.as_str(), None)
+        let (flag, inline) = match arg.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (arg.as_str(), None),
         };
         match flag {
             "-a" | "--acp" => {
@@ -236,7 +222,7 @@ fn parse_acp(args: &[String], language: Language) -> CliAction {
             }
             "-m" | "--model" | "-e" | "--effort" => {
                 let value = match inline {
-                    Some(value) if !value.is_empty() => value,
+                    Some(value) if !value.is_empty() => value.to_owned(),
                     Some(_) => {
                         return usage(
                             language,
@@ -267,20 +253,13 @@ fn parse_acp(args: &[String], language: Language) -> CliAction {
                         next.clone()
                     }
                 };
-                if matches!(flag, "-m" | "--model") {
-                    if model.replace(value).is_some() {
-                        return usage(
-                            language,
-                            || "the model was given more than once".into(),
-                            || "模型被指定了多次".into(),
-                        );
-                    }
-                } else if effort.replace(value).is_some() {
-                    return usage(
-                        language,
-                        || "the effort was given more than once".into(),
-                        || "effort 被指定了多次".into(),
-                    );
+                let (slot, label_en, label_zh) = if matches!(flag, "-m" | "--model") {
+                    (&mut model, "model", "模型")
+                } else {
+                    (&mut effort, "effort", "effort")
+                };
+                if slot.replace(value).is_some() {
+                    return duplicate_value(language, label_en, label_zh);
                 }
             }
             _ => {
@@ -386,10 +365,11 @@ pub fn help_text(connections: &[ResolvedConnection], config_path: &Path, languag
         "\n  MCP 服务器定义与默认值由此文件读取，可直接编辑。\n  无参数时打开桌面窗口；-m 与 -e 适用于 -d 和 --acp。\n\n"));
     append_models(&mut out, connections, language);
     // A connected connection with no catalogue at all needs an explicit model id.
-    let unlisted = connections
+    let mut unlisted = connections
         .iter()
-        .filter(|connection| connection.connected && connection.models.is_empty());
-    if unlisted.clone().next().is_some() {
+        .filter(|connection| connection.connected && connection.models.is_empty())
+        .peekable();
+    if unlisted.peek().is_some() {
         out.push_str(t(
             language,
             "\nConnected with no local catalogue; pass a model id explicitly:\n  ",
@@ -748,6 +728,36 @@ mod tests {
             assert!(
                 matches!(parsed, CliAction::UsageError(_)),
                 "{args:?} parsed as {parsed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_value_flags_report_their_own_label_in_both_languages() {
+        for (args, en, zh) in [
+            (
+                &["-d", "a.json", "--delegate=b.json"][..],
+                "the transcript was given more than once",
+                "transcript 被指定了多次",
+            ),
+            (
+                &["-a", "--model=x", "-m", "y"][..],
+                "the model was given more than once",
+                "模型被指定了多次",
+            ),
+            (
+                &["-a", "--effort=low", "-e", "high"][..],
+                "the effort was given more than once",
+                "effort 被指定了多次",
+            ),
+        ] {
+            assert_eq!(
+                parse_with(&strings(args), Language::English),
+                CliAction::UsageError(en.into())
+            );
+            assert_eq!(
+                parse_with(&strings(args), Language::Chinese),
+                CliAction::UsageError(zh.into())
             );
         }
     }

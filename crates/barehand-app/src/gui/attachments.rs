@@ -1,14 +1,16 @@
 //! Composer attachments and the picture cache used by the conversation log.
 
-pub(super) use crate::read_bounded;
-use std::cell::RefCell;
+pub(super) use crate::{file_size_text, read_bounded};
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, OnceLock};
 
 use super::background::Worker;
+use super::reply_images::ReplyImage;
 use barehand_platform::clipboard::{self, ClipboardImage};
 use egui::{Color32, ColorImage, Context, TextureHandle, TextureId, TextureOptions, Vec2};
 
@@ -17,7 +19,7 @@ pub const MAX_AUDIOS: usize = 8;
 pub const MAX_IMAGE_BYTES: usize = 4_000_000;
 pub const MAX_AUDIO_BYTES: usize = 20_000_000;
 pub const MAX_TEXT_BYTES: usize = 200_000;
-const PREVIEW_PIXELS: u32 = 384;
+pub(super) const PREVIEW_PIXELS: u32 = 384;
 
 /// A file chosen from the composer, waiting to be sent.
 pub struct PendingAttachment {
@@ -27,6 +29,12 @@ pub struct PendingAttachment {
 
 pub enum PendingKind {
     Image(PendingImage),
+    /// An outbox image keeps its place while the draft reader prepares the texture.
+    ReturnedImage {
+        name: String,
+        stored: String,
+        missing: bool,
+    },
     Audio(PendingAudio),
     File(PendingFile),
 }
@@ -34,18 +42,20 @@ pub enum PendingKind {
 pub struct PendingImage {
     pub name: String,
     pub returned_file: Option<String>,
-    pub bytes: Vec<u8>,
-    pub extension: String,
-    pub mime: String,
+    // The composer stays editable while the send worker or the viewer reads this buffer.
+    pub bytes: Arc<Vec<u8>>,
+    pub extension: &'static str,
     pub texture: TextureHandle,
 }
 
+#[derive(Debug)]
 pub struct PendingFile {
     pub name: String,
     pub size: u64,
     pub content: PendingFileContent,
 }
 
+#[derive(Clone, Debug)]
 pub struct PendingAudio {
     pub name: String,
     pub size: u64,
@@ -55,15 +65,56 @@ pub struct PendingAudio {
     pub path: PathBuf,
 }
 
+#[derive(Debug)]
 pub enum PendingFileContent {
     Text(String),
     Path(PathBuf),
+}
+
+impl PendingFile {
+    pub fn append_to(&self, out: &mut String) {
+        match &self.content {
+            PendingFileContent::Path(path) => append_path(out, path),
+            PendingFileContent::Text(text) => append_file_block(out, &self.name, text),
+        }
+    }
+
+    pub fn stored(&self) -> crate::drafts::StoredFile {
+        let name = self.name.clone();
+        let size = self.size;
+        match &self.content {
+            PendingFileContent::Text(content) => crate::drafts::StoredFile::Text {
+                name,
+                size,
+                content: content.clone(),
+            },
+            PendingFileContent::Path(path) => crate::drafts::StoredFile::Path {
+                name,
+                size,
+                path: path.to_string_lossy().into_owned(),
+            },
+        }
+    }
+}
+
+impl PendingAudio {
+    pub fn stored(&self) -> crate::drafts::StoredFile {
+        crate::drafts::StoredFile::Audio {
+            name: self.name.clone(),
+            size: self.size,
+            extension: self.extension.clone(),
+            format: self.format.clone(),
+            mime: self.mime.clone(),
+            path: self.path.to_string_lossy().into_owned(),
+        }
+    }
 }
 
 impl PendingAttachment {
     pub fn display_name(&self) -> &str {
         match &self.kind {
             PendingKind::Image(image) => &image.name,
+            PendingKind::ReturnedImage { name, .. } => name,
             PendingKind::Audio(audio) => &audio.name,
             PendingKind::File(file) => &file.name,
         }
@@ -175,6 +226,21 @@ pub(super) struct Imports {
 }
 
 impl Imports {
+    /// A successful first send gives the previously anonymous composer a session id.
+    /// Imports that began during media preparation follow the editor into that session.
+    pub fn adopt_draft(&mut self, from: &str, session: &str) {
+        if let Some((key, _)) = &mut self.active
+            && key == from
+        {
+            session.clone_into(key);
+        }
+        for batch in &mut self.queued {
+            if batch.draft == from {
+                session.clone_into(&mut batch.draft);
+            }
+        }
+    }
+
     pub fn pending(&self, key: &str) -> bool {
         self.active.as_ref().is_some_and(|(draft, _)| draft == key)
             || self.queued.iter().any(|batch| batch.draft == key)
@@ -219,7 +285,7 @@ impl Imports {
             .sum::<usize>();
         let mut images = existing
             .iter()
-            .filter(|a| matches!(a.kind, PendingKind::Image(_)))
+            .filter(|a| matches!(a.kind, PendingKind::Image(_) | PendingKind::ReturnedImage { .. }))
             .count();
         let mut audio = existing
             .iter()
@@ -363,11 +429,16 @@ impl<T> ImageRequest<T> {
 pub(super) enum ImageSource {
     Path(PathBuf),
     Bytes(Arc<Vec<u8>>),
+    Reply(ReplyImage),
 }
 
 pub(super) struct LoadedImage {
     pub(super) preview: ColorImage,
     pub(super) bytes: Arc<Vec<u8>>,
+    pub(super) thumbnail_only: bool,
+    /// The original picture's pixel dimensions, before the preview was downscaled to the texture
+    /// limit, so the viewer can report a zoom against real pixels.
+    pub(super) original: [u32; 2],
 }
 
 /// Header/dimension/output checks precede allocating the decoded pixel buffer. Decoder
@@ -402,15 +473,25 @@ pub(super) fn decode_image(bytes: &[u8]) -> Result<image::DynamicImage, String> 
 pub(super) fn load_image(ctx: &Context, source: ImageSource, max: u32) -> Option<ImageRequest<LoadedImage>> {
     request(&IMAGE_WORKER, "barehand-image", ctx, move || {
         let bytes = match source {
+            ImageSource::Reply(reply) => return reply.open(max),
             ImageSource::Path(path) => Arc::new(read_bounded(&path, MAX_DECODE_BYTES)?),
             ImageSource::Bytes(bytes) => bytes,
         };
         let decoded = decode_image(&bytes)?;
-        Ok(LoadedImage {
+        Ok(LoadedImage::new(bytes, decoded, max, false))
+    })
+}
+
+impl LoadedImage {
+    pub(super) fn new(bytes: Arc<Vec<u8>>, decoded: image::DynamicImage, max: u32, thumbnail_only: bool) -> Self {
+        let original = [decoded.width(), decoded.height()];
+        Self {
             preview: preview_color_image(&decoded, max),
             bytes,
-        })
-    })
+            original,
+            thumbnail_only,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -428,6 +509,16 @@ enum PreviewState {
     Failed,
 }
 
+enum Preview<'a> {
+    Attachment,
+    Shell,
+    Reply {
+        source: &'a Path,
+        cwd: &'a Path,
+        visible: bool,
+    },
+}
+
 impl PreviewCache {
     /// Whether any visible or recently requested preview still needs its worker result. A timeline
     /// jump stays on its target while this is true, because the arriving image can move the row.
@@ -437,11 +528,15 @@ impl PreviewCache {
             .any(|entry| matches!(entry.state, PreviewState::Loading(_)))
     }
 
-    fn preview(&mut self, ctx: &Context, path: &Path, shell: bool) -> Option<(TextureId, Vec2)> {
+    fn preview(&mut self, ctx: &Context, path: &Path, source: Preview<'_>) -> Option<(TextureId, Vec2)> {
         let frame = ctx.cumulative_frame_nr();
-        if !self.entries.contains_key(path) {
+        let visible = !matches!(source, Preview::Reply { visible: false, .. });
+        let entry = if let Some(entry) = self.entries.get_mut(path) {
+            entry
+        } else {
+            let shell = matches!(source, Preview::Shell);
             let capacity = if shell { FILE_CACHE_ENTRIES } else { IMAGE_CACHE_ENTRIES };
-            if self.blocked_frame == Some(frame) {
+            if !visible || self.blocked_frame == Some(frame) {
                 return None;
             }
             let oldest = if self.entries.len() >= capacity {
@@ -459,11 +554,14 @@ impl PreviewCache {
             } else {
                 None
             };
-            let worker_path = path.to_path_buf();
             let max = ctx
                 .input(|input| input.max_texture_side)
                 .clamp(1, PREVIEW_PIXELS as usize) as u32;
-            let pending = if shell {
+            let pending = if let Preview::Reply { source, cwd, .. } = source {
+                let reply = ReplyImage::new(path.to_owned(), source.to_owned(), cwd);
+                request(&IMAGE_WORKER, "barehand-image", ctx, move || reply.preview(max))
+            } else if shell {
+                let worker_path = path.to_path_buf();
                 request(&SHELL_WORKER, "barehand-file-thumbnail", ctx, move || {
                     let thumbnail = barehand_platform::thumbnail::thumbnail(&worker_path, 320.min(max), 180.min(max))?;
                     // Validate native provider output before passing it to egui.
@@ -485,6 +583,7 @@ impl PreviewCache {
                     ))
                 })
             } else {
+                let worker_path = path.to_path_buf();
                 request(&IMAGE_WORKER, "barehand-image", ctx, move || {
                     let bytes = read_bounded(&worker_path, MAX_DECODE_BYTES)?;
                     Ok(preview_color_image(&decode_image(&bytes)?, max))
@@ -498,16 +597,14 @@ impl PreviewCache {
             if let Some(oldest) = oldest {
                 self.entries.remove(&oldest);
             }
-            self.entries.insert(
-                path.to_path_buf(),
-                PreviewEntry {
-                    frame,
-                    state: PreviewState::Loading(pending),
-                },
-            );
+            self.entries.entry(path.to_path_buf()).or_insert(PreviewEntry {
+                frame,
+                state: PreviewState::Loading(pending),
+            })
+        };
+        if visible {
+            entry.frame = frame;
         }
-        let entry = self.entries.get_mut(path)?;
-        entry.frame = frame;
         if let PreviewState::Loading(request) = &entry.state
             && let Some(result) = request.poll()
         {
@@ -531,10 +628,26 @@ impl PreviewCache {
 #[derive(Default)]
 pub struct AttachmentImages {
     cache: PreviewCache,
+    pub(super) defer_reply_reads: bool,
 }
 impl AttachmentImages {
     pub fn texture(&mut self, ctx: &Context, path: &Path) -> Option<(TextureId, Vec2)> {
-        self.cache.preview(ctx, path, false)
+        self.cache.preview(ctx, path, Preview::Attachment)
+    }
+
+    pub(super) fn reply_texture(
+        &mut self,
+        ctx: &Context,
+        thumbnail: &Path,
+        source: &Path,
+        cwd: &Path,
+        visible: bool,
+    ) -> Option<(TextureId, Vec2)> {
+        if self.defer_reply_reads && !self.cache.entries.contains_key(thumbnail) {
+            return None;
+        }
+        self.cache
+            .preview(ctx, thumbnail, Preview::Reply { source, cwd, visible })
     }
 
     /// True while an image preview is still being decoded/uploaded.
@@ -550,39 +663,58 @@ impl AttachmentImages {
     }
 }
 
+/// Bumped whenever a non-image file is read for an attachment. The Shell thumbnail cache is keyed
+/// by path alone, so re-attaching a replaced document must not keep the previous file's preview.
+static FILE_IMPORT_GENERATION: AtomicU64 = AtomicU64::new(0);
+
 /// Bounded Windows Shell thumbnails, served by one process-shared worker (not one thread/path).
 #[derive(Default)]
 pub struct FileThumbnails {
     cache: RefCell<PreviewCache>,
+    /// The import generation the cached thumbnails belong to.
+    generation: Cell<u64>,
+    /// Thumbnails dropped by a re-import; the frame that may still be painting them keeps its
+    /// handles alive until the next frame's lookup.
+    retired: RefCell<Vec<PreviewEntry>>,
+    retired_frame: Cell<u64>,
 }
 impl FileThumbnails {
     pub fn preview(&self, ctx: &Context, path: &Path) -> Option<(TextureId, Vec2)> {
-        self.cache.borrow_mut().preview(ctx, path, true)
+        let frame = ctx.cumulative_frame_nr();
+        if self.retired_frame.get() != frame {
+            self.retired.borrow_mut().clear();
+            self.retired_frame.set(frame);
+        }
+        let generation = FILE_IMPORT_GENERATION.load(Ordering::Relaxed);
+        if self.generation.get() != generation {
+            self.generation.set(generation);
+            // Two imports can land during the same frame. Keep both sets of painted handles
+            // until the next frame, but discard pending reads for the old files immediately.
+            self.retired.borrow_mut().extend(
+                self.cache
+                    .borrow_mut()
+                    .entries
+                    .drain()
+                    .filter_map(|(_, entry)| matches!(entry.state, PreviewState::Ready(..)).then_some(entry)),
+            );
+        }
+        self.cache.borrow_mut().preview(ctx, path, Preview::Shell)
     }
 }
 
 /// Read a local image that gets a preview texture and validation before it is queued.
 pub fn read_image_attachment(ctx: &Context, id: u64, path: &Path) -> Result<PendingAttachment, String> {
-    let metadata = std::fs::metadata(path).map_err(|_| "Could not read this image".to_owned())?;
-    if metadata.len() > MAX_IMAGE_BYTES as u64 {
-        return Err(format!(
-            "Too large \u{b7} limit {}",
-            file_size_text(MAX_IMAGE_BYTES as u64)
-        ));
-    }
     let bytes = read_bounded(path, MAX_IMAGE_BYTES)?;
     let decoded = decode_image(&bytes)?;
     let preview = preview_color_image(&decoded, 256);
     let texture = ctx.load_texture(format!("attachment-image-{id}"), preview, TextureOptions::LINEAR);
-    let extension = image_extension(path).unwrap_or_else(|| "png".to_owned());
     Ok(PendingAttachment {
         id,
         kind: PendingKind::Image(PendingImage {
             name: file_name(path),
             returned_file: None,
-            bytes,
-            mime: image_mime(&extension),
-            extension,
+            bytes: Arc::new(bytes),
+            extension: image_extension(path).unwrap_or("png"),
             texture,
         }),
     })
@@ -643,9 +775,8 @@ fn pasted_image(
         kind: PendingKind::Image(PendingImage {
             name: "Pasted image.png".into(),
             returned_file: None,
-            bytes,
-            mime: "image/png".into(),
-            extension: "png".into(),
+            bytes: Arc::new(bytes),
+            extension: "png",
             texture,
         }),
     })
@@ -653,20 +784,10 @@ fn pasted_image(
 
 /// Read a non-image file. Text files become fenced contents; other files become local paths.
 pub fn read_file_attachment(path: &Path) -> Result<PendingFile, String> {
-    let metadata = std::fs::metadata(path).map_err(|_| "Could not read this file".to_owned())?;
-    if !metadata.is_file() {
-        return Err("That is not a file".to_owned());
-    }
     let name = file_name(path);
-    let size = metadata.len();
     if is_text_path(path) {
-        if size > MAX_TEXT_BYTES as u64 {
-            return Err(format!(
-                "Too large \u{b7} limit {}",
-                file_size_text(MAX_TEXT_BYTES as u64)
-            ));
-        }
         let bytes = read_bounded(path, MAX_TEXT_BYTES)?;
+        let size = bytes.len() as u64;
         if bytes.contains(&0) {
             return Err("Not a text file".to_owned());
         }
@@ -680,9 +801,16 @@ pub fn read_file_attachment(path: &Path) -> Result<PendingFile, String> {
             content: PendingFileContent::Text(text),
         });
     }
+    let metadata = std::fs::metadata(path).map_err(|_| "Could not read this file".to_owned())?;
+    if !metadata.is_file() {
+        return Err("That is not a file".to_owned());
+    }
+    // A re-attached file can be a different document at the same path; the Shell thumbnail
+    // cache must reload it instead of showing the previous file's preview.
+    FILE_IMPORT_GENERATION.fetch_add(1, Ordering::Relaxed);
     Ok(PendingFile {
         name,
-        size,
+        size: metadata.len(),
         content: PendingFileContent::Path(path.to_path_buf()),
     })
 }
@@ -702,21 +830,34 @@ pub fn read_audio_attachment(path: &Path) -> Result<PendingAudio, String> {
             file_size_text(MAX_AUDIO_BYTES as u64)
         ));
     }
-    let format = match extension.as_str() {
-        "mp3" => "mp3",
-        "m4a" => "m4a",
-        "webm" => "webm",
-        "ogg" => "ogg",
-        "pcm" => "pcm",
-        _ => "wav",
-    };
     Ok(PendingAudio {
         name: file_name(path),
         size,
-        mime: audio_mime(&extension).to_owned(),
-        extension,
-        format: format.to_owned(),
+        mime: audio_mime(extension).into(),
+        extension: extension.into(),
+        format: extension.into(),
         path: path.to_path_buf(),
+    })
+}
+
+pub fn prepare_audio_on_worker(
+    folder: &mut barehand_core::session::MediaFolder,
+    source: &PendingAudio,
+    cancel: &barehand_core::CancelToken,
+) -> Result<barehand_agent::UserAudio, String> {
+    let bytes = read_bounded(&source.path, MAX_AUDIO_BYTES)?;
+    if cancel.is_cancelled() {
+        return Err("Audio preparation was cancelled".to_owned());
+    }
+    let file_name = folder
+        .store(&bytes, &source.extension)
+        .map_err(|error| error.to_string())?;
+    Ok(barehand_agent::UserAudio {
+        file_name,
+        name: source.name.clone(),
+        data_uri: data_uri(&source.mime, &bytes),
+        format: source.format.clone(),
+        path: Some(source.path.to_string_lossy().into_owned()),
     })
 }
 
@@ -725,12 +866,11 @@ pub fn is_audio_path(path: &Path) -> bool {
 }
 
 /// The lower-case extension of an audio format the native path accepts.
-pub fn audio_extension(path: &Path) -> Option<String> {
+pub fn audio_extension(path: &Path) -> Option<&'static str> {
     let extension = path.extension()?.to_str()?;
     ["wav", "mp3", "m4a", "webm", "ogg", "pcm"]
         .into_iter()
         .find(|known| extension.eq_ignore_ascii_case(known))
-        .map(str::to_owned)
 }
 
 pub fn audio_mime(extension: &str) -> &'static str {
@@ -749,22 +889,20 @@ pub fn is_image_path(path: &Path) -> bool {
 }
 
 /// The lower-case extension of an image type the model accepts.
-pub fn image_extension(path: &Path) -> Option<String> {
+pub fn image_extension(path: &Path) -> Option<&'static str> {
     let extension = path.extension()?.to_str()?;
     ["png", "jpg", "jpeg", "gif", "webp"]
         .into_iter()
         .find(|known| extension.eq_ignore_ascii_case(known))
-        .map(str::to_owned)
 }
 
-pub fn image_mime(extension: &str) -> String {
+pub fn image_mime(extension: &str) -> &'static str {
     match extension {
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
         _ => "image/png",
     }
-    .into()
 }
 
 /// Named text formats FreeHand sends as fenced contents rather than local paths.
@@ -860,16 +998,6 @@ fn is_text_path(path: &Path) -> bool {
         })
 }
 
-pub fn file_size_text(bytes: u64) -> String {
-    if bytes < 1_000 {
-        format!("{bytes} B")
-    } else if bytes < 1_000_000 {
-        format!("{:.1} KB", bytes as f64 / 1_000.0)
-    } else {
-        format!("{:.1} MB", bytes as f64 / 1_000_000.0)
-    }
-}
-
 fn file_name(path: &Path) -> String {
     path.file_name()
         .and_then(|name| name.to_str())
@@ -880,32 +1008,45 @@ fn file_name(path: &Path) -> String {
 /// The model sees local paths separated from prose exactly like FreeHand: quoted only when needed.
 pub fn quote_path(path: &Path) -> String {
     let text = path.to_string_lossy();
-    if text.chars().any(char::is_whitespace) {
+    if crate::sent_files::needs_quotes(&text) {
         serde_json::to_string(text.as_ref()).unwrap_or_else(|_| format!("\"{text}\""))
     } else {
         text.into_owned()
     }
 }
 
-/// A text file as FreeHand sends it to the model: its name, language and fenced contents.
-pub fn file_block(name: &str, text: &str) -> String {
-    let mut longest = 0usize;
-    let mut run = 0usize;
-    for ch in text.chars() {
-        if ch == '`' {
-            run += 1;
-            longest = longest.max(run);
-        } else {
-            run = 0;
-        }
+pub fn append_path(out: &mut String, path: &Path) {
+    if !out.is_empty() {
+        out.push_str("\n\n");
     }
-    let fence = "`".repeat(longest.max(2) + 1);
+    out.push_str(&quote_path(path));
+}
+
+fn append_file_block(out: &mut String, name: &str, text: &str) {
+    use std::fmt::Write;
+    let fence = "`".repeat(crate::backtick_run(text).max(2) + 1);
     let language = name
         .rsplit_once('.')
-        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .map(|(_, extension)| extension)
+        .filter(|extension| !extension.contains(['`', '\r', '\n']))
         .unwrap_or_default();
-    let trimmed = text.strip_suffix('\n').unwrap_or(text);
-    format!("{name}:\n{fence}{language}\n{trimmed}\n{fence}")
+    let trimmed = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text);
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    write!(out, "{name}:\n{fence}").unwrap();
+    out.extend(language.chars().map(|c| c.to_ascii_lowercase()));
+    write!(out, "\n{trimmed}\n{fence}").unwrap();
+}
+
+#[cfg(test)]
+pub fn file_block(name: &str, text: &str) -> String {
+    let mut out = String::new();
+    append_file_block(&mut out, name, text);
+    out
 }
 
 // ImageEncoder requires Seek; cap writes as well as the final encoded length.
@@ -927,15 +1068,19 @@ impl std::io::Seek for LimitedPng {
     }
 }
 
-fn preview_color_image(image: &image::DynamicImage, max: u32) -> ColorImage {
+pub(super) fn preview_pixels(image: &image::DynamicImage, max: u32) -> image::RgbaImage {
     if image.width() > max || image.height() > max {
-        color_image_from_rgba(image.thumbnail(max, max).into_rgba8())
+        image.thumbnail(max, max).into_rgba8()
     } else {
-        color_image_from_rgba(image.to_rgba8())
+        image.to_rgba8()
     }
 }
 
-fn color_image_from_rgba(image: image::RgbaImage) -> ColorImage {
+fn preview_color_image(image: &image::DynamicImage, max: u32) -> ColorImage {
+    color_image_from_rgba(preview_pixels(image, max))
+}
+
+pub(super) fn color_image_from_rgba(image: image::RgbaImage) -> ColorImage {
     let (width, height) = image.dimensions();
     let mut pixels = Vec::with_capacity((width * height) as usize);
     for pixel in image.pixels() {
@@ -987,6 +1132,39 @@ mod tests {
         .write_to(&mut cursor, image::ImageFormat::Png)
         .unwrap();
         cursor.into_inner()
+    }
+
+    #[test]
+    fn quoted_attachment_paths_round_trip_through_sent_pills() {
+        for path in [
+            r"C:\tmp\a;b.md",
+            r"C:\work\$plan.txt",
+            r"C:\work\Lee's.pdf",
+            r"C:\工作\文件 名.md",
+        ] {
+            let quote = quote_path(Path::new(path));
+            let (text, files) = crate::sent_files::split_message_files(&quote);
+            assert!(text.is_empty());
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].path, Path::new(path));
+        }
+        assert_eq!(file_block("报告.文", "汉字\r\n"), "报告.文:\n```文\n汉字\n```");
+    }
+
+    #[test]
+    fn adopting_a_first_session_moves_both_active_and_queued_imports() {
+        let ctx = Context::default();
+        let mut queue = Imports::default();
+        let source = || Import::Pixels(Arc::new(ColorImage::filled([1, 1], Color32::WHITE)));
+        assert!(queue.push("C:/a", 1, source()));
+        queue.start(&ctx, &[]).unwrap();
+        assert!(queue.push("C:/b", 2, source()));
+        assert!(queue.push("C:/a", 3, source()));
+        queue.adopt_draft("C:/a", "created");
+        assert!(!queue.pending("C:/a"));
+        assert_eq!(queue.active.as_ref().unwrap().0, "created");
+        assert_eq!(queue.queued[0].draft, "C:/b");
+        assert_eq!(queue.queued[1].draft, "created");
     }
 
     #[test]
@@ -1087,7 +1265,7 @@ mod tests {
             let path = Path::new(name);
             let extension = audio_extension(path).unwrap();
             assert!(is_audio_path(path));
-            assert_eq!(audio_mime(&extension), media);
+            assert_eq!(audio_mime(extension), media);
         }
         assert!(!is_audio_path(Path::new("clip.flac")));
     }

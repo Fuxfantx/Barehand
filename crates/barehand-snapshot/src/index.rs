@@ -42,9 +42,11 @@ impl SnapshotId {
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
         let t = text.trim();
-        let ok =
-            (t.len() == 40 || t.len() == 64) && t.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
-        ok.then(|| Self(t.to_owned()))
+        Self::valid(t).then(|| Self(t.to_owned()))
+    }
+
+    pub(crate) fn valid(t: &str) -> bool {
+        matches!(t.len(), 40 | 64) && t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     }
 
     /// The hex text.
@@ -124,6 +126,17 @@ pub struct Entry {
     /// How many skips were dropped by the cap, so the count stays honest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped_more: Option<u32>,
+    /// Git blob id in the private repository listing what ignore rules kept out of this checkpoint:
+    /// NUL-separated, sorted, deduplicated paths, with `name/` for a folder ignored as a whole.
+    ///
+    /// Why a blob and not a list here or in the commit message: an ignored tree can hold tens of
+    /// thousands of paths, while this field stays a fixed 40-byte object id and git deduplicates
+    /// identical lists across checkpoints and sessions. Content addressing also means two checkpoints
+    /// with the same commit id can still refer to their own list. `None` (and omitted from the JSON)
+    /// when nothing ignored was recorded, and for checkpoints written before this field existed —
+    /// those keep the old undo behaviour and pay nothing at restore time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignored: Option<SnapshotId>,
     /// Keys from a newer writer, kept so a round-trip does not lose them.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -200,7 +213,7 @@ impl Manifest {
 
     /// Insert or replace this turn's `before` checkpoint. A turn that is re-armed before it ran (the user
     /// stopped it and sent again) replaces rather than stacking, so the list stays one entry per turn.
-    pub fn record(&mut self, entry: Entry) {
+    pub fn record(&mut self, mut entry: Entry) {
         let turn = entry.turn;
         // The usual append must not scan the entire session on every turn.
         if self.entries.last().is_none_or(|last| last.turn < turn) {
@@ -217,14 +230,17 @@ impl Manifest {
         };
         // A turn that already ran has an end boundary; re-arming it before it runs again must not erase
         // the fact that it finished, because a merge without a boundary is a `Blocked`.
-        let keep = self.entries.get(i).map(|e| (e.end.clone(), e.end_at));
-        let endless_new = entry.end.is_none();
         if let Some(slot) = self.entries.get_mut(i) {
-            *slot = entry;
-            if endless_new && let Some((end, end_at)) = keep {
-                slot.end = end;
-                slot.end_at = end_at;
+            if entry.end.is_none() {
+                entry.end = slot.end.take();
+                entry.end_at = slot.end_at;
             }
+            // Re-arming a turn must not discard annotations written by a newer client. A value
+            // supplied by this caller takes precedence over a carried-forward value.
+            let mut extra = std::mem::take(&mut slot.extra);
+            extra.append(&mut entry.extra);
+            entry.extra = extra;
+            *slot = entry;
         }
     }
 
@@ -466,8 +482,10 @@ mod tests {
         // Once a turn has an end boundary it has run, so a fresh before-commit for it is a new
         // checkpoint and must not erase the boundary.
         m.finish(3, id('e'), 1.0);
+        m.entries[2].extra.insert("future".into(), serde_json::json!([1, 2, 3]));
         m.record(entry(3, id('f')));
         assert!(m.entry(3).is_some_and(|e| e.end.is_some()), "end survived");
+        assert_eq!(m.entries[2].extra["future"], serde_json::json!([1, 2, 3]));
     }
 
     #[test]
@@ -639,6 +657,7 @@ mod tests {
             owner: None,
             skipped: Vec::new(),
             skipped_more: None,
+            ignored: None,
             extra: Map::new(),
         }
     }

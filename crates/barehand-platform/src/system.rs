@@ -2,12 +2,12 @@
 
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+use windows::Win32::Foundation::{FILETIME, RPC_E_CHANGED_MODE, SYSTEMTIME};
 use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize};
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_ROUTINE_FLAGS, RegGetValueW};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -18,27 +18,61 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-/// Whether the current user's Windows apps are set to the dark theme.
-pub fn prefers_dark() -> bool {
+/// A successful CoInitializeEx must be balanced on the same thread, even for S_FALSE.
+pub(crate) struct ShellApartment(std::marker::PhantomData<std::rc::Rc<()>>);
+
+impl Drop for ShellApartment {
+    fn drop(&mut self) {
+        // SAFETY: the !Send guard is only constructed after CoInitializeEx succeeds.
+        unsafe { CoUninitialize() };
+    }
+}
+
+pub(crate) fn shell_apartment() -> Result<Option<ShellApartment>, String> {
+    let status = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    if status == RPC_E_CHANGED_MODE {
+        // Already initialized with a different model; do not uninitialize the caller's COM.
+        return Ok(None);
+    }
+    status
+        .ok()
+        .map_err(|error| format!("Windows could not initialize the Shell: {error}"))?;
+    Ok(Some(ShellApartment(std::marker::PhantomData)))
+}
+
+pub(crate) fn wide_path(path: &Path) -> Result<Vec<u16>, String> {
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err("A Windows path cannot contain a NUL character.".into());
+    }
+    wide.push(0);
+    Ok(wide)
+}
+
+fn user_dword(key: PCWSTR, name: PCWSTR) -> Option<u32> {
     let mut value: u32 = 0;
     let mut size = std::mem::size_of::<u32>() as u32;
-    // AppsUseLightTheme is 1 for light, 0 for dark. RRF_RT_REG_DWORD is 0x10.
     // SAFETY: the registry value is a DWORD; the buffers are valid for their declared sizes.
     let result = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
-            w!("AppsUseLightTheme"),
-            REG_ROUTINE_FLAGS(0x10),
+            key,
+            name,
+            RRF_RT_REG_DWORD,
             None,
             Some((&mut value as *mut u32).cast()),
             Some(&mut size),
         )
     };
-    if result.0 != 0 {
-        return false;
-    }
-    value == 0
+    (result.is_ok() && size == 4).then_some(value)
+}
+
+/// Whether the current user's Windows apps are set to the dark theme.
+pub fn prefers_dark() -> bool {
+    user_dword(
+        w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+        w!("AppsUseLightTheme"),
+    ) == Some(0)
 }
 
 /// Windows Settings → Accessibility → Visual effects → "Always show scroll bars".
@@ -47,21 +81,7 @@ pub fn prefers_dark() -> bool {
 /// `Control Panel\Accessibility`; `0` means always show and a missing or non-zero value means the
 /// Windows 11 default of showing scroll bars while scrolling. A failed query takes the default.
 pub fn always_show_scrollbars() -> bool {
-    let mut value: u32 = 0;
-    let mut size = std::mem::size_of::<u32>() as u32;
-    // SAFETY: the registry value is read into a live u32 buffer whose size is passed alongside it.
-    let result = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            w!("Control Panel\\Accessibility"),
-            w!("DynamicScrollbars"),
-            REG_ROUTINE_FLAGS(0x10),
-            None,
-            Some((&mut value as *mut u32).cast()),
-            Some(&mut size),
-        )
-    };
-    let queried = (result.0 == 0).then_some(value);
+    let queried = user_dword(w!("Control Panel\\Accessibility"), w!("DynamicScrollbars"));
     dynamic_scrollbars_mean_always(queried)
 }
 
@@ -129,6 +149,16 @@ pub fn local_date(unix_seconds: f64) -> String {
     local_time(unix_seconds, true, false)
 }
 
+/// Calendar day for local history grouping, without formatting or parsing a date string.
+pub fn local_day_number(unix_seconds: f64) -> Option<i64> {
+    let local = local_system_time(unix_seconds)?;
+    Some(barehand_core::time::days_from_civil(
+        local.wYear.into(),
+        local.wMonth.into(),
+        local.wDay.into(),
+    ))
+}
+
 /// The local date and time for a Unix timestamp, as `YYYY-MM-DD HH:MM`.
 ///
 /// Callers that show both ask once instead of converting the timestamp twice.
@@ -159,6 +189,9 @@ pub fn local_today() -> String {
 
 /// Open an `http` or `https` address in the person's default browser.
 pub fn open_url(url: &str) -> Result<(), String> {
+    if !is_web_address(url) {
+        return Err("Only HTTP and HTTPS addresses can be opened in the browser.".to_owned());
+    }
     let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: `wide` is a live NUL-terminated UTF-16 address; the operation name is a static
     // string. ShellExecuteW returns a value above 32 on success, per its documented contract.
@@ -170,34 +203,77 @@ pub fn open_url(url: &str) -> Result<(), String> {
     }
 }
 
+fn is_web_address(url: &str) -> bool {
+    if url.chars().any(char::is_control) {
+        return false;
+    }
+    ["http://", "https://"].into_iter().any(|scheme| {
+        url.get(..scheme.len()).is_some_and(|p| p.eq_ignore_ascii_case(scheme))
+            && url[scheme.len()..].chars().next().is_some_and(|c| c != '/')
+    })
+}
+
 /// `UrlCreateFromPathW` is the Windows answer for a local-file URL. The old helper reimplemented
 /// that encoding in Rust; this one does not have to know which characters the shell considers
 /// reserved.
 pub fn path_url(path: &Path) -> Result<String, String> {
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    let mut url = vec![0u16; 4096];
-    let mut length = url.len() as u32;
-    // SAFETY: `wide` is live and NUL-terminated; `url` is a writable wide buffer whose capacity
-    // is passed in `length`, and the function writes at most that many units.
-    let result = unsafe {
-        UrlCreateFromPathW(
-            PCWSTR(wide.as_ptr()),
-            windows::core::PWSTR(url.as_mut_ptr()),
-            &mut length,
-            0,
-        )
-    };
-    if result.is_err() {
-        return Err("Windows could not create a file URL.".to_owned());
+    let wide = wide_path(path)?;
+    let mut url = vec![0u16; (wide.len() * 3 + 16).clamp(256, 65_536)];
+    loop {
+        let capacity = url.len();
+        let mut length = capacity as u32;
+        // SAFETY: `wide` is live and NUL-terminated; `url` is a writable wide buffer whose
+        // capacity is passed in `length`, and the function writes at most that many units.
+        let result = unsafe {
+            UrlCreateFromPathW(
+                PCWSTR(wide.as_ptr()),
+                windows::core::PWSTR(url.as_mut_ptr()),
+                &mut length,
+                0,
+            )
+        };
+        if result.is_ok() {
+            if length as usize > url.len() {
+                return Err("Windows returned an invalid file URL length.".to_owned());
+            }
+            // UrlCreateFromPathW does not count the trailing NUL in `length` on success, but trim
+            // it if a caller or shim ever does.
+            let slice = &url[..length as usize];
+            let slice = slice.strip_suffix(&[0]).unwrap_or(slice);
+            return String::from_utf16(slice).map_err(|_| "The file URL is not valid Unicode.".into());
+        }
+        // A too-small buffer reports the required size through `length`. Retry once if Windows
+        // gave us a plausible larger size; otherwise surface the failure.
+        if (length as usize) <= url.len() || (length as usize) > 65_536 {
+            return Err("Windows could not create a file URL.".to_owned());
+        }
+        url.resize(length as usize + 1, 0);
     }
-    let text = String::from_utf16_lossy(&url[..length as usize]);
-    Ok(text)
+}
+
+/// Quote one path argument for `ShellExecuteW`'s single command-line string, following
+/// `CommandLineToArgvW` rules where a backslash before the closing quote must be doubled.
+fn quote_parameter(path: &Path) -> Result<Vec<u16>, String> {
+    let mut params: Vec<u16> = Vec::with_capacity(path.as_os_str().len() + 3);
+    params.push(b'"' as u16);
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err("A Windows path cannot contain a NUL character.".into());
+    }
+    params.extend_from_slice(&wide);
+    let trailing = wide.iter().rev().take_while(|&&unit| unit == b'\\' as u16).count();
+    for _ in 0..trailing {
+        params.push(b'\\' as u16);
+    }
+    params.push(b'"' as u16);
+    params.push(0);
+    Ok(params)
 }
 
 /// Open a file or folder with the shell's registered handler. This replaces the `cmd /C start`
 /// process launch (and its quoting rules) with the same shell the Start menu uses.
 pub fn open_path(path: &Path) -> Result<(), String> {
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let wide = wide_path(path)?;
     // SAFETY: `wide` is live and NUL-terminated; all other parameters are static/null.
     let result = unsafe { ShellExecuteW(None, w!("open"), PCWSTR(wide.as_ptr()), None, None, SW_SHOWNORMAL) };
     if result.0 as isize > 32 {
@@ -211,28 +287,16 @@ pub fn open_path(path: &Path) -> Result<(), String> {
 /// `SHOpenFolderAndSelectItems` is the supported shell path; `explorer.exe /select` was a
 /// hand-built command line with its own quoting and waiting behaviour.
 pub fn reveal_path(path: &Path) -> Result<(), String> {
-    let parent = path.parent().unwrap_or(path);
-    let mut folder: *mut ITEMIDLIST = std::ptr::null_mut();
+    let wide = wide_path(path)?;
+    let _apartment = shell_apartment()?;
     let mut item: *mut ITEMIDLIST = std::ptr::null_mut();
-    // SAFETY: every pointer is either null or points to a live NUL-terminated UTF-16 path; the
-    // shell owns the returned PIDLs, which are released through `CoTaskMemFree` below.
+    // With cidl == 0, the Shell expects one absolute item PIDL. Passing this absolute
+    // PIDL as a child of the parent instead would incorrectly treat it as relative.
     unsafe {
-        let folder_wide: Vec<u16> = parent.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-        SHParseDisplayName(PCWSTR(folder_wide.as_ptr()), None, &mut folder, 0, None)
-            .map_err(|error| format!("Windows could not parse the folder: {error}"))?;
-        let item_wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-        let parsed = SHParseDisplayName(PCWSTR(item_wide.as_ptr()), None, &mut item, 0, None);
-        let result = if parsed.is_ok() {
-            SHOpenFolderAndSelectItems(folder, Some(&[item as *const _]), 0)
-        } else {
-            parsed
-        };
-        if !item.is_null() {
-            CoTaskMemFree(Some(item.cast()));
-        }
-        if !folder.is_null() {
-            CoTaskMemFree(Some(folder.cast()));
-        }
+        SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut item, 0, None)
+            .map_err(|error| format!("Windows could not parse this path: {error}"))?;
+        let result = SHOpenFolderAndSelectItems(item, None, 0);
+        CoTaskMemFree(Some(item.cast()));
         result.map_err(|error| format!("Windows could not reveal this path: {error}"))
     }
 }
@@ -240,12 +304,11 @@ pub fn reveal_path(path: &Path) -> Result<(), String> {
 /// Start the configured editor with a path, using ShellExecuteW rather than a `cmd /C start`
 /// child. The path is quoted because ShellExecute's parameter string is a single command line.
 pub fn open_with(program: &str, path: &Path) -> Result<(), String> {
+    if program.is_empty() || program.contains('\0') {
+        return Err("The program path is invalid.".to_owned());
+    }
     let program_wide: Vec<u16> = program.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut params: Vec<u16> = Vec::new();
-    params.push(b'"' as u16);
-    params.extend(path.as_os_str().encode_wide());
-    params.push(b'"' as u16);
-    params.push(0);
+    let params = quote_parameter(path)?;
     // SAFETY: both wide buffers are live and NUL-terminated; the operation name is static.
     let result = unsafe {
         ShellExecuteW(
@@ -286,12 +349,18 @@ pub fn notice_sound() {
     let _ = unsafe { MessageBeep(MB_ICONASTERISK) };
 }
 
-fn local_system_time(unix_seconds: f64) -> Option<SYSTEMTIME> {
+fn filetime_ticks(unix_seconds: f64) -> Option<u64> {
     if !unix_seconds.is_finite() {
         return None;
     }
-    // Windows FILETIME counts 100 ns intervals from 1601-01-01. The constant is the gap to 1970.
-    let filetime = (unix_seconds * 10_000_000.0) as u64 + 116_444_736_000_000_000u64;
+    // FILETIME starts in 1601. Add the epoch offset before converting to unsigned;
+    // FileTimeToSystemTime rejects values with the high bit set.
+    let ticks = (unix_seconds * 10_000_000.0).floor() as i64;
+    ticks.checked_add(116_444_736_000_000_000)?.try_into().ok()
+}
+
+fn local_system_time(unix_seconds: f64) -> Option<SYSTEMTIME> {
+    let filetime = filetime_ticks(unix_seconds)?;
     let utc_file = FILETIME {
         dwLowDateTime: filetime as u32,
         dwHighDateTime: (filetime >> 32) as u32,
@@ -311,7 +380,7 @@ fn local_system_time(unix_seconds: f64) -> Option<SYSTEMTIME> {
 
 /// Bytes available to the current user on the volume containing `path`.
 pub fn free_space(path: &Path) -> Option<u64> {
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let wide = wide_path(path).ok()?;
     let mut available: u64 = 0;
     // SAFETY: `wide` is a NUL-terminated UTF-16 path; the output pointer is valid for the call.
     unsafe {
@@ -323,6 +392,20 @@ pub fn free_space(path: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timestamps_before_unix_epoch_and_outside_windows_range() {
+        assert_eq!(filetime_ticks(-11_644_473_600.0), Some(0));
+        assert_eq!(filetime_ticks(-0.5), Some(116_444_735_995_000_000));
+        for invalid in [-11_644_473_601.0, f64::MAX, f64::MIN, f64::NAN, f64::INFINITY] {
+            assert!(local_datetime(invalid).is_empty());
+        }
+    }
+
+    #[test]
+    fn paths_with_a_nul_are_not_silently_truncated() {
+        assert!(wide_path(Path::new("one\0two")).is_err());
+    }
 
     #[test]
     fn local_time_is_formatted() {
@@ -342,6 +425,12 @@ mod tests {
         let url = path_url(&path).expect("shell URL");
         assert!(url.starts_with("file:"), "{url}");
         assert!(url.contains("%20"), "{url}");
+        let long = format!("C:\\{}\\report #1.txt", "长路径".repeat(35));
+        let url = path_url(Path::new(&long)).expect("a long Unicode path must still fit");
+        assert!(
+            url.starts_with("file:") && url.ends_with("1.txt") && !url.contains('\0'),
+            "{url}"
+        );
     }
 
     #[test]
@@ -349,6 +438,41 @@ mod tests {
         assert!(super::dynamic_scrollbars_mean_always(Some(0)));
         assert!(!super::dynamic_scrollbars_mean_always(Some(1)));
         assert!(!super::dynamic_scrollbars_mean_always(None));
+    }
+
+    #[test]
+    fn browser_urls_are_limited_to_clean_http_and_https() {
+        for valid in ["https://example.com/a?b=1", "HTTP://localhost:8080", "http://[::1]:80"] {
+            assert!(is_web_address(valid), "{valid}");
+            assert!(open_url("ms-settings:").is_err());
+        }
+        for invalid in [
+            "file:///C:/Windows/system32/calc.exe",
+            "javascript:alert(1)",
+            "search-ms:query=x",
+            "https://a\0b",
+            "https://a\nb",
+            "https://",
+            "https:///path",
+            "http://",
+            "http:/missing-slash",
+        ] {
+            assert!(!is_web_address(invalid), "{invalid}");
+        }
+        assert!(open_url("file:///C:/test.txt").is_err());
+    }
+
+    #[test]
+    fn shell_parameter_quoting_handles_spaces_and_trailing_backslashes() {
+        let quoted = quote_parameter(Path::new(r"C:\Program Files\editor\")).unwrap();
+        let text = String::from_utf16(&quoted[..quoted.len() - 1]).unwrap();
+        assert_eq!(text, r#""C:\Program Files\editor\\""#);
+        let plain = quote_parameter(Path::new(r"C:\tools\note.exe")).unwrap();
+        assert_eq!(
+            String::from_utf16(&plain[..plain.len() - 1]).unwrap(),
+            r#""C:\tools\note.exe""#
+        );
+        assert!(quote_parameter(Path::new("a\0b")).is_err());
     }
 }
 

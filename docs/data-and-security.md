@@ -26,20 +26,21 @@ Directory layout (paths relative to `<Barehand home>`):
 | `config.backup.json` | Last known-readable `config.json`, refreshed after a readable load and after successful saves. |
 | `mcp-oauth.json` / `mcp-oauth.lock` | OAuth access/refresh tokens and dynamic client credentials for signed-in remote HTTP MCP servers, plus the cross-process renewal lock. Protected by your Windows user profile ACL, not Windows Credential Manager. Delete entries via `barehand -u <SERVER> bu-logout` or **Settings → Tools → MCP Servers → Sign out** to forget them. |
 | `config.invalid-<timestamp>.json` | Unreadable `config.json` preserved at startup before recovery is attempted. |
-| `ui.json` | Last open conversation / project UI state. |
-| `drafts.json` | Per-conversation composer text and file attachments. Image drafts are memory-only and do not survive restarts. |
+| `ui.json` | Last open conversation, project UI state and display names keyed by folder path. Removing a project from the sidebar keeps its alias for history search. |
+| `drafts.json` | Text and file descriptions keyed by conversation ID, absolute project path for a new project chat, or an empty key for a new loose chat. Fresh image pastes are memory-only. Images returned from the queue or a rewind can refer to a stored file by its session-local name, not embedded pixels. |
 | `models.cache.json` | Cached model lists fetched from providers. |
 | `sessions\<id>\session.json` | Session metadata: title, model/effort, working folder, project label, timestamps and the connection snapshot (base URL, wire API, extra request fields — not secrets). |
 | `sessions\<id>\transcript.json` | **The model's context**: a JSON array, or an object containing an `items` array, that the model and external editors can rewrite. |
 | `sessions\<id>\log\journal.jsonl` | **The human-visible history**: append-only event log (`user`, `step`, `assistant`, `tool_call`, `tool_result`, `turn_end`, `Changes`, etc.). |
 | `sessions\<id>\log\outputs\` | Captured shell outputs referenced by tool results. |
-| `sessions\<id>\.state\` | Run state (`meta.json` counters) and `transcript.last_good.json` (a restore checkpoint hard-linked to the last transcript Barehand itself saved). |
+| `sessions\<id>\.state\` | Run counters and the Responses instruction layout (`meta.json`), `transcript.last_good.json` (hard-linked to the last saved transcript), `transcript.accepted.json` (recovery baseline) and, during a provisional edit, `transcript-edit.json` (input and results to preserve if the edit is rejected). |
 | `sessions\<id>\images\`, `audio\` | Stored attachments by content-safe names. |
+| `sessions\<id>\reply-thumbnails\` | Local images displayed inline in replies, re-encoded as single-frame PNG previews (up to 384 px on the long edge). No original file, metadata or animation is copied. Small images can retain all visible pixels. These previews are separate from user attachments and are not sent to the model. |
 | `sessions\<id>\snapshots.json` | This session's list of before/end checkpoint commits (the commit objects themselves are in `snapshots\`). New interactive checkpoints include `user_time`, the journal message timestamp, because the first background checkpoint can finish after the user message. Older entries remain readable. |
 | `conversations\<id>\` | Managed working folders for non-project conversations. Project conversations work directly inside your project folders instead. |
 | `snapshots\<name>-<key>\` | Barehand's private Git checkpoint repository shared by all sessions with the same normalized working folder. |
 | `trash\<id>\` | Conversations deleted from the sidebar (moved here intact, restorable in **Settings → Trash**). |
-| `side-chat\` | Temporary folders for Side Chat messages, deleted when their worker ends and cleared at startup/shutdown. |
+| `side-chat\` | Temporary transcripts and scratch folders. Each worker removes its own directory. After an interruption a startup worker removes recognized directories only when their owning process is known to have exited. |
 | `commands\` | Your personal Markdown slash commands (`~/.barehand/commands`). |
 | `themes\` | Imported theme files. |
 | `logs\` | Application logs. |
@@ -66,6 +67,7 @@ Barehand distinguishes a **configured project folder** from a loose working fold
 - **Unreadable `config.json` at startup:** Barehand renames it to `config.invalid-<timestamp>.json`, restores `config.backup.json` if it parses, and otherwise starts with defaults while keeping the broken file for inspection. **Settings → About** reports what happened and offers a copyable plain-text diagnostic report.
 - **Recovering a corrupt transcript:**
   1. Stop Barehand (or the `-d` process) so no writer is active.
+     If a pending-edit record cannot be read, Barehand stops before accepting new input. Back up the entire session, including `.state\`, before repairing it. Do not replace a damaged recovery record with an empty array: it may contain unsent recovery data.
   2. Check `sessions\<id>\.state\transcript.last_good.json`. Note: Barehand maintains this as a **hard link** to `transcript.json` on its own saves. Atomic saves (temp file + rename) break the old link so the checkpoint keeps the previous saved version, whereas an *in-place* write to `transcript.json` (e.g. `Set-Content transcript.json ...` or `>>` inside the same file) overwrites both names together. Always copy the file bytes somewhere safe before editing.
   3. Restore or fix `transcript.json` as **UTF-8 without a BOM**. In Windows PowerShell 5.1, `-Encoding utf8` adds a BOM. Write to a new file using `[IO.File]::WriteAllText($path, $text)`, validate its contents, then replace the original rather than editing the hard link in place.
 - **Trash:** Deleting a session moves it to `trash\<id>`. An existing entry with the same ID is not overwritten. Removing a project from the sidebar does not delete the project folder. Permanent deletion in **Settings → Trash** requires the session ID and can remove a managed working folder if no other conversation uses it.
@@ -156,5 +158,5 @@ Each hook receives a JSON line on stdin, for example `{"event":"pre_bash","sessi
 ### Workbench Git, Terminal and WebView2
 
 - **Git:** Uses system `git` on `PATH` with your normal Git configuration. Commit/pull/push actions prompt for confirmation in the Git panel; repository hooks and GPG/SSH signing are **not** disabled. Background pushes disable interactive credential prompts (`credential.interactive=false`) and use an explicit single refspec for the current branch.
-- **Shared terminal:** Without `shell_environment_policy`, the shell tool runs inside the visible ConPTY PowerShell terminal. You can see and type into the same console — useful for watching the model, but also a place where keystrokes affect running commands.
+- **Shared terminal:** Without `shell_environment_policy`, the desktop shell tool normally shares a ConPTY PowerShell session with the Shell tab. It starts on demand and can keep running while hidden. Keystrokes affect running commands. If the shared terminal cannot start, the tool can use a separate process instead.
 - **WebView2 browser tabs:** Barehand uses a separate, persistent browser profile. Cookies and cache remain on disk. Only two pages stay live; other tabs reload when selected. Only user-initiated HTTP(S) popups are allowed. Local HTML and PDF files open in external applications. Treat pages in browser tabs as web content, not trusted application controls.

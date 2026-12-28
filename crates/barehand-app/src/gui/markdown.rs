@@ -4,6 +4,7 @@
 //! replies keep the same fonts, line boxes, margins and full-bleed code blocks as the rest of the
 //! window. Code is always line-numbered and wrapped, by product decision.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::iter::Peekable;
@@ -18,14 +19,15 @@ use barehand_ui::theme::Palette;
 use barehand_ui::widgets;
 use egui::epaint::text::{LayoutJob, TextFormat};
 use egui::{
-    Align, Color32, Context, CursorIcon, FontFamily, FontId, Galley, Id, Pos2, Rect, Response, Sense,
-    Stroke, StrokeKind, Ui, Vec2,
+    Align, Color32, Context, CursorIcon, FontFamily, FontId, Galley, Id, Pos2, Rect, Response, Sense, Stroke,
+    StrokeKind, Ui, Vec2,
 };
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Parser, Tag, TagEnd};
 
-use crate::math_render::{prepare_markdown, restore_code_dollars};
+use crate::math_render::{markdown_options, prepare_markdown, restore_code_dollars};
 
 use super::attachments::AttachmentImages;
+use super::reply_images::{ReplyImage, thumbnail_path};
 use super::selectable::{LayoutBands, WrappedLine, line_top, measure_lines};
 use super::syntax::{Highlighter, LexState, SyntaxKind};
 
@@ -112,11 +114,7 @@ fn inline_code_runs(galley: &Galley) -> Vec<InlineCodeRun> {
         let length = galley.job.text[section.byte_range.start.0..section.byte_range.end.0]
             .chars()
             .count();
-        (
-            length,
-            is_inline_code(&section.format),
-            section.format.font_id.size,
-        )
+        (length, is_inline_code(&section.format), section.format.font_id.size)
     });
     let mut section = sections.next();
     let mut runs: Vec<InlineCodeRun> = Vec::new();
@@ -170,8 +168,7 @@ fn chip_bounds(row: &egui::epaint::text::PlacedRow, run: &InlineCodeRun, center:
     let left = glyphs.first().map_or(0.0, |glyph| glyph.pos.x).min(ink.left());
     let right = glyphs.last().map_or(left, |glyph| glyph.max_x()).max(ink.right());
     let font_height = glyphs[0].font_height;
-    let height =
-        font_height.max(ink.height()) + (run.size * widgets::INLINE_CODE_PAD_Y_RATIO).max(1.0) * 2.0;
+    let height = font_height.max(ink.height()) + (run.size * widgets::INLINE_CODE_PAD_Y_RATIO).max(1.0) * 2.0;
     Rect::from_center_size(Pos2::new((left + right) * 0.5, center), Vec2::new(right - left, height))
         .expand2(Vec2::new(widgets::inline_code_metrics(run.size).0, 0.0))
 }
@@ -354,8 +351,6 @@ fn with_alpha(color: Color32, alpha: f32) -> Color32 {
 }
 
 /// How long a copy button holds its check mark before easing back to the copy glyph.
-const COPY_FEEDBACK_SECONDS: f64 = 1.2;
-
 #[derive(Clone, Default)]
 struct CopyFeedback {
     copied_at: Option<f64>,
@@ -376,9 +371,15 @@ pub(super) fn copy_feedback(ctx: &egui::Context, id: Id, clicked: bool) -> f32 {
         if clicked {
             state.copied_at = Some(now);
         }
-        let remaining = state.copied_at.map(|at| COPY_FEEDBACK_SECONDS - (now - at));
+        let remaining = state
+            .copied_at
+            .map(|at| barehand_ui::motion::COPY_FEEDBACK_SECONDS - (now - at));
         let within_dwell = remaining.is_some_and(|left| left > 0.0);
-        let target = if within_dwell && (state.showing || !motion) { 1.0 } else { 0.0 };
+        let target = if within_dwell && (state.showing || !motion) {
+            1.0
+        } else {
+            0.0
+        };
         state.showing = within_dwell;
         (target, remaining)
     });
@@ -454,6 +455,26 @@ pub(crate) enum ReadingFace {
     Heading,
 }
 
+/// The base typography shared by text runs, formula markers and row measurement.
+#[derive(Clone, Copy)]
+struct ParagraphStyle {
+    size: f32,
+    face: ReadingFace,
+    color: Color32,
+    line_height: f32,
+}
+
+impl ParagraphStyle {
+    fn body(size: f32, color: Color32) -> Self {
+        Self {
+            size,
+            face: ReadingFace::Regular,
+            color,
+            line_height: size * SAY_LINE,
+        }
+    }
+}
+
 /// Resolve the reading typewriter's face. The serif and monospace families have no true italic
 /// face in the fonts Barehand installs, so emphasis is synthesized by egui's text tessellator.
 pub(crate) fn reading_font(choice: FontChoice, face: ReadingFace) -> (FontFamily, bool) {
@@ -489,6 +510,7 @@ enum Block {
     Image {
         alt: String,
         src: String,
+        link_url: Option<String>,
     },
     Math {
         source: String,
@@ -522,9 +544,7 @@ struct InlineStyle {
     strong: bool,
     emphasis: bool,
     strike: bool,
-    link: bool,
     link_url: Option<String>,
-    code: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -540,7 +560,6 @@ struct Span {
     strong: bool,
     emphasis: bool,
     strike: bool,
-    link: bool,
     link_url: Option<String>,
     image: Option<ImageRef>,
     math: Option<MathSpan>,
@@ -554,21 +573,21 @@ impl Span {
             strong: false,
             emphasis: false,
             strike: false,
-            link: false,
             link_url: None,
             image: None,
             math: None,
         }
     }
 
-    fn image(alt: String, src: String) -> Self {
+    fn image(alt: String, src: String, style: &InlineStyle) -> Self {
         let mut span = Self::plain("");
         span.image = Some(ImageRef { alt, src });
+        span.link_url = style.link_url.clone();
         span
     }
 
     fn math(source: &str, display: bool) -> Self {
-        let mut span = Self::plain(source.trim().to_owned());
+        let mut span = Self::plain(source.trim());
         span.math = Some(MathSpan { display });
         span
     }
@@ -579,64 +598,12 @@ struct MathSpan {
     display: bool,
 }
 
-/// Paint one reply body into `ui` at the current cursor, with the standard reply typography.
-/// Returns what was clicked when a local file link or local image is activated; the caller decides
-/// how to open it.
-#[allow(clippy::too_many_arguments)]
-pub fn render(
-    ui: &mut Ui,
-    text: &str,
-    width: f32,
-    palette: Palette,
-    font: FontChoice,
-    size: f32,
-    base_id: Id,
-    icons: &mut IconCache,
-    link_base: Option<&Path>,
-    images: Option<&mut AttachmentImages>,
-) -> Option<MarkdownOpen> {
-    let blocks = PARSED_MARKDOWN.with(|cache| cache.borrow_mut().get(base_id, text));
-    TOKEN_CACHE.with(|tokens| {
-        let mut renderer = Renderer {
-            palette,
-            font,
-            size,
-            base_id,
-            code_blocks: 0,
-            tokens,
-            icons,
-            link_base,
-            images,
-            text_override: None,
-            chrome: false,
-            local_open: RefCell::new(None),
-        };
-        renderer.top_blocks(ui, &blocks, width);
-        renderer.local_open.into_inner()
-    })
-}
-
 /// Provider summaries use the existing Markdown/inline-chip renderer and bounded parse cache,
 /// but stay quieter than a reply. No new fetching or embedded document surface is introduced.
 pub(super) fn render_summary(ui: &mut Ui, text: &str, width: f32, palette: Palette, id: Id, icons: &mut IconCache) {
-    let blocks = PARSED_MARKDOWN.with(|cache| cache.borrow_mut().get(id, text));
-    TOKEN_CACHE.with(|tokens| {
-        let mut renderer = Renderer {
-            palette,
-            font: FontChoice::System,
-            size: 13.0,
-            base_id: id,
-            code_blocks: 0,
-            tokens,
-            icons,
-            link_base: None,
-            images: None,
-            text_override: Some(palette.muted),
-            chrome: false,
-            local_open: RefCell::new(None),
-        };
-        renderer.top_blocks(ui, &blocks, width);
-    });
+    let mut renderer = Renderer::new(palette, FontChoice::System, 13.0, id, icons);
+    renderer.text_override = Some(palette.muted);
+    renderer.top_blocks(ui, text, width);
 }
 
 // Parsing is independent of width, fonts and palette. Streaming replaces a widget's prefix.
@@ -660,6 +627,8 @@ struct BlockMetrics {
 struct ParsedEntry {
     source: String,
     blocks: Arc<[Block]>,
+    // Image dimensions can change between frames. Check the source once per revision.
+    may_have_images: bool,
     metrics: Option<BlockMetrics>,
     bytes: usize,
     used: u64,
@@ -677,7 +646,9 @@ impl ParseCache {
             self.bytes -= old.bytes;
         }
         let blocks: Arc<[Block]> = parse(text).into();
-        let bytes = text.len() + blocks_bytes(&blocks) + std::mem::size_of::<ParsedEntry>()
+        let bytes = text.len()
+            + blocks_bytes(&blocks)
+            + std::mem::size_of::<ParsedEntry>()
             + blocks.len() * std::mem::size_of::<f32>();
         if bytes > PARSE_CACHE_BYTES {
             return blocks;
@@ -700,6 +671,7 @@ impl ParseCache {
             ParsedEntry {
                 source: text.to_owned(),
                 blocks: blocks.clone(),
+                may_have_images: text.contains("!["),
                 metrics: None,
                 bytes,
                 used: self.clock,
@@ -751,7 +723,9 @@ fn blocks_bytes(blocks: &[Block]) -> usize {
             .iter()
             .map(|block| match block {
                 Block::Paragraph(spans) | Block::Heading { spans, .. } => spans_bytes(spans),
-                Block::Image { alt, src } => alt.capacity() + src.capacity(),
+                Block::Image { alt, src, link_url } => {
+                    alt.capacity() + src.capacity() + link_url.as_ref().map_or(0, String::capacity)
+                }
                 Block::Math { source } => source.capacity(),
                 Block::Code { lang, code } => lang.capacity() + code.capacity(),
                 Block::List { items, .. } => {
@@ -773,60 +747,124 @@ fn block_vec_bytes(blocks: &Vec<Block>) -> usize {
     blocks_bytes(blocks) + (blocks.capacity() - blocks.len()) * std::mem::size_of::<Block>()
 }
 
-/// Parse Markdown into the small block tree this renderer understands. Exposed for tests.
+/// A conservative subset that parses to one unstyled span, with no whitespace
+/// normalization, entities, autolinks, list markers or math delimiters.
+fn plain_paragraph(text: &str) -> bool {
+    // Let the block cache handle long replies. A leading number and period
+    // may introduce an ordered list, not a literal line of prose.
+    if text.len() > 4096
+        || !text.starts_with(char::is_alphanumeric)
+        || text
+            .trim_start_matches(|ch: char| ch.is_ascii_digit())
+            .strip_prefix('.')
+            .is_some_and(|after| after.is_empty() || after.starts_with(' '))
+    {
+        return false;
+    }
+    let mut space = true;
+    for ch in text.chars() {
+        if ch == ' ' {
+            if space {
+                return false;
+            }
+            space = true;
+        } else {
+            if !(ch.is_alphanumeric()
+                || matches!(
+                    ch,
+                    '.' | ',' | '!' | '?' | ';' | ':' | '-' | '\'' | '，' | '。' | '？' | '！' | '、' | '：' | '；'
+                ))
+            {
+                return false;
+            }
+            space = false;
+        }
+    }
+    !space
+}
+
+pub(super) fn plain_galley(
+    ctx: &Context,
+    text: &str,
+    width: f32,
+    font: FontChoice,
+    size: f32,
+    color: Color32,
+) -> Option<Arc<Galley>> {
+    if !plain_paragraph(text) {
+        return None;
+    }
+    let (family, _) = reading_font(font, ReadingFace::Regular);
+    Some(widgets::layout_text(
+        ctx,
+        text,
+        FontId::new(size, family),
+        color,
+        width,
+        Some(size * SAY_LINE),
+    ))
+}
+
 fn parse(text: &str) -> Vec<Block> {
-    let options =
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_MATH;
     let normalized = prepare_markdown(text);
-    let mut events = Parser::new_ext(&normalized, options).peekable();
+    let mut events = Parser::new_ext(&normalized, markdown_options()).peekable();
     parse_blocks(&mut events)
 }
 
-/// The visible text of a Markdown reply for conversation search. Inline styling tags are not
-/// separators, so a phrase may cross `**emphasis**`, `code`, `~~strike~~` and links. Block tags
-/// stay separated, so a phrase never joins two paragraphs or table cells. Images and math are
-/// painted, not text, so their source is not searched.
-pub(crate) fn searchable_text(text: &str) -> String {
-    let options =
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_MATH;
+/// Match across inline styles, never across separate galleys, images or math. Reuse one
+/// block buffer instead of materializing a second copy of every paragraph at once.
+pub(super) fn visit_searchable(text: &str, mut visit: impl FnMut(&str)) {
+    if plain_paragraph(text) {
+        visit(text);
+        return;
+    }
+    let mut block = String::new();
+    let mut flush = |block: &mut String| {
+        if !block.is_empty() {
+            visit(block);
+            block.clear();
+        }
+    };
     let normalized = prepare_markdown(text);
-    let mut output = String::new();
     let mut images = 0usize;
-    for event in Parser::new_ext(&normalized, options) {
+    let mut in_code = false;
+    for event in Parser::new_ext(&normalized, markdown_options()) {
         match event {
-            Event::Start(tag) => match tag {
-                Tag::Image { .. } => images = images.saturating_add(1),
-                _ if is_block_start(&tag) => push_search_separator(&mut output),
-                _ => {}
-            },
-            Event::End(tag) => match tag {
-                TagEnd::Image => images = images.saturating_sub(1),
-                _ if is_block_end(&tag) => push_search_separator(&mut output),
-                _ => {}
-            },
-            Event::Text(text) | Event::Html(text) if images == 0 => output.push_str(&text),
-            Event::Code(code) if images == 0 => output.push_str(&restore_code_dollars(&code)),
-            Event::SoftBreak if images == 0 => output.push(' '),
-            Event::HardBreak if images == 0 => output.push('\n'),
-            Event::Rule if images == 0 => push_search_separator(&mut output),
-            Event::TaskListMarker(checked) if images == 0 => {
-                output.push_str(if checked { "☑ " } else { "☐ " });
+            Event::Start(Tag::Image { .. }) => {
+                flush(&mut block);
+                images += 1;
             }
-            Event::FootnoteReference(name) if images == 0 => {
-                output.push_str("[^");
-                output.push_str(&name);
-                output.push(']');
+            Event::End(TagEnd::Image) => images -= 1,
+            _ if images > 0 => {}
+            Event::Start(tag) if is_block_start(&tag) => {
+                flush(&mut block);
+                in_code = matches!(tag, Tag::CodeBlock(_));
+            }
+            Event::End(tag) if is_block_end(&tag) => {
+                flush(&mut block);
+                in_code = false;
+            }
+            Event::Text(run) if !in_code => {
+                let skip = block.is_empty() || block.ends_with(char::is_whitespace);
+                block.push_str(&collapse_ws(&run, skip));
+            }
+            Event::Text(run) | Event::Html(run) => block.push_str(&run),
+            Event::Code(code) => block.push_str(&restore_code_dollars(&code)),
+            Event::SoftBreak if !block.ends_with(char::is_whitespace) => block.push(' '),
+            Event::HardBreak => block.push('\n'),
+            Event::Rule | Event::InlineMath(_) | Event::DisplayMath(_) => flush(&mut block),
+            Event::TaskListMarker(checked) => {
+                block.push_str(if checked { "☑ " } else { "☐ " });
+            }
+            Event::FootnoteReference(name) => {
+                block.push_str("[^");
+                block.push_str(&name);
+                block.push(']');
             }
             _ => {}
         }
     }
-    output
-}
-
-fn push_search_separator(output: &mut String) {
-    if !output.is_empty() && !output.ends_with('\n') {
-        output.push('\n');
-    }
+    flush(&mut block);
 }
 
 fn parse_blocks<'a, I>(events: &mut Peekable<I>) -> Vec<Block>
@@ -1038,7 +1076,8 @@ where
     I: Iterator<Item = Event<'a>>,
 {
     let mut spans: Vec<Span> = Vec::new();
-    let mut stack = vec![InlineStyle::default()];
+    let base = InlineStyle::default();
+    let mut stack = Vec::<InlineStyle>::new();
     loop {
         let event = events.peek();
         if event.is_none() {
@@ -1057,77 +1096,59 @@ where
         let Some(event) = events.next() else {
             break;
         };
+        let style = stack.last().unwrap_or(&base);
         match event {
             Event::Start(tag) => match tag {
                 Tag::Strong => push_style(&mut stack, |style| style.strong = true),
                 Tag::Emphasis => push_style(&mut stack, |style| style.emphasis = true),
                 Tag::Strikethrough => push_style(&mut stack, |style| style.strike = true),
                 Tag::Link { dest_url, .. } => push_style(&mut stack, |style| {
-                    style.link = true;
                     style.link_url = Some(dest_url.to_string());
                 }),
                 Tag::Image { dest_url, .. } => {
                     let alt = collect_image_alt(events);
-                    spans.push(Span::image(alt, dest_url.to_string()));
+                    spans.push(Span::image(alt, dest_url.to_string(), style));
                 }
                 _ => stack.push(stack.last().cloned().unwrap_or_default()),
             },
             Event::End(end) => {
-                if !is_block_end(&end) && stack.len() > 1 {
+                if !is_block_end(&end) {
                     stack.pop();
                 }
             }
             Event::Text(text) => {
-                let style = stack.last().cloned().unwrap_or_default();
-                let previous_ends_space = spans
-                    .last()
-                    .and_then(|span| span.text.chars().last())
-                    .is_some_and(char::is_whitespace);
-                let drop_leading = spans.is_empty() || previous_ends_space;
-                append_text(&mut spans, &collapse_ws(&text, drop_leading), &style, false);
+                let drop_leading = spans.last().is_none_or(|span| span.text.ends_with(char::is_whitespace));
+                append_text(&mut spans, &collapse_ws(&text, drop_leading), style, false);
             }
             Event::Code(code) => {
-                let mut style = stack.last().cloned().unwrap_or_default();
-                style.code = true;
-                append_text(&mut spans, &restore_code_dollars(&code), &style, true);
+                append_text(&mut spans, &restore_code_dollars(&code), style, true);
             }
             Event::SoftBreak => {
-                let style = stack.last().cloned().unwrap_or_default();
-                let previous_ends_space = spans
+                if !spans
                     .last()
-                    .and_then(|span| span.text.chars().last())
-                    .is_some_and(char::is_whitespace);
-                if !previous_ends_space {
-                    append_text(&mut spans, " ", &style, false);
+                    .is_some_and(|span| span.text.ends_with(char::is_whitespace))
+                {
+                    append_text(&mut spans, " ", style, false);
                 }
             }
-            Event::HardBreak => {
-                let style = stack.last().cloned().unwrap_or_default();
-                append_text(&mut spans, "\n", &style, false);
-            }
+            Event::HardBreak => append_text(&mut spans, "\n", style, false),
             Event::TaskListMarker(checked) => {
-                let style = stack.last().cloned().unwrap_or_default();
-                append_text(&mut spans, if checked { "☑ " } else { "☐ " }, &style, false);
+                append_text(&mut spans, if checked { "☑ " } else { "☐ " }, style, false);
             }
             Event::FootnoteReference(name) => {
-                let style = stack.last().cloned().unwrap_or_default();
-                append_text(&mut spans, &format!("[^{name}]"), &style, false);
+                append_text(&mut spans, &format!("[^{name}]"), style, false);
             }
             Event::InlineMath(text) => {
-                let style = stack.last().cloned().unwrap_or_default();
                 let mut span = Span::math(&text, false);
                 if !span.text.is_empty() {
-                    span.link = style.link;
-                    span.link_url = style.link_url;
+                    span.link_url = style.link_url.clone();
                     spans.push(span);
                 }
             }
             Event::DisplayMath(text) => {
-                let style = stack.last().cloned().unwrap_or_default();
                 let mut span = Span::math(&text, true);
                 if !span.text.is_empty() {
-                    span.link = style.link;
-                    span.link_url = style.link_url;
+                    span.link_url = style.link_url.clone();
                     spans.push(span);
                 }
             }
@@ -1143,11 +1164,10 @@ fn push_style(stack: &mut Vec<InlineStyle>, change: impl FnOnce(&mut InlineStyle
     stack.push(next);
 }
 
-fn append_text(spans: &mut Vec<Span>, text: &str, style: &InlineStyle, force_code: bool) {
+fn append_text(spans: &mut Vec<Span>, text: &str, style: &InlineStyle, code: bool) {
     if text.is_empty() {
         return;
     }
-    let code = style.code || force_code;
     if let Some(last) = spans.last_mut()
         && last.code == code
         && last.image.is_none()
@@ -1155,7 +1175,6 @@ fn append_text(spans: &mut Vec<Span>, text: &str, style: &InlineStyle, force_cod
         && last.strong == style.strong
         && last.emphasis == style.emphasis
         && last.strike == style.strike
-        && last.link == style.link
         && last.link_url == style.link_url
     {
         last.text.push_str(text);
@@ -1167,37 +1186,42 @@ fn append_text(spans: &mut Vec<Span>, text: &str, style: &InlineStyle, force_cod
         strong: style.strong,
         emphasis: style.emphasis,
         strike: style.strike,
-        link: style.link,
         link_url: style.link_url.clone(),
         image: None,
         math: None,
     });
 }
 
-fn collapse_ws(text: &str, drop_leading: bool) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut gap = false;
-    for ch in text.chars() {
-        if ch.is_whitespace() {
-            gap = true;
-        } else {
-            if gap && (!out.is_empty() || !drop_leading) {
+fn collapse_ws(text: &str, mut gap: bool) -> Cow<'_, str> {
+    let mut out = String::new();
+    let mut start = 0;
+    for (at, ch) in text.char_indices() {
+        let space = ch.is_whitespace();
+        if space && (gap || ch != ' ') {
+            out.push_str(&text[start..at]);
+            if !gap {
                 out.push(' ');
             }
-            out.push(ch);
-            gap = false;
+            start = at + ch.len_utf8();
         }
+        gap = space;
     }
-    if gap && !out.is_empty() {
-        out.push(' ');
+    if start == 0 {
+        return Cow::Borrowed(text);
     }
-    out
+    out.push_str(&text[start..]);
+    Cow::Owned(out)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum LinkTarget {
     Web(String),
-    Local(PathBuf),
+    Local {
+        path: PathBuf,
+        /// The Markdown itself named an absolute path (not a relative path joined to `base`
+        /// and not `~`). Only such links may offer Explorer reveal outside workspace roots.
+        explicit: bool,
+    },
 }
 
 /// A left-click on a rendered link, handed to the app so it can show the Author-style Link menu
@@ -1226,12 +1250,6 @@ pub(crate) fn take_link_menu_request(ctx: &Context) -> Option<LinkMenuRequest> {
     ctx.data_mut(|data| data.remove_temp(link_menu_id()))
 }
 
-/// A click inside rendered Markdown that the host should handle.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum MarkdownOpen {
-    Image(PathBuf),
-}
-
 fn web_link(url: &str) -> Option<&str> {
     let url = url.trim();
     let (scheme, rest) = url.split_once("://")?;
@@ -1255,13 +1273,21 @@ fn is_local_link_syntax(url: &str) -> bool {
 }
 
 fn local_link_path(url: &str, base: &Path) -> Option<PathBuf> {
+    local_link_target(url, base).map(|(path, _)| path)
+}
+
+/// Resolve a Markdown link against `base` and report whether it explicitly named an absolute
+/// location. Pure lexical work: never touches the filesystem.
+fn local_link_target(url: &str, base: &Path) -> Option<(PathBuf, bool)> {
     let raw = url.trim();
     if raw.is_empty() || raw.starts_with('#') {
         return None;
     }
     if raw.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:")) {
         let path = file_url_path(raw)?;
-        return Some(if path.is_absolute() { path } else { base.join(path) });
+        let explicit = path.is_absolute() && !path.to_string_lossy().starts_with('~');
+        let path = if path.is_absolute() { path } else { base.join(path) };
+        return Some((path, explicit));
     }
     if !is_local_link_syntax(raw) {
         return None;
@@ -1274,9 +1300,10 @@ fn local_link_path(url: &str, base: &Path) -> Option<PathBuf> {
     if decoded.is_empty() {
         return None;
     }
-    let path = PathBuf::from(decoded);
+    let path = PathBuf::from(&decoded);
+    let explicit = path.is_absolute() && !decoded.starts_with('~');
     let path = if path.is_absolute() { path } else { base.join(path) };
-    Some(path)
+    Some((path, explicit))
 }
 
 fn has_non_drive_scheme(url: &str) -> bool {
@@ -1335,12 +1362,14 @@ fn local_file_url_path(path: &str) -> Option<PathBuf> {
     Some(PathBuf::from(decoded))
 }
 
+const REPLY_IMAGE_HEIGHT: f32 = 200.0;
+
 fn fit_image(size: Vec2, width: f32) -> Vec2 {
     if size.x <= 0.0 || size.y <= 0.0 {
         return Vec2::ZERO;
     }
     let max_width = width.clamp(1.0, 400.0);
-    let scale = (max_width / size.x).min(200.0 / size.y).min(1.0);
+    let scale = (max_width / size.x).min(REPLY_IMAGE_HEIGHT / size.y).min(1.0);
     Vec2::new((size.x * scale).max(1.0), (size.y * scale).max(1.0))
 }
 
@@ -1360,7 +1389,9 @@ fn percent_decode(input: &str) -> Option<String> {
         out.push(bytes[index]);
         index += 1;
     }
-    String::from_utf8(out).ok().filter(|text| !text.contains(['\0', '\r', '\n']))
+    String::from_utf8(out)
+        .ok()
+        .filter(|text| !text.contains(['\0', '\r', '\n']))
 }
 
 fn hex_value(byte: u8) -> Option<u8> {
@@ -1428,23 +1459,23 @@ fn push_paragraph_blocks(blocks: &mut Vec<Block>, spans: Vec<Span>) {
         return;
     }
     let mut run: Vec<Span> = Vec::new();
+    let flush_run = |blocks: &mut Vec<Block>, run: &mut Vec<Span>| {
+        if run.iter().any(|span| !span.text.trim().is_empty()) {
+            blocks.push(Block::Paragraph(std::mem::take(run)));
+        } else {
+            run.clear();
+        }
+    };
     for mut span in spans {
         if let Some(image) = span.image.take() {
-            if run.iter().any(|span| !span.text.trim().is_empty()) {
-                blocks.push(Block::Paragraph(std::mem::take(&mut run)));
-            } else {
-                run.clear();
-            }
+            flush_run(blocks, &mut run);
             blocks.push(Block::Image {
                 alt: image.alt,
                 src: image.src,
+                link_url: span.link_url,
             });
         } else if span.math.as_ref().is_some_and(|math| math.display) {
-            if run.iter().any(|span| !span.text.trim().is_empty()) {
-                blocks.push(Block::Paragraph(std::mem::take(&mut run)));
-            } else {
-                run.clear();
-            }
+            flush_run(blocks, &mut run);
             let source = span.text.trim().to_owned();
             if !source.is_empty() {
                 blocks.push(Block::Math { source });
@@ -1463,15 +1494,13 @@ fn images_as_text(spans: Vec<Span>) -> Vec<Span> {
         .into_iter()
         .map(|mut span| {
             if let Some(image) = span.image.take() {
-                let label = if image.alt.trim().is_empty() {
+                span.text = if image.alt.trim().is_empty() {
                     image.src
                 } else {
                     image.alt
                 };
-                Span::plain(label)
-            } else {
-                span
             }
+            span
         })
         .collect()
 }
@@ -1551,6 +1580,13 @@ struct PreparedMath {
     formulas: Vec<Option<InlineFormula>>,
     marker_font: FontId,
     nbsp_advance: f32,
+}
+
+/// Keep a galley with the exact spans and formula positions used to lay it out.
+struct LaidOutText<'a> {
+    spans: &'a [Span],
+    math: Option<PreparedMath>,
+    layout: Arc<InlineLayout>,
 }
 
 fn inline_math_metrics(ui: &Ui, font_id: &FontId) -> (f32, f32) {
@@ -1687,7 +1723,9 @@ impl BlockTokens {
             self.last_start = start;
             self.before_last = state;
             if let Some(lexer) = highlighter {
-                lexer.spans(line.strip_suffix('\r').unwrap_or(line), &mut state, &mut self.tokens);
+                lexer.spans(line.strip_suffix('\r').unwrap_or(line), &mut state, |text, kind| {
+                    self.tokens.push((text.len() as u32, kind));
+                });
             }
             self.lines.push(self.tokens.len() as u32);
             start += line.len() + 1;
@@ -1699,7 +1737,8 @@ impl TokenCache {
     fn get(&mut self, lang: &str, code: &str, id: Id) -> Rc<BlockTokens> {
         self.clock = self.clock.wrapping_add(1);
         if let Some(entry) = self.entries.get_mut(&id)
-            && entry.lang == lang && entry.source == code
+            && entry.lang == lang
+            && entry.source == code
         {
             entry.used = self.clock;
             return entry.tokens.clone();
@@ -1716,79 +1755,168 @@ impl TokenCache {
             }
             Some((Rc::into_inner(old.tokens)?, old.source))
         });
-        let (mut block, mut source) = previous.unwrap_or_else(|| (BlockTokens {
-            lines: vec![0, 0], tokens: Vec::new(), highlighted: highlighter.is_some(),
-            last_start: 0, before_last: LexState::default(), metrics: RefCell::default(),
-        }, String::new()));
+        let (mut block, mut source) = previous.unwrap_or_else(|| {
+            (
+                BlockTokens {
+                    lines: vec![0, 0],
+                    tokens: Vec::new(),
+                    highlighted: highlighter.is_some(),
+                    last_start: 0,
+                    before_last: LexState::default(),
+                    metrics: RefCell::default(),
+                },
+                String::new(),
+            )
+        });
         // The old last line may have gained tokens or started wrapping.
         block.metrics.get_mut().rows.truncate(block.lines.len() - 2);
         block.extend(code, highlighter);
         let metrics = block.metrics.get_mut();
         metrics.rows.reserve(block.lines.len() - 1 - metrics.rows.len());
-        let bytes = lang.len() + block.lines.capacity() * size_of::<u32>()
+        let bytes = lang.len()
+            + block.lines.capacity() * size_of::<u32>()
             + block.tokens.capacity() * size_of::<(u32, SyntaxKind)>()
             + metrics.rows.capacity() * size_of::<WrappedLine>();
         let tokens = Rc::new(block);
         if bytes + code.len() <= TOKEN_CACHE_BYTES {
             source.push_str(&code[source.len()..]);
-            if bytes + source.capacity() > TOKEN_CACHE_BYTES { source.shrink_to_fit(); }
+            if bytes + source.capacity() > TOKEN_CACHE_BYTES {
+                source.shrink_to_fit();
+            }
             let bytes = bytes + source.capacity();
             while self.entries.len() >= TOKEN_CACHE_BLOCKS || self.bytes + bytes > TOKEN_CACHE_BYTES {
-                let Some(&key) = self.entries.iter().min_by_key(|(_, e)| e.used).map(|(k, _)| k) else { break };
+                let Some(&key) = self.entries.iter().min_by_key(|(_, e)| e.used).map(|(k, _)| k) else {
+                    break;
+                };
                 self.bytes -= self.entries.remove(&key).unwrap().bytes;
             }
-            self.entries.insert(id, CachedTokens {
-                lang: lang.into(), source, used: self.clock, bytes, tokens: tokens.clone(),
-            });
+            self.entries.insert(
+                id,
+                CachedTokens {
+                    lang: lang.into(),
+                    source,
+                    used: self.clock,
+                    bytes,
+                    tokens: tokens.clone(),
+                },
+            );
             self.bytes += bytes;
         }
         tokens
     }
 }
 
-struct Renderer<'a> {
+pub(super) struct ReplyImages<'a> {
+    pub session: &'a Path,
+    pub number: usize,
+    pub user_stamp: u64,
+    pub cache: &'a mut AttachmentImages,
+}
+
+pub(super) struct Renderer<'a> {
     palette: Palette,
     font: FontChoice,
     size: f32,
     base_id: Id,
     code_blocks: u32,
-    tokens: &'a RefCell<TokenCache>,
     icons: &'a mut IconCache,
     link_base: Option<&'a Path>,
-    images: Option<&'a mut AttachmentImages>,
+    images: Option<ReplyImages<'a>>,
     text_override: Option<Color32>,
-    /// Fallback text for images and unsupported math is chrome, not reply content: find does not
-    /// count it, so its glyph matches must not enter the highlight occurrence order.
-    chrome: bool,
-    local_open: RefCell<Option<MarkdownOpen>>,
+    local_open: Option<ReplyImage>,
 }
 
-impl Renderer<'_> {
+impl<'resources> Renderer<'resources> {
+    pub(super) fn new(
+        palette: Palette,
+        font: FontChoice,
+        size: f32,
+        base_id: Id,
+        icons: &'resources mut IconCache,
+    ) -> Self {
+        Self {
+            palette,
+            font,
+            size,
+            base_id,
+            code_blocks: 0,
+            icons,
+            link_base: None,
+            images: None,
+            text_override: None,
+            local_open: None,
+        }
+    }
+
+    /// Paint one reply at the cursor. The host owns the media cache and opens any clicked path.
+    pub(super) fn reply(
+        mut self,
+        ui: &mut Ui,
+        text: &str,
+        width: f32,
+        link_base: Option<&'resources Path>,
+        images: Option<ReplyImages<'resources>>,
+    ) -> Option<ReplyImage> {
+        self.link_base = link_base;
+        self.images = images;
+        self.top_blocks(ui, text, width);
+        self.local_open
+    }
+
     fn text_color(&self) -> Color32 {
         self.text_override.unwrap_or(self.palette.ink)
     }
 
-    fn top_blocks(&mut self, ui: &mut Ui, blocks: &[Block], width: f32) {
+    fn top_blocks(&mut self, ui: &mut Ui, text: &str, width: f32) {
+        if let Some(galley) = plain_galley(ui.ctx(), text, width, self.font, self.size, self.text_color()) {
+            ui.with_auto_id_scope(self.base_id.with(("block", 0usize)), |ui| {
+                let height = galley.size().y.max(self.size * SAY_LINE * 0.5);
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+                if ui.is_rect_visible(rect.expand(4.0)) || ui.selection_rect().intersects(rect) {
+                    super::selectable::galley(ui, rect, galley);
+                } else {
+                    ui.skip_ahead_auto_ids(1);
+                }
+            });
+            return;
+        }
+        let blocks = PARSED_MARKDOWN.with(|cache| cache.borrow_mut().get(self.base_id, text));
         // Bind measurements to the exact parsed revision. A streaming edit or a cache eviction
         // drops its heights too. Image dimensions may change independently of the source.
-        let style = (width, self.font, self.size, ui.ctx().pixels_per_point(), ui.spacing().item_spacing,
-            self.text_override.is_some());
+        let style = (
+            width,
+            self.font,
+            self.size,
+            ui.ctx().pixels_per_point(),
+            ui.spacing().item_spacing,
+            self.text_override.is_some(),
+        );
         let mut first = true;
         let mut metrics = PARSED_MARKDOWN.with(|cache| {
             let mut cache = cache.borrow_mut();
             let entry = cache.entries.get_mut(&self.base_id)?;
-            if entry.source.contains("![") { return None; }
-            Some(entry.metrics.take().filter(|m| m.style == style).unwrap_or_else(|| BlockMetrics {
-                style,
-                advances: vec![0.0; blocks.len()],
-            }))
+            if entry.may_have_images {
+                return None;
+            }
+            Some(
+                entry
+                    .metrics
+                    .take()
+                    .filter(|m| m.style == style)
+                    .unwrap_or_else(|| BlockMetrics {
+                        style,
+                        advances: vec![0.0; blocks.len()],
+                    }),
+            )
         });
         let bands = LayoutBands::new(ui);
         for (index, block) in blocks.iter().enumerate() {
             let advance = metrics.as_mut().and_then(|m| m.advances.get_mut(index));
             let start = ui.cursor().top();
             if let Some(&height) = advance.as_deref()
-                && height > 0.0 && !bands.overlaps(start, height) {
+                && height > 0.0
+                && !bands.overlaps(start, height)
+            {
                 // Preserve the distinction between the last widget's bottom and the cursor
                 // (which includes trailing spacing). add_space alone inflates a fold's min_rect.
                 ui.allocate_space(Vec2::new(width, (height - ui.spacing().item_spacing.y).max(0.0)));
@@ -1800,7 +1928,9 @@ impl Renderer<'_> {
                 ui.with_auto_id_scope(self.base_id.with(("block", index)), |ui| {
                     self.blocks(ui, std::slice::from_ref(block), width, &mut first);
                 });
-                if let Some(advance) = advance { *advance = ui.cursor().top() - start; }
+                if let Some(advance) = advance {
+                    *advance = ui.cursor().top() - start;
+                }
             }
         }
         if let Some(metrics) = metrics {
@@ -1818,26 +1948,18 @@ impl Renderer<'_> {
                 Block::Heading { .. } => 20.0,
                 Block::Code { .. } | Block::Table { .. } => 12.0,
                 Block::Math { .. } => 14.0,
-                Block::List { .. } | Block::Quote(_) => 10.0,
+                Block::List { .. } | Block::Quote(_) | Block::Paragraph(_) | Block::Image { .. } => 10.0,
                 Block::Rule => 18.0,
-                Block::Paragraph(_) => 10.0,
-                Block::Image { .. } => 10.0,
             };
             if !*first {
                 ui.add_space(if self.text_override.is_some() { top * 0.65 } else { top });
             }
             *first = false;
             match block {
-                Block::Paragraph(spans) => self.paragraph(
-                    ui,
-                    spans,
-                    width,
-                    self.size,
-                    ReadingFace::Regular,
-                    self.text_color(),
-                    self.size * SAY_LINE,
-                ),
-                Block::Image { alt, src } => self.image(ui, alt, src, width),
+                Block::Paragraph(spans) => {
+                    self.paragraph(ui, spans, width, ParagraphStyle::body(self.size, self.text_color()));
+                }
+                Block::Image { alt, src, link_url } => self.image(ui, alt, src, link_url.as_deref(), width),
                 Block::Math { source } => self.math(ui, source, width),
                 Block::Heading { level, spans } => {
                     let size: f32 = match *level {
@@ -1851,15 +1973,13 @@ impl Renderer<'_> {
                     } else {
                         size
                     };
-                    self.paragraph(
-                        ui,
-                        spans,
-                        width,
+                    let style = ParagraphStyle {
                         size,
-                        ReadingFace::Heading,
-                        self.text_color(),
-                        size * 1.35,
-                    );
+                        face: ReadingFace::Heading,
+                        color: self.text_color(),
+                        line_height: size * 1.35,
+                    };
+                    self.paragraph(ui, spans, width, style);
                 }
                 Block::Code { lang, code } => self.code(ui, lang, code, width),
                 Block::List { ordered, start, items } => self.list(ui, *ordered, *start, items, width),
@@ -1875,65 +1995,53 @@ impl Renderer<'_> {
 
     /// A paragraph whose text is a fallback for something find does not search (an image's alt
     /// source, unsupported math). It stays selectable and painted, but not counted by find.
-    #[allow(clippy::too_many_arguments)]
-    fn chrome_paragraph(
-        &mut self,
-        ui: &mut Ui,
-        spans: &[Span],
-        width: f32,
-        size: f32,
-        face: ReadingFace,
-        color: Color32,
-        line_height: f32,
-    ) {
-        let previous = std::mem::replace(&mut self.chrome, true);
-        self.paragraph(ui, spans, width, size, face, color, line_height);
-        self.chrome = previous;
+    fn chrome_paragraph(&self, ui: &mut Ui, span: Span, width: f32, style: ParagraphStyle) {
+        let chrome = super::selectable::chrome_cursor(ui);
+        self.paragraph(ui, &[span], width, style);
+        super::selectable::mark_chrome(ui, chrome);
     }
 
-    fn image(&mut self, ui: &mut Ui, alt: &str, src: &str, width: f32) {
+    fn image(&mut self, ui: &mut Ui, alt: &str, src: &str, link: Option<&str>, width: f32) {
         if let Some(url) = web_link(src) {
-            let label = if alt.trim().is_empty() { src } else { alt };
-            let mut span = Span::plain(label);
-            span.link = true;
-            span.link_url = Some(url.to_owned());
-            self.chrome_paragraph(
-                ui,
-                &[span],
-                width,
-                self.size,
-                ReadingFace::Regular,
-                self.palette.ink,
-                self.size * SAY_LINE,
-            );
+            self.image_text(ui, alt, src, width, link.or(Some(url)));
             return;
         }
         let Some(base) = self.link_base else {
-            self.image_text(ui, alt, src, width);
+            self.image_text(ui, alt, src, width, link);
             return;
         };
         let Some(path) = local_link_path(src, base) else {
-            self.image_error(ui, src, width);
+            self.image_error(ui, src, width, link);
             return;
         };
         // The bounded attachment worker validates file type, byte size and decoded dimensions.
         // A metadata probe here would block the UI on every frame for a congested UNC path.
-        if self.images.is_none() {
-            self.image_text(ui, alt, src, width);
-            return;
-        }
-        let loaded = self.images.as_mut().and_then(|cache| cache.texture(ui.ctx(), &path));
-        let Some((texture, size)) = loaded else {
-            self.image_error(ui, src, width);
+        let Some(images) = &mut self.images else {
+            self.image_text(ui, alt, src, width, link);
             return;
         };
-        if size.x <= 0.0 || size.y <= 0.0 {
-            self.image_error(ui, src, width);
+        let thumbnail = thumbnail_path(images.session, images.number, images.user_stamp, src);
+        // Measurement traverses the history too. Do not read or retain an image just because
+        // its Markdown was measured, or let old off-screen rows pin the entire texture cache.
+        let visible = !ui.is_sizing_pass()
+            && ui.is_rect_visible(Rect::from_min_size(
+                ui.cursor().min,
+                Vec2::new(width, REPLY_IMAGE_HEIGHT),
+            ));
+        let Some((texture, size)) = images
+            .cache
+            .reply_texture(ui.ctx(), &thumbnail, &path, base, visible)
+            .filter(|(_, size)| size.x > 0.0 && size.y > 0.0)
+        else {
+            self.image_error(ui, src, width, link);
             return;
-        }
+        };
         let draw_size = fit_image(size, width);
         let (rect, allocation) = ui.allocate_exact_size(Vec2::new(width, draw_size.y), Sense::hover());
         let image_rect = Rect::from_min_size(rect.min, draw_size);
+        if !visible || !ui.is_rect_visible(image_rect) {
+            return;
+        }
         ui.painter().image(
             texture,
             image_rect,
@@ -1943,45 +2051,36 @@ impl Renderer<'_> {
         // The allocated widget identifies this occurrence, not its screen coordinates.
         // Scrolling/resizing between press and release must not replace its click identity.
         let id = allocation.id.with("md-image");
-        let response = ui
-            .interact(image_rect, id, Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
+        let response = ui.interact(image_rect, id, Sense::click());
+        // The current Markdown revision owns the action, not the cached thumbnail. A
+        // streaming reply can finish an enclosing link after the picture is already visible.
+        if let Some(url) = link {
+            Self::interact_link(ui, &response, |_| self.link_target(url));
+            return;
+        }
+        let response = response.on_hover_cursor(CursorIcon::PointingHand);
         if response.hovered() {
             response.clone().on_hover_text(src);
         }
         if response.clicked() {
-            *self.local_open.borrow_mut() = Some(MarkdownOpen::Image(path));
+            self.local_open = Some(ReplyImage::new(thumbnail, path, base));
         }
     }
 
-    fn image_text(&mut self, ui: &mut Ui, alt: &str, src: &str, width: f32) {
-        let label = if alt.trim().is_empty() { src } else { alt };
-        self.chrome_paragraph(
-            ui,
-            &[Span::plain(label)],
-            width,
-            self.size,
-            ReadingFace::Regular,
-            self.palette.ink,
-            self.size * SAY_LINE,
-        );
+    fn image_text(&self, ui: &mut Ui, alt: &str, src: &str, width: f32, url: Option<&str>) {
+        let mut span = Span::plain(if alt.trim().is_empty() { src } else { alt });
+        span.link_url = url.map(str::to_owned);
+        self.chrome_paragraph(ui, span, width, ParagraphStyle::body(self.size, self.palette.ink));
     }
 
-    fn image_error(&mut self, ui: &mut Ui, src: &str, width: f32) {
+    fn image_error(&self, ui: &mut Ui, src: &str, width: f32, link: Option<&str>) {
         let mut span = Span::plain(src);
         span.code = true;
-        self.chrome_paragraph(
-            ui,
-            &[span],
-            width,
-            self.size,
-            ReadingFace::Regular,
-            self.palette.muted,
-            self.size * SAY_LINE,
-        );
+        span.link_url = link.map(str::to_owned);
+        self.chrome_paragraph(ui, span, width, ParagraphStyle::body(self.size, self.palette.muted));
     }
 
-    fn math(&mut self, ui: &mut Ui, source: &str, width: f32) {
+    fn math(&self, ui: &mut Ui, source: &str, width: f32) {
         let size = self.size * 1.15;
         if let Some(image) = math::formula(ui.ctx(), source, true, size, self.palette.ink) {
             let total_height = image.height + image.depth;
@@ -2005,104 +2104,79 @@ impl Renderer<'_> {
         }
         let mut span = Span::plain(source.trim());
         span.code = true;
-        self.chrome_paragraph(
-            ui,
-            &[span],
-            width,
-            self.size * 0.88,
-            ReadingFace::Regular,
-            self.palette.muted,
-            self.size * SAY_LINE,
-        );
+        let style = ParagraphStyle {
+            size: self.size * 0.88,
+            ..ParagraphStyle::body(self.size, self.palette.muted)
+        };
+        self.chrome_paragraph(ui, span, width, style);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn paint_inline_code_backgrounds(
-        &self,
-        painter: &egui::Painter,
-        rect: Rect,
-        galley: &Galley,
-        runs: &[InlineCodeRun],
-    ) {
-        for run in runs {
-            let chip = inline_chip_rect(galley, run).translate(rect.min.to_vec2());
-            painter.rect_filled(chip, widgets::inline_code_metrics(run.size).1, self.palette.fill_strong);
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn paragraph(
-        &mut self,
-        ui: &mut Ui,
-        spans: &[Span],
-        width: f32,
-        size: f32,
-        base_face: ReadingFace,
-        color: Color32,
-        line_height: f32,
-    ) {
+    fn paragraph(&self, ui: &mut Ui, spans: &[Span], width: f32, style: ParagraphStyle) {
         if spans.is_empty() {
             return;
         }
-        let prepared = self.prepare_math(ui, spans, size, base_face, color, line_height);
-        let job = self.inline_job(
-            spans,
-            prepared.as_ref(),
-            size,
-            base_face,
-            color,
-            line_height,
-            width,
-        );
-        let layout = layout_inline(ui, job);
-        let galley = &layout.galley;
-        let height = galley.size().y.max(line_height * 0.5);
+        let text = self.layout_text(ui, spans, width, style);
+        let height = text.layout.galley.size().y.max(style.line_height * 0.5);
         let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
         if !ui.is_rect_visible(rect.expand(4.0)) && !ui.selection_rect().intersects(rect) {
             ui.skip_ahead_auto_ids(1); // the selectable galley's scope
             return;
         }
-        self.paint_inline_code_backgrounds(ui.painter(), rect, galley, &layout.runs);
-        let chrome = if self.chrome {
-            super::selectable::chrome_cursor(ui)
-        } else {
-            None
-        };
-        let response = super::selectable::galley(ui, rect, galley.clone());
-        super::selectable::mark_chrome(ui, chrome);
-        if let Some(prepared) = &prepared {
-            paint_math_images(ui.painter(), rect, galley, spans, prepared);
-        }
-        self.link_interaction(ui, &response, rect, galley, spans, prepared.as_ref());
+        self.paint_text(ui, rect, &text);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn prepare_math(
-        &self,
-        ui: &Ui,
-        spans: &[Span],
-        size: f32,
-        base_face: ReadingFace,
-        color: Color32,
-        line_height: f32,
-    ) -> Option<PreparedMath> {
+    fn layout_text<'a>(&self, ui: &Ui, spans: &'a [Span], width: f32, style: ParagraphStyle) -> LaidOutText<'a> {
+        let math = self.prepare_math(ui, spans, style);
+        let job = self.inline_job(spans, math.as_ref(), style, width);
+        LaidOutText {
+            spans,
+            math,
+            layout: layout_inline(ui, job),
+        }
+    }
+
+    fn paint_text(&self, ui: &mut Ui, rect: Rect, text: &LaidOutText<'_>) {
+        let galley = &text.layout.galley;
+        for run in &text.layout.runs {
+            let chip = inline_chip_rect(galley, run).translate(rect.min.to_vec2());
+            ui.painter()
+                .rect_filled(chip, widgets::inline_code_metrics(run.size).1, self.palette.fill_strong);
+        }
+        let response = super::selectable::galley(ui, rect, galley.clone());
+        if let Some(math) = &text.math {
+            paint_math_images(ui.painter(), rect, galley, text.spans, math);
+        }
+        if (response.hovered() || response.clicked()) && text.spans.iter().any(|span| span.link_url.is_some()) {
+            Self::interact_link(ui, &response, |pointer| {
+                self.link_at_pointer(text.spans, text.math.as_ref(), galley, pointer? - rect.min)
+                    .and_then(|url| self.link_target(url))
+            });
+        }
+    }
+
+    fn prepare_math(&self, ui: &Ui, spans: &[Span], style: ParagraphStyle) -> Option<PreparedMath> {
         if !spans.iter().any(|span| span.math.is_some()) {
             return None;
         }
-        let (family, _) = reading_font(self.font, base_face);
-        let marker_font = FontId::new(size, family);
+        let (family, _) = reading_font(self.font, style.face);
+        let marker_font = FontId::new(style.size, family);
         let (baseline_constant, nbsp_advance) = inline_math_metrics(ui, &marker_font);
         let formulas: Vec<Option<InlineFormula>> = spans
             .iter()
             .map(|span| {
                 let math = span.math.as_ref()?;
-                let math_size = size * if math.display { 1.15 } else { 1.06 };
-                let color = if span.link { self.palette.link } else { color };
+                let math_size = style.size * if math.display { 1.15 } else { 1.06 };
+                let color = if span.link_url.is_some() {
+                    self.palette.link
+                } else {
+                    style.color
+                };
                 let image = math::formula(ui.ctx(), &span.text, math.display, math_size, color)?;
                 if image.width <= 0.0 || image.height + image.depth <= 0.0 {
                     return None;
                 }
-                let row_height = line_height
+                let row_height = style
+                    .line_height
                     .max(2.0 * (image.height - baseline_constant))
                     .max(2.0 * (image.depth + baseline_constant))
                     .ceil()
@@ -2117,37 +2191,24 @@ impl Renderer<'_> {
         })
     }
 
-    fn link_interaction(
-        &self,
-        ui: &mut Ui,
-        response: &Response,
-        rect: Rect,
-        galley: &Galley,
-        spans: &[Span],
-        math: Option<&PreparedMath>,
-    ) {
-        if !(response.hovered() || response.clicked()) || !spans.iter().any(|span| span.link_url.is_some()) {
-            return;
-        }
-        let hovered = response.hover_pos().and_then(|pointer| {
-            self.link_at_pointer(spans, math, galley, pointer - rect.min)
-                .and_then(|url| self.link_target(url))
-        });
-        if let Some(target) = &hovered {
+    // A focused picture has one destination even when activated by keyboard. A paragraph
+    // may contain several links, so it must hit a particular glyph before choosing one.
+    fn interact_link(ui: &Ui, response: &Response, target_at: impl Fn(Option<Pos2>) -> Option<LinkTarget>) {
+        if let Some(pointer) = response.hover_pos()
+            && let Some(target) = target_at(Some(pointer))
+        {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             match target {
                 LinkTarget::Web(url) => {
                     response.clone().on_hover_text(url.as_str());
                 }
-                LinkTarget::Local(path) => {
+                LinkTarget::Local { path, .. } => {
                     response.clone().on_hover_text(path.display().to_string());
                 }
             }
         }
         if response.clicked()
-            && let Some(pointer) = response.interact_pointer_pos()
-            && let Some(url) = self.link_at_pointer(spans, math, galley, pointer - rect.min)
-            && let Some(target) = self.link_target(url)
+            && let Some(target) = target_at(response.interact_pointer_pos())
         {
             // A left click asks for the link's action menu, not an immediate external open. The
             // menu is owned by the app's shared context-menu surface (hover, icons, keyboard and
@@ -2158,7 +2219,9 @@ impl Renderer<'_> {
                     link_menu_id(),
                     LinkMenuRequest {
                         target,
-                        anchor: pointer,
+                        anchor: response
+                            .interact_pointer_pos()
+                            .unwrap_or_else(|| response.rect.center()),
                     },
                 );
             });
@@ -2170,7 +2233,7 @@ impl Renderer<'_> {
         if let Some(web) = web_link(url) {
             return Some(LinkTarget::Web(web.to_owned()));
         }
-        local_link_path(url, self.link_base?).map(LinkTarget::Local)
+        local_link_target(url, self.link_base?).map(|(path, explicit)| LinkTarget::Local { path, explicit })
     }
 
     fn link_at_pointer<'a>(
@@ -2184,20 +2247,17 @@ impl Renderer<'_> {
         link_at_char(spans, math, index)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn inline_job(
         &self,
         spans: &[Span],
         math: Option<&PreparedMath>,
-        base_size: f32,
-        base_face: ReadingFace,
-        base_color: Color32,
-        line_height: f32,
+        style: ParagraphStyle,
         wrap_width: f32,
     ) -> LayoutJob {
         let mut job = LayoutJob::default();
         job.wrap.max_width = wrap_width;
-        let centered = math.is_some();
+        let code_size = style.size * 0.88;
+        let valign = if math.is_some() { Align::Center } else { Align::BOTTOM };
         let mut previous_code = None;
         for (index, span) in spans.iter().enumerate() {
             if span.text.is_empty() && span.math.is_none() {
@@ -2206,21 +2266,22 @@ impl Renderer<'_> {
             // Formula placeholders reserve the same chip boundary space as prose.
             // Put it on the first marker, never between the marker and its width placeholder.
             let leading = if previous_code.is_some_and(|code| code != span.code) {
-                let code_size = base_size * 0.88;
-                // The chip is painted `pad_x` beyond the code glyphs on each side. Reserve that
-                // expansion once; reserving it twice left a visible extra gap between an inline
-                // chip and the prose beside it. The glyph sidebearings already supply the tiny
-                // optical margin.
+                // Reserve one outer chip padding; glyph sidebearings supply the optical margin.
                 widgets::inline_code_metrics(code_size).0 + code_size * 0.12
             } else {
                 0.0
+            };
+            let color = if span.link_url.is_some() {
+                self.palette.link
+            } else {
+                style.color
             };
             if span.math.is_some() {
                 previous_code = Some(false);
                 if let Some(prepared) = math
                     && let Some(formula) = prepared.formulas.get(index).and_then(Option::as_ref)
                 {
-                    let width_size = base_size * (formula.image.width / prepared.nbsp_advance);
+                    let width_size = style.size * (formula.image.width / prepared.nbsp_advance);
                     if width_size.is_finite() && width_size > 0.0 {
                         job.append(
                             "\u{2060}",
@@ -2252,10 +2313,10 @@ impl Renderer<'_> {
                         &span.text,
                         leading,
                         TextFormat {
-                            font_id: FontId::new(base_size * 0.88, fonts::named(fonts::MONO)),
-                            color: if span.link { self.palette.link } else { base_color },
-                            line_height: Some(line_height),
-                            valign: if centered { Align::Center } else { Align::BOTTOM },
+                            font_id: FontId::new(code_size, fonts::named(fonts::MONO)),
+                            color,
+                            line_height: Some(style.line_height),
+                            valign,
                             background: self.palette.fill_strong,
                             expand_bg: 1.5,
                             ..Default::default()
@@ -2264,7 +2325,6 @@ impl Renderer<'_> {
                 }
                 continue;
             }
-            let color = if span.link { self.palette.link } else { base_color };
             let (family, size, italic) = if span.code {
                 (
                     if span.strong {
@@ -2272,7 +2332,7 @@ impl Renderer<'_> {
                     } else {
                         fonts::named(fonts::INLINE_MONO)
                     },
-                    base_size * 0.88,
+                    code_size,
                     span.emphasis,
                 )
             } else {
@@ -2281,23 +2341,20 @@ impl Renderer<'_> {
                 } else if span.emphasis {
                     ReadingFace::Italic
                 } else {
-                    base_face
+                    style.face
                 };
                 let (family, synthesized) = reading_font(self.font, face);
                 let italic = synthesized || (span.emphasis && span.strong);
-                (family, base_size, italic)
+                (family, style.size, italic)
             };
             let mut format = TextFormat {
                 font_id: FontId::new(size, family),
                 color,
-                line_height: Some(line_height),
+                line_height: Some(style.line_height),
                 italics: italic,
-                valign: if centered { Align::Center } else { Align::BOTTOM },
+                valign: if span.code { Align::Center } else { valign },
                 ..Default::default()
             };
-            if span.code {
-                format.valign = Align::Center;
-            }
             if span.strike {
                 format.strikethrough = Stroke::new(1.0, color);
             }
@@ -2321,90 +2378,74 @@ impl Renderer<'_> {
         let pre_right = 14.0;
         let bar_pad_left = 14.0;
         let bar_pad_right = 8.0;
-        let is_diff = lang.trim().eq_ignore_ascii_case("diff") || lang.trim().eq_ignore_ascii_case("patch");
+        let label = lang.trim();
+        let is_diff = label.eq_ignore_ascii_case("diff") || label.eq_ignore_ascii_case("patch");
         let copy_id = Id::unique((self.base_id, "md-code-copy", self.code_blocks));
         self.code_blocks += 1;
-        let tokens = self.tokens.borrow_mut().get(lang, code, copy_id);
+        let tokens = TOKEN_CACHE.with(|cache| cache.borrow_mut().get(lang, code, copy_id));
         let line_count = tokens.lines.len() - 1;
         let digits = (line_count.max(1).ilog10() + 1) as f32;
         let gutter = 10.0 + digits * 7.5;
         let code_width = (width - border * 2.0 - pre_left - pre_right - gutter - 10.0).max(40.0);
 
         let layout = |index: usize, line: &str| {
-            if line.is_empty() { return None; }
-            let job = {
-                let mut job = LayoutJob::default();
-                job.wrap.max_width = code_width;
-                if is_diff {
-                    let class = DiffClass::of(line);
-                    let mut append = |text: &str, color: Color32| {
-                        job.append(
-                            text,
-                            0.0,
-                            TextFormat {
-                                font_id: mono.clone(),
-                                color,
-                                line_height: Some(line_height),
-                                baseline_from_center: Some(fonts::code_baseline(mono.size)),
-                                ..Default::default()
-                            },
-                        );
-                    };
-                    if matches!(class, DiffClass::Added | DiffClass::Removed) {
-                        let sign = &line[..1];
-                        let rest = &line[1..];
-                        append(
-                            sign,
-                            if class == DiffClass::Added {
-                                self.palette.ok
-                            } else {
-                                self.palette.red
-                            },
-                        );
-                        if !rest.is_empty() {
-                            append(rest, self.palette.ink);
-                        }
-                    } else {
-                        let color = if matches!(class, DiffClass::Hunk | DiffClass::Meta) {
-                            self.palette.muted
-                        } else {
-                            self.palette.ink
-                        };
-                        append(line, color);
-                    }
-                } else {
-                    let plain = [(line.len() as u32, SyntaxKind::Plain)];
-                    let tokens = if tokens.highlighted { tokens.line(index) } else { &plain };
-                    let mut remaining = line;
-                    for &(len, kind) in tokens {
-                        let (text, rest) = remaining.split_at(len as usize);
-                        remaining = rest;
-                        let color = match kind {
-                            SyntaxKind::Plain => self.palette.ink,
-                            SyntaxKind::Comment | SyntaxKind::Punctuation => self.palette.muted,
-                            SyntaxKind::String => self.palette.syntax_string,
-                            SyntaxKind::Number => self.palette.syntax_number,
-                            SyntaxKind::Keyword => self.palette.syntax_keyword,
-                            SyntaxKind::Function => self.palette.syntax_function,
-                            SyntaxKind::Type => self.palette.syntax_type,
-                        };
-                        job.append(
-                            text,
-                            0.0,
-                            TextFormat {
-                                font_id: mono.clone(),
-                                color,
-                                line_height: Some(line_height),
-                                baseline_from_center: Some(fonts::code_baseline(mono.size)),
-                                italics: kind == SyntaxKind::Comment,
-                                ..Default::default()
-                            },
-                        );
-                    }
-                }
-                job
+            if line.is_empty() {
+                return (None, None);
+            }
+            let mut job = LayoutJob::default();
+            job.wrap.max_width = code_width;
+            let mut append = |text: &str, color, italics| {
+                job.append(
+                    text,
+                    0.0,
+                    TextFormat {
+                        font_id: mono.clone(),
+                        color,
+                        line_height: Some(line_height),
+                        baseline_from_center: Some(fonts::code_baseline(mono.size)),
+                        italics,
+                        ..Default::default()
+                    },
+                );
             };
-            Some(painter.layout_job(job))
+            let diff = is_diff.then(|| DiffClass::of(line));
+            if let Some(class) = diff {
+                match class {
+                    DiffClass::Added | DiffClass::Removed => {
+                        let (sign, rest) = line.split_at(1);
+                        let color = if class == DiffClass::Added {
+                            self.palette.ok
+                        } else {
+                            self.palette.red
+                        };
+                        append(sign, color, false);
+                        if !rest.is_empty() {
+                            append(rest, self.palette.ink, false);
+                        }
+                    }
+                    DiffClass::Hunk | DiffClass::Meta => append(line, self.palette.muted, false),
+                    DiffClass::Context => append(line, self.palette.ink, false),
+                }
+            } else if tokens.highlighted {
+                let mut remaining = line;
+                for &(len, kind) in tokens.line(index) {
+                    let (text, rest) = remaining.split_at(len as usize);
+                    remaining = rest;
+                    let color = match kind {
+                        SyntaxKind::Plain => self.palette.ink,
+                        SyntaxKind::Comment | SyntaxKind::Punctuation => self.palette.muted,
+                        SyntaxKind::String => self.palette.syntax_string,
+                        SyntaxKind::Number => self.palette.syntax_number,
+                        SyntaxKind::Keyword => self.palette.syntax_keyword,
+                        SyntaxKind::Function => self.palette.syntax_function,
+                        SyntaxKind::Type => self.palette.syntax_type,
+                    };
+                    append(text, color, kind == SyntaxKind::Comment);
+                }
+            } else {
+                append(line, self.palette.ink, false);
+            }
+            (Some(painter.layout_job(job)), diff)
         };
         let mut metrics = tokens.metrics.borrow_mut();
         let scale = ui.ctx().pixels_per_point();
@@ -2415,44 +2456,37 @@ impl Renderer<'_> {
         }
         let rows = &mut metrics.rows;
         measure_lines(rows, code, line_count, |index, line| {
-            layout(index, line).map_or(line_height, |g| g.size().y.max(line_height))
+            let (galley, _) = layout(index, line);
+            galley.map_or(line_height, |g| g.size().y.max(line_height))
         });
         let code_height = pre_top + rows.last().map_or(0.0, |row| row.bottom) + pre_bottom;
         let total_height = border * 2.0 + bar_height + code_height;
         let (rect, _) = ui.allocate_exact_size(Vec2::new(width, total_height), Sense::hover());
-        let fill = self.palette.codebg;
-        painter.rect_filled(rect, 10.0, fill);
+        painter.rect_filled(rect, 10.0, self.palette.codebg);
         painter.rect_stroke(rect, 10.0, Stroke::new(1.0, self.palette.hair), StrokeKind::Inside);
         let bar_top = rect.top() + border;
-        let label = if lang.trim().is_empty() {
-            "Code".to_owned()
-        } else {
-            lang.trim().to_owned()
-        };
-        if !label.is_empty() {
-            let text = egui::WidgetText::from(
-                egui::RichText::new(label)
-                    .font(FontId::new(11.5, fonts::regular()))
-                    .color(self.palette.faint),
-            )
-            .into_galley(
-                ui,
-                Some(egui::TextWrapMode::Extend),
-                f32::INFINITY,
-                egui::TextStyle::Body,
-            );
-            // The fence language label is chrome; only the code lines are reply text for find.
-            let chrome = super::selectable::chrome_cursor(ui);
-            painter.galley(
-                Pos2::new(
-                    rect.left() + border + bar_pad_left,
-                    bar_top + (bar_height - text.size().y) * 0.5,
-                ),
-                text,
-                Color32::PLACEHOLDER,
-            );
-            super::selectable::mark_chrome(ui, chrome);
-        }
+        let text = egui::WidgetText::from(
+            egui::RichText::new(if label.is_empty() { "Code" } else { label })
+                .font(FontId::new(11.5, fonts::regular()))
+                .color(self.palette.faint),
+        )
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Body,
+        );
+        // The fence language label is chrome; only the code lines are reply text for find.
+        let chrome = super::selectable::chrome_cursor(ui);
+        painter.galley(
+            Pos2::new(
+                rect.left() + border + bar_pad_left,
+                bar_top + (bar_height - text.size().y) * 0.5,
+            ),
+            text,
+            Color32::PLACEHOLDER,
+        );
+        super::selectable::mark_chrome(ui, chrome);
 
         let copy_rect = Rect::from_min_size(
             Pos2::new(
@@ -2462,16 +2496,15 @@ impl Renderer<'_> {
             Vec2::new(28.0, 28.0),
         );
         let copy = ui.interact(copy_rect, copy_id, Sense::click());
-        if copy.hovered() {
-            painter.rect_filled(copy_rect, 6.0, self.palette.hover);
+        // The copy control follows the shared hover grammar on the control clock: the quiet wash
+        // and the ink colour both ease in and out, while the copy glyph keeps its own crossfade.
+        let hover = barehand_ui::motion::hover(ui.ctx(), copy_id.with("hover"), copy.hovered() || copy.has_focus());
+        if hover > 0.0 {
+            painter.rect_filled(copy_rect, 6.6, self.palette.hover.gamma_multiply(hover));
         }
         let clicked = copy.clicked();
         let feedback = copy_feedback(ui.ctx(), copy_id, clicked);
-        let color = if copy.hovered() {
-            self.palette.ink
-        } else {
-            with_alpha(self.palette.faint, 0.7)
-        };
+        let color = with_alpha(self.palette.faint, 0.7).lerp_to_gamma(self.palette.ink, hover);
         paint_copy_glyph(
             ui.ctx(),
             &painter,
@@ -2486,7 +2519,6 @@ impl Renderer<'_> {
         }
         copy.on_hover_cursor(CursorIcon::PointingHand);
 
-        let number_font = FontId::new(12.5, fonts::named(fonts::MONO));
         let origin = bar_top + bar_height + pre_top;
         let mut next = 0;
         for index in LayoutBands::new(ui).lines(rows, origin) {
@@ -2496,8 +2528,8 @@ impl Renderer<'_> {
             let height = rows[index].bottom - top;
             let y = origin + top;
             let line = code[rows[index].start..].lines().next().unwrap_or_default();
-            let galley = layout(index, line);
-            if is_diff && let Some(fill) = DiffClass::of(line).background(&self.palette) {
+            let (galley, diff) = layout(index, line);
+            if let Some(fill) = diff.and_then(|class| class.background(&self.palette)) {
                 painter.rect_filled(
                     Rect::from_min_size(
                         Pos2::new(rect.left() + border, y),
@@ -2507,7 +2539,7 @@ impl Renderer<'_> {
                     fill,
                 );
             }
-            let number_galley = painter.layout_no_wrap((index + 1).to_string(), number_font.clone(), self.palette.faint);
+            let number_galley = painter.layout_no_wrap((index + 1).to_string(), mono.clone(), self.palette.faint);
             // Line numbers share the first visual row's baseline, including wrapped code.
             let number_top = widgets::gutter_number_top(galley.as_deref(), &number_galley, y, line_height);
             let chrome = super::selectable::chrome_cursor(ui);
@@ -2624,84 +2656,49 @@ impl Renderer<'_> {
     }
 
     fn table(&self, ui: &mut Ui, _aligns: &[Alignment], header: &[Vec<Span>], rows: &[Vec<Vec<Span>>], width: f32) {
-        if header.is_empty() && rows.is_empty() {
-            return;
+        const PAD_X: f32 = 8.0;
+        const PAD_Y: f32 = 6.0;
+
+        struct Row<'a> {
+            style: ParagraphStyle,
+            cells: Vec<Option<LaidOutText<'a>>>,
+            height: f32,
         }
+
         let columns = header.len().max(rows.iter().map(Vec::len).max().unwrap_or(0));
         if columns == 0 {
             return;
         }
-        let header_size = 12.5;
-        let body_size = 13.5;
-        let header_line = header_size * 1.68;
-        let body_line = body_size * 1.68;
-        let header_math: Vec<Option<PreparedMath>> = (0..columns)
-            .map(|col| {
-                let spans = header.get(col).map(Vec::as_slice).unwrap_or(&[]);
-                self.prepare_math(
-                    ui,
-                    spans,
-                    header_size,
-                    ReadingFace::Heading,
-                    self.palette.muted,
-                    header_line,
-                )
-            })
-            .collect();
-        let body_math: Vec<Vec<Option<PreparedMath>>> = rows
-            .iter()
-            .map(|row| {
-                (0..columns)
-                    .map(|col| {
-                        let spans = row.get(col).map(Vec::as_slice).unwrap_or(&[]);
-                        self.prepare_math(ui, spans, body_size, ReadingFace::Regular, self.text_color(), body_line)
-                    })
-                    .collect()
-            })
-            .collect();
-        let measure_header = |spans: &[Span], math: Option<&PreparedMath>| {
-            let job = self.inline_job(
-                spans,
-                math,
-                header_size,
-                ReadingFace::Heading,
-                self.palette.muted,
-                header_line,
-                f32::INFINITY,
-            );
-            layout_inline(ui, job).galley.size().x
+        let header_style = ParagraphStyle {
+            face: ReadingFace::Heading,
+            ..ParagraphStyle::body(12.5, self.palette.muted)
         };
-        let measure_body = |spans: &[Span], math: Option<&PreparedMath>| {
-            let job = self.inline_job(
-                spans,
-                math,
-                body_size,
-                ReadingFace::Regular,
-                self.text_color(),
-                body_line,
-                f32::INFINITY,
-            );
-            layout_inline(ui, job).galley.size().x
-        };
+        let body_style = ParagraphStyle::body(13.5, self.text_color());
         let mut widths = vec![32.0_f32; columns];
-        for (col, cell) in header.iter().enumerate().take(columns) {
-            widths[col] = widths[col].max(measure_header(cell, header_math.get(col).and_then(Option::as_ref)) + 16.0);
-        }
-        for (row_index, row) in rows.iter().enumerate() {
-            for (col, cell) in row.iter().enumerate().take(columns) {
-                widths[col] = widths[col].max(
-                    measure_body(
-                        cell,
-                        body_math
-                            .get(row_index)
-                            .and_then(|maths| maths.get(col))
-                            .and_then(Option::as_ref),
-                    ) + 16.0,
-                );
-            }
+        let mut table = Vec::with_capacity(rows.len() + 1);
+        for (row, style) in
+            std::iter::once((header, header_style)).chain(rows.iter().map(|row| (row.as_slice(), body_style)))
+        {
+            let cells = row
+                .iter()
+                .zip(&mut widths)
+                .map(|(spans, width)| {
+                    if spans.is_empty() {
+                        return None;
+                    }
+                    let text = self.layout_text(ui, spans, f32::INFINITY, style);
+                    *width = width.max(text.layout.galley.size().x + 2.0 * PAD_X);
+                    Some(text)
+                })
+                .collect();
+            table.push(Row {
+                style,
+                cells,
+                height: 0.0,
+            });
         }
         let total: f32 = widths.iter().sum();
-        if total > width && total > 0.0 {
+        if total > width {
             let scale = width / total;
             for width_value in &mut widths {
                 *width_value *= scale;
@@ -2709,123 +2706,47 @@ impl Renderer<'_> {
         }
         let total_width: f32 = widths.iter().sum();
 
-        let mut header_galleys: Vec<Option<Arc<InlineLayout>>> = Vec::with_capacity(columns);
-        for (col, &column_width) in widths.iter().enumerate() {
-            let spans = header.get(col).map(Vec::as_slice).unwrap_or(&[]);
-            if spans.is_empty() {
-                header_galleys.push(None);
-            } else {
-                let job = self.inline_job(
-                    spans,
-                    header_math.get(col).and_then(Option::as_ref),
-                    header_size,
-                    ReadingFace::Heading,
-                    self.palette.muted,
-                    header_line,
-                    (column_width - 16.0).max(1.0),
-                );
-                header_galleys.push(Some(layout_inline(ui, job)));
-            }
-        }
-        let mut body_galleys: Vec<Vec<Option<Arc<InlineLayout>>>> = Vec::with_capacity(rows.len());
-        for (row_index, row) in rows.iter().enumerate() {
-            let mut row_galleys = Vec::with_capacity(columns);
-            for (col, &column_width) in widths.iter().enumerate() {
-                let spans = row.get(col).map(Vec::as_slice).unwrap_or(&[]);
-                if spans.is_empty() {
-                    row_galleys.push(None);
-                } else {
-                    let job = self.inline_job(
-                        spans,
-                        body_math
-                            .get(row_index)
-                            .and_then(|maths| maths.get(col))
-                            .and_then(Option::as_ref),
-                        body_size,
-                        ReadingFace::Regular,
-                        self.text_color(),
-                        body_line,
-                        (column_width - 16.0).max(1.0),
-                    );
-                    row_galleys.push(Some(layout_inline(ui, job)));
+        // Use the measured galley directly wherever it still fits. Only a narrowed
+        // column can require reflow, and the formula images survive that reflow.
+        let mut total_height = 0.0;
+        for row in &mut table {
+            for (cell, &column_width) in row.cells.iter_mut().zip(&widths) {
+                let Some(text) = cell else { continue };
+                if text.layout.galley.size().x + 2.0 * PAD_X > column_width {
+                    let available = (column_width - 2.0 * PAD_X).max(1.0);
+                    let job = self.inline_job(text.spans, text.math.as_ref(), row.style, available);
+                    text.layout = layout_inline(ui, job);
                 }
+                row.height = row.height.max(text.layout.galley.size().y);
             }
-            body_galleys.push(row_galleys);
+            row.height += 2.0 * PAD_Y;
+            total_height += row.height;
         }
 
-        let row_heights: Vec<f32> = std::iter::once(&header_galleys)
-            .chain(body_galleys.iter())
-            .map(|row| {
-                row.iter()
-                    .filter_map(|cell| cell.as_ref().map(|layout| layout.galley.size().y))
-                    .fold(0.0, f32::max)
-                    + 12.0
-            })
-            .collect();
-        let total_height: f32 = row_heights.iter().sum();
         let (rect, _) = ui.allocate_exact_size(Vec2::new(total_width, total_height), Sense::hover());
-        let painter = ui.painter().clone();
         let mut y = rect.top();
-        let paint_row = |ui: &mut Ui,
-                         cells: &[Option<Arc<InlineLayout>>],
-                         spans: &[Vec<Span>],
-                         maths: &[Option<PreparedMath>],
-                         height: f32,
-                         y: f32| {
+        for row in table {
             let mut x = rect.left();
-            for (col, cell) in cells.iter().enumerate() {
-                if let Some(layout) = cell {
-                    let galley = &layout.galley;
+            for (cell, &column_width) in row.cells.iter().zip(&widths) {
+                if let Some(text) = cell {
                     // The table already allocated its measured rectangle. An indivisible
                     // glyph may exceed a tiny cell: keep its paint, hit area and minimum
                     // width from leaking into the neighbouring column or the parent UI.
-                    let column = Rect::from_min_size(Pos2::new(x, y), Vec2::new(widths[col], height));
+                    let column = Rect::from_min_size(Pos2::new(x, y), Vec2::new(column_width, row.height));
                     let mut cell_ui = ui.new_child(egui::UiBuilder::new().max_rect(column));
                     cell_ui.set_clip_rect(ui.clip_rect().intersect(column));
-                    let pad = 8.0_f32.min(((widths[col] - 1.0) * 0.5).max(0.0));
-                    let cell_rect = Rect::from_min_size(Pos2::new(x + pad, y + 6.0), galley.size());
-                    self.paint_inline_code_backgrounds(cell_ui.painter(), cell_rect, galley, &layout.runs);
-                    let response = super::selectable::galley(&mut cell_ui, cell_rect, galley.clone());
-                    if let Some(math) = maths.get(col).and_then(Option::as_ref) {
-                        paint_math_images(
-                            cell_ui.painter(),
-                            cell_rect,
-                            galley,
-                            spans.get(col).map(Vec::as_slice).unwrap_or(&[]),
-                            math,
-                        );
-                    }
-                    if let Some(spans) = spans.get(col) {
-                        self.link_interaction(
-                            &mut cell_ui,
-                            &response,
-                            cell_rect,
-                            galley,
-                            spans,
-                            maths.get(col).and_then(Option::as_ref),
-                        );
-                    }
+                    let pad = PAD_X.min(((column_width - 1.0) * 0.5).max(0.0));
+                    let cell_rect = Rect::from_min_size(Pos2::new(x + pad, y + PAD_Y), text.layout.galley.size());
+                    self.paint_text(&mut cell_ui, cell_rect, text);
                 }
-                x += widths[col];
+                x += column_width;
             }
-            painter.rect_filled(
-                Rect::from_min_size(Pos2::new(rect.left(), y + height - 1.0), Vec2::new(total_width, 1.0)),
+            y += row.height;
+            ui.painter().rect_filled(
+                Rect::from_min_size(Pos2::new(rect.left(), y - 1.0), Vec2::new(total_width, 1.0)),
                 0.0,
                 self.palette.hair,
             );
-        };
-        paint_row(ui, &header_galleys, header, &header_math, row_heights[0], y);
-        y += row_heights[0];
-        for (index, row) in body_galleys.iter().enumerate() {
-            paint_row(
-                ui,
-                row,
-                rows.get(index).map(Vec::as_slice).unwrap_or(&[]),
-                body_math.get(index).map(Vec::as_slice).unwrap_or(&[]),
-                row_heights[index + 1],
-                y,
-            );
-            y += row_heights[index + 1];
         }
     }
 }
@@ -2833,18 +2754,50 @@ impl Renderer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::temp_dir as temp_root;
 
-    fn temp_root(tag: &str) -> PathBuf {
-        use std::time::{SystemTime, UNIX_EPOCH};
+    fn test_renderer<'a>(tag: &str, icons: &'a mut IconCache) -> Renderer<'a> {
+        Renderer::new(Palette::light(), FontChoice::System, 14.0, Id::unique(tag), icons)
+    }
 
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0);
-        let root = std::env::temp_dir().join(format!("barehand-markdown-{tag}-{}-{nonce}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("temp root");
-        root
+    #[test]
+    fn plain_shortcut_is_identical_to_the_markdown_parser_and_search_projection() {
+        for text in [
+            "中文内容。",
+            "simple prose",
+            "123",
+            "café 42",
+            "2，3！",
+            "Русский текст",
+            "hello?",
+            "wow!",
+        ] {
+            assert!(plain_paragraph(text));
+            assert!(matches!(&parse(text)[..], [Block::Paragraph(spans)] if spans == &[Span::plain(text)]));
+            let mut count = 0;
+            visit_searchable(text, |value| {
+                assert_eq!(value, text);
+                count += 1;
+            });
+            assert_eq!(count, 1);
+        }
+        for text in [
+            "",
+            "1. list",
+            "1) list",
+            " a",
+            "a ",
+            "a  b",
+            "1\t2",
+            "a\nb",
+            "&amp;",
+            "**b**",
+            "[x](a)",
+            "$a$",
+            "a\u{2003}b",
+        ] {
+            assert!(!plain_paragraph(text), "{text:?}");
+        }
     }
 
     #[test]
@@ -2911,7 +2864,6 @@ mod tests {
         let ctx = egui::Context::default();
         fonts::install(&ctx);
         let mut icons = IconCache::default();
-        let mut images = AttachmentImages::default();
         let code = (0..40)
             .map(|index| format!("fn line_{index}(value: usize) -> usize {{ value + {index} }}"))
             .collect::<Vec<_>>()
@@ -2922,21 +2874,21 @@ mod tests {
         // first one lexed. A fresh per-call cache would lex this block again on every frame.
         for frame in 0..2 {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                let _ = render(
-                    ui,
-                    &text,
-                    600.0,
+                let _ = Renderer::new(
                     Palette::light(),
                     FontChoice::System,
                     14.0,
                     Id::unique("token-cache-frame"),
                     &mut icons,
-                    None,
-                    Some(&mut images),
-                );
+                )
+                .reply(ui, &text, 600.0, None, None);
             });
             output.textures_delta.clear();
-            assert_eq!(thread_misses(), 1, "frame {frame} an unchanged code block is lexed only once");
+            assert_eq!(
+                thread_misses(),
+                1,
+                "frame {frame} an unchanged code block is lexed only once"
+            );
         }
     }
 
@@ -2944,7 +2896,14 @@ mod tests {
     fn streaming_fences_retokenize_the_unfinished_line_across_utf8_and_comments() {
         let mut cache = TokenCache::default();
         let mut code = String::new();
-        for extra in ["let 变量=1;\n/* 中文", " still", " open\nnext", " */ fn f() {}", "\n", "\n🦀"] {
+        for extra in [
+            "let 变量=1;\n/* 中文",
+            " still",
+            " open\nnext",
+            " */ fn f() {}",
+            "\n",
+            "\n🦀",
+        ] {
             code.push_str(extra);
             let incremental = cache.get("rust", &code, Id::NULL);
             let cold = TokenCache::default().get("rust", &code, Id::NULL);
@@ -2962,31 +2921,44 @@ mod tests {
         let code: String = (0..20_001).map(|i| format!("+row {i} 中文\n")).collect();
         let text = format!("```diff\n{code}```");
         let mut height = None;
-        let mut times = Vec::new();
         for offset in [0.0, 199_820.0, 387_456.0, 200_000.0, 190.0, 0.0] {
-            let started = std::time::Instant::now();
-            let mut output = ctx.run_ui(egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
-                ..Default::default()
-            }, |ui| {
-                let mut column = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(
-                    Pos2::new(0.0, -offset), Vec2::new(600.0, f32::INFINITY))));
-                let _ = render(&mut column, &text, 600.0, Palette::light(), FontChoice::System,
-                    14.0, Id::unique("long-fence"), &mut icons, None, None);
-                let measured = column.min_rect().height();
-                assert!(measured >= 400_000.0);
-                assert_eq!(measured, *height.get_or_insert(measured));
-            });
-            times.push(started.elapsed());
-            let painted: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
-                egui::Shape::Text(t) if t.galley.text().starts_with("+row ") => Some(t.galley.text()),
-                _ => None,
-            }).collect();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut column = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(
+                        Pos2::new(0.0, -offset),
+                        Vec2::new(600.0, f32::INFINITY),
+                    )));
+                    let _ = Renderer::new(
+                        Palette::light(),
+                        FontChoice::System,
+                        14.0,
+                        Id::unique("long-fence"),
+                        &mut icons,
+                    )
+                    .reply(&mut column, &text, 600.0, None, None);
+                    let measured = column.min_rect().height();
+                    assert!(measured >= 400_000.0);
+                    assert_eq!(measured, *height.get_or_insert(measured));
+                },
+            );
+            let painted: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text().starts_with("+row ") => Some(t.galley.text()),
+                    _ => None,
+                })
+                .collect();
             assert!((10..=46).contains(&painted.len()), "{} at {offset}", painted.len());
-            if offset == 200_000.0 { assert!(painted.contains(&"+row 10000 中文")); }
+            if offset == 200_000.0 {
+                assert!(painted.contains(&"+row 10000 中文"));
+            }
             output.textures_delta.clear();
         }
-        eprintln!("20,001-line diff: cold and five subsequent views {times:?}");
         TOKEN_CACHE.with(|cache| assert!(cache.borrow().bytes <= TOKEN_CACHE_BYTES));
     }
 
@@ -3005,48 +2977,50 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "perf10 microbenchmark; run with --ignored --nocapture"]
+    #[ignore = "manual code block rendering benchmark; run with --ignored --nocapture"]
     fn perf10_code_block_render_microbenchmark() {
+        use std::fmt::Write;
         let ctx = egui::Context::default();
         fonts::install(&ctx);
         let mut icons = IconCache::default();
-        let mut images = AttachmentImages::default();
         for lines in [40usize, 400] {
-            let code = (0..lines)
-                .map(|index| {
-                    format!("fn line_{index}(value: usize) -> usize {{ let total = value + {index}; total }}")
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            let text = format!("```rust\n{code}\n```");
-            let mut frames = 0usize;
-            let mut frame = |frames: &mut usize| {
+            let mut text = String::from("```rust\n");
+            for index in 0..lines {
+                writeln!(
+                    text,
+                    "fn line_{index}(value: usize) -> usize {{ let total = value + {index}; total }}"
+                )
+                .unwrap();
+            }
+            text.push_str("```");
+            let mut frame = || {
                 let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                    let _ = render(
-                        ui,
-                        &text,
-                        640.0,
+                    Renderer::new(
                         Palette::light(),
                         FontChoice::System,
                         14.0,
-                        Id::unique(("perf10-code-bench", lines)),
+                        Id::unique(("code-bench", lines)),
                         &mut icons,
-                        None,
-                        Some(&mut images),
-                    );
+                    )
+                    .reply(ui, &text, 640.0, None, None);
                 });
                 output.textures_delta.clear();
-                *frames += 1;
+                assert!(
+                    output
+                        .shapes
+                        .iter()
+                        .any(|shape| matches!(shape.shape, egui::Shape::Text(_)))
+                );
             };
             for _ in 0..3 {
-                frame(&mut frames);
+                frame();
             }
             let start = std::time::Instant::now();
             for _ in 0..50 {
-                frame(&mut frames);
+                frame();
             }
             let per_frame = start.elapsed().as_secs_f64() * 1000.0 / 50.0;
-            eprintln!("perf10 {lines}-line code block render: {per_frame:.3} ms/frame over {frames} frames");
+            eprintln!("{lines}-line code block render: {per_frame:.3} ms/frame over 50 measured frames");
         }
     }
 
@@ -3112,20 +3086,7 @@ mod tests {
         let ctx = egui::Context::default();
         fonts::install(&ctx);
         let mut icons = IconCache::default();
-        let mut renderer = Renderer {
-            palette: Palette::light(),
-            font: FontChoice::System,
-            size: 14.0,
-            base_id: Id::unique("code-clip"),
-            code_blocks: 0,
-            tokens: &RefCell::new(TokenCache::default()),
-            icons: &mut icons,
-            link_base: None,
-            images: None,
-            text_override: None,
-            chrome: false,
-            local_open: RefCell::new(None),
-        };
+        let mut renderer = test_renderer("code-clip", &mut icons);
         // A plain line, painted straight from the block source. A narrow block leaves this
         // unbreakable word wider than the code column, so its glyphs must be clipped away.
         // The galley is found by its text, not by widget identity: a widget egui has never seen
@@ -3155,7 +3116,6 @@ mod tests {
             }
         }
     }
-
 
     #[test]
     fn tables_split_cells() {
@@ -3189,10 +3149,7 @@ mod tests {
                 .any(|span| { span.text.contains("docs") && span.link_url.as_deref() == Some("https://example.com") })
         );
         assert!(spans.iter().any(|span| {
-            span.text.contains("more")
-                && span.link
-                && span.strong
-                && span.link_url.as_deref() == Some("http://example.org")
+            span.text.contains("more") && span.strong && span.link_url.as_deref() == Some("http://example.org")
         }));
         let link = parse("[docs](https://example.com)");
         let Block::Paragraph(spans) = &link[0] else {
@@ -3201,6 +3158,28 @@ mod tests {
         assert_eq!(link_at_char(spans, None, 0), Some("https://example.com"));
         assert_eq!(link_at_char(spans, None, 3), Some("https://example.com"));
         assert_eq!(link_at_char(spans, None, 4), None);
+    }
+
+    #[test]
+    fn formatted_image_labels_keep_the_outer_destination_and_literal_code() {
+        for dest in ["https://docs.example/_v1_/guide", "_v1_/guide.md"] {
+            let blocks = parse(&format!(
+                "[![Logo](icons/_dark_.png) **Build** *test* ~~old~~ `**code**`]({dest})"
+            ));
+            let [Block::Image { src, link_url, .. }, Block::Paragraph(spans)] = &blocks[..] else {
+                panic!("expected a linked thumbnail and formatted label");
+            };
+            assert_eq!(src, "icons/_dark_.png");
+            assert_eq!(link_url.as_deref(), Some(dest));
+            assert!(spans.iter().all(|span| span.link_url.as_deref() == Some(dest)));
+            assert!(spans.iter().any(|s| s.strong && s.text == "Build"));
+            assert!(spans.iter().any(|s| s.emphasis && s.text == "test"));
+            assert!(spans.iter().any(|s| s.strike && s.text == "old"));
+            assert!(spans.iter().any(|s| s.code && s.text == "**code**"));
+            let heading = parse(&format!("# [![Logo](logo.png)]({dest})"));
+            assert!(matches!(&heading[0], Block::Heading { spans, .. }
+                if spans[0].text == "Logo" && link_at_char(spans, None, 0) == Some(dest)));
+        }
     }
 
     #[test]
@@ -3239,6 +3218,28 @@ mod tests {
         assert_eq!(local_link_path("docs/file%00.txt", &root), None);
         assert_eq!(local_link_path("file:docs/%0D%0Atest", &root), None);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_absolute_link_destinations_count_as_explicit_locations() {
+        let base = Path::new(r"C:\work\session");
+        assert_eq!(
+            local_link_target(r"C:\other\notes.md", base),
+            Some((PathBuf::from(r"C:\other\notes.md"), true))
+        );
+        assert_eq!(
+            local_link_target("file:///C:/other/notes.md", base),
+            Some((PathBuf::from(r"C:\other\notes.md"), true))
+        );
+        // Relative links — even ones climbing out — are resolved against `base` and not explicit.
+        assert_eq!(
+            local_link_target(r"..\..\other\notes.md", base),
+            Some((PathBuf::from(r"C:\work\session\..\..\other\notes.md"), false))
+        );
+        assert_eq!(
+            local_link_target("file:notes.md", base),
+            Some((base.join("notes.md"), false))
+        );
     }
 
     #[test]
@@ -3283,7 +3284,7 @@ mod tests {
         assert!(matches!(blocks[0], Block::Paragraph(_)));
         assert!(matches!(
             &blocks[1],
-            Block::Image { alt, src } if alt == "alt text" && src == "docs/pic.png"
+            Block::Image { alt, src, link_url: None } if alt == "alt text" && src == "docs/pic.png"
         ));
         assert!(matches!(blocks[2], Block::Paragraph(_)));
     }
@@ -3297,7 +3298,7 @@ mod tests {
         ));
         assert!(matches!(
             &blocks[1],
-            Block::Image { alt, src } if alt == "alt" && src == "pic.png"
+            Block::Image { alt, src, link_url: None } if alt == "alt" && src == "pic.png"
         ));
         assert!(matches!(
             &blocks[2],
@@ -3421,13 +3422,10 @@ mod tests {
             nbsp_advance: 4.0,
         };
         let mut before = Span::plain("ab");
-        before.link = true;
         before.link_url = Some("https://example.com/before".to_owned());
         let mut formula = Span::math("x", false);
-        formula.link = true;
         formula.link_url = Some("https://example.com/formula".to_owned());
         let mut after = Span::plain("cd");
-        after.link = true;
         after.link_url = Some("https://example.com/after".to_owned());
         let spans = vec![before, formula, after];
         assert_eq!(
@@ -3487,20 +3485,7 @@ mod tests {
         let ctx = egui::Context::default();
         fonts::install(&ctx);
         let mut icons = IconCache::default();
-        let renderer = Renderer {
-            palette: Palette::light(),
-            font: FontChoice::System,
-            size: 14.0,
-            base_id: Id::unique("baseline"),
-            code_blocks: 0,
-            tokens: &RefCell::new(TokenCache::default()),
-            icons: &mut icons,
-            link_base: None,
-            images: None,
-            text_override: None,
-            chrome: false,
-            local_open: RefCell::new(None),
-        };
+        let renderer = test_renderer("baseline", &mut icons);
         for dpi in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25] {
             ctx.set_pixels_per_point(dpi);
             ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -3511,9 +3496,10 @@ mod tests {
                     "`a`、`abc`、`abcg`、`abcgy`、`aa_bb.txt`",
                 ] {
                     let blocks = parse(text);
-                    let Block::Paragraph(spans) = &blocks[0] else { panic!("paragraph expected") };
-                    let job = renderer.inline_job(spans, None, 14.0, ReadingFace::Regular,
-                        Color32::WHITE, 14.0 * SAY_LINE, 1000.0);
+                    let Block::Paragraph(spans) = &blocks[0] else {
+                        panic!("paragraph expected")
+                    };
+                    let job = renderer.inline_job(spans, None, ParagraphStyle::body(14.0, Color32::WHITE), 1000.0);
                     let layout = layout_inline(ui, job);
                     let g = &layout.galley;
                     assert_eq!(g.rows.len(), 1);
@@ -3524,18 +3510,27 @@ mod tests {
                         assert_eq!(run.rect.center().y, first.rect.center().y);
                         for glyph in &row.glyphs[run.glyphs.clone()] {
                             assert!((glyph.pos.y * dpi - baseline).abs() < 0.01, "{dpi} {}", glyph.chr);
-                            if glyph.uv_rect.is_nothing() { continue; }
-                            // Logical positions used to agree even while the actual
-                            // bitmap tops snapped to different physical baselines.
+                            if glyph.uv_rect.is_nothing() {
+                                continue;
+                            }
+                            // Bitmap tops must snap to the same physical baseline as glyph positions.
                             let vertex = row.visuals.mesh.vertices[glyph.first_vertex as usize];
                             let bearing = glyph.uv_rect.offset.y * dpi;
-                            assert!((bearing - bearing.round()).abs() < 0.01, "fractional bearing: {dpi} {} {bearing}", glyph.chr);
-                            assert!((vertex.pos.y * dpi - bearing - baseline).abs() < 0.01,
-                                "bitmap off baseline: {dpi} {}", glyph.chr);
+                            assert!(
+                                (bearing - bearing.round()).abs() < 0.01,
+                                "fractional bearing: {dpi} {} {bearing}",
+                                glyph.chr
+                            );
+                            assert!(
+                                (vertex.pos.y * dpi - bearing - baseline).abs() < 0.01,
+                                "bitmap off baseline: {dpi} {}",
+                                glyph.chr
+                            );
                         }
                     }
                 }
-            }).drop_without_applying_deltas();
+            })
+            .drop_without_applying_deltas();
         }
     }
 
@@ -3570,36 +3565,109 @@ mod tests {
         job
     }
 
-    #[test]
-    fn local_image_hit_identity_survives_layout_movement() {
-        let root = temp_root("image-id");
+    fn ready_reply_image(ctx: &Context, root: &Path) -> AttachmentImages {
         let path = root.join("fixture.png");
         image::RgbaImage::from_pixel(40, 20, image::Rgba([1, 2, 3, 255]))
             .save(&path)
             .unwrap();
-        let ctx = egui::Context::default();
-        fonts::install(&ctx);
         let mut images = AttachmentImages::default();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while images.texture(&ctx, &path).is_none() {
+        let thumbnail = thumbnail_path(root, 1, 0, "fixture.png");
+        assert!(images.reply_texture(ctx, &thumbnail, &path, root, false).is_none());
+        assert!(!images.has_pending());
+        while images.reply_texture(ctx, &thumbnail, &path, root, true).is_none() {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        images
+    }
+
+    #[test]
+    fn streamed_image_links_route_one_click_to_the_current_destination_only() {
+        let root = temp_root("image-link");
+        let ctx = Context::default();
+        fonts::install(&ctx);
+        let mut images = ready_reply_image(&ctx, &root);
         let mut icons = IconCache::default();
-        let mut renderer = Renderer {
-            palette: Palette::light(),
-            font: FontChoice::System,
-            size: 14.0,
-            base_id: Id::unique("image-id"),
-            code_blocks: 0,
-            tokens: &RefCell::new(TokenCache::default()),
-            icons: &mut icons,
-            link_base: Some(&root),
-            images: Some(&mut images),
-            text_override: None,
-            chrome: false,
-            local_open: RefCell::new(None),
+        let web = LinkTarget::Web("https://docs.example/guide".into());
+        let local = LinkTarget::Local {
+            path: root.join("guide.md"),
+            explicit: false,
         };
+        for (text, preview, expected) in [
+            ("![Figure](fixture.png)", true, None),
+            (
+                "[![Figure](fixture.png)](https://docs.example/guide)",
+                false,
+                Some(web.clone()),
+            ),
+            ("[![Figure](fixture.png)](guide.md)", false, Some(local.clone())),
+            ("[![Figure](fixture.png)](javascript:bad)", false, None),
+            ("[![CI](https://badge.example/img.svg)](guide.md)", false, Some(local)),
+            (
+                "[![](https://badge.example/img.svg)](https://docs.example/guide)",
+                false,
+                Some(web),
+            ),
+            ("![Figure](fixture.png)", true, None),
+        ] {
+            let pos = Pos2::new(4.0, 10.0);
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let mut opened = false;
+            for events in [
+                vec![],
+                vec![egui::Event::PointerMoved(pos), button(true), button(false)],
+            ] {
+                ctx.run_ui(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let media = ReplyImages {
+                            session: &root,
+                            number: 1,
+                            user_stamp: 0,
+                            cache: &mut images,
+                        };
+                        opened |= test_renderer("streamed-image", &mut icons)
+                            .reply(ui, text, 400.0, Some(&root), Some(media))
+                            .is_some();
+                    },
+                )
+                .drop_without_applying_deltas();
+            }
+            assert_eq!(opened, preview, "{text}");
+            assert_eq!(
+                take_link_menu_request(&ctx).map(|request| request.target),
+                expected,
+                "{text}"
+            );
+            assert!(!images.has_pending());
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn local_image_hit_identity_survives_layout_movement() {
+        let root = temp_root("image-id");
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        let mut images = ready_reply_image(&ctx, &root);
+        let mut icons = IconCache::default();
+        let mut renderer = test_renderer("image-id", &mut icons);
+        renderer.link_base = Some(&root);
+        renderer.images = Some(ReplyImages {
+            session: &root,
+            number: 1,
+            user_stamp: 0,
+            cache: &mut images,
+        });
         let mut first_id = None;
         for top in [30.0, 90.0, 60.0] {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -3607,7 +3675,7 @@ mod tests {
                     egui::UiBuilder::new().max_rect(Rect::from_min_size(Pos2::new(20.0, top), Vec2::new(120.0, 100.0))),
                 );
                 let id = child.next_auto_id().with("md-image");
-                renderer.image(&mut child, "fixture", "fixture.png", 120.0);
+                renderer.image(&mut child, "fixture", "fixture.png", None, 120.0);
                 let response = ctx
                     .read_response(id)
                     .expect("image occurrence uses its allocation identity");
@@ -3622,6 +3690,38 @@ mod tests {
             });
             output.textures_delta.clear();
         }
+        ctx.memory_mut(|m| m.request_focus(first_id.unwrap()));
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        ctx.run_ui(
+            egui::RawInput {
+                events: vec![enter],
+                ..Default::default()
+            },
+            |ui| {
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(Rect::from_min_size(Pos2::new(20.0, 60.0), Vec2::new(120.0, 100.0))),
+                );
+                renderer.image(&mut child, "fixture", "fixture.png", Some("guide.md"), 120.0);
+            },
+        )
+        .drop_without_applying_deltas();
+        let request = take_link_menu_request(&ctx).unwrap();
+        assert_eq!(
+            request.target,
+            LinkTarget::Local {
+                path: root.join("guide.md"),
+                explicit: false
+            }
+        );
+        assert_eq!(request.anchor, Pos2::new(40.0, 70.0));
+        assert!(renderer.local_open.is_none());
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -3630,20 +3730,7 @@ mod tests {
         let ctx = egui::Context::default();
         fonts::install(&ctx);
         let mut icons = IconCache::default();
-        let mut renderer = Renderer {
-            palette: Palette::light(),
-            font: FontChoice::System,
-            size: 14.0,
-            base_id: Id::unique("quote-flow"),
-            code_blocks: 0,
-            tokens: &RefCell::new(TokenCache::default()),
-            icons: &mut icons,
-            link_base: None,
-            images: None,
-            text_override: None,
-            chrome: false,
-            local_open: RefCell::new(None),
-        };
+        let mut renderer = test_renderer("quote-flow", &mut icons);
         for width in [96.0, 180.0, 360.0] {
             for source in ["> first\n>\n> second", "> > nested", "- > nested", "> - nested"] {
                 let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -3776,9 +3863,15 @@ mod tests {
                             assert!(Arc::ptr_eq(&source.rows[row_index].row, &row.row));
                             for run in runs.iter().filter(|run| run.row == row_index) {
                                 let chip = inline_chip_rect(&first, run);
-                                assert!((chip.center().y - row.pos.y - row.size.y * 0.5 - inline_center_offset(size)).abs() < 0.01);
+                                assert!(
+                                    (chip.center().y - row.pos.y - row.size.y * 0.5 - inline_center_offset(size)).abs()
+                                        < 0.01
+                                );
                                 let ink = glyph_ink_bounds(row, run.glyphs.clone()).translate(row.pos.to_vec2());
-                                assert!(!ink.is_positive() || chip.contains_rect(ink), "{dpi} {width}: {chip:?} {ink:?}");
+                                assert!(
+                                    !ink.is_positive() || chip.contains_rect(ink),
+                                    "{dpi} {width}: {chip:?} {ink:?}"
+                                );
                                 for glyph in &row.glyphs[run.glyphs.clone()] {
                                     let pixels = glyph.pos.y * dpi;
                                     assert!(
@@ -3888,20 +3981,7 @@ mod tests {
         let ctx = egui::Context::default();
         fonts::install(&ctx);
         let mut icons = IconCache::default();
-        let renderer = Renderer {
-            palette: Palette::light(),
-            font: FontChoice::System,
-            size: 14.0,
-            base_id: Id::unique("code-math-padding"),
-            code_blocks: 0,
-            tokens: &RefCell::new(TokenCache::default()),
-            icons: &mut icons,
-            link_base: None,
-            images: None,
-            text_override: None,
-            chrome: false,
-            local_open: RefCell::new(None),
-        };
+        let renderer = test_renderer("code-math-padding", &mut icons);
         for dpi in [1.0, 1.25, 2.0] {
             ctx.set_pixels_per_point(dpi);
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -3910,10 +3990,10 @@ mod tests {
                         for source in ["`code`$x$", "before `code`$x$ after", "$x$`code`$y$", "`code`$x$`tail`"] {
                             let blocks = parse(source);
                             let Block::Paragraph(spans) = &blocks[0] else { panic!("paragraph"); };
-                            let prepared = renderer.prepare_math(ui, spans, size, ReadingFace::Regular, Color32::BLACK, size * SAY_LINE);
+                            let style = ParagraphStyle::body(size, Color32::BLACK);
+                            let prepared = renderer.prepare_math(ui, spans, style);
                             assert!(prepared.as_ref().unwrap().formulas.iter().any(Option::is_some));
-                            let job = renderer.inline_job(spans, prepared.as_ref(), size, ReadingFace::Regular,
-                                Color32::BLACK, size * SAY_LINE, width);
+                            let job = renderer.inline_job(spans, prepared.as_ref(), style, width);
                             let original = job.text.clone();
                             let layout = layout_inline(ui, job);
                             let galley = &layout.galley;
@@ -3939,24 +4019,45 @@ mod tests {
     }
 
     #[test]
+    fn table_reuses_fitting_galleys_and_wraps_only_overflowing_cells() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        let mut icons = IconCache::default();
+        let renderer = test_renderer("table-reflow", &mut icons);
+        let long = "alpha beta gamma delta epsilon zeta eta theta";
+        let blocks = parse(&format!("| Title |\n|---|\n| {long} |\n| `ok` |"));
+        let Block::Table { aligns, header, rows } = &blocks[0] else {
+            panic!("table");
+        };
+        for (width, wraps) in [(640.0, false), (112.0, true)] {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                renderer.table(ui, aligns, header, rows, width);
+            });
+            let galley = |label: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == label => Some(&text.galley),
+                        _ => None,
+                    })
+                    .expect("painted table cell")
+            };
+            // A retained natural-width layout still has its unbounded measurement job.
+            assert!(galley("Title").job.wrap.max_width.is_infinite());
+            assert!(galley("ok").job.wrap.max_width.is_infinite());
+            assert_eq!(galley(long).rows.len() > 1, wraps);
+            assert_eq!(galley(long).job.wrap.max_width.is_finite(), wraps);
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
     fn narrow_table_cells_clip_paint_and_do_not_expand_the_reading_column() {
         let ctx = egui::Context::default();
         fonts::install(&ctx);
         let mut icons = IconCache::default();
-        let renderer = Renderer {
-            palette: Palette::light(),
-            font: FontChoice::System,
-            size: 14.0,
-            base_id: Id::unique("table-clip"),
-            code_blocks: 0,
-            tokens: &RefCell::new(TokenCache::default()),
-            icons: &mut icons,
-            link_base: None,
-            images: None,
-            text_override: None,
-            chrome: false,
-            local_open: RefCell::new(None),
-        };
+        let renderer = test_renderer("table-clip", &mut icons);
         let blocks = parse("| A | B | C | D |\n|---|---|---|---|\n| `MMMM` | `MMMM` | `MMMM` | `MMMM` |");
         let Block::Table { aligns, header, rows } = &blocks[0] else {
             panic!("table");
@@ -3994,20 +4095,7 @@ mod tests {
         let ctx = egui::Context::default();
         fonts::install(&ctx);
         let mut icons = IconCache::default();
-        let renderer = Renderer {
-            palette: Palette::light(),
-            font: FontChoice::System,
-            size: 14.0,
-            base_id: Id::unique("chip-geometry"),
-            code_blocks: 0,
-            tokens: &RefCell::new(TokenCache::default()),
-            icons: &mut icons,
-            link_base: None,
-            images: None,
-            text_override: None,
-            chrome: false,
-            local_open: RefCell::new(None),
-        };
+        let renderer = test_renderer("chip-geometry", &mut icons);
         let url = "https://example.invalid/";
         for dpi in [1.0, 1.25, 2.0] {
             ctx.set_pixels_per_point(dpi);
@@ -4028,15 +4116,7 @@ mod tests {
                             let Block::Paragraph(spans) = &blocks[0] else {
                                 panic!("expected paragraph");
                             };
-                            let job = renderer.inline_job(
-                                spans,
-                                None,
-                                size,
-                                ReadingFace::Regular,
-                                Color32::BLACK,
-                                size * SAY_LINE,
-                                width,
-                            );
+                            let job = renderer.inline_job(spans, None, ParagraphStyle::body(size, Color32::BLACK), width);
                             let text = job.text.clone();
                             let layout = layout_inline(ui, job);
                             let galley = &layout.galley;
@@ -4214,16 +4294,21 @@ mod tests {
     }
 
     #[test]
-    fn searchable_text_joins_inline_formatting_but_not_blocks() {
+    fn searchable_fields_join_inline_formatting_but_not_blocks() {
         let text = "Build **release** package. Verify `module` path.\n\n\
                     See [release notes](https://example.com) today.\n\n\
                     Alpha\n\nBeta";
-        let searchable = searchable_text(text);
+        let mut fields = Vec::new();
+        visit_searchable(text, |field| fields.push(field.to_owned()));
+        let searchable = fields.join("\n");
         assert!(searchable.contains("Build release package"));
         assert!(searchable.contains("Verify module path"));
         assert!(searchable.contains("See release notes today"));
         assert!(!searchable.contains("releasepackage"));
         assert!(!searchable.contains("Alpha Beta"));
+        // Each block is a field of its own.
+        assert!(fields.iter().any(|field| field == "Alpha"));
+        assert!(fields.iter().any(|field| field == "Beta"));
     }
 
     fn copy_frame(ctx: &egui::Context, id: Id, time: f64, clicked: bool) -> (f32, std::time::Duration) {

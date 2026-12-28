@@ -5,17 +5,13 @@
 
 use egui::{Id, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
+use barehand_ui::motion;
 use barehand_ui::theme::Palette;
 
 use super::i18n::t;
 use barehand_core::config::Language;
 
 pub const GUTTER: f32 = 38.0;
-
-/// The axis carries one hover target per tick. Ticks compress to 18px in a tall gutter, so a log
-/// with hundreds of turns would otherwise install hundreds of interaction ids per frame — each one
-/// an entry in egui's widget state, rebuilt every refresh of the log.
-const MAX_HOVER_TICKS: usize = 24;
 
 /// One visible tick: item index, screen-space y, and whether it is a user message.
 pub struct Tick {
@@ -36,9 +32,9 @@ fn tick_label(tick: &Tick, language: Language) -> String {
 
 /// Draw the centred ticks. Returns the item index whose tick was clicked.
 ///
-/// Every tick is painted, but only a bounded sample of them carries a hover target: the axis is a
-/// fixed 38px gutter, so a long log compresses ticks to 18px apart and a target per tick would add
-/// hundreds of interaction ids to egui's state on every frame.
+/// Every tick is painted and every tick answers the pointer. The caller samples the log to one
+/// tick per twelve points of rail height before drawing (see `TimelineCache`), so the number of
+/// interaction ids stays bounded by the gutter rather than by the length of the history.
 pub fn draw(
     ui: &mut Ui,
     gutter: Rect,
@@ -67,33 +63,31 @@ pub fn draw(
         y += 6.0;
     }
     let mut clicked = None;
-    let hover_every = ticks.len().div_ceil(MAX_HOVER_TICKS).max(1);
     for (ordinal, tick) in ticks.iter().enumerate() {
         let y = top + step * ordinal as f32;
-        let live = ordinal % hover_every == 0;
-        let response = live.then(|| {
-            ui.interact(
+        let response = ui
+            .interact(
                 Rect::from_center_size(Pos2::new(x, y), Vec2::new(20.0, 12.0)),
                 base_id.with(("vertical-timeline", tick.index)),
                 Sense::click(),
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(tick_label(tick, language))
-        });
-        let hovered = response.as_ref().is_some_and(|response| response.hovered());
+            .on_hover_text(tick_label(tick, language));
+        // Ease hover radius and ink on the control clock.
+        let hovered = motion::hover(ui.ctx(), response.id.with("hover"), response.hovered());
         if tick.user {
             painter.circle_filled(
                 Pos2::new(x, y),
-                if hovered { 3.0 } else { 2.0 },
-                if hovered { palette.ink } else { palette.accent },
+                2.0 + 1.0 * hovered,
+                palette.accent.lerp_to_gamma(palette.ink, hovered),
             );
         } else {
             painter.line_segment(
                 [Pos2::new(x - 3.0, y), Pos2::new(x + 3.0, y)],
-                Stroke::new(1.0, if hovered { palette.ink } else { palette.link }),
+                Stroke::new(1.0, palette.link.lerp_to_gamma(palette.ink, hovered)),
             );
         }
-        if response.is_some_and(|response| response.clicked()) {
+        if response.clicked() {
             clicked = Some(tick.index);
         }
     }

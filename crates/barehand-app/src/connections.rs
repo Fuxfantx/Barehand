@@ -17,9 +17,13 @@ use crate::copilot;
 
 /// The sign-in endpoints return small JSON documents, never event streams.
 pub(crate) fn sign_in_reply(
-    transport: &dyn Transport, cancel: &CancelToken, request: &HttpRequest,
+    transport: &dyn Transport,
+    cancel: &CancelToken,
+    request: &HttpRequest,
 ) -> Result<(u16, String), String> {
-    let (status, bytes) = request.read_body(transport, cancel, 1024 * 1024).map_err(|error| error.message)?;
+    let (status, bytes) = request
+        .read_body(transport, cancel, 1024 * 1024)
+        .map_err(|error| error.message)?;
     let text = String::from_utf8(bytes).map_err(|_| "the sign-in reply was not valid UTF-8")?;
     Ok((status, text))
 }
@@ -323,16 +327,35 @@ pub fn resolve_connections(config: &Config) -> Vec<ResolvedConnection> {
 fn authenticate(service: &str, id: &str, turn: &mut TurnConfig, cancel: &CancelToken) -> Result<(), String> {
     let transport = turn.transport.as_ref();
     match service {
-        "copilot" => apply_copilot_auth(transport, cancel, &mut turn.api_key, &mut turn.base_url, &mut turn.extra_headers),
-        "chatgpt" => apply_chatgpt_auth(transport, cancel, id, &mut turn.api_key, &mut turn.base_url,
-            &mut turn.extra_headers, &mut turn.extra_body),
-        "vertex" | "vertex-claude" => apply_vertex_auth(transport, cancel, service, id, VertexFields {
-            api_key: &mut turn.api_key,
-            base_url: &turn.base_url,
-            url: &mut turn.url,
-            extra_headers: &mut turn.extra_headers,
-            extra_body: &mut turn.extra_body,
-        }),
+        "copilot" => apply_copilot_auth(
+            transport,
+            cancel,
+            &mut turn.api_key,
+            &mut turn.base_url,
+            &mut turn.extra_headers,
+        ),
+        "chatgpt" => apply_chatgpt_auth(
+            transport,
+            cancel,
+            id,
+            &mut turn.api_key,
+            &mut turn.base_url,
+            &mut turn.extra_headers,
+            &mut turn.extra_body,
+        ),
+        "vertex" | "vertex-claude" => apply_vertex_auth(
+            transport,
+            cancel,
+            service,
+            id,
+            VertexFields {
+                api_key: &mut turn.api_key,
+                base_url: &turn.base_url,
+                url: &mut turn.url,
+                extra_headers: &mut turn.extra_headers,
+                extra_body: &mut turn.extra_body,
+            },
+        ),
         _ => Ok(()),
     }
 }
@@ -344,11 +367,7 @@ fn apply_copilot_auth(
     base_url: &mut String,
     extra_headers: &mut Vec<(String, String)>,
 ) -> Result<(), String> {
-    let Some(github) = api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-    else {
+    let Some(github) = api_key.as_deref().map(str::trim).filter(|token| !token.is_empty()) else {
         return Err("Sign in with GitHub in Settings → Models to use Copilot.".to_owned());
     };
     let session = copilot::exchange(transport, cancel, github)?;
@@ -410,12 +429,15 @@ impl<'a> RefreshLease<'a> {
     fn acquire(target: &'a str, cancel: &CancelToken) -> Result<Self, String> {
         let mut active = REFRESHING.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if cancel.is_cancelled() { return Err("the sign-in was cancelled".into()); }
+            if cancel.is_cancelled() {
+                return Err("the sign-in was cancelled".into());
+            }
             if !active.contains(target) {
                 active.insert(target.to_owned());
                 return Ok(Self(target));
             }
-            (active, _) = REFRESH_DONE.wait_timeout(active, std::time::Duration::from_millis(50))
+            (active, _) = REFRESH_DONE
+                .wait_timeout(active, std::time::Duration::from_millis(50))
                 .unwrap_or_else(|e| e.into_inner());
         }
     }
@@ -621,19 +643,14 @@ pub fn connection_default_effort(connection: &ResolvedConnection, model: &str) -
         .as_ref()
         .and_then(|config| config.default_effort.as_deref())
         .map(str::trim)
-        .filter(|effort| !effort.is_empty())?
-        .to_owned();
+        .filter(|effort| !effort.is_empty())?;
     let offered = connection
         .models
         .iter()
         .find(|entry| entry.id == model)
         .map(|entry| entry.efforts.as_slice())
         .unwrap_or(&[]);
-    if offered.is_empty() || offered.iter().any(|option| option == &effort) {
-        Some(effort)
-    } else {
-        None
-    }
+    (offered.is_empty() || offered.iter().any(|option| option == effort)).then(|| effort.to_owned())
 }
 
 /// Every model of every connected connection, in the sidebar's connection order.
@@ -796,14 +813,7 @@ mod tests {
         let mut api_key = connection.api_key.clone();
         let mut base_url = connection.base_url.clone();
         let mut headers = vec![("X-Custom".to_owned(), "1".to_owned())];
-        apply_copilot_auth(
-            &transport,
-            &cancel,
-            &mut api_key,
-            &mut base_url,
-            &mut headers,
-        )
-        .expect("copilot auth");
+        apply_copilot_auth(&transport, &cancel, &mut api_key, &mut base_url, &mut headers).expect("copilot auth");
         assert_eq!(api_key.as_deref(), Some("tid_copilot"));
         assert_eq!(base_url, "https://api.example.test");
         assert_eq!(headers[0].0, "X-Custom");

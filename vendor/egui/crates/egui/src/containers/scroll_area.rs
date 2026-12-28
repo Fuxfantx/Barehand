@@ -33,13 +33,20 @@ const SCROLL_BAR_FADE_SECONDS: f32 = 0.34;
 /// A fresh reveal (the previous interval has already ended) waits for its fade-in to finish and
 /// then the full idle delay. An operation while the bar is still in its visible interval resets
 /// the idle clock from the operation, but never shortens a fade-in that is still in progress.
-fn scroll_bar_hold_until(previous_until: f64, now: f64) -> f64 {
+pub fn scroll_bar_hold_until(previous_until: f64, now: f64) -> f64 {
     let idle_until = now + SCROLL_BAR_IDLE_SECONDS;
     if previous_until <= now {
         now + f64::from(SCROLL_BAR_FADE_SECONDS) + SCROLL_BAR_IDLE_SECONDS
     } else {
         previous_until.max(idle_until)
     }
+}
+
+/// The auto-hiding bar's opacity for `show`, on the one fade every scroll bar shares. A caller
+/// that paints its own bar (a hand-scrolled list) pairs this with [`scroll_bar_hold_until`], so
+/// one affordance has one visible interval and one fade.
+pub fn scroll_bar_fade(ctx: &Context, id: Id, show: bool) -> f32 {
+    ctx.animate_bool_with_time_and_easing(id, show, SCROLL_BAR_FADE_SECONDS, emath::easing::ui_standard)
 }
 
 #[derive(Clone, Copy, Debug)]

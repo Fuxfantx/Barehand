@@ -1,4 +1,4 @@
-//! Durable composer drafts, keyed by conversation id (with an empty key for the new conversation).
+//! Draft keys are conversation ids, absolute project paths, or the empty key for a new loose chat.
 //!
 //! Freshly pasted images stay in memory. An unsent image returned from the queue
 //! already has a session-local file; persist only its basename, never the pixels.
@@ -19,7 +19,10 @@ pub struct StoredDraft {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StoredFile {
-    ReturnedImage { name: String, stored: String },
+    ReturnedImage {
+        name: String,
+        stored: String,
+    },
     Text {
         name: String,
         size: u64,
@@ -28,6 +31,16 @@ pub enum StoredFile {
     Path {
         name: String,
         size: u64,
+        path: String,
+    },
+    /// A recorded clip, kept as the native audio attachment it was: its type travels with it, so
+    /// a restored draft sends audio again instead of quoting the path as an ordinary file.
+    Audio {
+        name: String,
+        size: u64,
+        extension: String,
+        format: String,
+        mime: String,
         path: String,
     },
 }
@@ -40,10 +53,7 @@ pub fn load(path: &Path) -> HashMap<String, StoredDraft> {
 }
 
 pub fn save(path: &Path, drafts: &HashMap<String, StoredDraft>) -> std::io::Result<()> {
-    let ordered: BTreeMap<&str, &StoredDraft> = drafts
-        .iter()
-        .map(|(key, draft)| (key.as_str(), draft))
-        .collect();
+    let ordered: BTreeMap<&str, &StoredDraft> = drafts.iter().map(|(key, draft)| (key.as_str(), draft)).collect();
     let bytes = serde_json::to_vec(&ordered).map_err(std::io::Error::other)?;
     barehand_core::paths::atomic_write(path, &bytes)
 }
@@ -52,20 +62,9 @@ pub fn save(path: &Path, drafts: &HashMap<String, StoredDraft>) -> std::io::Resu
 mod tests {
     use super::*;
 
-    fn temp() -> std::path::PathBuf {
-        std::env::temp_dir().join(format!(
-            "barehand-drafts-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ))
-    }
-
     #[test]
     fn drafts_round_trip_text_and_files() {
-        let root = temp();
+        let root = crate::test_support::temp_dir("drafts");
         let path = root.join("drafts.json");
         let mut drafts = HashMap::new();
         drafts.insert(
@@ -82,6 +81,14 @@ mod tests {
                         name: "data.csv".to_owned(),
                         size: 12,
                         path: "C:\\work\\data.csv".to_owned(),
+                    },
+                    StoredFile::Audio {
+                        name: "clip.wav".to_owned(),
+                        size: 2048,
+                        extension: "wav".to_owned(),
+                        format: "wav".to_owned(),
+                        mime: "audio/wav".to_owned(),
+                        path: "C:\\work\\clip.wav".to_owned(),
                     },
                 ],
             },

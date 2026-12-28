@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use barehand_core::CancelToken;
 use barehand_core::session::SessionFiles;
@@ -37,74 +38,67 @@ impl ScriptedTransport {
 
     /// The only request sent; fails when none or several were.
     pub(crate) fn only_request(&self) -> String {
-        let seen = self.requests();
+        let seen = self.seen.lock().unwrap();
         assert_eq!(seen.len(), 1, "{seen:?}");
         seen[0].clone()
     }
 }
 
 impl Transport for ScriptedTransport {
-    fn send(
-        &self,
-        request: &HttpRequest,
-        _cancel: &CancelToken,
-        sink: &mut dyn ResponseSink,
-    ) -> Result<(), HttpError> {
-        let headers: Vec<String> = request
-            .headers
-            .iter()
-            .map(|(name, value)| format!("{name}: {value}"))
-            .collect();
-        let body = request
-            .body
-            .as_ref()
-            .map(|body| String::from_utf8_lossy(body).to_string())
-            .unwrap_or_default();
+    fn send(&self, request: &HttpRequest, _cancel: &CancelToken, sink: &mut dyn ResponseSink) -> Result<(), HttpError> {
+        use std::fmt::Write;
         let mut line = format!("{} {}", request.method, request.url);
-        for header in headers {
-            line.push('\n');
-            line.push_str(&header);
+        for (name, value) in &request.headers {
+            write!(line, "\n{name}: {value}").unwrap();
         }
         line.push('\n');
-        line.push_str(&body);
+        if let Some(body) = &request.body {
+            line.push_str(&String::from_utf8_lossy(body));
+        }
         self.seen.lock().unwrap().push(line);
         let (status, body) = self
             .replies
             .lock()
             .unwrap()
             .pop_front()
-            .unwrap_or((500, "no scripted reply".to_owned()));
+            .unwrap_or_else(|| (500, "no scripted reply".to_owned()));
         sink.on_head(status, &[])?;
         sink.on_data(body.as_bytes())?;
         sink.on_end()
     }
 }
 
+/// Reserve a fresh fixture without deleting a previous test process's files.
+pub(crate) fn temp_dir(tag: &str) -> std::path::PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let parent = std::env::temp_dir();
+    loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!("barehand-{tag}-{}-{id}", std::process::id()));
+        match std::fs::create_dir(&path) {
+            Ok(()) => return path,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => panic!("could not create test directory: {error}"),
+        }
+    }
+}
+
 /// A fresh, empty session folder that removes itself when dropped.
 pub(crate) struct TempSession {
     pub(crate) files: SessionFiles,
-    root: std::path::PathBuf,
 }
 
 impl TempSession {
     pub(crate) fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "barehand-test-{}-{}",
-            std::process::id(),
-            barehand_core::time::now_unix().to_bits()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("images")).unwrap();
-        std::fs::create_dir_all(root.join("log").join("outputs")).unwrap();
-        Self {
-            files: SessionFiles::new(root.clone()),
-            root,
-        }
+        let files = SessionFiles::new(temp_dir("session"));
+        std::fs::create_dir(files.images()).unwrap();
+        std::fs::create_dir_all(files.outputs()).unwrap();
+        Self { files }
     }
 }
 
 impl Drop for TempSession {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
+        let _ = std::fs::remove_dir_all(&self.files.dir);
     }
 }

@@ -31,9 +31,8 @@
 //!   then resumed — suspension is what removes the window in which a forked helper could escape
 //!   membership, which is the actual reason the script tool refuses to attach after the spawn.
 //!
-//! Bytes come back as UTF-8, not UTF-16: ConPTY's internal buffer is UTF-16 but the pipe encodes UTF-8,
-//! so [`Pty::read`] decodes with a **carry buffer** for a sequence split across
-//! two reads — the normal case for CJK at a read boundary, and mojibake if ignored.
+//! ConPTY's pipe encodes UTF-8: [`Pty::read`] carries an incomplete UTF-8 tail across reads, and
+//! [`Terminal::feed`](crate::Terminal::feed) handles VT sequence splits on the raw byte stream.
 
 use std::collections::VecDeque;
 use std::io;
@@ -93,12 +92,7 @@ fn millis(timeout: Duration) -> u32 {
     u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX)
 }
 
-/// The `COORD` a requested grid becomes: at least one cell per axis, and inside the `i16` a `COORD`
-/// holds.
-///
-/// One definition, because three call sites used to spell it out separately — and one of them
-/// (`Pty::resize`) stored the *unclamped* request as the pty's size while this clamp was applied only
-/// where the console is actually told, so `size()` could answer a grid the child never had.
+/// Spawn, resize and the cached grid must agree on the same representable console size.
 fn coord(cols: u16, rows: u16) -> COORD {
     COORD {
         X: i16::try_from(cols).unwrap_or(80).clamp(1, i16::MAX),
@@ -111,34 +105,16 @@ fn pack_size(size: COORD) -> u32 {
     (u32::from(u16::try_from(size.X).unwrap_or(80)) << 16) | u32::from(u16::try_from(size.Y).unwrap_or(24))
 }
 
-/// `CreatePseudoConsole` flags. The `windows` crate exports only `PSEUDOCONSOLE_INHERIT_CURSOR`, so the
-/// others are named here with the values from the console API's own header.
-///
-/// **`PSEUDOCONSOLE_INHERIT_CURSOR` (0x1) is deliberately not used, and that is a measurement, not an
-/// oversight.** With it, conhost begins by querying the *parent* for its cursor position — it emits
-/// `ESC[6n` and waits for the report. A terminal emulator answers; this app is not one (the VT screen
-/// lives above us in the shell, and no reply is written), so the child's first output is withheld:
-/// measured on this machine, `0x1` present delivered 4 bytes (`\e[6n`) and no program output, while
-/// `0x0`, `0x2` and `0x4` each delivered the full 88-byte stream including the command's own text and
-/// its exit code 4. Any combination containing `0x1` fails the same way.
-/// `RESIZE_QUIRK` avoids a repaint tear on resize and `WIN32_INPUT_MODE` gives the child real Win32
-/// input events (arrows, Ctrl-C) instead of bare bytes, which is what a terminal panel wants; both are
-/// harmless here and both are kept.
-#[allow(
-    dead_code,
-    reason = "named so the test can assert it is never passed; the library only ever uses CPS_FLAGS"
-)]
-const PSEUDOCONSOLE_INHERIT_CURSOR: u32 = 0x1;
+// Inheriting the cursor would stall startup waiting for a response to ESC[6n.
 const PSEUDOCONSOLE_RESIZE_QUIRK: u32 = 0x2;
 const PSEUDOCONSOLE_WIN32_INPUT_MODE: u32 = 0x4;
-/// What this crate actually passes: the two safe flags, never the cursor-inheriting one.
 const CPS_FLAGS: u32 = PSEUDOCONSOLE_RESIZE_QUIRK | PSEUDOCONSOLE_WIN32_INPUT_MODE;
 
 /// Everything needed to open one pseudoconsole.
 #[derive(Clone, Debug)]
 pub struct PtyOpts<'a> {
     pub exe: &'a Path,
-    /// Already built by [`the chosen interpreter::argv`] — this crate does not know what flags a shell
+    /// Already built as `argv` — this crate does not know what flags a shell
     /// needs, only how to start one.
     pub args: &'a [String],
     pub cwd: &'a Path,
@@ -557,7 +533,7 @@ impl Pty {
     ///
     /// # Errors
     /// Pipe, ConPTY, job, `CreateProcessW`, or `ResumeThread` failure, with the Win32 code in the
-    /// message. Nothing is left open and no thread is left running: see [`Guards`].
+    /// message. Nothing is left open and no thread is left running: see `Guards`.
     pub fn spawn(opts: &PtyOpts) -> io::Result<Pty> {
         let mut guards = Guards::default();
         let mut in_read = HANDLE::default();
@@ -832,8 +808,8 @@ impl Pty {
         ((packed >> 16) as u16, packed as u16)
     }
 
-    /// Is `pid` inside this terminal's job? See [`crate::job::Job::holds_pid`]: the kernel's own answer
-    /// to "will closing this tab take it with us".
+    /// Is `pid` inside this terminal's job? The kernel's own answer to "will closing this tab take
+    /// it with us".
     ///
     /// **Membership is not liveness.** A process the job has already terminated still answers `true`
     /// while its object is pinned by a live handle — including this terminal's own child, whose handle
@@ -904,11 +880,10 @@ impl Pty {
     /// Resize: queued onto the input thread, because `ResizePseudoConsole` must not race the I/O running
     /// against the same `HPCON`. The reported size updates at once so the layout does not lag.
     pub fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
-        // The size reported is the one the console will be given, not the raw request: the input thread
-        // clamps it to a legal `COORD`, and a `size()` that answered `0 × 0` for a console that is 1 × 1
-        // has the pane lay out a grid the child never had.
+        // Report the grid only after the resize was actually queued to the console thread.
+        self.send(InMsg::Resize { cols, rows })?;
         self.size.store(pack_size(coord(cols, rows)), Ordering::Relaxed);
-        self.send(InMsg::Resize { cols, rows })
+        Ok(())
     }
 
     /// Everything buffered so far, decoded as UTF-8 across read boundaries.
@@ -1068,8 +1043,6 @@ impl Drop for Pty {
             process: self.process,
             thread: self.thread,
             job: self.job,
-            // Poisoned or not: a `JoinHandle` that is dropped instead of joined leaves its thread
-            // running, and the teardown would then close the very handle that thread writes to.
             input: take_slot(&mut self.input),
             output: take_slot(&mut self.output),
         };
@@ -1291,12 +1264,12 @@ fn input_loop(pipe: RawHandle, con: HPCON, rx: Receiver<InMsg>, stop: &Arc<Atomi
             }
         }
     }
-    // Flush whatever the guard held back for the next write — a possible split paste-marker
-    // prefix or an answer a line was holding — so shutting down never strands typed input. This is
-    // safe to write: the handle is not closed until this thread has been joined (see `Teardown`), and
-    // a write that parks here is cancelled by the teardown's retry loop.
-    for out in guard.flush_pending() {
-        write_body(pipe, &out);
+    // On a graceful sender drop flush held input; on teardown (`stop`) never write into a closing
+    // pipe, where a parked write would only have to be cancelled again.
+    if !stop.load(Ordering::Relaxed) {
+        for out in guard.flush_pending() {
+            write_body(pipe, &out);
+        }
     }
 }
 
@@ -1508,7 +1481,6 @@ fn paste_runs(body: &[u8], mut paste: bool) -> Vec<(&[u8], bool, bool)> {
 /// marker at the end is not a split tail and returns 0, because the marker was seen whole.
 fn longest_paste_prefix(body: &[u8]) -> usize {
     if body.ends_with(PASTE_OPEN) || body.ends_with(PASTE_CLOSE) {
-        // A complete marker at the end was already seen whole: there is no split tail.
         return 0;
     }
     let max = PASTE_OPEN.len().saturating_sub(1).min(body.len());
@@ -1557,43 +1529,54 @@ fn write_body(pipe: RawHandle, body: &[u8]) {
 /// tail in `carry` for the next read.
 fn decode_carry(carry: &mut Vec<u8>, fresh: &[u8]) -> String {
     carry.extend_from_slice(fresh);
-    // The whole buffer is complete, valid UTF-8 on nearly every read. Hand the buffer itself to the
-    // `String` — one validation pass, no copy and no second allocation — instead of draining a copy out
-    // of it and pushing that into another buffer. `from_utf8` gives the buffer back on failure, so the
-    // torn-sequence and bad-byte paths below still start from exactly what they used to.
     match String::from_utf8(std::mem::take(carry)) {
         Ok(text) => return text,
         Err(e) => *carry = e.into_bytes(),
     }
+    // Walk by offset and shift the tail once: draining the front of `carry` per error byte turned
+    // binary noise into O(n^2) memmoves (64 KiB of 0xFF cost gigabytes of byte movement).
     let mut out = String::new();
-    loop {
-        // Decide first, then mutate: `from_utf8` borrows the buffer, so its verdict has to be reduced to
-        // plain numbers before anything is drained out from under it.
-        let (valid_up_to, bad_len) = match std::str::from_utf8(carry.as_slice()) {
-            Ok(_) => (carry.len(), None),
-            Err(e) => (e.valid_up_to(), e.error_len()),
-        };
-        if valid_up_to > 0 {
-            let head: Vec<u8> = carry.drain(..valid_up_to).collect();
-            out.push_str(&String::from_utf8_lossy(&head));
-        }
-        match bad_len {
-            None => {
-                // Either all of it decoded, or the remainder is a sequence waiting for its tail. A run of
-                // lone continuations must not grow the carry without bound.
-                if carry.len() > 8 {
-                    let lost = std::mem::take(carry);
-                    out.push_str(&String::from_utf8_lossy(&lost));
-                }
-                return out;
+    let mut pos = 0usize;
+    let mut tail_start = carry.len();
+    while pos < carry.len() {
+        match std::str::from_utf8(&carry[pos..]) {
+            Ok(valid) => {
+                out.push_str(valid);
+                tail_start = carry.len();
+                break;
             }
-            Some(n) => {
-                let n = n.max(1).min(carry.len());
-                let lost: Vec<u8> = carry.drain(..n).collect();
-                out.push_str(&String::from_utf8_lossy(&lost));
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if valid_up_to > 0
+                    && let Ok(text) = std::str::from_utf8(&carry[pos..pos + valid_up_to])
+                {
+                    out.push_str(text);
+                }
+                pos += valid_up_to;
+                match err.error_len() {
+                    Some(bad) => {
+                        out.push('\u{FFFD}');
+                        pos += bad;
+                    }
+                    None => {
+                        tail_start = pos;
+                        break;
+                    }
+                }
             }
         }
     }
+    if tail_start < carry.len() && carry.len() - tail_start <= 8 {
+        let remaining = carry.len() - tail_start;
+        carry.copy_within(tail_start.., 0);
+        carry.truncate(remaining);
+    } else {
+        if tail_start < carry.len() {
+            out.push_str(&String::from_utf8_lossy(&carry[tail_start..]));
+        }
+        carry.clear();
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2221,8 +2204,7 @@ mod tests {
     }
     #[test]
     fn the_cursor_inheriting_flag_is_never_passed() {
-        // A regression guard for the measurement in the constant's comment: with 0x1 the child's output
-        // is withheld behind a cursor-position report this app does not answer.
+        const PSEUDOCONSOLE_INHERIT_CURSOR: u32 = 0x1;
         assert_eq!(CPS_FLAGS & PSEUDOCONSOLE_INHERIT_CURSOR, 0);
         assert_eq!(CPS_FLAGS, 0x2 | 0x4);
     }
@@ -2275,5 +2257,63 @@ mod tests {
         // The survivors are the newest bytes, so a screen model still sees the end of the stream.
         assert_eq!(head, blob[blob.len() - 1024..blob.len() - 1020].to_vec());
         assert_eq!(ring.buf.len(), 1020);
+    }
+
+    #[test]
+    fn invalid_utf8_matches_lossy_decoding_across_arbitrary_splits() {
+        let seeds: &[&[u8]] = &[
+            &[0xFF; 1],
+            b"\x80\x80\x80\xfe\xffabc\xe4\xb8\xad\xff\xf0\x9f\x98",
+            b"\xed\xa0\x80surrogate\xed\xbf\xbf\xc0\xaf\xe0\x80\x80ok",
+            b"\xf4\x90\x80\x80out-of-range\xf0\x80\x80\x80\xf5\xff",
+        ];
+        for &seed in seeds {
+            let mut full = seed.to_vec();
+            for _ in 0..64 {
+                full.extend_from_slice(seed);
+            }
+            full.push(b'\n');
+            let want = String::from_utf8_lossy(&full);
+            for step in [1, 2, 3, 7, 64, 512, full.len()] {
+                let mut carry = Vec::new();
+                let mut got = String::new();
+                for chunk in full.chunks(step.max(1)) {
+                    got.push_str(&decode_carry(&mut carry, chunk));
+                }
+                assert!(carry.is_empty());
+                assert_eq!(got, want, "step {step}");
+            }
+        }
+    }
+
+    #[test]
+    fn decode_carry_matches_lossy_on_large_random_binary_streams() {
+        let mut seed = 0x9E37_79B9u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        let alphabet = [
+            b'a', b' ', 0x80, 0xBF, 0xC0, 0xC2, 0xDF, 0xE0, 0xE4, 0xED, 0xF0, 0xF4, 0xFE, 0xFF,
+        ];
+        let mut raw = Vec::with_capacity(256 * 1024);
+        for _ in 0..256 * 1024 {
+            raw.push(alphabet[(next() as usize) % alphabet.len()]);
+        }
+        raw.extend_from_slice("中文🎉end".as_bytes());
+        let want = String::from_utf8_lossy(&raw);
+        let start = std::time::Instant::now();
+        let mut carry = Vec::new();
+        let mut got = String::new();
+        for chunk in raw.chunks(97) {
+            got.push_str(&decode_carry(&mut carry, chunk));
+        }
+        assert!(carry.is_empty());
+        assert_eq!(got, want);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "decode took {:?}",
+            start.elapsed()
+        );
     }
 }

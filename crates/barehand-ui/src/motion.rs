@@ -7,7 +7,13 @@
 //!
 //! The four clocks below are the interface's primitives. A few one-off surface classes (a settled
 //! reply, a toast, and the usage chart's staggered bars) keep their own named durations here so no
-//! screen invents a speed in points or seconds.
+//! screen invents a speed in points or seconds. The opening splash film is the one surface whose
+//! schedule stays with its renderer (`brand_motion`): its phase table mirrors upstream FreeHand's
+//! opening film verbatim, and it borrows this module's curve and the host's input time.
+
+/// One turn of a working indicator (the composer's attachment ring). A cadence, not a transition
+/// clock: the ring is an indefinite wait, and a turn a second is what the eye reads as "working".
+pub const WORKING_RING_SECONDS: f32 = 1.0;
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -33,8 +39,17 @@ pub const SIDEBAR_EXIT_SECONDS: f32 = CALM_SECONDS / 0.6;
 pub const SETTLE_SECONDS: f32 = 0.22;
 /// A toast's arrival; its curve overshoots and its exit uses `ENTER_SECONDS`.
 pub const TOAST_SECONDS: f32 = 0.30;
+/// A copy confirmation dwells this long before returning to the copy glyph.
+pub const COPY_FEEDBACK_SECONDS: f64 = 1.2;
+/// The sidebar search debounce. A text-entry dwell, not a transition clock.
+pub const SEARCH_TYPING_SECONDS: f32 = 0.18;
 /// The usage chart's bars rise on this clock, one after another.
 pub const CHART_SECONDS: f32 = 0.5;
+/// A jump across a long surface (a timeline tick, a find match): the distance sets the clock,
+/// between a row's slide and a little longer than a surface's travel.
+pub const JUMP_SECONDS_MIN: f32 = SLIDE_SECONDS;
+pub const JUMP_SECONDS_MAX: f32 = 0.42;
+pub const JUMP_POINTS_PER_SECOND: f32 = 2600.0;
 /// The gap between consecutive chart bars, capped at `STAGGER_MAX_SECONDS`.
 pub const STAGGER_SECONDS: f32 = 0.012;
 pub const STAGGER_MAX_SECONDS: f32 = 0.3;
@@ -148,6 +163,34 @@ pub fn toast_ease(t: f32) -> f32 {
     bezier(t, (0.2, 0.9), (0.25, 1.08))
 }
 
+/// The composer model chip's opening is one named surface class: the chip rises on this clock and
+/// its icon and name leave the pill in a staggered drop. The outer progress is eased by
+/// [`fraction_with`]; these helpers shape the staged drop inside it.
+pub const MODEL_CHIP_SECONDS: f32 = 0.44;
+pub const MODEL_CHIP_ICON_START: f32 = 0.0;
+pub const MODEL_CHIP_NAME_START: f32 = 0.14;
+const MODEL_CHIP_FALL_SPAN: f32 = 0.62;
+
+/// One element's normalized progress in the model chip's choreography.
+fn model_chip_stage(progress: f32, start: f32) -> f32 {
+    ((progress.clamp(0.0, 1.0) - start) / MODEL_CHIP_FALL_SPAN).clamp(0.0, 1.0)
+}
+
+/// The downward travel of an icon or name while the model chip opens.
+pub fn model_chip_drop(progress: f32, start: f32, power: f32) -> f32 {
+    model_chip_stage(progress, start).powf(power)
+}
+
+/// A small sideways bow while an element falls, returning to its column when it reaches the edge.
+pub fn model_chip_swing(progress: f32, start: f32, amount: f32) -> f32 {
+    amount * (std::f32::consts::PI * model_chip_stage(progress, start)).sin()
+}
+
+/// Closed is `up`; opening turns the icon half a rotation counter-clockwise until it is `down`.
+pub fn model_chip_chevron(progress: f32) -> f32 {
+    -std::f32::consts::PI * progress.clamp(0.0, 1.0)
+}
+
 const MAX_TRANSITIONS: usize = 512;
 
 /// The frame clock a transition is evaluated at.
@@ -231,9 +274,21 @@ struct MotionCache {
     appearances: HashMap<Id, Tracked<f64>>,
 }
 
+#[derive(Clone, Copy)]
+enum ToggleKind {
+    Control,
+    Hover,
+    SlideHover,
+    RowHover,
+    RowSelection,
+}
+
 impl MotionCache {
     /// A row lights up at once and fades out behind the pointer; a control eases both ways.
-    fn boolean(&mut self, id: Id, on: bool, clock: Clock, hover: bool, row: bool) -> f32 {
+    fn boolean(&mut self, id: Id, on: bool, clock: Clock, kind: ToggleKind) -> f32 {
+        use ToggleKind::*;
+        let hover = matches!(kind, Hover | SlideHover | RowHover);
+        let row = matches!(kind, RowHover | RowSelection);
         let (now, dt, frame) = (clock.now, clock.dt, clock.frame);
         // Rows enter instantly: an untouched, unselected row has no state to remember.
         let transient = hover || row;
@@ -270,7 +325,10 @@ impl MotionCache {
         if row && on {
             entry.state.progress = 1.0;
         } else {
-            let seconds = if row { SLIDE_SECONDS } else { CONTROL_SECONDS };
+            let seconds = match kind {
+                Control | Hover => CONTROL_SECONDS,
+                SlideHover | RowHover | RowSelection => SLIDE_SECONDS,
+            };
             entry.state.progress = (entry.state.progress + elapsed / seconds).min(1.0);
         }
         entry.last_seen = now;
@@ -281,32 +339,20 @@ impl MotionCache {
         }
         value
     }
-
-    fn toggle(&mut self, id: Id, on: bool, clock: Clock, row: bool) -> f32 {
-        self.boolean(id, on, clock, false, row)
-    }
-
-    fn hover(&mut self, id: Id, on: bool, clock: Clock, row: bool) -> f32 {
-        self.boolean(id, on, clock, true, row)
-    }
 }
 
 fn cache_id() -> Id {
     Id::unique("barehand-motion-cache")
 }
 
-fn boolean(ctx: &Context, id: Id, on: bool, hover: bool, row: bool) -> f32 {
+fn boolean(ctx: &Context, id: Id, on: bool, kind: ToggleKind) -> f32 {
     if !enabled(ctx) {
         return if on { 1.0 } else { 0.0 };
     }
     let clock = input_clock(ctx);
     let value = ctx.data_mut(|data| {
-        let cache = data.get_temp_mut_or_default::<MotionCache>(cache_id());
-        if hover {
-            cache.hover(id, on, clock, row)
-        } else {
-            cache.toggle(id, on, clock, row)
-        }
+        data.get_temp_mut_or_default::<MotionCache>(cache_id())
+            .boolean(id, on, clock, kind)
     });
     if value != if on { 1.0 } else { 0.0 } {
         ctx.request_repaint();
@@ -316,22 +362,27 @@ fn boolean(ctx: &Context, id: Id, on: bool, hover: bool, row: bool) -> f32 {
 
 /// A control's state: eased in and out on the quick clock.
 pub fn toggle(ctx: &Context, id: Id, on: bool) -> f32 {
-    boolean(ctx, id, on, false, false)
+    boolean(ctx, id, on, ToggleKind::Control)
 }
 
 /// Quiet controls do not reserve cache entries until first interaction; first hover still eases in.
 pub fn hover(ctx: &Context, id: Id, on: bool) -> f32 {
-    boolean(ctx, id, on, true, false)
+    boolean(ctx, id, on, ToggleKind::Hover)
+}
+
+/// Contents that travel within a row ease in both directions on the slide clock.
+pub fn slide_hover(ctx: &Context, id: Id, on: bool) -> f32 {
+    boolean(ctx, id, on, ToggleKind::SlideHover)
 }
 
 /// A list row's hover: it lights up at once under the pointer and fades out behind it.
 pub fn row_hover(ctx: &Context, id: Id, on: bool) -> f32 {
-    boolean(ctx, id, on, true, true)
+    boolean(ctx, id, on, ToggleKind::RowHover)
 }
 
 /// A list row's selection: it appears at once and leaves on the row clock.
 pub fn row_selected(ctx: &Context, id: Id, on: bool) -> f32 {
-    boolean(ctx, id, on, false, true)
+    boolean(ctx, id, on, ToggleKind::RowSelection)
 }
 
 #[derive(Clone, Copy)]
@@ -412,11 +463,19 @@ pub fn fraction_at_rest(ctx: &Context, id: Id, target: f32) -> bool {
         return true;
     }
     let clock = input_clock(ctx);
-    ctx.data_mut(|data| {
-        let cache = data.get_temp_mut_or_default::<MotionCache>(cache_id());
-        cache.fractions.get(&id).is_none_or(|entry| {
-            (entry.state.sample(clock.now) - target).abs() <= 1e-4
-        })
+    ctx.data(|data| {
+        // get_temp clones the entire cache, including every row transition.
+        let key = egui::util::id_type_map::RawKey::new::<MotionCache>(cache_id());
+        let Some(cache) = data
+            .get_temp_raw(key)
+            .and_then(|value| value.downcast_ref::<MotionCache>())
+        else {
+            return true;
+        };
+        cache
+            .fractions
+            .get(&id)
+            .is_none_or(|entry| (entry.state.sample(clock.now) - target).abs() <= 1e-4)
     })
 }
 
@@ -484,7 +543,56 @@ pub fn scalar_with(ctx: &Context, id: Id, target: f32, seconds: f32) -> f32 {
     value
 }
 
-/// 0 鈫?1 on a surface's clock when it reappears after an absent frame; resizing and reflow never
+/// A reversible eased scalar whose first sample starts at `origin` rather than at its target.
+///
+/// [`scalar`] starts at the target the first time an id is used, which is right for a measurement
+/// that is already where it should be. A travel starts where the reader is: pass the current value
+/// as `origin` on every call and the destination as it is known now. Later calls retarget from
+/// whatever is on screen, exactly like [`scalar`], and an id that was absent for a frame starts
+/// again from `origin`. Give every travel its own id, so a new one never inherits the last one's
+/// resting place.
+pub fn travel(ctx: &Context, id: Id, origin: f32, target: f32, seconds: f32) -> f32 {
+    let target = if target.is_finite() { target } else { origin };
+    let origin = if origin.is_finite() { origin } else { target };
+    if !enabled(ctx) {
+        return target;
+    }
+    let clock = input_clock(ctx);
+    let now = clock.now;
+    let value = ctx.data_mut(|data| {
+        let cache = data.get_temp_mut_or_default::<MotionCache>(cache_id());
+        let entry = track(
+            &mut cache.scalars,
+            id,
+            clock,
+            ScalarTransition {
+                from: origin,
+                target: origin,
+                seconds,
+                started: now,
+            },
+        );
+        let state = &mut entry.state;
+        let current = state.sample(now);
+        if state.target != target || state.seconds != seconds {
+            *state = ScalarTransition {
+                from: current,
+                target,
+                seconds,
+                started: now,
+            };
+        }
+        entry.last_seen = now;
+        entry.last_frame = clock.frame;
+        state.sample(now)
+    });
+    if value != target {
+        ctx.request_repaint();
+    }
+    value
+}
+
+/// 0 to 1 on a surface's clock when it reappears after an absent frame; resizing and reflow never
 /// restart it.
 fn entrance(ctx: &Context, id: Id, seconds: f32, delay: f32) -> f32 {
     if !enabled(ctx) {
@@ -659,7 +767,7 @@ struct SurfaceShapes {
 #[derive(Clone)]
 struct SurfaceEntry {
     /// The layer-local shapes exactly as painted, with `Shape::Noop` entries removed.
-    source: Vec<ClippedShape>,
+    source: Arc<Vec<ClippedShape>>,
     /// The layer's local-to-screen transform when `source` was captured.
     to_global: TSTransform,
     /// The screen the backdrop/body split and anchor were computed for.
@@ -707,7 +815,7 @@ struct PresenceCache {
 #[derive(Clone)]
 struct SlideEntry {
     /// Layer-local shapes exactly as painted.
-    source: Vec<ClippedShape>,
+    source: Arc<Vec<ClippedShape>>,
     /// The layer's local-to-screen transform when `source` was captured.
     to_global: TSTransform,
     last_seen: u64,
@@ -794,7 +902,9 @@ fn clipped_shape_eq(a: &ClippedShape, b: &ClippedShape) -> bool {
         && shape_eq(&a.shape, &b.shape)
 }
 
-fn same_shapes<'a>(cached: &[ClippedShape], live: impl IntoIterator<Item = &'a ClippedShape>) -> bool {
+/// Match a retained paint snapshot without cloning the current shapes. An
+/// opaque callback always forces a new snapshot, even at the same position.
+pub fn same_shapes<'a>(cached: &[ClippedShape], live: impl IntoIterator<Item = &'a ClippedShape>) -> bool {
     let mut index = 0;
     for shape in live {
         let Some(cached) = cached.get(index) else {
@@ -871,7 +981,7 @@ pub fn remember_slide_in(
     // Move the mirror out while the graphics store is read: both stores sit behind the
     // context's lock. Compare the live range with the retained one and only clone when it
     // changed, so a settled sidebar or drawer does not copy its shapes every pass.
-    let mut cache = ctx.data_mut(|data| std::mem::take(data.get_temp_mut_or_default::<PresenceCache>(presence_id())));
+    let mut cache = take_presence(ctx);
     let mut captured = None;
     let mut reused = false;
     ctx.graphics(|graphics| {
@@ -911,7 +1021,7 @@ pub fn remember_slide_in(
         cache.slides.insert(
             key,
             SlideEntry {
-                source: shapes,
+                source: Arc::new(shapes),
                 to_global,
                 last_seen: pass,
                 exit_started: None,
@@ -929,24 +1039,30 @@ pub fn remember_slide_in(
             entry.group = group;
         }
         cache.slide_reused += 1;
-    } else {
-        // The live range is empty or its layer disappeared. Leave any retained snapshot's
-        // `last_seen` untouched so the sweep starts its exit like before.
     }
-    ctx.data_mut(|data| {
-        *data.get_temp_mut_or_default::<PresenceCache>(presence_id()) = cache;
-    });
+    restore_presence(ctx, cache);
+}
+
+// The cache and the graphics store share the context lock. Leave the box in
+// egui's type map while comparing shapes; empty HashMaps need no storage.
+fn take_presence(ctx: &Context) -> PresenceCache {
+    ctx.data_mut(|data| std::mem::take(data.get_temp_mut_or_default::<PresenceCache>(presence_id())))
+}
+
+fn restore_presence(ctx: &Context, cache: PresenceCache) {
+    ctx.data_mut(|data| *data.get_temp_mut_or_default::<PresenceCache>(presence_id()) = cache);
 }
 
 /// Drop every remembered slide in `group` so its content does not replay as an exit ghost when it
 /// is next absent. Use this when the container those slides belong to is itself leaving.
 pub fn cancel_slides(ctx: &Context, group: Id) {
     ctx.data_mut(|data| {
-        // Move the mirror instead of cloning it: it holds every retained surface's shapes, and
-        // this runs every pass while the sidebar is hidden.
-        if let Some(mut cache) = data.remove_temp::<PresenceCache>(presence_id()) {
+        let key = egui::util::id_type_map::RawKey::new::<PresenceCache>(presence_id());
+        if let Some(cache) = data
+            .get_temp_raw_mut(key)
+            .and_then(|value| value.downcast_mut::<PresenceCache>())
+        {
             cache.slides.retain(|_, entry| entry.group != group);
-            data.insert_temp(presence_id(), cache);
         }
     });
 }
@@ -960,7 +1076,7 @@ pub fn cancel_slides(ctx: &Context, group: Id) {
 /// replacement is hidden while the old view is still whole.
 #[derive(Clone)]
 struct DepartureEntry {
-    shapes: Vec<ClippedShape>,
+    shapes: Arc<Vec<ClippedShape>>,
     viewport: Rect,
     backdrop: Color32,
     offset: Vec2,
@@ -1062,7 +1178,7 @@ pub fn remember_departure(
         cache.entries.insert(
             key,
             DepartureEntry {
-                shapes,
+                shapes: Arc::new(shapes),
                 viewport,
                 backdrop,
                 offset,
@@ -1118,32 +1234,34 @@ pub fn paint_departure(ctx: &Context, key: Id, layer: LayerId) -> bool {
         let cache = data.get_temp_mut_or_default::<DepartureCache>(departure_cache_id());
         let entry = cache.entries.get_mut(&key)?;
         match departure_ease(entry, now) {
-            Some(progress) => Some((progress, entry.clone())),
+            Some(stage) if stage.leaving < 1.0 => Some((
+                stage,
+                Arc::clone(&entry.shapes),
+                entry.viewport,
+                entry.backdrop,
+                entry.offset,
+            )),
+            Some(_) => None,
             None => {
                 cache.entries.remove(&key);
                 None
             }
         }
     });
-    let Some((stage, entry)) = pending else {
+    let Some((stage, shapes, viewport, backdrop, offset)) = pending else {
         return false;
     };
-    if stage.leaving >= 1.0 {
-        // The old view is gone. The entry stays cached until the arriving stage finishes, but
-        // there is nothing left for this pointer to paint.
-        return false;
-    }
     let progress = stage.leaving;
     let start = mark(ctx, layer);
     let mut painter = ctx.layer_painter(layer);
     // The replacement stays hidden during this stage; the opaque page cover also guarantees the
     // old glyphs never mix with whatever is underneath while they sink through the viewport.
     painter.set_opacity(1.0);
-    painter.set_clip_rect(entry.viewport);
-    painter.rect_filled(entry.viewport, 0.0, entry.backdrop);
+    painter.set_clip_rect(viewport);
+    painter.rect_filled(viewport, 0.0, backdrop);
     painter.set_opacity(1.0 - progress);
-    for clipped in &entry.shapes {
-        let clip = clipped.clip_rect.intersect(entry.viewport);
+    for clipped in shapes.iter() {
+        let clip = clipped.clip_rect.intersect(viewport);
         if !clip.is_positive() {
             continue;
         }
@@ -1151,13 +1269,7 @@ pub fn paint_departure(ctx: &Context, key: Id, layer: LayerId) -> bool {
         painter.add(clipped.shape.clone());
     }
     let end = mark(ctx, layer);
-    transform_range(
-        ctx,
-        layer,
-        start,
-        end,
-        TSTransform::from_translation(entry.offset * progress),
-    );
+    transform_range(ctx, layer, start, end, TSTransform::from_translation(offset * progress));
     ctx.request_repaint();
     true
 }
@@ -1165,9 +1277,12 @@ pub fn paint_departure(ctx: &Context, key: Id, layer: LayerId) -> bool {
 /// Drop a pending departure without painting it (for example when its screen is left).
 pub fn cancel_departure(ctx: &Context, key: Id) {
     ctx.data_mut(|data| {
-        if let Some(mut cache) = data.remove_temp::<DepartureCache>(departure_cache_id()) {
+        let raw = egui::util::id_type_map::RawKey::new::<DepartureCache>(departure_cache_id());
+        if let Some(cache) = data
+            .get_temp_raw_mut(raw)
+            .and_then(|value| value.downcast_mut::<DepartureCache>())
+        {
             cache.entries.remove(&key);
-            data.insert_temp(departure_cache_id(), cache);
         }
     });
 }
@@ -1199,7 +1314,7 @@ pub fn sweep_foreground(ctx: &Context, screen: Rect) {
         })
         .collect();
 
-    let mut cache = ctx.data_mut(|data| std::mem::take(data.get_temp_mut_or_default::<PresenceCache>(presence_id())));
+    let mut cache = take_presence(ctx);
     // A layer listed by the area memory may have disappeared this frame (the visible set spans two
     // frames); only a layer with shapes this frame is alive.
     ctx.graphics(|graphics| {
@@ -1242,109 +1357,50 @@ pub fn sweep_foreground(ctx: &Context, screen: Rect) {
             } else {
                 screen.center()
             };
-            let entry = cache.surfaces.entry(*layer).or_insert_with(|| SurfaceEntry {
-                source: Vec::new(),
-                to_global: TSTransform::IDENTITY,
-                screen,
-                shapes: SurfaceShapes {
-                    backdrop: 0,
-                    body_rect: Rect::NOTHING,
-                    full_screen: false,
-                },
-                last_seen: pass,
-                exit_started: None,
-                anchor: Pos2::ZERO,
-                dialog: false,
-            });
             cache.cloned_shapes += source.len() as u64;
-            entry.source = source;
-            entry.to_global = *to_global;
-            entry.screen = screen;
-            entry.shapes = shapes;
-            entry.last_seen = pass;
-            entry.exit_started = None;
-            entry.anchor = anchor;
-            entry.dialog = dialog;
+            cache.surfaces.insert(
+                *layer,
+                SurfaceEntry {
+                    source: Arc::new(source),
+                    to_global: *to_global,
+                    screen,
+                    shapes,
+                    last_seen: pass,
+                    exit_started: None,
+                    anchor,
+                    dialog,
+                },
+            );
             cache.captured += 1;
         }
     });
 
     let mut exits: Vec<(LayerId, SurfaceEntry)> = Vec::new();
     let mut slide_exits: Vec<(Id, SlideEntry)> = Vec::new();
-    // Start exits in stable order so a group of overlays does not reverse its z-order on the
-    // first closing frame.
-    let mut closed: Vec<LayerId> = cache
-        .surfaces
-        .iter()
-        .filter(|(_, entry)| entry.last_seen < pass && entry.exit_started.is_none())
-        .map(|(layer, _)| *layer)
-        .collect();
-    closed.sort_by_key(|layer| layer.id.value());
-    for layer in closed {
-        if let Some(entry) = cache.surfaces.get_mut(&layer) {
-            entry.exit_started = Some(now);
-        }
-    }
-    // Drop arbitrary old layers if a pathological screen keeps creating them.
-    if cache.surfaces.len() > MAX_EXIT_LAYERS {
-        let mut finished: Vec<LayerId> = cache
-            .surfaces
-            .iter()
-            .filter(|(_, entry)| {
-                entry
-                    .exit_started
-                    .is_some_and(|started| now - started >= f64::from(ENTER_SECONDS))
-            })
-            .map(|(layer, _)| *layer)
-            .collect();
-        finished.sort_by_key(|layer| layer.id.value());
-        for layer in finished {
-            cache.surfaces.remove(&layer);
-        }
-    }
-    let mut finished: Vec<LayerId> = Vec::new();
-    for (layer, entry) in &cache.surfaces {
-        if let Some(started) = entry.exit_started {
+    cache.surfaces.retain(|layer, entry| {
+        if entry.last_seen < pass {
+            let started = *entry.exit_started.get_or_insert(now);
             if now - started >= f64::from(ENTER_SECONDS) {
-                finished.push(*layer);
-            } else {
-                exits.push((*layer, entry.clone()));
+                return false;
             }
+            exits.push((*layer, entry.clone()));
         }
-    }
-    for layer in finished {
-        cache.surfaces.remove(&layer);
-    }
-    let mut closed_slides: Vec<Id> = cache
-        .slides
-        .iter()
-        .filter(|(_, entry)| entry.last_seen < pass && entry.exit_started.is_none())
-        .map(|(key, _)| *key)
-        .collect();
-    closed_slides.sort_by_key(|key| key.value());
-    for key in closed_slides {
-        if let Some(entry) = cache.slides.get_mut(&key) {
-            entry.exit_started = Some(now);
-        }
-    }
-    let mut finished_slides: Vec<Id> = Vec::new();
-    for (key, entry) in &cache.slides {
-        if let Some(started) = entry.exit_started {
-            if now - started >= f64::from(entry.seconds) {
-                finished_slides.push(*key);
-            } else {
-                slide_exits.push((*key, entry.clone()));
-            }
-        }
-    }
-    for key in finished_slides {
-        cache.slides.remove(&key);
-    }
-    // Put the mirror back before painting. Exit ghosts use layer painters and must not depend on
-    // the mirror staying out of the context for the whole animation.
-    ctx.data_mut(|data| {
-        *data.get_temp_mut_or_default::<PresenceCache>(presence_id()) = cache;
+        true
     });
+    cache.slides.retain(|key, entry| {
+        if entry.last_seen < pass {
+            let started = *entry.exit_started.get_or_insert(now);
+            if now - started >= f64::from(entry.seconds) {
+                return false;
+            }
+            slide_exits.push((*key, entry.clone()));
+        }
+        true
+    });
+    restore_presence(ctx, cache);
+    // Sort the actual replay lists, not the keys used to set identical timestamps.
+    exits.sort_unstable_by_key(|(layer, _)| layer.id.value());
+    slide_exits.sort_unstable_by_key(|(key, _)| key.value());
 
     let mut still_animating = false;
     for (layer, entry) in exits {
@@ -1404,7 +1460,7 @@ pub fn sweep_foreground(ctx: &Context, screen: Rect) {
         let ghost = LayerId::new(egui::Order::Foreground, Id::unique(("slide-ghost", key)));
         let mut painter = ctx.layer_painter(ghost);
         painter.set_opacity(1.0 - progress);
-        for clipped in &entry.source {
+        for clipped in entry.source.iter() {
             let mut shape = clipped.clone();
             if entry.to_global != TSTransform::IDENTITY {
                 shape.transform(entry.to_global);
@@ -1573,11 +1629,11 @@ mod tests {
         let mut cache = MotionCache::default();
         for index in 0..20_000 {
             assert_eq!(
-                cache.hover(
+                cache.boolean(
                     Id::unique(index),
                     false,
                     Clock::new(index as f64, 0.016, index as u64),
-                    false
+                    ToggleKind::SlideHover
                 ),
                 0.0
             );
@@ -1585,19 +1641,22 @@ mod tests {
         }
         assert!(cache.toggles.is_empty(), "untouched controls are not retained");
         for index in 0..20_000 {
-            cache.toggle(
+            cache.boolean(
                 Id::unique(index),
                 true,
                 Clock::new(index as f64, 0.016, index as u64),
-                false,
+                ToggleKind::Control,
             );
         }
         assert_eq!(cache.toggles.len(), MAX_TRANSITIONS);
         let id = Id::unique("active");
-        assert_eq!(cache.toggle(id, false, Clock::new(20_000.0, 0.016, 20_000), false), 0.0);
-        let first = cache.toggle(id, true, Clock::new(20_000.016, 0.016, 20_001), false);
+        assert_eq!(
+            cache.boolean(id, false, Clock::new(20_000.0, 0.016, 20_000), ToggleKind::Control),
+            0.0
+        );
+        let first = cache.boolean(id, true, Clock::new(20_000.016, 0.016, 20_001), ToggleKind::Control);
         assert!(first > 0.0 && first < 1.0);
-        let reverse = cache.toggle(id, false, Clock::new(20_000.020, 0.004, 20_002), false);
+        let reverse = cache.boolean(id, false, Clock::new(20_000.020, 0.004, 20_002), ToggleKind::Control);
         assert!(reverse >= 0.0 && reverse < first);
     }
 
@@ -1605,16 +1664,27 @@ mod tests {
     fn rows_light_up_at_once_and_release_on_the_row_clock() {
         let mut cache = MotionCache::default();
         let id = Id::unique("row");
-        assert_eq!(cache.hover(id, false, Clock::new(0.0, 0.016, 0), true), 0.0);
-        assert_eq!(cache.hover(id, true, Clock::new(0.016, 0.016, 1), true), 1.0);
-        let released = cache.hover(id, false, Clock::new(0.032, 0.016, 2), true);
+        assert_eq!(
+            cache.boolean(id, false, Clock::new(0.0, 0.016, 0), ToggleKind::RowHover),
+            0.0
+        );
+        assert_eq!(
+            cache.boolean(id, true, Clock::new(0.016, 0.016, 1), ToggleKind::RowHover),
+            1.0
+        );
+        let released = cache.boolean(id, false, Clock::new(0.032, 0.016, 2), ToggleKind::RowHover);
         assert!(released > 0.0 && released < 1.0);
         for step in 3..20 {
-            cache.hover(id, false, Clock::new(step as f64 * 0.016, 0.016, step as u64), true);
+            cache.boolean(
+                id,
+                false,
+                Clock::new(step as f64 * 0.016, 0.016, step as u64),
+                ToggleKind::RowHover,
+            );
         }
         assert!(cache.toggles.is_empty());
         let control = Id::unique("control");
-        let eased_in = cache.hover(control, true, Clock::new(0.016, 0.016, 1), false);
+        let eased_in = cache.boolean(control, true, Clock::new(0.016, 0.016, 1), ToggleKind::Hover);
         assert!(eased_in > 0.0 && eased_in < 1.0);
     }
 
@@ -1664,10 +1734,10 @@ mod tests {
     fn completed_quiet_transitions_release_their_state() {
         let mut cache = MotionCache::default();
         let id = Id::unique("hover");
-        let first = cache.hover(id, true, Clock::new(0.0, 0.016, 0), false);
+        let first = cache.boolean(id, true, Clock::new(0.0, 0.016, 0), ToggleKind::Hover);
         assert!(first > 0.0 && first < 1.0);
         for step in 1..=20 {
-            cache.hover(id, false, Clock::new(step as f64 * 0.016, 0.016, 1), false);
+            cache.boolean(id, false, Clock::new(step as f64 * 0.016, 0.016, 1), ToggleKind::Hover);
         }
         assert!(cache.toggles.is_empty());
     }
@@ -1677,8 +1747,18 @@ mod tests {
         let ctx = Context::default();
         ctx.data_mut(|data| {
             let cache = data.get_temp_mut_or_default::<MotionCache>(cache_id());
-            cache.toggle(Id::unique("open"), false, Clock::new(0.0, 0.016, 0), false);
-            cache.toggle(Id::unique("open"), true, Clock::new(0.016, 0.016, 1), false);
+            cache.boolean(
+                Id::unique("open"),
+                false,
+                Clock::new(0.0, 0.016, 0),
+                ToggleKind::Control,
+            );
+            cache.boolean(
+                Id::unique("open"),
+                true,
+                Clock::new(0.016, 0.016, 1),
+                ToggleKind::Control,
+            );
             data.insert_temp(presence_id(), PresenceCache::default());
         });
         set_enabled(&ctx, false);
@@ -2360,9 +2440,7 @@ mod tests {
 
         let output = ctx.run_ui(
             egui::RawInput {
-                time: Some(0.05
-                    + DEPARTURE_EXIT_SECONDS as f64
-                    + 0.3 * DEPARTURE_ENTER_SECONDS as f64),
+                time: Some(0.05 + DEPARTURE_EXIT_SECONDS as f64 + 0.3 * DEPARTURE_ENTER_SECONDS as f64),
                 ..Default::default()
             },
             |ui| {
@@ -2376,9 +2454,7 @@ mod tests {
 
         let output = ctx.run_ui(
             egui::RawInput {
-                time: Some(
-                    0.05 + DEPARTURE_EXIT_SECONDS as f64 + DEPARTURE_ENTER_SECONDS as f64 + 0.01,
-                ),
+                time: Some(0.05 + DEPARTURE_EXIT_SECONDS as f64 + DEPARTURE_ENTER_SECONDS as f64 + 0.01),
                 ..Default::default()
             },
             |ui| {
@@ -2420,14 +2496,7 @@ mod tests {
                             vec2(0.0, -6.0),
                             SLIDE_SECONDS,
                         );
-                        remember_slide(
-                            ui.ctx(),
-                            other_key,
-                            layer,
-                            start..end,
-                            vec2(0.0, -6.0),
-                            SLIDE_SECONDS,
-                        );
+                        remember_slide(ui.ctx(), other_key, layer, start..end, vec2(0.0, -6.0), SLIDE_SECONDS);
                     }
                     if cancel {
                         cancel_slides(ui.ctx(), group);
@@ -2442,7 +2511,10 @@ mod tests {
         frame(0.02, false, true);
         let cache = presence(&ctx);
         assert!(!cache.slides.contains_key(&compact_key));
-        assert!(cache.slides.contains_key(&other_key), "other containers keep their exits");
+        assert!(
+            cache.slides.contains_key(&other_key),
+            "other containers keep their exits"
+        );
         assert!(
             cache.slides.get(&other_key).unwrap().exit_started.is_some(),
             "the uncancelled slide starts its exit replay"
@@ -2569,6 +2641,116 @@ mod tests {
                 .iter()
                 .any(|clipped| matches!(&clipped.shape, Shape::Rect(rect) if rect.rect == expected)),
             "the closing slide must apply its capture-time layer transform"
+        );
+    }
+
+    #[test]
+    fn exit_replays_share_shape_lists_and_departure_arriving_stage_never_paints() {
+        let ctx = Context::default();
+        set_enabled(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 200.0));
+        let layer = LayerId::new(egui::Order::Background, Id::unique("shared-exit-layer"));
+        let key = Id::unique("shared-exit-slide");
+        let panel = Rect::from_min_size(pos2(20.0, 30.0), vec2(120.0, 40.0));
+        let frame = |time: f64, draw: bool| {
+            let mut painted_rect = false;
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    if draw {
+                        let painter = ui.painter().clone().with_layer_id(layer);
+                        let start = mark(ui.ctx(), layer);
+                        painter.rect_filled(panel, 0.0, Color32::WHITE);
+                        let end = mark(ui.ctx(), layer);
+                        remember_slide(ui.ctx(), key, layer, start..end, vec2(0.0, -6.0), SLIDE_SECONDS);
+                    }
+                    sweep_foreground(ui.ctx(), screen);
+                    painted_rect = departure_progress(ui.ctx(), Id::unique("absent-departure")).is_some();
+                },
+            );
+            assert!(!painted_rect);
+            let shared = ctx.data(|data| {
+                data.get_temp::<PresenceCache>(presence_id())
+                    .and_then(|cache| cache.slides.get(&key).map(|entry| Arc::clone(&entry.source)))
+            });
+            output.drop_without_applying_deltas();
+            shared
+        };
+        frame(0.0, true);
+        let captured = frame(0.02, true).expect("slide mirrored");
+        // An absent pass starts the exit; while it replays, the retained Arc must stay shared
+        // between the cache and every in-flight exit vector rather than deep-cloned per frame.
+        frame(0.04, false);
+        let during_exit = frame(0.06, false).expect("slide still cached during exit");
+        assert!(Arc::ptr_eq(&captured, &during_exit));
+
+        let dep_key = Id::unique("shared-departure");
+        let t_dep = 20.0;
+        let out = ctx.run_ui(
+            egui::RawInput {
+                time: Some(t_dep),
+                ..Default::default()
+            },
+            |ui| {
+                ui.painter().rect_filled(panel, 0.0, Color32::WHITE);
+                assert!(remember_departure(
+                    ui.ctx(),
+                    dep_key,
+                    ui.layer_id(),
+                    0..64,
+                    panel,
+                    Color32::BLACK,
+                    vec2(0.0, 8.0),
+                ));
+            },
+        );
+        out.drop_without_applying_deltas();
+        let start_out = ctx.run_ui(
+            egui::RawInput {
+                time: Some(t_dep + 0.01),
+                ..Default::default()
+            },
+            |ui| {
+                assert!(departure_progress(ui.ctx(), dep_key).is_some());
+                assert!(paint_departure(ui.ctx(), dep_key, ui.layer_id()));
+            },
+        );
+        start_out.drop_without_applying_deltas();
+        let shapes_ptr = ctx.data(|data| {
+            data.get_temp::<DepartureCache>(departure_cache_id())
+                .and_then(|cache| cache.entries.get(&dep_key).map(|entry| Arc::clone(&entry.shapes)))
+        });
+        let out = ctx.run_ui(
+            egui::RawInput {
+                time: Some(t_dep + 0.01 + DEPARTURE_EXIT_SECONDS as f64 + 0.05),
+                ..Default::default()
+            },
+            |ui| {
+                let stage = departure_progress(ui.ctx(), dep_key).expect("arriving stage active");
+                assert_eq!(stage.leaving, 1.0);
+                assert!(!paint_departure(ui.ctx(), dep_key, ui.layer_id()));
+            },
+        );
+        let after_ptr = ctx.data(|data| {
+            data.get_temp::<DepartureCache>(departure_cache_id())
+                .and_then(|cache| cache.entries.get(&dep_key).map(|entry| Arc::clone(&entry.shapes)))
+        });
+        assert!(shapes_ptr.is_some() && Arc::ptr_eq(&shapes_ptr.unwrap(), &after_ptr.unwrap()));
+        out.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn fraction_at_rest_does_not_create_a_motion_cache_for_untracked_ids() {
+        let ctx = Context::default();
+        set_enabled(&ctx, true);
+        assert!(fraction_at_rest(&ctx, Id::unique("never-animated"), 0.0));
+        assert!(
+            ctx.data(|data| data.get_temp::<MotionCache>(cache_id()).is_none()),
+            "a read-only rest check must not allocate an empty MotionCache"
         );
     }
 }

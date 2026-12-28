@@ -10,12 +10,14 @@ pub(crate) mod context_menu;
 mod context_view;
 mod conversation;
 mod dropdown;
+mod file_links;
 mod find;
 mod git_panel;
 pub(crate) mod i18n;
 mod markdown;
 mod pacing;
 mod preview;
+pub(crate) mod reply_images;
 mod search;
 mod selectable;
 mod shell_shared;
@@ -36,6 +38,7 @@ use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{Theme, Window, WindowId};
 
 use barehand_core::config::{Config, ThemeMode};
@@ -60,15 +63,13 @@ pub(crate) enum UserEvent {
 }
 
 /// The screen rectangle and navigation the Preview tab has assigned to the WebView2 child.
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub(super) struct PreviewSurface {
     pub rect: egui::Rect,
-    pub url: String,
     pub generation: u64,
     /// Zero is reserved for the Files HTML/PDF surface.
     pub id: u64,
     pub action: barehand_platform::webview::PreviewAction,
-    pub retained: Vec<u64>,
 }
 
 /// Build the event loop and run the window until it closes.
@@ -115,6 +116,8 @@ struct Shell {
     boost_active: bool,
     boost_last_input: Instant,
     pending_text_drag: Option<(String, String)>,
+    #[cfg(debug_assertions)]
+    texture_report: Option<(Instant, std::ffi::OsString)>,
     shutting_down: bool,
     preview_host: Option<PreviewHost>,
     /// Last activation identifies startup failures without cross-tab generation collisions.
@@ -123,12 +126,13 @@ struct Shell {
     /// Nominal presentation period, independent of idle time and redraw bursts.
     display_clock: Option<(winit::monitor::MonitorHandle, f32)>,
     modifiers: ModifiersState,
+    ime_composing: bool,
 }
 
 impl Shell {
     fn new(proxy: EventLoopProxy<UserEvent>) -> Self {
         let paths = Paths::discover();
-        let (config, config_recovery) = crate::config_health::load(&paths);
+        let (config, config_recovery, version) = crate::config_health::load(&paths);
         let dark = theme_is_dark(&config);
         let ctx = egui::Context::default();
         let repaint_proxy = proxy.clone();
@@ -148,14 +152,10 @@ impl Shell {
             options.input_options.line_scroll_speed = wheel_line_scroll_speed(wheel_lines);
         });
         configure_motion(&ctx);
-        #[cfg(debug_assertions)]
-        if std::env::var_os("BAREHAND_QA_TEX_REPORT").is_some() {
-            // One settled frame, so a QA run can inspect the allocator/texture inventory.
-            ctx.request_repaint_after(Duration::from_millis(3500));
-        }
         // Must happen before the swap chain is created.
         let _ = vrr::disable_vblank_virtualization();
-        let app = App::new(&ctx, paths, config, dark, proxy.clone(), config_recovery);
+        let mut app = App::new(&ctx, paths, config, dark, proxy.clone(), config_recovery);
+        app.config_version = version;
         let clear = app.palette().bg.to_normalized_gamma_f32();
         Self {
             ctx,
@@ -171,12 +171,16 @@ impl Shell {
             boost_active: false,
             boost_last_input: Instant::now(),
             pending_text_drag: None,
+            #[cfg(debug_assertions)]
+            texture_report: std::env::var_os("BAREHAND_QA_TEX_REPORT")
+                .map(|path| (Instant::now() + Duration::from_secs(3), path)),
             shutting_down: false,
             preview_host: None,
             preview_activation: None,
             preview_failed_activation: None,
             display_clock: None,
             modifiers: ModifiersState::empty(),
+            ime_composing: false,
         }
     }
 
@@ -198,12 +202,9 @@ impl Shell {
             return false;
         };
         egui::DragAndDrop::clear_payload(&self.ctx);
-        let preview = self
-            .app
-            .as_ref()
-            .map(|app| app.drag_preview(&self.ctx, &payload.text))
-            .unwrap_or_else(|| barehand_platform::drag_out::preview_text(&payload.text));
-        self.pending_text_drag = Some((payload.text.clone(), preview));
+        let text = Arc::unwrap_or_clone(payload).text;
+        let preview = App::drag_preview(&self.ctx, &text);
+        self.pending_text_drag = Some((text, preview));
         self.ctx.request_repaint();
         true
     }
@@ -404,6 +405,7 @@ impl Shell {
         }
         let worker_pending = app.drain_worker(&self.ctx);
         let mut raw_input = state.take_egui_input(&window);
+        route_ime_keys(&mut raw_input.events, &mut self.ime_composing);
         if let Some((_, period)) = &self.display_clock {
             raw_input.predicted_dt = *period;
         }
@@ -486,10 +488,16 @@ impl Shell {
             Vec::new(),
             &window,
         );
-        #[cfg(debug_assertions)]
-        maybe_write_tex_report(&self.ctx, painter);
-
         self.next_frame = earliest.and_then(|delay| Instant::now().checked_add(delay));
+        #[cfg(debug_assertions)]
+        if let Some((due, path)) = &self.texture_report {
+            if *due <= Instant::now() {
+                write_tex_report(&self.ctx, painter, path);
+                self.texture_report = None;
+            } else {
+                self.next_frame = Some(self.next_frame.map_or(*due, |next| next.min(*due)));
+            }
+        }
         update_preview(
             &mut self.preview_host,
             &mut self.preview_activation,
@@ -499,9 +507,7 @@ impl Shell {
             app,
             &window,
         );
-        if self.pending_text_drag.is_none()
-            && egui::DragAndDrop::payload::<egui::text_selection::DraggedText>(&self.ctx).is_some()
-        {
+        if self.pending_text_drag.is_none() {
             // Start OLE as soon as the pointer is decidedly dragging, even inside the window,
             // so the whole gesture uses one drag implementation.
             self.queue_external_text_drag();
@@ -567,7 +573,7 @@ fn renderer_device_descriptor() -> wgpu::DeviceDescriptor<'static> {
     }
 }
 
-fn create_painter(ctx: &egui::Context) -> Result<egui_wgpu::winit::Painter, String> {
+fn create_painter(ctx: &egui::Context) -> egui_wgpu::winit::Painter {
     let setup = egui_wgpu::WgpuSetup::CreateNew(egui_wgpu::WgpuSetupCreateNew {
         instance_descriptor: renderer_instance_descriptor(),
         power_preference: wgpu::PowerPreference::HighPerformance,
@@ -582,7 +588,7 @@ fn create_painter(ctx: &egui::Context) -> Result<egui_wgpu::winit::Painter, Stri
         wgpu_setup: setup,
         ..Default::default()
     };
-    Ok(pollster::block_on(egui_wgpu::winit::Painter::new(
+    pollster::block_on(egui_wgpu::winit::Painter::new(
         ctx.clone(),
         wgpu_config,
         false,
@@ -592,13 +598,10 @@ fn create_painter(ctx: &egui::Context) -> Result<egui_wgpu::winit::Painter, Stri
             dithering: true,
             ..Default::default()
         },
-    )))
+    ))
 }
 
-/// The DX12 swapchain keeps `maximum_frame_latency + 1` buffers. One frame of latency is enough
-/// for a light UI and drops one full-window GPU buffer versus wgpu's `2` default; the scripted
-/// scroll/resize/typing/settings A/B showed no CPU or GPU regression at either tested DPR.
-/// `BAREHAND_QA_FRAME_LATENCY` (debug) raises it again for comparison.
+/// One frame of latency saves a full-window DX12 buffer versus wgpu's default of two.
 fn frame_latency() -> u32 {
     #[cfg(debug_assertions)]
     if let Ok(value) = std::env::var("BAREHAND_QA_FRAME_LATENCY")
@@ -609,65 +612,48 @@ fn frame_latency() -> u32 {
     1
 }
 
-#[cfg_attr(not(debug_assertions), allow(dead_code))]
+#[cfg(any(debug_assertions, test))]
 fn parse_frame_latency(value: &str) -> Option<u32> {
     value.parse::<u32>().ok().filter(|latency| (1..=3).contains(latency))
 }
 
-/// Debug-only QA aid: write the wgpu allocator report and every live egui texture once, three
-/// seconds after startup, to the path in `BAREHAND_QA_TEX_REPORT`.
 #[cfg(debug_assertions)]
-fn maybe_write_tex_report(ctx: &egui::Context, painter: &egui_wgpu::winit::Painter) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    static DONE: AtomicBool = AtomicBool::new(false);
-    if DONE.load(Ordering::Relaxed) {
-        return;
-    }
-    let Some(path) = std::env::var_os("BAREHAND_QA_TEX_REPORT") else {
-        return;
-    };
-    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    let start = *START.get_or_init(Instant::now);
-    if start.elapsed() < Duration::from_millis(3000) {
-        return;
-    }
-    DONE.store(true, Ordering::Relaxed);
+fn write_tex_report(ctx: &egui::Context, painter: &egui_wgpu::winit::Painter, path: &std::ffi::OsStr) {
+    use std::fmt::Write as _;
     let mut out = String::new();
     if let Some(state) = painter.render_state()
         && let Some(report) = state.device.generate_allocator_report()
     {
-        out.push_str(&format!(
-            "ALLOCATED {} RESERVED {} BLOCKS {:?}\n",
+        let _ = writeln!(
+            out,
+            "ALLOCATED {} RESERVED {} BLOCKS {:?}",
             report.total_allocated_bytes,
             report.total_reserved_bytes,
             report.blocks.iter().map(|block| block.size).collect::<Vec<_>>()
-        ));
+        );
         for allocation in &report.allocations {
-            out.push_str(&format!(
-                "{} {} {}\n",
-                allocation.size, allocation.offset, allocation.name
-            ));
+            let _ = writeln!(out, "{} {} {}", allocation.size, allocation.offset, allocation.name);
         }
     }
     let manager = ctx.tex_manager();
     let manager = manager.read();
-    out.push_str(&format!("EGUI TEXTURES {}\n", manager.num_allocated()));
+    let _ = writeln!(out, "EGUI TEXTURES {}", manager.num_allocated());
     for (id, meta) in manager.allocated() {
-        out.push_str(&format!(
-            "{id:?} {}x{} {} bytes {}\n",
+        let _ = writeln!(
+            out,
+            "{id:?} {}x{} {} bytes {}",
             meta.size[0],
             meta.size[1],
             meta.bytes_used(),
             meta.name
-        ));
+        );
     }
     drop(manager);
     let _ = std::fs::write(path, out);
 }
 
 fn open_painter(ctx: &egui::Context, window: &Arc<Window>) -> Result<egui_wgpu::winit::Painter, String> {
-    let mut painter = create_painter(ctx)?;
+    let mut painter = create_painter(ctx);
     pollster::block_on(painter.set_window(ViewportId::ROOT, Some(window.clone())))
         .map_err(|error| error.to_string())?;
     Ok(painter)
@@ -689,8 +675,21 @@ fn update_preview(
     app: &mut App,
     window: &Window,
 ) {
+    let surface = app.preview_surface();
+    if surface.is_none() && host.is_none() {
+        return;
+    }
+    let mut ids = [0; barehand_platform::webview::MAX_BROWSER_TABS];
+    let retained = {
+        let tabs = app.preview_tabs().retained();
+        let count = tabs.len();
+        for (slot, id) in ids.iter_mut().zip(tabs) {
+            *slot = id;
+        }
+        &ids[..count]
+    };
     if let Some(current) = host.as_ref() {
-        current.retain_tabs(&app.preview_retained());
+        current.retain_tabs(retained);
         if let Some(error) = current.take_error() {
             app.set_preview_host_error(Some(error));
             *failed_activation = *activation;
@@ -700,7 +699,7 @@ fn update_preview(
             return;
         }
     }
-    let Some(surface) = app.preview_surface() else {
+    let Some(surface) = surface else {
         if let Some(current) = host.as_ref() {
             current.set_visible(false);
         }
@@ -747,14 +746,12 @@ fn update_preview(
         current.set_visible(false);
         return;
     }
+    let Some(url) = app.preview_tabs().url_for(surface) else {
+        current.set_visible(false);
+        return;
+    };
     current.set_bounds(left, top, right, bottom);
-    current.activate(
-        surface.id,
-        &surface.url,
-        surface.generation,
-        surface.action,
-        &surface.retained,
-    );
+    current.activate(surface.id, url, surface.generation, surface.action, retained);
     *activation = Some(key);
     current.set_visible(true);
 }
@@ -806,30 +803,80 @@ impl ApplicationHandler<UserEvent> for Shell {
             self.request_close(&window, event_loop);
             return;
         }
+        // After a confirmed exit, only pump native messages and outstanding receipts.
+        // In particular a late media completion must not start another turn.
+        if self.app.as_ref().is_some_and(|app| app.closing) {
+            return;
+        }
 
         if let WindowEvent::ModifiersChanged(mods) = &event {
             self.modifiers = mods.state();
         }
-        // Intercept *only* paste. Disabling egui-winit's clipboard shortcuts for the entire
-        // composer also suppresses Copy and Cut, including Ctrl+Insert and Shift+Delete.
+        // Clear the host's composing flag synchronously with native focus/IME end so a key
+        // arriving before the next redraw is never swallowed as a candidate-navigation key.
+        if matches!(
+            &event,
+            WindowEvent::Focused(false) | WindowEvent::Ime(winit::event::Ime::Disabled)
+        ) {
+            self.ime_composing = false;
+        }
+        let mut terminal_control = false;
         if let WindowEvent::KeyboardInput {
             event: key,
             is_synthetic: false,
             ..
         } = &event
             && key.state == ElementState::Pressed
-            && let Some(plain) = composer_paste_mode(self.modifiers, key.physical_key)
             && let Some(app) = self.app.as_mut()
-            && app.composer_wants_clipboard_paste(&self.ctx)
         {
-            if !key.repeat {
-                app.composer_paste_from_host(&self.ctx, plain);
-                window.request_redraw();
+            if let Some(plain) = composer_paste_mode(self.modifiers, key.physical_key)
+                && app.composer_wants_clipboard_paste(&self.ctx)
+            {
+                if !key.repeat {
+                    app.composer_paste_from_host(&self.ctx, plain);
+                    window.request_redraw();
+                }
+                return;
             }
-            return;
+            if self.modifiers.control_key() && app.terminal_wants_keys() {
+                // egui-winit suppresses text for Ctrl+Alt. Only forward the printable text
+                // Windows actually committed with all modifiers (AltGr), not the base key.
+                if self.modifiers.alt_key()
+                    && let Some(text) = key.text_with_all_modifiers()
+                    && !text.is_empty()
+                    && !text.contains(char::is_control)
+                    && let Some(state) = self.state.as_mut()
+                {
+                    state.egui_input_mut().events.push(egui::Event::Text(text.to_owned()));
+                    window.request_redraw();
+                    return;
+                }
+                // Keep Ctrl+C/X distinguishable from Ctrl+Insert, Shift+Delete and menu
+                // actions. The dock needs the actual key to decide whether to interrupt.
+                terminal_control = matches!(key.physical_key, PhysicalKey::Code(KeyCode::KeyC | KeyCode::KeyX));
+            }
         }
 
-        let response = self.state.as_mut().map(|state| state.on_window_event(&window, &event));
+        let response = self.state.as_mut().map(|state| {
+            // Windows can end composition without sending a final empty preedit.
+            // egui-winit ignores Disabled; clear the preedit in the same event stream.
+            if matches!(&event, WindowEvent::Ime(winit::event::Ime::Disabled)) {
+                state
+                    .egui_input_mut()
+                    .events
+                    .push(egui::Event::Ime(egui::ImeEvent::Preedit {
+                        text: String::new(),
+                        active_range_chars: None,
+                    }));
+            }
+            if !terminal_control {
+                return state.on_window_event(&window, &event);
+            }
+            state.set_clipboard_shortcuts(false);
+            let response = state.on_window_event(&window, &event);
+            state.set_clipboard_shortcuts(true);
+            response
+        });
         if needs_event_redraw(&event, response.is_some_and(|response| response.repaint)) {
             window.request_redraw();
         }
@@ -972,6 +1019,20 @@ impl ApplicationHandler<UserEvent> for Shell {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(app) = &mut self.app
+            && app.closing
+        {
+            // Also works with a minimized window where no redraw may be delivered.
+            let backlog = app.drain_worker(&self.ctx);
+            if !app.awaiting_input() {
+                if let Some(window) = self.window.clone() {
+                    self.save_and_leave(&window, event_loop);
+                }
+            } else {
+                event_loop.set_control_flow(if backlog { ControlFlow::Poll } else { ControlFlow::Wait });
+            }
+            return;
+        }
         let now = Instant::now();
         if self.boost_active {
             let since = now.saturating_duration_since(self.boost_last_input);
@@ -1056,6 +1117,36 @@ fn titlebar_visible((x, y): (i32, i32), width: u32, origin: PhysicalPosition<i32
     y >= 0 && y + 32 <= i64::from(size.height) && (x + i64::from(width)).min(i64::from(size.width)) - x.max(0) >= 128
 }
 
+/// Candidate navigation belongs to the IME even on frames with no new preedit event.
+/// Route it once before egui updates focus or a shortcut can send/stop a conversation.
+fn route_ime_keys(events: &mut Vec<egui::Event>, composing: &mut bool) {
+    use egui::{Event, ImeEvent, Key};
+    events.retain(|event| {
+        match event {
+            Event::Ime(ImeEvent::Preedit { text, .. }) => *composing = !text.is_empty(),
+            Event::Ime(ImeEvent::Commit(_)) | Event::WindowFocused(false) => *composing = false,
+            Event::Key {
+                pressed: true,
+                key:
+                    Key::Enter
+                    | Key::Escape
+                    | Key::Tab
+                    | Key::ArrowUp
+                    | Key::ArrowDown
+                    | Key::ArrowLeft
+                    | Key::ArrowRight
+                    | Key::PageUp
+                    | Key::PageDown
+                    | Key::Home
+                    | Key::End,
+                ..
+            } if *composing => return false,
+            _ => {}
+        }
+        true
+    });
+}
+
 fn composer_paste_mode(modifiers: ModifiersState, key: PhysicalKey) -> Option<bool> {
     if modifiers.alt_key() || modifiers.super_key() {
         return None;
@@ -1120,6 +1211,40 @@ mod tests {
         assert!(!visible((100, 100)));
         assert!(!visible((-1800, 1079)));
         assert!(!visible((i32::MAX, i32::MIN)));
+    }
+
+    #[test]
+    fn candidate_navigation_is_consumed_across_frames_but_a_later_enter_is_not() {
+        use egui::{Event, ImeEvent, Key};
+        let press = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let start = || {
+            Event::Ime(ImeEvent::Preedit {
+                text: "zhong".into(),
+                active_range_chars: None,
+            })
+        };
+        let mut active = false;
+        route_ime_keys(&mut vec![start()], &mut active);
+        route_ime_keys(&mut vec![], &mut active);
+        let mut events = vec![
+            press(Key::ArrowUp),
+            press(Key::Escape),
+            press(Key::Enter),
+            Event::Ime(ImeEvent::Commit("中".into())),
+            press(Key::Enter),
+        ];
+        route_ime_keys(&mut events, &mut active);
+        assert_eq!(events, [Event::Ime(ImeEvent::Commit("中".into())), press(Key::Enter)]);
+        assert!(!active);
+        let mut events = vec![start(), Event::WindowFocused(false), press(Key::Tab)];
+        route_ime_keys(&mut events, &mut active);
+        assert_eq!(events.len(), 3);
     }
 
     #[test]

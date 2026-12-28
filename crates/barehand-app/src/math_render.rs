@@ -4,6 +4,8 @@
 //! understands. Rendering is a pure PNG operation so the GUI can wrap it in cached textures while
 //! the exporter embeds the same pixels as data URLs.
 
+use pulldown_cmark::Options;
+use std::borrow::Cow;
 use std::cell::OnceCell;
 
 use latex_rust::{
@@ -14,7 +16,6 @@ use latex_rust::{
 pub(crate) const MAX_SOURCE_BYTES: usize = 16_384;
 const MAX_RENDER_EDGE: f32 = 4096.0;
 const MAX_RENDER_PIXELS: f32 = 4_000_000.0;
-const CODE_DOLLAR: char = '\u{E010}';
 const BARE_ENVIRONMENTS: [&str; 6] = ["equation", "equation*", "align", "align*", "gather", "gather*"];
 
 thread_local! {
@@ -32,17 +33,54 @@ pub(crate) struct RenderedFormula {
     pub(crate) depth: f32,
 }
 
+pub(crate) fn markdown_options() -> Options {
+    Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_MATH
+}
+
 /// Turn TeX delimiter forms into Markdown dollar math before pulldown runs. Bare
 /// `equation`/`align`/`gather` blocks become display math, code fences and inline code are left
 /// alone, and a literal `$` inside inline code is hidden until the code event is restored.
-pub(crate) fn prepare_markdown(source: &str) -> String {
-    let wrapped = wrap_bare_math_environments(source);
-    normalize_math_delimiters(&wrapped)
+pub(crate) fn prepare_markdown(source: &str) -> Cow<'_, str> {
+    let wrapped = if source.contains("\\begin{") {
+        Cow::Owned(wrap_bare_math_environments(source))
+    } else {
+        Cow::Borrowed(source)
+    };
+    if wrapped.contains("\\(") || wrapped.contains("\\[") || (wrapped.contains('`') && wrapped.contains('$')) {
+        Cow::Owned(normalize_math_delimiters(&wrapped))
+    } else {
+        wrapped
+    }
 }
 
-/// Put literal dollars in inline code back after pulldown's math pass.
-pub(crate) fn restore_code_dollars(text: &str) -> String {
-    text.replace(CODE_DOLLAR, "$")
+/// Pulldown skips escaped dollars when looking for math, but preserves backslashes in
+/// code spans. Turn N backslashes before a dollar into 2N + 1 so it is always escaped
+/// and we can recover N without reserving a Unicode character from the input.
+fn escape_code_dollars(mut code: &str, out: &mut String) {
+    while let Some((before, after)) = code.split_once('$') {
+        out.push_str(before);
+        out.push_str(&before[before.trim_end_matches('\\').len()..]);
+        out.push_str(r"\$");
+        code = after;
+    }
+    out.push_str(code);
+}
+
+/// Undo `escape_code_dollars` on inline code events only.
+pub(crate) fn restore_code_dollars(text: &str) -> Cow<'_, str> {
+    if !text.contains(r"\$") {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut code = text;
+    while let Some((before, after)) = code.split_once(r"\$") {
+        let doubled = before.len() - before.trim_end_matches('\\').len();
+        out.push_str(&before[..before.len() - doubled / 2]);
+        out.push('$');
+        code = after;
+    }
+    out.push_str(code);
+    Cow::Owned(out)
 }
 
 /// Render one formula to transparent PNG bytes. `size` is the logical em size in points, `scale`
@@ -231,46 +269,62 @@ fn suppress_auto_numbers(node: &mut MathNode) {
     }
 }
 
-fn normalize_environment_names(source: &str) -> String {
-    if !source.contains('*') {
-        return source.to_owned();
+fn normalize_environment_names(source: &str) -> Cow<'_, str> {
+    let mut out = String::new();
+    let mut start = 0;
+    for (at, _) in source.match_indices("*}") {
+        let before = &source[..at];
+        if ["equation", "align", "gather"].iter().any(|env| {
+            before
+                .strip_suffix(env)
+                .is_some_and(|prefix| prefix.ends_with("\\begin{") || prefix.ends_with("\\end{"))
+        }) {
+            out.push_str(&source[start..at]);
+            start = at + 1;
+        }
     }
-    let mut out = source.to_owned();
-    for env in ["equation", "align", "gather"] {
-        out = out.replace(&format!("\\begin{{{env}*}}"), &format!("\\begin{{{env}}}"));
-        out = out.replace(&format!("\\end{{{env}*}}"), &format!("\\end{{{env}}}"));
+    if start == 0 {
+        return Cow::Borrowed(source);
     }
-    out
+    out.push_str(&source[start..]);
+    Cow::Owned(out)
 }
 
 fn normalize_math_delimiters(source: &str) -> String {
     let mut out = String::with_capacity(source.len());
-    let mut text = String::new();
-    let mut fence: Option<(char, usize)> = None;
+    let mut start = 0;
+    let mut at = 0;
+    let mut fence = CodeFence::default();
     for line in source.split_inclusive('\n') {
-        if let Some((marker, count)) = fence {
-            out.push_str(line);
-            if is_closing_fence(line, marker, count) {
-                fence = None;
+        if fence.scan_line(line) {
+            if start < at {
+                normalize_inline_math(&source[start..at], &mut out);
             }
-        } else if let Some((marker, count)) = opening_fence(line) {
-            normalize_math_chunk(&mut text, &mut out);
             out.push_str(line);
-            fence = Some((marker, count));
-        } else {
-            text.push_str(line);
+            start = at + line.len();
         }
+        at += line.len();
     }
-    normalize_math_chunk(&mut text, &mut out);
+    normalize_inline_math(&source[start..], &mut out);
     out
 }
 
-fn normalize_math_chunk(text: &mut String, out: &mut String) {
-    if text.is_empty() {
-        return;
+/// Shared by math preparation and sent-file extraction. Both fence lines are code.
+#[derive(Default)]
+pub(crate) struct CodeFence(Option<(char, usize)>);
+
+impl CodeFence {
+    pub(crate) fn scan_line(&mut self, line: &str) -> bool {
+        if let Some((marker, count)) = self.0 {
+            if is_closing_fence(line, marker, count) {
+                self.0 = None;
+            }
+            true
+        } else {
+            self.0 = opening_fence(line);
+            self.0.is_some()
+        }
     }
-    out.push_str(&normalize_inline_math(text));
-    text.clear();
 }
 
 fn opening_fence(line: &str) -> Option<(char, usize)> {
@@ -323,22 +377,13 @@ impl DisplayClose {
 fn wrap_bare_math_environments(source: &str) -> String {
     let lines: Vec<&str> = source.split_inclusive('\n').collect();
     let mut out = String::with_capacity(source.len() + 16);
-    let mut fence: Option<(char, usize)> = None;
+    let mut fence = CodeFence::default();
     let mut display: Option<DisplayClose> = None;
     let mut index = 0;
     while index < lines.len() {
         let line = lines[index];
-        if let Some((marker, count)) = fence {
+        if fence.scan_line(line) {
             out.push_str(line);
-            if is_closing_fence(line, marker, count) {
-                fence = None;
-            }
-            index += 1;
-            continue;
-        }
-        if let Some((marker, count)) = opening_fence(line) {
-            out.push_str(line);
-            fence = Some((marker, count));
             index += 1;
             continue;
         }
@@ -457,15 +502,15 @@ fn bare_environment_end(lines: &[&str], start: usize, environment: &str) -> Opti
     None
 }
 
-fn normalize_inline_math(text: &str) -> String {
+fn normalize_inline_math(text: &str, out: &mut String) {
     let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
+    let mut missing_close = [false; 2];
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'`' {
             let run = bytes[index..].iter().take_while(|byte| **byte == b'`').count();
             if let Some(close) = find_backtick_run(bytes, index + run, run) {
-                out.push_str(&text[index..close + run].replace('$', "\u{E010}"));
+                escape_code_dollars(&text[index..close + run], out);
                 index = close + run;
             } else {
                 out.push_str(&text[index..index + run]);
@@ -482,34 +527,37 @@ fn normalize_inline_math(text: &str) -> String {
             if run == 1 && index + 1 < bytes.len() && (bytes[index + 1] == b'(' || bytes[index + 1] == b'[') {
                 let display = bytes[index + 1] == b'[';
                 let close = if display { b']' } else { b')' };
-                if let Some(end) = find_math_close(bytes, index + 2, close) {
+                // If no matching closer exists, every subsequent opener of this kind also
+                // fails. Avoid rescanning the suffix quadratically on unfinished input.
+                let missing = &mut missing_close[usize::from(display)];
+                if !*missing && let Some(end) = find_math_close(bytes, index + 2, close) {
                     let content = text[index + 2..end].trim();
                     if !content.is_empty() {
-                        if display {
-                            out.push_str("$$");
-                        } else {
-                            out.push('$');
-                        }
+                        let delimiter = if display { "$$" } else { "$" };
+                        out.push_str(delimiter);
                         out.push_str(content);
-                        if display {
-                            out.push_str("$$");
-                        } else {
-                            out.push('$');
-                        }
+                        out.push_str(delimiter);
                         index = end + 2;
                         continue;
                     }
+                } else {
+                    *missing = true;
                 }
+            }
+            // An escaped backtick cannot open a span. Only the first tick of the run
+            // is escaped; the remaining ticks can still open one.
+            if run % 2 == 1 && bytes.get(index + run) == Some(&b'`') {
+                run += 1;
             }
             out.push_str(&text[start..index + run]);
             index += run;
             continue;
         }
-        let ch = text[index..].chars().next().expect("valid UTF-8");
-        out.push(ch);
-        index += ch.len_utf8();
+        let rest = &text[index..];
+        let len = rest.find(['`', '\\']).unwrap_or(rest.len());
+        out.push_str(&rest[..len]);
+        index += len;
     }
-    out
 }
 
 fn find_backtick_run(bytes: &[u8], start: usize, count: usize) -> Option<usize> {
@@ -521,6 +569,15 @@ fn find_backtick_run(bytes: &[u8], start: usize, count: usize) -> Option<usize> 
                 return Some(index);
             }
             index += run;
+        } else if bytes[index] == b'\n' {
+            // A code span can cross a soft break, but not a paragraph boundary.
+            index += 1;
+            while matches!(bytes.get(index), Some(b' ' | b'\t' | b'\r')) {
+                index += 1;
+            }
+            if bytes.get(index) == Some(&b'\n') {
+                return None;
+            }
         } else {
             index += 1;
         }
@@ -550,6 +607,51 @@ fn find_math_close(bytes: &[u8], start: usize, close: u8) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pulldown_cmark::{Event, Parser};
+
+    #[test]
+    fn inline_code_round_trips_private_use_dollars_and_backslashes() {
+        let private = "\u{e010}\u{e010}\u{f0000}";
+        assert!(matches!(prepare_markdown("`\u{e010}`"), Cow::Borrowed(_)));
+        assert!(matches!(restore_code_dollars(private), Cow::Borrowed(text) if text == private));
+        for n in 0..=8 {
+            let literal = format!("{private}{}$x$$`中\u{e010}$", "\\".repeat(n));
+            let source = format!("Cost $5 and $10; ``{literal}``.\n\n\\(y\\)");
+            let prepared = prepare_markdown(&source);
+            let mut code = Vec::new();
+            let mut math = Vec::new();
+            for event in Parser::new_ext(&prepared, markdown_options()) {
+                match event {
+                    Event::Code(text) => code.push(restore_code_dollars(&text).into_owned()),
+                    Event::InlineMath(text) | Event::DisplayMath(text) => math.push(text.into_string()),
+                    _ => {}
+                }
+            }
+            assert_eq!(code, [literal]);
+            assert_eq!(math, ["y"]);
+        }
+    }
+
+    #[test]
+    fn escaped_and_unmatched_backticks_do_not_steal_later_code_spans() {
+        for prefix in ["\\`literal ", "`unclosed\r\n \t\r\n"] {
+            let source = format!("{prefix}`C:\\$data\n$var`");
+            let prepared = prepare_markdown(&source);
+            let code = Parser::new_ext(&prepared, markdown_options()).find_map(|event| match event {
+                Event::Code(text) => Some(restore_code_dollars(&text).into_owned()),
+                _ => None,
+            });
+            assert_eq!(code.as_deref(), Some(r"C:\$data $var"));
+        }
+    }
+
+    #[test]
+    fn math_preparation_respects_fence_width_marker_info_and_crlf() {
+        let fenced = "   ~~~~lang`x\r\n`$u$`\r\n~~~\r\n```\r\n~~~~ tail\r\n\\(f\\)\r\n\\begin{equation}x\\end{equation}\r\n  ~~~~~ \r\n";
+        let source = format!("{fenced}\\(y\\)");
+        assert_eq!(prepare_markdown(&source), format!("{fenced}$y$"));
+        assert_eq!(prepare_markdown("```bad`info\n\\(x\\)"), "```bad`info\n$x$");
+    }
 
     #[test]
     fn raster_pixels_scale_with_density_only() {

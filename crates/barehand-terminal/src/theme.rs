@@ -5,7 +5,7 @@
 
 use egui::Color32;
 
-/// One measured terminal colour. Kept as a pair so the renderer's `dark` argument stays explicit.
+/// One measured terminal colour shared by both themes; `color` keeps the explicit `dark` argument.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pair(Color32);
 
@@ -27,7 +27,7 @@ pub const TERM_INK: Pair = Pair(Color32::from_rgb(0xa1, 0xa1, 0xaa));
 /// Hover ink for the terminal bar.
 pub const TERM_INK_HOVER: Pair = Pair(Color32::from_rgb(0xff, 0xff, 0xff));
 /// Hover fill for the terminal bar.
-/// The white overlay premultiplied correctly (0xff at 8% would saturate to opaque white and hide
+/// White overlay with premultiplied channels (0xff at 8% would saturate to opaque white and hide
 /// the white hover ink, which is exactly what the floating capsule must never do).
 pub const TERM_HOVER_FILL: Pair = Pair(Color32::from_rgba_premultiplied(0x14, 0x14, 0x14, 0x14));
 /// Selected tab fill.

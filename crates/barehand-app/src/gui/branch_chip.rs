@@ -6,8 +6,9 @@ use std::sync::mpsc::TryRecvError;
 use barehand_core::config::Language;
 use barehand_ui::fonts;
 use barehand_ui::icons::IconCache;
-use barehand_ui::theme::Palette;
-use barehand_ui::widgets::{paint_galley_midline_centered, truncated_line, wash};
+use barehand_ui::motion;
+use barehand_ui::theme::{self, Palette};
+use barehand_ui::widgets::{paint_galley_midline_centered, paint_weighted_label, truncated_line, wash};
 use egui::{Context, CursorIcon, FontId, Id, Pos2, Rect, RectAlign, Response, Sense, Ui, Vec2};
 
 use crate::gui::background::{Queue, Slot, Worker};
@@ -37,6 +38,10 @@ pub(super) struct BranchChip {
     pending: Slot<BranchList>,
     asked: Option<u64>,
     action: Option<Worker<Result<(), String>>>,
+    /// Repo root and dialog kind of the in-flight action, so a late result never closes or
+    /// refocuses a branch dialog belonging to another folder or a newer action.
+    action_root: Option<PathBuf>,
+    action_create: bool,
 }
 
 impl BranchChip {
@@ -50,6 +55,8 @@ impl BranchChip {
         *self = Self {
             cwd,
             action: self.action.take(),
+            action_root: self.action_root.take(),
+            action_create: self.action_create,
             ..Self::default()
         };
     }
@@ -110,12 +117,7 @@ impl BranchChip {
         let painter = ui.painter();
         let emphasis = barehand_ui::motion::hover(ctx, response.id.with("hover"), response.hovered() || self.open);
         let radius = barehand_ui::theme::control_radius(rect.height());
-        wash(
-            painter,
-            rect,
-            radius,
-            palette.raised_state(emphasis, 0.0),
-        );
+        wash(painter, rect, radius, palette.raised_state(emphasis, 0.0));
         painter.rect_stroke(
             rect,
             radius,
@@ -146,7 +148,7 @@ impl BranchChip {
                 ctx,
                 painter,
                 Id::unique("header-branch-chevron"),
-                rect.right() - 12.0,
+                rect.right() - 17.0,
                 rect.center().y,
                 self.open,
                 palette.faint,
@@ -156,7 +158,7 @@ impl BranchChip {
                 label,
                 FontId::new(12.0, fonts::regular()),
                 palette.soft,
-                (rect.width() - 46.0).max(0.0),
+                (rect.width() - 50.0).max(0.0),
             );
             paint_galley_midline_centered(painter, rect.left() + 27.0, rect.center().y, galley);
         }
@@ -169,7 +171,7 @@ impl BranchChip {
             .on_hover_text(label)
     }
 
-    /// Only a clicked name is copied out of the list. Idle menus need no repaint loop.
+    /// Draw the branch menu; only a clicked row allocates and starts a branch switch.
     pub(super) fn menu(
         &mut self,
         ui: &mut Ui,
@@ -179,37 +181,38 @@ impl BranchChip {
         palette: Palette,
         language: Language,
     ) -> Result<(), String> {
-        let mut open = self.open;
         let mut close = false;
         let mut switch_to: Option<String> = None;
         let mut open_new_branch = false;
         let branches = &self.branches;
-        let root_name = self
-            .root
-            .as_ref()
-            .and_then(|root| root.file_name())
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| t(language, "Repository", "仓库").to_owned());
         let out = dropdown::menu(
             ui,
-            dropdown::MenuSpec::new(Id::unique("header-branch-menu"), response.rect, 300.0, RectAlign::BOTTOM_END),
-            open,
+            dropdown::MenuSpec::new(
+                Id::unique("header-branch-menu"),
+                response.rect,
+                300.0,
+                RectAlign::BOTTOM_END,
+            ),
+            self.open,
             palette,
             |ui| {
-                ui.label(egui::RichText::new(root_name).size(11.0).color(palette.muted));
-                ui.add_space(3.0);
+                let root_name = self
+                    .root
+                    .as_ref()
+                    .and_then(|root| root.file_name())
+                    .map(|name| name.to_string_lossy())
+                    .unwrap_or_else(|| t(language, "Repository", "仓库").into());
+                dropdown::section_label(ui, &root_name, palette);
                 if branches.is_empty() {
-                    ui.label(
-                        egui::RichText::new(t(language, "No local branches.", "没有本地分支。"))
-                            .size(11.0)
-                            .color(palette.faint),
-                    );
+                    dropdown::section_label(ui, t(language, "No local branches.", "没有本地分支。"), palette);
                 } else {
+                    let list_height = (ui.available_height() - dropdown::MENU_ITEM_HEIGHT - 2.0).clamp(0.0, 230.0);
                     egui::ScrollArea::vertical()
                         .id_salt("header-branch-list")
-                        .max_height(230.0)
+                        .max_height(list_height)
+                        .min_scrolled_height(0.0)
                         .scroll_bar_visibility(barehand_ui::widgets::scroll_bar_visibility(ui.ctx()))
-                        .show_rows(ui, 27.0, branches.len(), |ui, rows| {
+                        .show_rows(ui, dropdown::MENU_ITEM_HEIGHT, branches.len(), |ui, rows| {
                             for branch in &branches[rows] {
                                 let is_current = branch == &self.branch;
                                 if branch_row(ui, icons, branch, is_current, palette) && !is_current {
@@ -220,16 +223,23 @@ impl BranchChip {
                         });
                 }
                 ui.add_space(2.0);
-                if new_branch_row(ui, icons, palette, language) {
+                if dropdown::option_row(
+                    ui,
+                    Id::unique("header-new-branch"),
+                    t(language, "New branch", "新建分支"),
+                    false,
+                    true,
+                    Some(("plus", icons)),
+                    palette,
+                )
+                .clicked()
+                {
                     open_new_branch = true;
                     close = true;
                 }
             },
         );
-        if close || out.close {
-            open = false;
-        }
-        self.open = open;
+        self.open &= !(close || out.close);
         if open_new_branch {
             self.new_branch.clear();
             self.new_branch_focus = true;
@@ -259,6 +269,7 @@ impl BranchChip {
         let Some(root) = self.root.clone() else {
             return Err(t(language, "No Git repository in this folder.", "此文件夹没有 Git 仓库。").to_owned());
         };
+        let action_root = root.clone();
         let job = Worker::spawn(ctx, "barehand-branch", move |_, tx| {
             // Git validates the ref itself. A separate check would launch a second process and
             // still wouldn't guarantee that the subsequent switch succeeds.
@@ -274,6 +285,8 @@ impl BranchChip {
         })
         .map_err(|error| error.to_string())?;
         self.action = Some(job);
+        self.action_root = Some(action_root);
+        self.action_create = create;
         self.open = false;
         ctx.request_repaint();
         Ok(())
@@ -286,71 +299,86 @@ impl BranchChip {
             Err(TryRecvError::Disconnected) => Err("Git worker stopped.".to_owned()),
         };
         self.action = None;
-        if result.is_ok() {
+        self.finish_action(result.as_ref().is_ok());
+        Some(result)
+    }
+
+    fn finish_action(&mut self, ok: bool) {
+        let same_root = self.root.is_some() && self.root == self.action_root;
+        if ok && self.action_create && same_root {
             self.new_branch.clear();
             self.new_branch_open = false;
             self.new_branch_focus = false;
-        } else {
+        } else if !ok && self.action_create && same_root {
             self.new_branch_focus = self.new_branch_open;
         }
-        Some(result)
     }
-}
-
-fn new_branch_row(ui: &mut Ui, icons: &mut IconCache, palette: Palette, language: Language) -> bool {
-    let ctx = ui.ctx().clone();
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 27.0), Sense::click());
-    if response.hovered() || response.has_focus() {
-        wash(&ui.painter().clone(), rect, 6.0, palette.hover);
-    }
-    icons.paint(
-        &ctx,
-        &ui.painter().clone(),
-        "plus",
-        Rect::from_center_size(Pos2::new(rect.left() + 15.0, rect.center().y), Vec2::splat(14.0)),
-        palette.muted,
-    );
-    let label = truncated_line(
-        &ctx,
-        t(language, "New branch", "新建分支"),
-        FontId::new(12.0, fonts::regular()),
-        palette.ink,
-        (rect.width() - 34.0).max(20.0),
-    );
-    paint_galley_midline_centered(&ui.painter().clone(), rect.left() + 28.0, rect.center().y, label);
-    let clicked = response.clicked();
-    response.on_hover_cursor(CursorIcon::PointingHand);
-    clicked
 }
 
 fn branch_row(ui: &mut Ui, icons: &mut IconCache, branch: &str, current: bool, palette: Palette) -> bool {
     let ctx = ui.ctx().clone();
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 27.0), Sense::click());
-    if response.hovered() {
-        wash(&ui.painter().clone(), rect, 6.0, palette.hover);
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), dropdown::MENU_ITEM_HEIGHT),
+        Sense::click(),
+    );
+    // The current branch's plate lights at once and releases on the row clock if the list changes
+    // underneath it; hover is a separate row wash on the same clock, so the two never pin.
+    let selected_t = motion::row_selected(&ctx, response.id.with("selected"), current);
+    let hover_t = motion::row_hover(
+        &ctx,
+        response.id.with("wash"),
+        response.hovered() || response.has_focus(),
+    );
+    if selected_t > 0.0 {
+        wash(
+            ui.painter(),
+            rect,
+            theme::MENU_ITEM_RADIUS,
+            palette.press.gamma_multiply(selected_t),
+        );
     }
-    icons.paint(
-        &ctx,
-        &ui.painter().clone(),
-        if current { "check" } else { "gitbranch" },
-        Rect::from_center_size(Pos2::new(rect.left() + 15.0, rect.center().y), Vec2::splat(14.0)),
-        if current { palette.ink } else { palette.muted },
-    );
-    let galley = truncated_line(
-        &ctx,
-        branch,
-        FontId::new(
-            12.0,
-            if current {
-                fonts::named(fonts::SEMIBOLD)
-            } else {
-                fonts::regular()
-            },
+    if hover_t > 0.0 && !current {
+        wash(
+            ui.painter(),
+            rect,
+            theme::MENU_ITEM_RADIUS,
+            palette.hover.gamma_multiply(hover_t),
+        );
+    }
+    let icon_rect = Rect::from_center_size(Pos2::new(rect.left() + 15.0, rect.center().y), Vec2::splat(14.0));
+    if selected_t < 0.999 {
+        icons.paint(
+            &ctx,
+            ui.painter(),
+            "gitbranch",
+            icon_rect,
+            palette.muted.gamma_multiply(1.0 - selected_t),
+        );
+    }
+    if selected_t > 0.001 {
+        icons.paint(
+            &ctx,
+            ui.painter(),
+            "check",
+            icon_rect,
+            palette.ink.gamma_multiply(selected_t),
+        );
+    }
+    // The label's weight cross-fades on the control clock and both faces share one band, so the
+    // branch name eases from regular to semibold when the repository state changes.
+    let label_t = motion::toggle(&ctx, response.id.with("label"), current);
+    paint_weighted_label(
+        ui.painter(),
+        Rect::from_min_max(
+            rect.min + Vec2::new(dropdown::MENU_ITEM_TEXT_X, 0.0),
+            rect.max - Vec2::new(6.0, 0.0),
         ),
+        branch,
+        dropdown::MENU_ITEM_FONT,
+        egui::Align::Min,
         palette.ink,
-        (rect.width() - 34.0).max(20.0),
+        label_t,
     );
-    paint_galley_midline_centered(ui.painter(), rect.left() + 28.0, rect.center().y, galley);
     let clicked = response.clicked();
     response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(branch);
     clicked
@@ -381,15 +409,98 @@ mod tests {
         {
             return None;
         }
-        let root = std::env::temp_dir().join(format!("barehand-branch-chip-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::test_support::temp_dir(name);
         git_panel::invalidate(&root);
-        std::fs::create_dir_all(&root).unwrap();
         git(&root, &["init"]).ok()?;
         git(&root, &["config", "user.email", "test@example.com"]).ok()?;
         git(&root, &["config", "user.name", "Test User"]).ok()?;
         git(&root, &["commit", "--allow-empty", "-m", "first"]).ok()?;
         Some(root)
+    }
+
+    #[test]
+    fn late_branch_action_only_closes_its_own_create_dialog() {
+        let root_a = PathBuf::from("repo-a");
+        let root_b = PathBuf::from("repo-b");
+        let mut chip = BranchChip {
+            root: Some(root_b.clone()),
+            new_branch: "draft-b".into(),
+            new_branch_open: true,
+            new_branch_focus: true,
+            action_root: Some(root_a.clone()),
+            action_create: true,
+            ..Default::default()
+        };
+        chip.finish_action(true);
+        assert!(
+            chip.new_branch_open && chip.new_branch == "draft-b",
+            "old repo create closed new repo dialog"
+        );
+        chip.finish_action(false);
+        assert!(
+            chip.new_branch_focus,
+            "old repo failure must not steal or clear focus of another repo"
+        );
+
+        chip.root = Some(root_a.clone());
+        chip.action_root = Some(root_a.clone());
+        chip.action_create = false;
+        chip.finish_action(true);
+        assert!(
+            chip.new_branch_open && chip.new_branch == "draft-b",
+            "plain branch switch closed new-branch dialog"
+        );
+
+        chip.action_create = true;
+        chip.new_branch_focus = false;
+        chip.finish_action(true);
+        assert!(!chip.new_branch_open && chip.new_branch.is_empty());
+    }
+
+    #[test]
+    fn a_short_branch_popup_keeps_the_create_action_visible_and_clickable() {
+        let ctx = Context::default();
+        barehand_ui::install(&ctx, false);
+        motion::set_enabled(&ctx, false);
+        let screen = Rect::from_min_size(Pos2::new(67.0, 42.0), Vec2::new(207.0, 124.0));
+        let anchor = Rect::from_center_size(screen.center(), Vec2::new(100.0, 30.0));
+        let mut chip = BranchChip {
+            open: true,
+            branches: (0..100).map(|i| format!("feature/a-long-branch-name-{i}")).collect(),
+            ..Default::default()
+        };
+        let mut icons = IconCache::new();
+        let mut frame = |events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let trigger = ui.interact(anchor, Id::unique("branch-test-trigger"), Sense::click());
+                    chip.menu(ui, &trigger, &ctx, &mut icons, Palette::light(), Language::English)
+                        .unwrap();
+                },
+            );
+            output.textures_delta.clear();
+        };
+        frame(vec![]);
+        let button = ctx.read_response(Id::unique("header-new-branch")).unwrap();
+        let rect = ctx.layer_transform_to_global(button.layer_id).unwrap_or_default() * button.rect;
+        assert!(screen.shrink(7.5).contains_rect(rect), "{rect:?} outside {screen:?}");
+        for pressed in [true, false] {
+            frame(vec![
+                egui::Event::PointerMoved(rect.center()),
+                egui::Event::PointerButton {
+                    pos: rect.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        assert!(chip.new_branch_open && chip.new_branch_focus && !chip.open);
     }
 
     #[test]

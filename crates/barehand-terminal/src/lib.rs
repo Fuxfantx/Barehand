@@ -25,7 +25,7 @@
 //! * [`screen::Screen`] — the grid: primary and alternate buffers, a bounded scrollback ring, scroll
 //!   regions, tab stops, the hyperlink table, wrapped-row flags, the caret, and the monotonic generation
 //!   counter the dock compares in order to skip painting an unchanged screen.
-//! * [`render::render`] — the egui pass, **one `LayoutJob` per row** (see [`render`] for why
+//! * [`render::render`] — the egui pass, **one `LayoutJob` per row** (see [`mod@render`] for why
 //!   cell-at-a-time is the cost this exists to avoid), plus hyperlink hit regions and selection exposed as
 //!   data rather than as widgets.
 //!
@@ -42,8 +42,7 @@
 //!
 //! No panics outside `#[cfg(test)]` — no `unwrap`, no `expect`, no indexing of input-derived data. Every
 //! buffer has a cap and every overrun is counted, because the bytes come from somebody else's process. The
-//! full contract, including what is deliberately out (sixel, `kitty` graphics, grapheme clustering,
-//! palette-restyling OSCs), is deliberately out of scope.
+//! Sixel, `kitty` graphics, grapheme clustering and palette-restyling OSCs are deliberately out of scope.
 
 #![allow(
     unsafe_code,
@@ -72,12 +71,11 @@ pub mod theme;
 pub use pty::{Pty, PtyOpts, PtySubscription};
 
 pub use dock::{
-    Action, Bands, Countdown, Dock, Io, Look, MAX_TYPED_BYTES, Outcome, caret_blink_on,
-    event_action, marks,
+    Action, Bands, Countdown, Dock, Io, Look, MAX_TYPED_BYTES, Outcome, caret_blink_on, event_action, marks,
 };
 pub use geom::{
-    MAX_COLS, MAX_ROWS, Scroll, cell_at, clamp_scroll, grid_size, is_non_empty, line_range, row_at,
-    select_word, thumb, thumb_rect, word_range,
+    MAX_COLS, MAX_ROWS, Scroll, cell_at, clamp_scroll, grid_size, is_non_empty, line_range, row_at, select_word, thumb,
+    thumb_rect, word_range,
 };
 pub use keys::{INTERRUPT, Modes, interrupt, key_bytes, paste_bytes, text_bytes};
 pub use motion::{Dur, Reduced};
@@ -90,12 +88,7 @@ use pipe::Pty as PtyTrait;
 ///
 /// The dock pumps the pipe first. This is the call the visible terminal tab makes.
 #[must_use = "a frame produces actions, and dropping it loses the copy, the link and the resize request"]
-pub fn draw(
-    ui: &mut Ui,
-    term: &mut Terminal,
-    dock: &mut Dock,
-    io: &mut Io<'_>,
-) -> Outcome {
+pub fn draw(ui: &mut Ui, term: &mut Terminal, dock: &mut Dock, io: &mut Io<'_>) -> Outcome {
     dock.draw(ui, term, io)
 }
 
@@ -125,12 +118,10 @@ impl pipe::Pty for Pty {
 pub use cell::{Attrs, Cell, ColorWord, Run};
 pub use parser::{MAX_OSC, MAX_PARAMS, Parser};
 pub use reflow::{Reflowed, reflow_lines, row_columns};
-pub use render::{
-    DEFAULT_CELL, Grid, LinkRegion, LinkSource, Rendered, Style, caret_visible, measure, render,
-};
+pub use render::{DEFAULT_CELL, Grid, LinkRegion, LinkSource, Rendered, Style, caret_visible, measure, render};
 pub use screen::{
-    Cursor, CursorShape, DEFAULT_SCROLLBACK, FlatCell, Line, Link, MAX_LINKS, MAX_REPLY,
-    MouseModes, SavedCursor, Screen, Selection, TermEvent,
+    Cursor, CursorShape, DEFAULT_SCROLLBACK, FlatCell, Line, Link, MAX_LINKS, MAX_REPLY, MouseModes, SavedCursor,
+    Screen, Selection, TermEvent,
 };
 
 /// A terminal: bytes in, screen out.
@@ -232,7 +223,7 @@ impl Terminal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cell::{NO_LINK, flag};
+    use crate::cell::{MAX_MARKS, NO_LINK, flag};
 
     fn rows(t: &Terminal) -> Vec<String> {
         (0..usize::from(t.screen().rows()))
@@ -289,11 +280,7 @@ mod tests {
         assert_eq!(a.cwd(), b.cwd(), "{name}: cwd");
         assert_eq!(a.autowrap(), b.autowrap(), "{name}: autowrap");
         assert_eq!(a.insert_mode(), b.insert_mode(), "{name}: insert mode");
-        assert_eq!(
-            a.scrollback_len(),
-            b.scrollback_len(),
-            "{name}: history depth"
-        );
+        assert_eq!(a.scrollback_len(), b.scrollback_len(), "{name}: history depth");
         for r in 0..a.flat_len().max(b.flat_len()) {
             assert_eq!(
                 a.flat_line(r).map(Line::text),
@@ -391,11 +378,7 @@ mod tests {
         // have followed are gone, so the pen must not move.
         let mut t2 = Terminal::new(10, 3);
         t2.feed(b"\x1b[38m");
-        assert_eq!(
-            t2.screen().pen(),
-            Attrs::DEFAULT,
-            "an incomplete 38 must be dropped"
-        );
+        assert_eq!(t2.screen().pen(), Attrs::DEFAULT, "an incomplete 38 must be dropped");
     }
 
     #[test]
@@ -421,11 +404,7 @@ mod tests {
 
         let mut lf = Terminal::new(10, 4);
         lf.feed(b"ab\ncd");
-        assert_eq!(
-            rows(&lf),
-            vec!["ab", "  cd", "", ""],
-            "a lone LF keeps column 2"
-        );
+        assert_eq!(rows(&lf), vec!["ab", "  cd", "", ""], "a lone LF keeps column 2");
 
         let mut cr = Terminal::new(10, 4);
         cr.feed(b"bar:47%\r100%");
@@ -466,11 +445,7 @@ mod tests {
         let mut t = Terminal::new(10, 5);
         t.feed(b"r0\r\nr1\r\nr2\r\nr3\r\nr4");
         t.feed(b"\x1b[2;3r");
-        assert_eq!(
-            t.screen().region(),
-            (1, 2),
-            "DECSTBM is 1-based on the wire"
-        );
+        assert_eq!(t.screen().region(), (1, 2), "DECSTBM is 1-based on the wire");
         t.feed(b"\x1b[1;1H\x1b[10B");
         assert_eq!(
             t.screen().cursor().row,
@@ -504,17 +479,9 @@ mod tests {
         // A degenerate or inverted region is ignored whole.
         let mut t2 = Terminal::new(10, 5);
         t2.feed(b"\x1b[3;3r");
-        assert_eq!(
-            t2.screen().region(),
-            (0, 4),
-            "a one-row region must not be installed"
-        );
+        assert_eq!(t2.screen().region(), (0, 4), "a one-row region must not be installed");
         t2.feed(b"\x1b[4;2r");
-        assert_eq!(
-            t2.screen().region(),
-            (0, 4),
-            "an inverted region must not be installed"
-        );
+        assert_eq!(t2.screen().region(), (0, 4), "an inverted region must not be installed");
     }
 
     #[test]
@@ -525,43 +492,15 @@ mod tests {
         let cases: &[(&str, ColorWord, ColorWord)] = &[
             ("\x1b[31m", ColorWord::indexed(1), ColorWord::DEFAULT),
             ("\x1b[94m", ColorWord::indexed(12), ColorWord::DEFAULT),
-            (
-                "\x1b[38;5;196m",
-                ColorWord::indexed(196),
-                ColorWord::DEFAULT,
-            ),
-            (
-                "\x1b[38;2;1;2;3m",
-                ColorWord::rgb(1, 2, 3),
-                ColorWord::DEFAULT,
-            ),
+            ("\x1b[38;5;196m", ColorWord::indexed(196), ColorWord::DEFAULT),
+            ("\x1b[38;2;1;2;3m", ColorWord::rgb(1, 2, 3), ColorWord::DEFAULT),
             ("\x1b[48;5;17m", ColorWord::DEFAULT, ColorWord::indexed(17)),
-            (
-                "\x1b[48;2;4;5;6m",
-                ColorWord::DEFAULT,
-                ColorWord::rgb(4, 5, 6),
-            ),
+            ("\x1b[48;2;4;5;6m", ColorWord::DEFAULT, ColorWord::rgb(4, 5, 6)),
             ("\x1b[103m", ColorWord::DEFAULT, ColorWord::indexed(11)),
-            (
-                "\x1b[41m\x1b[39m",
-                ColorWord::DEFAULT,
-                ColorWord::indexed(1),
-            ),
-            (
-                "\x1b[32m\x1b[49m",
-                ColorWord::indexed(2),
-                ColorWord::DEFAULT,
-            ),
-            (
-                "\x1b[38;5;196\x1b[0m",
-                ColorWord::DEFAULT,
-                ColorWord::DEFAULT,
-            ),
-            (
-                "\x1b[38:2:1:9:8:7m",
-                ColorWord::rgb(9, 8, 7),
-                ColorWord::DEFAULT,
-            ),
+            ("\x1b[41m\x1b[39m", ColorWord::DEFAULT, ColorWord::indexed(1)),
+            ("\x1b[32m\x1b[49m", ColorWord::indexed(2), ColorWord::DEFAULT),
+            ("\x1b[38;5;196\x1b[0m", ColorWord::DEFAULT, ColorWord::DEFAULT),
+            ("\x1b[38:2:1:9:8:7m", ColorWord::rgb(9, 8, 7), ColorWord::DEFAULT),
             // A 256 index past the table wraps into range rather than being rejected: `38;5;256` is what a
             // buggy program emits, and "slot 0" is the reading every mainstream emulator gives.
             ("\x1b[38;5;256m", ColorWord::indexed(0), ColorWord::DEFAULT),
@@ -608,10 +547,7 @@ mod tests {
         t.feed(b"\x1b[23m");
         assert!(!t.screen().pen().has(flag::ITALIC), "SGR 23 clears italic");
         t.feed(b"\x1b[24m");
-        assert!(
-            !t.screen().pen().has(flag::UNDERLINE),
-            "SGR 24 clears underline"
-        );
+        assert!(!t.screen().pen().has(flag::UNDERLINE), "SGR 24 clears underline");
         t.feed(b"\x1b[25m\x1b[27m\x1b[28m\x1b[29m\x1b[55m");
         assert_eq!(
             t.screen().pen().flags & all,
@@ -653,11 +589,7 @@ mod tests {
         }
         let l1 = t.screen().visible_line(1).unwrap();
         for i in 0..2 {
-            assert_eq!(
-                l1.cell(i).attrs.bg,
-                red,
-                "wrapped tail column {i} lost its ground"
-            );
+            assert_eq!(l1.cell(i).attrs.bg, red, "wrapped tail column {i} lost its ground");
         }
         for i in 2..4 {
             assert_eq!(
@@ -685,21 +617,13 @@ mod tests {
         let mut t2 = Terminal::new(40, 3);
         t2.feed(b"\x1b[3g\x1b[1;12H\x1bH\x1b[1;1H");
         t2.feed(b"a\tb");
-        assert_eq!(
-            t2.screen().visible_line(0).unwrap().cell(11).ch,
-            'b',
-            "HTS honoured"
-        );
+        assert_eq!(t2.screen().visible_line(0).unwrap().cell(11).ch, 'b', "HTS honoured");
         // No stops at all: HT runs to the last column, and the next character wraps — the caret cannot sit
         // off the edge, and text cannot be lost.
         let mut t3 = Terminal::new(40, 3);
         t3.feed(b"\x1b[3g\x1b[1;1H\tab");
         let l3 = t3.screen().visible_line(0).unwrap();
-        assert_eq!(
-            l3.cell(39).ch,
-            'a',
-            "a tab with no stops lands on the last column"
-        );
+        assert_eq!(l3.cell(39).ch, 'a', "a tab with no stops lands on the last column");
         assert_eq!(
             t3.screen().visible_line(1).map(Line::text),
             Some("b".to_owned()),
@@ -724,19 +648,11 @@ mod tests {
         // CHT and CBT walk stops.
         let mut t4 = Terminal::new(40, 3);
         t4.feed(b"\t\x1b[2I");
-        assert_eq!(
-            t4.screen().cursor().col,
-            23,
-            "tab, then two more: 8→24 (0-based 23)"
-        );
+        assert_eq!(t4.screen().cursor().col, 23, "tab, then two more: 8→24 (0-based 23)");
         t4.feed(b"\x1b[1Z");
         assert_eq!(t4.screen().cursor().col, 15, "CBT 1 steps back one stop");
         t4.feed(b"\x1b[10Z");
-        assert_eq!(
-            t4.screen().cursor().col,
-            0,
-            "CBT past the start floors at column 0"
-        );
+        assert_eq!(t4.screen().cursor().col, 0, "CBT past the start floors at column 0");
     }
 
     #[test]
@@ -754,10 +670,7 @@ mod tests {
             (after.1.row, after.1.col),
             "the caret did not come back"
         );
-        assert_eq!(
-            before.2, after.2,
-            "the pen leaked out of the alternate buffer"
-        );
+        assert_eq!(before.2, after.2, "the pen leaked out of the alternate buffer");
         assert!(!t.screen().alt_screen());
         assert_eq!(
             t.screen().scrollback_len(),
@@ -846,17 +759,15 @@ mod tests {
         let mut t = Terminal::new(10, 4);
         t.feed(b"\x1b[8;24;80t");
         let ev = t.take_events();
-        assert!(
-            ev.contains(&TermEvent::ResizeRequest { rows: 24, cols: 80 }),
-            "{ev:?}"
-        );
+        assert!(ev.contains(&TermEvent::ResizeRequest { rows: 24, cols: 80 }), "{ev:?}");
         assert_eq!((t.screen().cols(), t.screen().rows()), (10, 4));
         // An absurd request is clamped rather than honoured.
         let mut t2 = Terminal::new(10, 4);
         t2.feed(b"\x1b[8;99999;99999t");
         let ev = t2.take_events();
         assert!(
-            ev.iter().any(|e| matches!(e, TermEvent::ResizeRequest { rows, cols } if *rows <= 4096 && *cols <= 4096)),
+            ev.iter()
+                .any(|e| matches!(e, TermEvent::ResizeRequest { rows, cols } if *rows <= 4096 && *cols <= 4096)),
             "{ev:?}"
         );
     }
@@ -875,9 +786,7 @@ mod tests {
                     on: true,
                     private: true
                 }
-            )) && ev
-                .iter()
-                .any(|e| matches!(e, TermEvent::Mouse(m) if m.click)),
+            )) && ev.iter().any(|e| matches!(e, TermEvent::Mouse(m) if m.click)),
             "{ev:?}"
         );
         t.feed(b"\x1b[?1006h\x1b[?1000l");
@@ -916,10 +825,7 @@ mod tests {
         let ev = t.take_events();
         assert_eq!(
             ev.iter().find_map(|e| match e {
-                TermEvent::Clipboard {
-                    credential,
-                    contents,
-                } => Some((*credential, contents.clone())),
+                TermEvent::Clipboard { credential, contents } => Some((*credential, contents.clone())),
                 _ => None,
             }),
             Some((Some('c'), Some("hi".to_owned()))),
@@ -945,14 +851,8 @@ mod tests {
         let l = t.screen().visible_line(0).unwrap();
         let a = t.screen().link(l.cell(0).attrs.link).expect("link at 0");
         let b = t.screen().link(l.cell(2).attrs.link).expect("link at 2");
-        assert_eq!(
-            (a.url.as_str(), a.id.as_deref()),
-            ("https://a.test", Some("f1"))
-        );
-        assert_eq!(
-            (b.url.as_str(), b.id.as_deref()),
-            ("https://b.test", Some("f2"))
-        );
+        assert_eq!((a.url.as_str(), a.id.as_deref()), ("https://a.test", Some("f1")));
+        assert_eq!((b.url.as_str(), b.id.as_deref()), ("https://b.test", Some("f2")));
         assert_eq!(l.cell(4).attrs.link, NO_LINK, "the closing form unlinks");
         assert_eq!(rows(&t), vec!["AABBCC", "", ""]);
     }
@@ -986,11 +886,7 @@ mod tests {
             "re-wrapping must preserve the character order: {after:?}"
         );
         // The whole sequence, history included, is the original string.
-        assert_eq!(
-            after.concat(),
-            original,
-            "narrowing lost or duplicated characters"
-        );
+        assert_eq!(after.concat(), original, "narrowing lost or duplicated characters");
     }
 
     #[test]
@@ -1027,17 +923,9 @@ mod tests {
         let before = content(&t);
         assert_eq!(before.len(), 12, "all twelve lines are somewhere");
         t.resize(10, 2);
-        assert_eq!(
-            content(&t),
-            before,
-            "shrinking the pane lost or reordered text"
-        );
+        assert_eq!(content(&t), before, "shrinking the pane lost or reordered text");
         t.resize(10, 8);
-        assert_eq!(
-            content(&t),
-            before,
-            "growing the pane lost or duplicated text"
-        );
+        assert_eq!(content(&t), before, "growing the pane lost or duplicated text");
         let mut seen = content(&t);
         let sorted = {
             let mut v = seen.clone();
@@ -1057,10 +945,7 @@ mod tests {
         }
         let s = t.screen();
         assert_eq!(s.scrollback_len(), 5, "the ring holds at most the cap");
-        let hist: Vec<String> = (0..5)
-            .filter_map(|i| s.history().get(i))
-            .map(Line::text)
-            .collect();
+        let hist: Vec<String> = (0..5).filter_map(|i| s.history().get(i)).map(Line::text).collect();
         // Oldest first, contiguous, and the pane follows immediately.
         assert_eq!(hist, vec!["14", "15", "16", "17", "18"], "{hist:?}");
         assert_eq!(rows(&t), vec!["19", ""]);
@@ -1121,10 +1006,7 @@ mod tests {
         let s = t.screen_mut();
         // Every bound the model promises, checked after the abuse.
         let flat = s.flat_len();
-        assert!(
-            flat <= usize::from(s.rows()) + s.scrollback_cap(),
-            "{flat} rows"
-        );
+        assert!(flat <= usize::from(s.rows()) + s.scrollback_cap(), "{flat} rows");
         let mut cells = 0usize;
         for i in 0..flat {
             let Some(l) = s.flat_line(i) else { continue };
@@ -1137,11 +1019,7 @@ mod tests {
             cells += l.cells.len();
         }
         assert!(cells <= usize::from(s.cols()) * flat, "{cells} cells");
-        assert!(
-            s.pending_reply() <= MAX_REPLY,
-            "reply queue: {}",
-            s.pending_reply()
-        );
+        assert!(s.pending_reply() <= MAX_REPLY, "reply queue: {}", s.pending_reply());
         assert!(s.pending_events() <= screen::MAX_EVENTS);
         assert!(s.link_count() <= MAX_LINKS);
         assert_eq!(s.visible_line(0).map(Line::text), Some("X".to_owned()));
@@ -1157,11 +1035,7 @@ mod tests {
         t.feed(b"\x1b]0;outer\x1b]1;inner\x07visible");
         assert_eq!(t.screen().title(), Some("outer"));
         assert_eq!(t.screen().icon_name(), Some("inner"));
-        assert_eq!(
-            rows(&t),
-            vec!["visible", ""],
-            "text after a nested OSC must print"
-        );
+        assert_eq!(rows(&t), vec!["visible", ""], "text after a nested OSC must print");
     }
 
     #[test]
@@ -1171,10 +1045,7 @@ mod tests {
         let mut t = Terminal::new(20, 3);
         t.feed(b"\x1bP5;q12/3;4\x1b\\ok");
         assert_eq!(rows(&t), vec!["ok", "", ""]);
-        assert!(
-            t.screen().ignored_bytes() > 0,
-            "the dropped block is counted"
-        );
+        assert!(t.screen().ignored_bytes() > 0, "the dropped block is counted");
 
         let mut t2 = Terminal::new(20, 3);
         t2.feed(b"\x1b[1;2\x8034mX");
@@ -1251,10 +1122,7 @@ mod tests {
             anchor: sel.head,
             head: sel.anchor,
         };
-        assert_eq!(
-            t.screen().selected_text(&flipped),
-            t.screen().selected_text(&sel)
-        );
+        assert_eq!(t.screen().selected_text(&flipped), t.screen().selected_text(&sel));
         // A whole-row drag drops the padding, which is what a pasted prompt should look like.
         let all = Selection {
             anchor: FlatCell { row: 0, col: 0 },
@@ -1275,16 +1143,8 @@ mod tests {
         // `scroll_top` counts rows *above the live pane*, so the maximum shows the oldest retained rows and
         // zero shows the live screen. Bottom-anchored is what a person dragging a scroll bar expects, and it
         // is why the buffer (`rows`) and the view (`view`) are separate reads.
-        assert_eq!(
-            view(&t),
-            vec!["h0", "h1"],
-            "the pane shows the oldest history"
-        );
-        assert_eq!(
-            rows(&t),
-            vec!["h5", ""],
-            "the buffer itself is unaffected by scrolling"
-        );
+        assert_eq!(view(&t), vec!["h0", "h1"], "the pane shows the oldest history");
+        assert_eq!(rows(&t), vec!["h5", ""], "the buffer itself is unaffected by scrolling");
         assert!(
             !caret_visible(t.screen()),
             "a scrolled-back pane must not claim a caret"
@@ -1305,13 +1165,174 @@ mod tests {
         let mut t = Terminal::new(10, 2);
         // "b" + combining acute: the mark rides the base cell, so four input scalars are three columns.
         t.feed("ab\u{0301}c".as_bytes());
-        assert_eq!(t.screen().visible_line(0).unwrap().text(), "abc");
+        assert_eq!(t.screen().visible_line(0).unwrap().text(), "ab\u{0301}c");
         assert_eq!(t.screen().cursor().col, 3);
         // A CJK glyph is two columns and materialises a tail cell.
         let mut t2 = Terminal::new(10, 2);
         t2.feed("漢".as_bytes());
         assert_eq!(t2.screen().cursor().col, 2);
         assert_eq!(t2.screen().visible_line(0).unwrap().cells.len(), 2);
+    }
+
+    #[test]
+    fn combining_marks_match_precomposed_columns_and_keep_pending_wraps() {
+        for input in ["e\u{301}!", "é!", "A\u{308}!", "Ä!"] {
+            let mut t = Terminal::new(12, 2);
+            t.feed(input.as_bytes());
+            t.feed(b"\x1b[6n");
+            assert_eq!(rows(&t)[0], input, "decomposed text keeps its own scalars");
+            assert_eq!(t.screen().cursor().col, 2);
+            assert_eq!(t.take_reply(), b"\x1b[1;3R", "reported position is column 3 (1-based)");
+        }
+
+        // A wide glyph keeps its mark on the head cell, so the next character starts at column 2 (0-based)
+        // and the cursor report is 1;4R.
+        let mut wide = Terminal::new(12, 2);
+        wide.feed("漢\u{301}!".as_bytes());
+        wide.feed(b"\x1b[6n");
+        assert_eq!(rows(&wide)[0], "漢\u{301}!");
+        assert_eq!(wide.screen().cursor().col, 3);
+        assert_eq!(wide.take_reply(), b"\x1b[1;4R");
+
+        let mut abc = Terminal::new(4, 2);
+        abc.feed("abc\u{301}!".as_bytes());
+        assert_eq!(rows(&abc), vec!["abc\u{301}!", ""]);
+
+        // A mark at a pending wrap attaches to the margin cell; only `!` wraps.
+        let mut margin = Terminal::new(4, 3);
+        margin.feed("abcd\u{301}\u{308}!".as_bytes());
+        assert_eq!(rows(&margin), vec!["abcd\u{301}\u{308}", "!", ""]);
+        assert_eq!((margin.screen().cursor().row, margin.screen().cursor().col), (1, 1));
+
+        // A mark after a wide glyph sitting on the margin belongs to the wide head, not the spacer.
+        let mut kana = Terminal::new(4, 3);
+        kana.feed("abか\u{3099}!".as_bytes());
+        assert_eq!(rows(&kana), vec!["abか\u{3099}", "!", ""]);
+
+        // Overwriting a marked cell with a plain character drops the old character's marks.
+        let mut overwrite = Terminal::new(12, 2);
+        overwrite.feed("e\u{301}!\rA".as_bytes());
+        assert_eq!(rows(&overwrite)[0], "A!");
+        assert!(!overwrite.screen().visible_line(0).unwrap().cell(0).has_marks());
+
+        // Cursor addressing after a marked cell works in columns, not retained codepoints.
+        let mut cup = Terminal::new(12, 2);
+        cup.feed("e\u{301}!\x1b[2GZ".as_bytes());
+        assert_eq!(rows(&cup)[0], "e\u{301}Z");
+    }
+
+    #[test]
+    fn variation_selectors_ride_on_wide_bases_and_style_stays_on_the_base_cell() {
+        let mut vs = Terminal::new(10, 2);
+        vs.feed("😃\u{fe0f}!".as_bytes());
+        assert_eq!(vs.screen().cursor().col, 3, "😃 takes 2 columns, mark 0, ! 1");
+        assert_eq!(rows(&vs)[0], "😃\u{fe0f}!");
+        let line = vs.screen().visible_line(0).unwrap();
+        let mut head_text = String::new();
+        line.cell(0).push_text(&mut head_text);
+        assert_eq!(head_text, "😃\u{fe0f}");
+        assert!(line.cell(1).is_spacer());
+
+        let mut t = Terminal::new(10, 2);
+        t.feed("\x1b[31ma\x1b[0m\u{20dd}!".as_bytes());
+        let line = t.screen().visible_line(0).unwrap();
+        assert_eq!(line.cell(0).attrs.fg, ColorWord::indexed(1));
+        assert_eq!(line.cell(1).attrs.fg, ColorWord::DEFAULT, "pen after reset is default");
+        assert_ne!(line.cell(0).attrs, line.cell(1).attrs);
+        assert_eq!(line.text(), "a\u{20dd}!");
+
+        let mut text = String::new();
+        let mut runs = Vec::new();
+        line.row_runs(0, &mut text, &mut runs);
+        assert_eq!(text, "a\u{20dd}!");
+        assert_eq!(runs.len(), 2, "mark shares run 0's rendition: {runs:?}");
+        assert_eq!(text.get(runs[0].bytes.clone()), Some("a\u{20dd}"));
+        assert_eq!(text.get(runs[1].bytes.clone()), Some("!"));
+        assert_eq!((runs[0].col, runs[0].columns), (0, 1));
+        assert_eq!((runs[1].col, runs[1].columns), (1, 1));
+        assert_eq!(runs[0].attrs.fg, ColorWord::indexed(1));
+        assert_eq!(runs[1].attrs.fg, ColorWord::DEFAULT);
+
+        // Byte ranges past a wide glyph with multi-byte marks also stay exact in one combined run.
+        let mut mixed = Terminal::new(10, 2);
+        mixed.feed("\x1b[32m漢\u{301}\u{308}e\u{20dd}".as_bytes());
+        text.clear();
+        runs.clear();
+        mixed
+            .screen()
+            .visible_line(0)
+            .unwrap()
+            .row_runs(4, &mut text, &mut runs);
+        assert_eq!(text, "漢\u{301}\u{308}e\u{20dd}");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].bytes, 0..text.len());
+        assert_eq!(runs[0].col, 4);
+        assert_eq!(runs[0].columns, 3);
+    }
+
+    #[test]
+    fn a_mark_without_a_base_is_ignored_and_consumes_no_column() {
+        for (prefix, before_rows, cursor_row, after_rows) in [
+            ("", vec!["", "", ""], 0u16, ["N", "", ""]),
+            ("abc\r", vec!["abc", "", ""], 0, ["Nbc", "", ""]),
+            ("a\r\n", vec!["a", "", ""], 1, ["a", "N", ""]),
+        ] {
+            let mut t = Terminal::new(8, 3);
+            t.feed(prefix.as_bytes());
+            let generation = t.generation();
+            t.feed("\u{301}".as_bytes());
+            assert_eq!(rows(&t), before_rows, "leading mark changed text for {prefix:?}");
+            assert_eq!(t.generation(), generation, "ignored mark requested a repaint");
+            assert_eq!((t.screen().cursor().row, t.screen().cursor().col), (cursor_row, 0));
+            t.feed(b"N");
+            assert_eq!(rows(&t), after_rows, "N landed in the wrong column for {prefix:?}");
+            assert_eq!(t.screen().cursor().col, 1);
+        }
+    }
+
+    #[test]
+    fn combining_runs_stay_bounded_without_advancing_or_wrapping_early() {
+        let mut t = Terminal::new(10, 2);
+        t.feed(b"e");
+        t.feed("\u{301}".repeat(35).as_bytes());
+        t.feed(b"!");
+        let mut want = String::from("e");
+        want.extend(std::iter::repeat_n('\u{301}', MAX_MARKS));
+        want.push('!');
+        assert_eq!(rows(&t)[0], want);
+        assert_eq!(t.screen().cursor().col, 2);
+
+        let mut margin = Terminal::new(4, 3);
+        margin.feed(b"abce");
+        margin.feed("\u{301}".repeat(256).as_bytes());
+        let line = margin.screen().visible_line(0).unwrap();
+        let mut head = String::new();
+        line.cell(3).push_text(&mut head);
+        assert_eq!(head.chars().count(), 1 + MAX_MARKS);
+        assert_eq!(margin.screen().cursor().row, 0, "marks never force an early wrap");
+        assert_eq!(margin.screen().cursor().col, 3);
+        margin.feed(b"!");
+        assert_eq!(rows(&margin)[1], "!");
+        assert_eq!((margin.screen().cursor().row, margin.screen().cursor().col), (1, 1));
+    }
+
+    #[test]
+    fn selection_and_word_ranges_include_marks_without_counting_columns_for_them() {
+        let mut t = Terminal::new(10, 2);
+        t.feed("e\u{301}abc".as_bytes());
+        let one = Selection {
+            anchor: FlatCell { row: 0, col: 0 },
+            head: FlatCell { row: 0, col: 0 },
+        };
+        assert_eq!(t.screen().selected_text(&one), "e\u{301}");
+        let whole = Selection {
+            anchor: FlatCell { row: 0, col: 0 },
+            head: FlatCell { row: 0, col: 3 },
+        };
+        assert_eq!(t.screen().selected_text(&whole), "e\u{301}abc");
+        assert_eq!(word_range("e\u{301}abc", 1), (0, 3));
+        assert_eq!(word_range("ab e\u{301}!", 3), (3, 3));
+        assert_eq!(line_range("e\u{301}abc"), (0, 3));
     }
 
     #[test]
@@ -1368,11 +1389,7 @@ mod tests {
         // Every row stayed inside the one column it had.
         for i in 0..t.screen().flat_len() {
             if let Some(l) = t.screen().flat_line(i) {
-                assert!(
-                    l.cells.len() <= 1,
-                    "a row outgrew a 1-column screen: {:?}",
-                    l.text()
-                );
+                assert!(l.cells.len() <= 1, "a row outgrew a 1-column screen: {:?}", l.text());
             }
         }
         t.resize(80, 24);

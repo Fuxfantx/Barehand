@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{OsString, c_void};
+use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -92,16 +93,6 @@ fn join_args(args: &[String]) -> String {
     args.iter().map(|arg| quote_arg(arg)).collect::<Vec<_>>().join(" ")
 }
 
-struct TempScript {
-    path: PathBuf,
-}
-
-impl Drop for TempScript {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
 /// The startup script that installs the terminal's prompt/alias hooks.
 ///
 /// It is handed to the shell as a startup file, never typed into the terminal: typing it made the
@@ -126,6 +117,10 @@ impl Drop for TerminalSetup {
 
 /// Write [`terminal_setup`] to a temporary startup file for a real shell.
 pub fn terminal_setup_file(setup: &str) -> Result<TerminalSetup, ShellError> {
+    write_script("bh_terminal", setup)
+}
+
+fn write_script(prefix: &str, text: &str) -> Result<TerminalSetup, ShellError> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let dir = std::env::temp_dir().join("barehand-shell");
     std::fs::create_dir_all(&dir).map_err(|error| ShellError::Io {
@@ -137,20 +132,32 @@ pub fn terminal_setup_file(setup: &str) -> Result<TerminalSetup, ShellError> {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let path = dir.join(format!(
-        "bh_terminal_{}_{}_{}.ps1",
+        "{prefix}_{}_{}_{}.ps1",
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed),
         nonce
     ));
-    let mut bytes = Vec::new();
-    // Windows PowerShell 5.1 needs a BOM to read a UTF-8 script; PowerShell 7 accepts it.
-    bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
-    bytes.extend_from_slice(setup.as_bytes());
-    std::fs::write(&path, bytes).map_err(|error| ShellError::Io {
+    write_script_at(path, text)
+}
+
+fn write_script_at(path: PathBuf, text: &str) -> Result<TerminalSetup, ShellError> {
+    // Claim the path exclusively. Arm cleanup only for a file we created,
+    // but before the first write so a partial write cannot strand a script.
+    let mut file = std::fs::File::create_new(&path).map_err(|error| ShellError::Io {
         path: path.clone(),
         message: error.to_string(),
     })?;
-    Ok(TerminalSetup { path })
+    let script = TerminalSetup { path };
+    // Windows PowerShell 5.1 needs the BOM. Write the original buffer directly.
+    let result = file
+        .write_all(b"\xef\xbb\xbf")
+        .and_then(|()| file.write_all(text.as_bytes()));
+    drop(file);
+    result.map_err(|error| ShellError::Io {
+        path: script.path.clone(),
+        message: error.to_string(),
+    })?;
+    Ok(script)
 }
 
 /// Arguments that launch the interactive shell with `setup` as a startup file instead of echoing
@@ -237,31 +244,9 @@ Clear-Host; [Console]::Write(\"$([char]27)[3J\"); $global:__barehand_ready_armed
     )
 }
 
-fn create_script(command: &str, barehand: Option<&Path>) -> Result<(TempScript, Vec<String>), ShellError> {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join("barehand-shell");
-    std::fs::create_dir_all(&dir).map_err(|error| ShellError::Io {
-        path: dir.clone(),
-        message: error.to_string(),
-    })?;
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let path = dir.join(format!(
-        "bh_{}_{}_{}.ps1",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed),
-        nonce
-    ));
-    let mut bytes = vec![0xEF, 0xBB, 0xBF];
-    bytes.extend_from_slice(powershell_script(command, barehand).as_bytes());
-    std::fs::write(&path, bytes).map_err(|error| ShellError::Io {
-        path: path.clone(),
-        message: error.to_string(),
-    })?;
-    let script = TempScript { path: path.clone() };
-    let script_text = path.to_string_lossy().into_owned();
+fn create_script(command: &str, barehand: Option<&Path>) -> Result<(TerminalSetup, Vec<String>), ShellError> {
+    let script = write_script("bh", &powershell_script(command, barehand))?;
+    let script_text = script.path().to_string_lossy().into_owned();
     let args = vec![
         "-NoLogo".into(),
         "-NoProfile".into(),
@@ -351,11 +336,29 @@ fn env_block(policy: Option<&ShellEnvironmentPolicy>, overrides: &[(String, Stri
     env_block_from(std::env::vars_os(), policy, overrides)
 }
 
+fn env_key(key: &str) -> Vec<u16> {
+    // Use UTF-16 order without merging names such as ß and SS through a full uppercase expansion.
+    let mut units = Vec::with_capacity(key.len());
+    for ch in key.chars() {
+        let folded = if ch.is_ascii() {
+            ch.to_ascii_uppercase()
+        } else {
+            let mut upper = ch.to_uppercase();
+            match (upper.next(), upper.next()) {
+                (Some(one), None) if one.len_utf16() == 1 && ch.len_utf16() == 1 => one,
+                _ => ch,
+            }
+        };
+        units.extend_from_slice(folded.encode_utf16(&mut [0; 2]));
+    }
+    units
+}
+
 fn env_block_from<I>(base: I, policy: Option<&ShellEnvironmentPolicy>, overrides: &[(String, String)]) -> Vec<u16>
 where
     I: IntoIterator<Item = (OsString, OsString)>,
 {
-    let mut entries: BTreeMap<String, (OsString, OsString)> = BTreeMap::new();
+    let mut entries = BTreeMap::new();
     for (key, value) in base {
         if key.is_empty() {
             continue;
@@ -367,24 +370,21 @@ where
         if policy.is_some_and(|policy| !policy.keeps(&key_text)) {
             continue;
         }
-        entries.insert(key_text.to_uppercase(), (key, value));
+        entries.insert(env_key(&key_text), (key, value));
     }
-    if let Some(policy) = policy {
-        for (key, value) in &policy.set {
-            if key.is_empty() || key.contains('=') || key.contains('\0') || value.contains('\0') {
-                continue;
-            }
-            entries.insert(key.to_uppercase(), (OsString::from(key), OsString::from(value)));
-        }
-    }
-    for (key, value) in overrides {
-        if key.is_empty() || key.contains('=') || key.contains('\0') || value.contains('\0') {
+    let configured = policy.into_iter().flat_map(|policy| &policy.set);
+    for (key, value) in configured.chain(overrides.iter().map(|(key, value)| (key, value))) {
+        if key.is_empty() || key.contains(['=', '\0']) || value.contains('\0') {
             continue;
         }
-        entries.insert(key.to_uppercase(), (OsString::from(key), OsString::from(value)));
+        entries.insert(env_key(key), (OsString::from(key), OsString::from(value)));
     }
-    let mut block = Vec::new();
-    for (_, (key, value)) in entries {
+    if entries.is_empty() {
+        return vec![0, 0];
+    }
+    let capacity = entries.values().map(|(k, v)| k.len() + v.len() + 2).sum::<usize>() + 1;
+    let mut block = Vec::with_capacity(capacity);
+    for (key, value) in entries.into_values() {
         block.extend(key.encode_wide());
         block.push(b'=' as u16);
         block.extend(value.encode_wide());
@@ -401,10 +401,14 @@ pub(super) fn drain_available(
     buffer: &mut [u8],
     on_chunk: &mut dyn FnMut(&[u8]),
     output_bytes: &mut u64,
+    stop: impl Fn() -> bool,
 ) -> (bool, bool) {
     let mut consumed = false;
     // Bound each batch so a continuous producer cannot starve cancellation or deadlines.
     for _ in 0..16 {
+        if stop() {
+            break;
+        }
         let mut available = 0;
         // SAFETY: handle is our live pipe read end; available is a valid out-parameter.
         if unsafe { PeekNamedPipe(handle, None, 0, None, Some(&mut available), None) }.is_err() {
@@ -446,8 +450,7 @@ pub fn run(request: &RunRequest<'_>, on_chunk: &mut dyn FnMut(&[u8])) -> Result<
         });
     }
     let barehand = std::env::current_exe().ok();
-    let (script, args) = create_script(request.command, barehand.as_deref())?;
-    let _script = &script;
+    let (_script, args) = create_script(request.command, barehand.as_deref())?;
 
     let mut argv = Vec::with_capacity(args.len() + 1);
     argv.push(engine.path.to_string_lossy().into_owned());
@@ -534,6 +537,9 @@ pub fn run(request: &RunRequest<'_>, on_chunk: &mut dyn FnMut(&[u8])) -> Result<
     let mut info = PROCESS_INFORMATION::default();
     let flags = CREATE_SUSPENDED.0 | CREATE_UNICODE_ENVIRONMENT.0 | CREATE_NO_WINDOW.0 | EXTENDED_STARTUPINFO_PRESENT.0;
     let creation = PROCESS_CREATION_FLAGS(flags);
+    if request.cancel.is_cancelled() {
+        return Err(ShellError::Cancelled);
+    }
     // SAFETY: pointers reference live buffers for the duration of the call. The child inherits
     // the pipe ends and starts suspended, so it can be placed in the job before running.
     let spawned = unsafe {
@@ -597,7 +603,9 @@ pub fn run(request: &RunRequest<'_>, on_chunk: &mut dyn FnMut(&[u8])) -> Result<
             break;
         }
         let consumed = if pipe_open {
-            let (open, consumed) = drain_available(out_read.get(), &mut buffer, on_chunk, &mut output_bytes);
+            let (open, consumed) = drain_available(out_read.get(), &mut buffer, on_chunk, &mut output_bytes, || {
+                request.cancel.is_cancelled()
+            });
             pipe_open = open;
             consumed
         } else {
@@ -617,6 +625,12 @@ pub fn run(request: &RunRequest<'_>, on_chunk: &mut dyn FnMut(&[u8])) -> Result<
         };
         // SAFETY: process is live.
         let state = unsafe { WaitForSingleObject(process.get(), wait) };
+        // A callback can cancel while the child is producing its final bytes.
+        // A simultaneous root exit must not turn that cancellation into success.
+        if request.cancel.is_cancelled() {
+            cancelled = true;
+            break;
+        }
         if state == WAIT_OBJECT_0 {
             break;
         }
@@ -634,15 +648,15 @@ pub fn run(request: &RunRequest<'_>, on_chunk: &mut dyn FnMut(&[u8])) -> Result<
         }
     }
 
-    // Drain buffered bytes without waiting forever for background descendants. They and their
-    // redirected logs survive a normal exit, as before; cancellation terminates the whole job.
-    let mut drain_until = Instant::now()
+    // An inherited pipe can pause while a descendant flushes its last output.
+    // Use EOF or the bounded grace period, not a quiet gap, to finish draining.
+    let mut hard_until = Instant::now()
         + if killed {
             Duration::from_millis(80)
         } else {
             Duration::from_millis(220)
         };
-    while pipe_open && Instant::now() < drain_until {
+    loop {
         if !killed && request.cancel.is_cancelled() {
             cancelled = true;
             killed = true;
@@ -650,12 +664,17 @@ pub fn run(request: &RunRequest<'_>, on_chunk: &mut dyn FnMut(&[u8])) -> Result<
             unsafe {
                 let _ = TerminateJobObject(job.get(), 1);
             }
-            drain_until = Instant::now() + Duration::from_millis(80);
+            hard_until = hard_until.min(Instant::now() + Duration::from_millis(80));
         }
-        let (open, consumed) = drain_available(out_read.get(), &mut buffer, on_chunk, &mut output_bytes);
+        if !pipe_open || Instant::now() >= hard_until {
+            break;
+        }
+        let (open, consumed) = drain_available(out_read.get(), &mut buffer, on_chunk, &mut output_bytes, || {
+            Instant::now() >= hard_until || (!killed && request.cancel.is_cancelled())
+        });
         pipe_open = open;
         if open && !consumed {
-            std::thread::sleep(Duration::from_millis(8));
+            std::thread::sleep(Duration::from_millis(8).min(hard_until.saturating_duration_since(Instant::now())));
         }
     }
     drop(out_read);
@@ -719,6 +738,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn setup_and_tool_scripts_are_exclusive_bom_prefixed_and_removed_on_drop() {
+        let setup = terminal_setup_file("中文").unwrap();
+        let path = setup.path().to_owned();
+        assert!(write_script_at(path.clone(), "replacement").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), "\u{feff}中文".as_bytes());
+        drop(setup);
+        assert!(!path.exists());
+
+        let (script, args) = create_script("'hi'", None).unwrap();
+        let path = script.path().to_owned();
+        assert_eq!(Path::new(args.last().unwrap()), path);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("\u{feff}{}", powershell_script("'hi'", None))
+        );
+        drop(script);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_stop_from_a_pipe_callback_ends_the_current_batch_immediately() {
+        use std::os::windows::io::AsRawHandle;
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"one-two-three").unwrap();
+        let cancel = CancelToken::new();
+        let mut total = 0;
+        let (open, consumed) = drain_available(
+            HANDLE(reader.as_raw_handle()),
+            &mut [0; 3],
+            &mut |chunk| {
+                assert_eq!(chunk, b"one");
+                cancel.cancel();
+            },
+            &mut total,
+            || cancel.is_cancelled(),
+        );
+        assert!(open && consumed);
+        assert_eq!(total, 3);
+    }
+
+    #[test]
     fn terminal_setup_disables_implicit_pagers_after_loading_profiles() {
         let setup = terminal_setup(None, "pager-test");
         let profiles = setup.find(". $__barehand_profile").unwrap();
@@ -744,8 +804,14 @@ mod tests {
         let pairs = environment_pairs(&block);
         assert!(pairs.iter().any(|p| p == "BAREHAND_TEST_VALUE=yes"));
         let mut sorted = pairs.clone();
-        sorted.sort_by_key(|p| p.split('=').next().unwrap_or("").to_ascii_uppercase());
+        sorted.sort_by_key(|p| env_key(p.split('=').next().unwrap_or("")));
         assert_eq!(pairs, sorted);
+        assert_eq!(env_block_from([], None, &[]), [0, 0]);
+        let pairs = [("ü", "a"), ("Ü", "b"), ("ß", "c"), ("SS", "d")].map(|(k, v)| (k.to_owned(), v.to_owned()));
+        assert_eq!(
+            environment_pairs(&env_block_from([], None, &pairs)),
+            ["SS=d", "Ü=b", "ß=c"]
+        );
     }
 
     #[test]

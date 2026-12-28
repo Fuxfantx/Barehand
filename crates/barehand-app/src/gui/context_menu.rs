@@ -1,19 +1,19 @@
 //! The context-menu surface shared by the header, transcript and composer.
 //!
 //! FreeHand's `popMenu` is the reference: one raised panel, 30 px rows, 7 px
-//! hover washes and a short shortcut column. Icons are reserved for actions that
-//! change something; plain reading and copying commands leave the icon column
-//! empty, following Apple's menu guidance.
+//! hover washes and a short shortcut column. Icons follow Apple's menu guidance:
+//! a group of rows carries an icon on every row or on none, an icon is used only
+//! where one clearly represents the command (the standard editing commands and
+//! the app's own actions have one; "Select all" does not), and an unavailable
+//! command stays in the menu, dimmed.
 
 use barehand_ui::fonts;
 use barehand_ui::icons::IconCache;
 use barehand_ui::theme::{self, Palette};
-use barehand_ui::widgets::{line, paint_galley_midline_centered, truncated_line, wash};
-use egui::{
-    Color32, Context, CursorIcon, FontId, Id, Key, Modifiers, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
-};
+use barehand_ui::widgets::{self, line, paint_galley_midline_centered, truncated_line, wash};
+use egui::{Context, CursorIcon, FontId, Id, Key, Modifiers, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
-use super::conversation::{BranchRequest, RetryRequest};
+use super::conversation::{BranchRequest, RewindRequest, WorkKey};
 
 const ROW_HEIGHT: f32 = 32.0;
 const PANEL_RADIUS: f32 = theme::MENU_RADIUS as f32;
@@ -26,11 +26,13 @@ pub enum ContextAction {
     CopySelectedOr(String),
     Copy(String),
     RenameCurrent,
+    ComposerUndo,
+    ComposerRedo,
     ComposerCut,
     ComposerCopy,
     ComposerPaste,
     ComposerSelectAll,
-    ToggleWork(String),
+    ToggleWork(WorkKey),
     AttachFiles,
     PickModel,
     MinimizeWindow,
@@ -39,8 +41,9 @@ pub enum ContextAction {
     ClearTextSelection,
     OpenLinkPreview { url: String, local: bool },
     OpenLinkExternal { url: String, local: bool },
+    RevealFileLocation { path: std::path::PathBuf, explicit: bool },
     Branch(BranchRequest),
-    Retry(RetryRequest),
+    Retry(RewindRequest),
     RewindTo { user_index: u32 },
 }
 
@@ -68,7 +71,8 @@ pub struct ContextMenu {
     pub anchor: Pos2,
     pub heading: Option<String>,
     pub rows: Vec<ContextRow>,
-    pub selected: Option<usize>,
+    selected: Option<usize>,
+    keyboard_selection: bool,
     pub panel: Rect,
     /// The menu describes a text selection rather than the item under the pointer.
     pub selection: bool,
@@ -81,6 +85,7 @@ impl ContextMenu {
             heading: None,
             rows: Vec::new(),
             selected: None,
+            keyboard_selection: false,
             panel: Rect::NOTHING,
             selection: false,
         }
@@ -189,9 +194,105 @@ pub struct Outcome {
     pub close: bool,
 }
 
+/// A menu owns a viewport, not a document-sized foreground hit region. Use the same inner
+/// geometry for the context and sidebar menus, including the OS scrollbar preference.
+pub(super) fn menu_rows(ui: &mut Ui, panel: Rect, id: Id, draw: impl FnOnce(&mut Ui)) {
+    let body = panel.shrink(ITEM_INSET);
+    if !body.is_positive() {
+        return;
+    }
+    let mut list = ui.new_child(
+        egui::UiBuilder::new()
+            .scope_id(id)
+            .max_rect(body)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    list.set_clip_rect(body.intersect(ui.clip_rect()));
+    list.spacing_mut().item_spacing.y = 0.0;
+    egui::ScrollArea::vertical()
+        .id_salt(id)
+        .min_scrolled_height(0.0)
+        .auto_shrink([false, false])
+        .scroll_bar_visibility(widgets::scroll_bar_visibility(ui.ctx()))
+        .show(&mut list, draw);
+}
+
+pub(super) struct MenuLabel<'a> {
+    pub text: &'a str,
+    pub icon: Option<&'static str>,
+    pub shortcut: Option<&'a str>,
+    pub danger: bool,
+    pub disabled: bool,
+}
+
+impl MenuLabel<'_> {
+    pub(super) fn paint(
+        self,
+        ui: &Ui,
+        response: &egui::Response,
+        selected: bool,
+        icons: &mut IconCache,
+        palette: Palette,
+    ) {
+        let rect = response.rect;
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
+        let painter = ui.painter();
+        let ctx = ui.ctx();
+        let emphasis = barehand_ui::motion::row_hover(ctx, response.id.with("highlight"), !self.disabled && selected);
+        wash(
+            painter,
+            rect,
+            theme::MENU_ITEM_RADIUS,
+            palette.hover.gamma_multiply(emphasis),
+        );
+        let color = |base: egui::Color32, alpha| {
+            if self.disabled {
+                base.gamma_multiply(alpha)
+            } else if self.danger {
+                palette.red
+            } else {
+                base
+            }
+        };
+        if let Some(icon) = self.icon {
+            icons.paint_optical(
+                ctx,
+                painter,
+                icon,
+                Rect::from_center_size(Pos2::new(rect.left() + 18.0, rect.center().y), Vec2::splat(15.0)),
+                color(palette.muted, 0.45),
+            );
+        }
+        let left = rect.left() + 36.0;
+        let mut right = rect.right() - 10.0;
+        if let Some(text) = self.shortcut.filter(|s| !s.is_empty() && right - left >= 72.0) {
+            let shortcut = truncated_line(
+                ctx,
+                text,
+                FontId::new(11.0, fonts::named(fonts::MONO)),
+                palette.faint.gamma_multiply(if self.disabled { 0.4 } else { 1.0 }),
+                (rect.width() * 0.45).min(right - left - 48.0),
+            );
+            right -= shortcut.size().x;
+            paint_galley_midline_centered(painter, right, rect.center().y, shortcut);
+            right -= 12.0;
+        }
+        widgets::paint_weighted_label(
+            painter,
+            Rect::from_min_max(Pos2::new(left, rect.top()), Pos2::new(right, rect.bottom())),
+            self.text,
+            13.0,
+            egui::Align::Min,
+            color(palette.ink, 0.35),
+            0.0,
+        );
+    }
+}
+
 /// Draw `menu` over the UI. `suppress` is set on the frame the menu opened, so the same
 /// right click that opened it cannot also dismiss it through the backdrop.
-#[allow(clippy::too_many_arguments)]
 pub fn draw(
     ctx: &Context,
     screen: Rect,
@@ -226,14 +327,9 @@ pub fn draw(
         .heading
         .as_deref()
         .map(|heading| {
-            line(
-                ctx,
-                heading,
-                FontId::new(11.5, fonts::regular()),
-                palette.faint,
-            )
-            .size()
-            .x
+            line(ctx, heading, FontId::new(11.5, fonts::regular()), palette.faint)
+                .size()
+                .x
         })
         .unwrap_or(0.0);
     let width = (36.0 + label_width + shortcut_width + 32.0)
@@ -241,7 +337,7 @@ pub fn draw(
         .clamp(220.0, 316.0)
         .min((screen.width() - 16.0).max(1.0));
 
-    let mut height = if menu.heading.is_some() { 32.0 } else { 10.0 };
+    let mut height = 2.0 * ITEM_INSET + if menu.heading.is_some() { 22.0 } else { 0.0 };
     for row in &menu.rows {
         height += match row {
             ContextRow::Separator => 9.0,
@@ -253,19 +349,15 @@ pub fn draw(
     if left + width > screen.right() - 8.0 {
         left = menu.anchor.x - width - 2.0;
     }
-    left = left.clamp(
-        screen.left() + 8.0,
-        (screen.right() - width - 8.0).max(screen.left() + 8.0),
-    );
     let mut top = menu.anchor.y + 6.0;
     if top + height > screen.bottom() - 8.0 {
         top = menu.anchor.y - height - 6.0;
     }
-    top = top.clamp(
-        screen.top() + 8.0,
-        (screen.bottom() - height - 8.0).max(screen.top() + 8.0),
+    let panel = super::dropdown::constrain_to_screen(
+        Rect::from_min_size(Pos2::new(left, top), Vec2::new(width, height)),
+        screen,
     );
-    let panel = Rect::from_min_size(Pos2::new(left, top), Vec2::new(width, height));
+    let opening = menu.panel == Rect::NOTHING;
     menu.panel = panel;
 
     if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
@@ -282,6 +374,14 @@ pub fn draw(
     let home = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Home));
     let end = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::End));
     let keyboard_nav = down || up || home || end;
+    // Only keyboard navigation owns a persistent selection. In pointer mode a separator,
+    // disabled row or the backdrop must leave no item highlighted or actionable by Enter.
+    let (pointer, moved) = ctx.input(|input| (input.pointer.hover_pos(), input.pointer.delta() != Vec2::ZERO));
+    menu.keyboard_selection = keyboard_nav || (menu.keyboard_selection && !moved);
+    let hover_items = !menu.keyboard_selection && pointer.is_some_and(|p| panel.contains(p));
+    if !menu.keyboard_selection {
+        menu.selected = None;
+    }
     if down {
         menu.selected = menu.next_enabled(menu.selected, 1);
     }
@@ -295,15 +395,6 @@ pub fn draw(
         menu.selected = menu.next_enabled(None, -1);
     }
     let enter = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter));
-    if enter {
-        let action = menu.selected.and_then(|index| match menu.rows.get(index) {
-            Some(ContextRow::Item(item)) if !item.disabled => item.action.clone(),
-            _ => None,
-        });
-        if action.is_some() {
-            return Outcome { action, close: true };
-        }
-    }
 
     let mut outcome = Outcome {
         action: None,
@@ -313,10 +404,13 @@ pub fn draw(
         .fade_in(false)
         .order(Order::Foreground)
         .fixed_pos(screen.min)
+        .default_size(screen.size())
+        .constrain(false)
         .interactable(true)
         .show(ctx, |ui| {
             ui.multiply_opacity(barehand_ui::motion::appear(ctx, Id::unique("context-menu-enter")));
-            let _ = ui.allocate_exact_size(screen.size(), Sense::hover());
+            ui.set_min_size(screen.size());
+            ui.set_clip_rect(screen);
             let painter = ui.painter().clone();
             let backdrop = ui.interact(screen, Id::unique("context-menu-backdrop"), Sense::click());
             let mark = barehand_ui::motion::mark(ctx, ui.layer_id());
@@ -326,118 +420,55 @@ pub fn draw(
             painter.rect_stroke(panel, PANEL_RADIUS, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
             let _ = ui.interact(panel, Id::unique("context-menu-panel"), Sense::click());
 
-            let mut y = panel.top() + 5.0;
-            if let Some(heading) = &menu.heading {
-                let galley = truncated_line(
-                    ctx,
-                    heading,
-                    FontId::new(11.5, fonts::regular()),
-                    palette.faint,
-                    width - 24.0,
-                );
-                paint_galley_midline_centered(&painter, panel.left() + 12.0, y + 11.0, galley);
-                y += 22.0;
-            }
-            for (index, row) in menu.rows.iter().enumerate() {
-                match row {
-                    ContextRow::Separator => {
-                        painter.rect_filled(
-                            Rect::from_min_size(Pos2::new(panel.left() + 10.0, y + 4.0), Vec2::new(width - 20.0, 1.0)),
-                            0.0,
-                            palette.hair,
-                        );
-                        y += 9.0;
+            menu_rows(ui, panel, Id::unique("context-menu-list"), |ui| {
+                if opening && !keyboard_nav {
+                    ui.scroll_to_cursor_animation(Some(egui::Align::Min), egui::style::ScrollAnimation::none());
+                }
+                if let Some(heading) = &menu.heading {
+                    let (_, row) = ui.allocate_space(Vec2::new(ui.available_width(), 22.0));
+                    widgets::paint_weighted_label(
+                        ui.painter(),
+                        row.shrink2(Vec2::new(7.0, 0.0)),
+                        heading,
+                        11.5,
+                        egui::Align::Min,
+                        palette.faint,
+                        0.0,
+                    );
+                }
+                for (index, row) in menu.rows.iter().enumerate() {
+                    let ContextRow::Item(item) = row else {
+                        super::git_panel::menu_separator(ui, palette);
+                        continue;
+                    };
+                    let (_, rect) = ui.allocate_space(Vec2::new(ui.available_width(), ROW_HEIGHT));
+                    let response = ui.interact(rect, Id::unique(("context-menu-item", index)), Sense::click());
+                    if hover_items && !item.disabled && response.hovered() {
+                        menu.selected = Some(index);
                     }
-                    ContextRow::Item(item) => {
-                        let rect = Rect::from_min_size(
-                            Pos2::new(panel.left() + ITEM_INSET, y),
-                            Vec2::new(width - ITEM_INSET * 2.0, ROW_HEIGHT),
-                        );
-                        let response = ui.interact(rect, Id::unique(("context-menu-item", index)), Sense::click());
-                        let pointer_moved = ctx.input(|input| input.pointer.delta() != Vec2::ZERO);
-                        let selected = !item.disabled
-                            && if pointer_moved && !keyboard_nav {
-                                response.hovered()
-                            } else {
-                                menu.selected == Some(index) || (menu.selected.is_none() && response.hovered())
-                            };
-                        if selected {
-                            menu.selected = Some(index);
-                            let emphasis = if keyboard_nav {
-                                1.0
-                            } else {
-                                barehand_ui::motion::row_hover(ctx, response.id.with("highlight"), true)
-                            };
-                            wash(
-                                &painter,
-                                rect,
-                                theme::MENU_ITEM_RADIUS,
-                                palette.hover.gamma_multiply(emphasis),
-                            );
+                    let selected = menu.selected == Some(index);
+                    if keyboard_nav && selected {
+                        response.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
+                    }
+                    MenuLabel {
+                        text: &item.label,
+                        icon: item.icon,
+                        shortcut: item.shortcut.as_deref(),
+                        disabled: item.disabled,
+                        danger: item.danger,
+                    }
+                    .paint(ui, &response, selected, icons, palette);
+                    if !item.disabled {
+                        if (response.clicked_by(egui::PointerButton::Primary) || (enter && selected))
+                            && let Some(action) = item.action.clone()
+                        {
+                            outcome.action = Some(action);
+                            outcome.close = true;
                         }
-                        let color = if item.disabled {
-                            with_alpha(palette.ink, 0.35)
-                        } else if item.danger {
-                            palette.red
-                        } else {
-                            palette.ink
-                        };
-                        if let Some(icon) = item.icon {
-                            icons.paint_optical(
-                                ctx,
-                                &painter,
-                                icon,
-                                Rect::from_center_size(
-                                    Pos2::new(rect.left() + 18.0, rect.center().y),
-                                    Vec2::splat(15.0),
-                                ),
-                                if item.disabled {
-                                    with_alpha(palette.muted, 0.45)
-                                } else if item.danger {
-                                    palette.red
-                                } else {
-                                    palette.muted
-                                },
-                            );
-                        }
-                        let shortcut = item.shortcut.as_deref().filter(|value| !value.is_empty()).map(|text| {
-                            truncated_line(
-                                ctx,
-                                text,
-                                shortcut_font.clone(),
-                                with_alpha(palette.faint, if item.disabled { 0.4 } else { 1.0 }),
-                                (rect.width() * 0.45).max(0.0),
-                            )
-                        });
-                        let shortcut_left = shortcut
-                            .as_ref()
-                            .map_or(rect.right() - 10.0, |galley| rect.right() - 10.0 - galley.size().x);
-                        let label_left = rect.left() + 36.0;
-                        let gap = if shortcut.is_some() { 12.0 } else { 0.0 };
-                        let label = truncated_line(
-                            ctx,
-                            &item.label,
-                            label_font.clone(),
-                            color,
-                            (shortcut_left - gap - label_left).max(0.0),
-                        );
-                        paint_galley_midline_centered(&painter, label_left, rect.center().y, label);
-                        if let Some(shortcut) = shortcut {
-                            paint_galley_midline_centered(&painter, shortcut_left, rect.center().y, shortcut);
-                        }
-                        if !item.disabled {
-                            if response.clicked_by(egui::PointerButton::Primary)
-                                && let Some(action) = item.action.clone()
-                            {
-                                outcome.action = Some(action);
-                                outcome.close = true;
-                            }
-                            response.on_hover_cursor(CursorIcon::PointingHand);
-                        }
-                        y += ROW_HEIGHT;
+                        response.on_hover_cursor(CursorIcon::PointingHand);
                     }
                 }
-            }
+            });
 
             if !suppress
                 && backdrop.clicked_by(egui::PointerButton::Primary)
@@ -457,18 +488,123 @@ pub fn draw(
     outcome
 }
 
-fn with_alpha(color: Color32, alpha: f32) -> Color32 {
-    Color32::from_rgba_unmultiplied(
-        color.r(),
-        color.g(),
-        color.b(),
-        (color.a() as f32 * alpha.clamp(0.0, 1.0)).round() as u8,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leaving_an_item_clears_pointer_selection_but_a_stationary_pointer_respects_the_keyboard() {
+        let ctx = Context::default();
+        barehand_ui::install(&ctx, false);
+        barehand_ui::motion::set_enabled(&ctx, false);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        let mut menu = ContextMenu::new(Pos2::new(50.0, 50.0));
+        menu.item("One", None, None, ContextAction::Copy("one".into()))
+            .disabled("Unavailable", None, None)
+            .item("Two", None, None, ContextAction::Copy("two".into()));
+        let mut icons = IconCache::new();
+        let mut frame = |events| {
+            let mut action = None;
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |_| {
+                    action = draw(&ctx, screen, &mut menu, Palette::light(), &mut icons, false).action;
+                },
+            )
+            .drop_without_applying_deltas();
+            (menu.selected, action)
+        };
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let point = |i: usize| {
+            egui::Event::PointerMoved(
+                ctx.read_response(Id::unique(("context-menu-item", i)))
+                    .unwrap()
+                    .rect
+                    .center(),
+            )
+        };
+        frame(vec![]);
+        frame(vec![]);
+        assert_eq!(frame(vec![point(0)]).0, Some(0));
+        assert_eq!(frame(vec![key(Key::ArrowDown)]).0, Some(2));
+        assert_eq!(frame(vec![]).0, Some(2));
+        assert_eq!(frame(vec![point(1)]).0, None);
+        assert_eq!(frame(vec![point(2)]).0, Some(2));
+        assert!(matches!(
+            frame(vec![egui::Event::PointerMoved(Pos2::ZERO), key(Key::Enter)]),
+            (None, None)
+        ));
+        assert_eq!(frame(vec![point(0)]).0, Some(0));
+        assert_eq!(frame(vec![egui::Event::PointerGone]).0, None);
+    }
+
+    #[test]
+    fn short_menu_scrolls_to_enabled_commands_and_clips_the_rest() {
+        let ctx = Context::default();
+        barehand_ui::install(&ctx, true);
+        barehand_ui::motion::set_enabled(&ctx, false);
+        widgets::set_always_show_scrollbars(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::new(105.0, 87.0), Vec2::new(202.0, 152.0));
+        let mut menu = ContextMenu::new(screen.right_bottom());
+        menu.heading = Some("Context".into());
+        for index in 0..15 {
+            let label = format!("Command {index}");
+            menu.item(label.clone(), None, None, ContextAction::Copy(label));
+        }
+        menu.separator().disabled("Disabled", None, None);
+        let mut icons = IconCache::new();
+        let mut frame = |key: Option<Key>| {
+            let mut action = None;
+            let mut first_and_last = [false; 2];
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: key
+                        .into_iter()
+                        .map(|key| egui::Event::Key {
+                            key,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: Modifiers::NONE,
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+                |_| {
+                    action = draw(&ctx, screen, &mut menu, Palette::dark(), &mut icons, false).action;
+                    // Inspect the current pass before egui swaps its widget buffers.
+                    first_and_last = [0usize, 14].map(|index| {
+                        ctx.read_response(Id::unique(("context-menu-item", index)))
+                            .is_some_and(|row| row.interact_rect.contains(row.rect.center()))
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            assert!(screen.shrink(7.5).contains_rect(menu.panel));
+            for shape in output.shapes {
+                if matches!(shape.shape, egui::Shape::Text(_)) {
+                    assert!(menu.panel.contains_rect(shape.clip_rect));
+                }
+            }
+            (action, menu.selected, first_and_last)
+        };
+        frame(None);
+        assert_eq!(frame(None).2, [true, false]);
+        assert_eq!(frame(Some(Key::End)).1, Some(14));
+        assert_eq!(frame(None).2, [false, true]);
+        assert!(matches!(frame(Some(Key::Enter)).0, Some(ContextAction::Copy(s)) if s == "Command 14"));
+    }
 
     #[test]
     fn painted_menu_columns_keep_a_gap_and_share_one_midline() {
@@ -558,16 +694,17 @@ mod tests {
                         if let egui::Shape::Text(t) = &shape.shape
                             && t.galley.job.text == expected
                         {
-                            heading_texts.push((
-                                t.galley.job.text.clone(),
-                                t.galley.size().y,
-                            ));
+                            heading_texts.push((t.galley.job.text.clone(), t.galley.size().y));
                         }
                     }
                 }
                 out.textures_delta.clear();
             }
-            assert_eq!(heading_texts.len(), 1, "selection heading should paint once: {heading_texts:?}");
+            assert_eq!(
+                heading_texts.len(),
+                1,
+                "selection heading should paint once: {heading_texts:?}"
+            );
             assert!((heading_texts[0].1 - 15.4).abs() < 2.0, "11.5pt regular caption height");
         }
     }

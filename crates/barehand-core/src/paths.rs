@@ -78,7 +78,9 @@ impl Paths {
 
     /// Create the base directories. Safe to call repeatedly.
     pub fn ensure(&self) -> Result<()> {
-        for dir in [self.root.clone(), self.sessions_dir(), self.logs_dir()] {
+        // `create_dir_all` creates the root as an ancestor of both, so listing it separately
+        // only costs a third directory probe and a clone.
+        for dir in [self.sessions_dir(), self.logs_dir()] {
             std::fs::create_dir_all(&dir).map_err(|e| Error::io(&dir, e))?;
         }
         Ok(())
@@ -88,10 +90,7 @@ impl Paths {
 /// True when `name` is one ordinary path component: no separators, drives, wildcards, reserved
 /// device names, trailing dot/space, or over-long text.
 pub fn is_safe_component(name: &str) -> bool {
-    if name.is_empty() || name.chars().count() > 128 || name.ends_with('.') || name.ends_with(' ') {
-        return false;
-    }
-    if name.starts_with('.') {
+    if name.is_empty() || name.starts_with('.') || name.ends_with(['.', ' ']) || name.chars().nth(128).is_some() {
         return false;
     }
     if name
@@ -101,16 +100,20 @@ pub fn is_safe_component(name: &str) -> bool {
         return false;
     }
     let stem = name
-        .split('.')
-        .next()
-        .unwrap_or(name)
-        .to_ascii_uppercase();
-    !matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7"
-            | "COM8" | "COM9" | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8"
-            | "LPT9"
-    )
+        .split_once('.')
+        .map_or(name, |(stem, _)| stem)
+        .trim_end_matches(' ');
+    if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+    {
+        return false;
+    }
+    // Win32 also recognizes the superscript digits in COM¹/LPT² as device names.
+    !stem.split_at_checked(3).is_some_and(|(kind, number)| {
+        (kind.eq_ignore_ascii_case("COM") || kind.eq_ignore_ascii_case("LPT"))
+            && matches!(number.as_bytes(), [b'1'..=b'9'] | [0xc2, 0xb9 | 0xb2 | 0xb3])
+    })
 }
 
 /// Atomically replace `path` with `bytes`.
@@ -119,42 +122,93 @@ pub fn is_safe_component(name: &str) -> bool {
 /// reader polling the destination therefore sees either the previous complete document or the
 /// new complete document, never a half-written one.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name"))?;
+    PendingReplace::write(path, bytes, true)?.commit()
+}
+
+/// As [`atomic_write`], but never recreate a folder deleted while a save was pending.
+pub fn atomic_replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    PendingReplace::stage(path, bytes)?.commit()
+}
+
+/// Copy using the OS's file-copy semantics without exposing partial data or truncating a
+/// previous destination on failure. The parent must already exist.
+pub fn atomic_copy(source: &Path, destination: &Path) -> std::io::Result<()> {
+    let (pending, file) = PendingReplace::reserve(destination, false)?;
+    drop(file);
+    std::fs::copy(source, &pending.temp)?;
+    pending.commit()
+}
+
+/// A prepared sibling file. Dropping without committing leaves the destination alone.
+pub struct PendingReplace<'a> {
+    path: &'a Path,
+    temp: PathBuf,
+}
+
+impl<'a> PendingReplace<'a> {
+    fn reserve(path: &'a Path, create_parent: bool) -> std::io::Result<(Self, std::fs::File)> {
+        if path.file_name().is_none() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path has no file name",
+            ));
+        }
+        let temp = temp_sibling(path);
+        let file = match std::fs::File::create_new(&temp) {
+            Err(e) if create_parent && e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::File::create_new(&temp)?
+            }
+            result => result?,
+        };
+        Ok((Self { path, temp }, file))
+    }
+
+    fn write(path: &'a Path, bytes: &[u8], create_parent: bool) -> std::io::Result<Self> {
+        use std::io::Write;
+        let (pending, mut file) = Self::reserve(path, create_parent)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(pending)
+    }
+
+    /// Write and flush all bytes before an operation that must not start on a full disk.
+    pub fn stage(path: &'a Path, bytes: &[u8]) -> std::io::Result<Self> {
+        Self::write(path, bytes, false)
+    }
+
+    /// Publish the complete file with a single same-directory rename.
+    pub fn commit(mut self) -> std::io::Result<()> {
+        std::fs::rename(&self.temp, self.path)?;
+        self.temp.clear();
+        Ok(())
+    }
+}
+
+impl Drop for PendingReplace<'_> {
+    fn drop(&mut self) {
+        if !self.temp.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.temp);
+        }
+    }
+}
+
+pub(crate) fn temp_sibling(path: &Path) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let temp = parent.join(format!(
-        ".{name}.{}.{}-{}.tmp",
+    // A short, fixed prefix also works for destinations near the component length limit.
+    path.with_file_name(format!(
+        ".barehand.{}.{}-{}.tmp",
         std::process::id(),
         nonce,
         NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
-    let result = (|| {
-        use std::io::Write;
-        file.write_all(bytes)?;
-        file.flush()?;
-        // Durability matters for the editable transcript: a power loss must not leave a newer
-        // directory entry pointing at data that was never written.
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temp, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    result
+    ))
 }
 
 /// Create (or reopen) an append-only log such as the journal, positioned so the next record starts
@@ -215,13 +269,31 @@ pub fn read_utf8_no_bom(path: &Path) -> Result<String> {
             path.display()
         )));
     }
-    String::from_utf8(bytes)
-        .map_err(|_| Error::invalid(format!("{} is not valid UTF-8", path.display())))
+    String::from_utf8(bytes).map_err(|_| Error::invalid(format!("{} is not valid UTF-8", path.display())))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aborting_a_staged_write_or_a_failed_copy_keeps_the_previous_destination() {
+        let dir = std::env::temp_dir().join(format!("barehand-stage-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("file");
+        std::fs::write(&path, b"old").unwrap();
+        let staged = PendingReplace::stage(&path, b"partial").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        drop(staged);
+        let source = dir.join("input");
+        assert!(atomic_copy(&source, &path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::write(&source, b"new").unwrap();
+        atomic_copy(&source, &path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn failed_atomic_replace_removes_its_temp_file() {
@@ -241,6 +313,21 @@ mod tests {
         assert!(!is_safe_component("a/b"));
         assert!(!is_safe_component(".."));
         assert!(!is_safe_component("CON"));
+        for name in [
+            "nuL .txt",
+            "PRN.out",
+            "CoM9.txt",
+            "LPT¹.foo",
+            "com²",
+            "lpt³",
+            "CONIN$",
+            "ConOut$.log",
+        ] {
+            assert!(!is_safe_component(name), "{name}");
+        }
+        for name in ["com10", "conversations", "LPT0", "COM4a", "项目", "a会话", "abc.1"] {
+            assert!(is_safe_component(name), "{name}");
+        }
         assert!(!is_safe_component("name."));
         assert!(!is_safe_component("a?b"));
         assert!(!is_safe_component(".hidden"));

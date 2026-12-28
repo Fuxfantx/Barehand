@@ -511,17 +511,11 @@ impl Parser {
             // bytes are still decoded as UTF-8 — see the charset notes in this crate.
             (b'(', id) => screen.designate_charset(false, id as char),
             (b')', id) => screen.designate_charset(true, id as char),
-            (b'*', id) | (b'+', id) => {
-                screen.ignore(2);
-                let _ = id;
-            }
+            (b'*' | b'+', _) => screen.ignore(2),
             // `ESC \` is ST with nothing open: legal, and a no-op.
             (0, b'\\') => screen.ignore(1),
             // `ESC F`, `ESC G` and the rest of ECMA-48's escape finals: seen, not used.
-            (i, f) => {
-                screen.ignore(2);
-                let _ = (i, f);
-            }
+            _ => screen.ignore(2),
         }
     }
 
@@ -532,6 +526,7 @@ impl Parser {
             return;
         }
         match b {
+            0x30..=0x3F if self.state == State::CsiIntermediate => self.reject_csi(screen),
             0x30..=0x39 => {
                 // Accumulate, saturating at [`MAX_PARAM`]: `CSI 99999999 H` means "the last row", not a
                 // wrapped column and not "no row given".
@@ -562,12 +557,26 @@ impl Parser {
                 self.reject_csi(screen);
             }
             0x20..=0x2F => {
+                if self.state == State::CsiIntermediate {
+                    self.reject_csi(screen);
+                    return;
+                }
                 self.push_inter(b);
                 self.close_param();
-                self.state = State::CsiIntermediate;
+                if self.state != State::CsiIgnore {
+                    self.state = State::CsiIntermediate;
+                }
             }
             0x40..=0x7E => {
-                self.close_param();
+                if self.state != State::CsiIntermediate {
+                    self.close_param();
+                }
+                if self.state == State::CsiIgnore {
+                    screen.ignore(1);
+                    self.reset_sequence();
+                    self.state = State::Ground;
+                    return;
+                }
                 // The sequence is copied out before the reset, so the dispatcher sees exactly what arrived
                 // and the parser is clean for whatever comes next.
                 let c = Csi {
@@ -625,18 +634,10 @@ impl Parser {
         }
     }
 
-    /// Parameter `i`, or `default` when it was omitted or absent.
-    #[must_use]
-    fn param(p: &[u16; MAX_PARAMS], n: usize, i: usize, default: u16) -> u16 {
-        match p.get(i) {
-            Some(&v) if i < n && v != OMITTED => v,
-            _ => default,
-        }
-    }
-
     /// `ESC [ <private> <params> <inter> <final>`.
     fn csi_final(&mut self, screen: &mut Screen, c: Csi) {
-        let one = |i: usize, d: u16| Self::param(&c.params, c.n, i, d);
+        let one = |i: usize, d: u16| param_at(&c.params, c.n, i, d);
+        let count = one(0, 1).max(1);
 
         // An intermediate selects a different family with the same final byte.
         if c.inter != 0 {
@@ -648,9 +649,9 @@ impl Parser {
                         None => screen.ignore(2),
                     }
                 }
-                (b'"', b'p') => {
+                (b'"', b'p' | b'q') => {
                     // DECSCA: mark the pen protected, which `DECSEL` then spares.
-                    let on = one(0, 0) != 0;
+                    let on = one(0, 0) == 1;
                     screen.with_pen(move |a| {
                         if on {
                             a.set(flag::PROTECTED);
@@ -660,19 +661,12 @@ impl Parser {
                     });
                 }
                 (b'!', b'p') => screen.soft_reset(),
-                (b'$', b'p') => {
-                    // DECRQSS: the program asked us to echo a setting back. Answering in the legal shape
-                    // (with an invalid parameter) is what unblocks a program that waits for any reply;
-                    // `0$r` says "no such parameter to report", which is true for everything we do not
-                    // restorable-store.
-                    screen.reply(b"\x1b[P0$r0;1\x1b\\");
-                    screen.ignore(2);
-                }
+                (b'$', b'p') => screen.report_mode(one(0, 0), c.private),
                 (b' ', b't') => {
                     screen.ignore(2);
                     screen.emit(TermEvent::Unsupported("DEC locator / DECRQM space-t"));
                 }
-                (b'"', b'q') | (b'"', b'|') => {
+                (b'"', b'|') => {
                     screen.ignore(2);
                     screen.emit(TermEvent::Unsupported("DECSCS / DECUDK"));
                 }
@@ -687,20 +681,21 @@ impl Parser {
         match c.fin {
             // Cursor movement. All clamped inside the screen by the screen, so a parameter of 65 535 is
             // simply "as far as it goes".
-            b'A' => screen.move_cursor(-i32::from(one(0, 1)), 0),
-            b'B' => screen.move_cursor(i32::from(one(0, 1)), 0),
-            b'C' => screen.move_cursor(0, i32::from(one(0, 1))),
-            b'D' => screen.move_cursor(0, -i32::from(one(0, 1))),
-            // CNP and CNU: the column is kept because `move_cursor` takes a *delta* in both axes and a
-            // zero column delta leaves it exactly where it was.
-            b'E' => screen.move_cursor(i32::from(one(0, 1)), 0),
-            b'F' => screen.move_cursor(-i32::from(one(0, 1)), 0),
+            b'A' => screen.move_cursor(-i32::from(count), 0),
+            b'B' | b'e' => screen.move_cursor(i32::from(count), 0),
+            b'C' | b'a' => screen.move_cursor(0, i32::from(count)),
+            b'D' => screen.move_cursor(0, -i32::from(count)),
+            b'E' | b'F' => {
+                let delta = if c.fin == b'E' {
+                    i32::from(count)
+                } else {
+                    -i32::from(count)
+                };
+                screen.move_cursor(delta, 0);
+                screen.carriage_return();
+            }
             b'd' => screen.set_row(one(0, 1)),
-            b'e' => screen.move_cursor(i32::from(one(0, 1)), 0),
             b'`' | b'G' => screen.set_col(one(0, 1)),
-            b'a' => screen.move_cursor(0, i32::from(one(0, 1))),
-            b',' => screen.move_cursor(0, -i32::from(one(0, 1))),
-            b'+' => screen.move_cursor(0, i32::from(one(0, 1))),
             b'H' | b'f' => screen.set_position(one(0, 1), one(1, 1)),
             b'c' => match c.private {
                 b'>' => screen.report_secondary_attributes(),
@@ -733,16 +728,18 @@ impl Parser {
                     screen.erase_line(one(0, 0));
                 }
             }
-            b'L' => screen.insert_lines(one(0, 1)),
-            b'M' => screen.delete_lines(one(0, 1)),
-            b'@' => screen.insert_cells(usize::from(one(0, 1))),
-            b'P' => screen.delete_cells(usize::from(one(0, 1))),
-            b'X' => screen.erase_cells(usize::from(one(0, 1))),
-            b'Z' => screen.tab_back(one(0, 1)),
+            b'L' => screen.insert_lines(count),
+            b'M' => screen.delete_lines(count),
+            b'S' if c.private == 0 => screen.scroll_region_up(usize::from(count)),
+            b'T' if c.private == 0 && c.n <= 1 => screen.scroll_region_down(usize::from(count)),
+            b'@' => screen.insert_cells(usize::from(count)),
+            b'P' => screen.delete_cells(usize::from(count)),
+            b'X' => screen.erase_cells(usize::from(count)),
+            b'Z' => screen.tab_back(count),
             b'I' => {
                 // CHT: n tabs forward. Bounded by the width, since a tab cannot advance more rows of stops
                 // than there are columns.
-                for _ in 0..one(0, 1).min(screen.cols()) {
+                for _ in 0..count.min(screen.cols()) {
                     screen.tab_forward();
                 }
             }
@@ -751,7 +748,8 @@ impl Parser {
                     screen.ignore(2);
                     screen.emit(TermEvent::Unsupported("DECSCRPM"));
                 } else {
-                    screen.set_region(one(0, 1), one(1, screen.rows()));
+                    let bottom = one(1, screen.rows());
+                    screen.set_region(count, if bottom == 0 { screen.rows() } else { bottom });
                 }
             }
             b'g' => screen.clear_tab_stops(one(0, 0)),
@@ -764,7 +762,7 @@ impl Parser {
                     screen.ignore(1);
                 }
                 for i in 0..c.n {
-                    let m = Self::param(&c.params, c.n, i, OMITTED);
+                    let m = param_at(&c.params, c.n, i, OMITTED);
                     if m != OMITTED {
                         screen.set_mode(c.private, m, on);
                     }
@@ -814,7 +812,7 @@ impl Parser {
                 // DECRQM: report a mode. Answering the ones we model is what stops a probing program waiting.
                 screen.report_mode(one(0, 0), c.private);
             }
-            b'b' => screen.repeat_last(one(0, 1)),
+            b'b' => screen.repeat_last(count),
             b'~' => {
                 // `CSI Pn ~` is a keyboard-status report from the *input* side in some terminals; from the
                 // output side it is unassigned.
@@ -1042,22 +1040,10 @@ impl Parser {
         };
         // Parameters are `key=value` pairs joined by `:`. Only `id` is defined by the specification, but a
         // future key must not invalidate the link, so unknown ones are read past and dropped.
-        let mut id: Option<String> = None;
-        for kv in params.split(':') {
-            if let Some((k, v)) = kv.split_once('=')
-                && k == "id"
-                && !v.is_empty()
-            {
-                id = Some(v.to_owned());
-            }
-        }
-        let url = url.trim();
-        if url.is_empty() {
-            // The closing form: every cell written from here on is unlinked.
-            screen.set_hyperlink(None, None);
-            return;
-        }
-        screen.set_hyperlink(Some(url), id);
+        let id = params
+            .rsplit(':')
+            .find_map(|kv| kv.strip_prefix("id=").filter(|v| !v.is_empty()));
+        screen.set_hyperlink(Some(url.trim()), id);
     }
 }
 

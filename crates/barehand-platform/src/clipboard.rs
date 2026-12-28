@@ -4,11 +4,16 @@ use std::path::PathBuf;
 
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT, CF_WAVE};
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+
+/// Observe changes without opening or reading the clipboard. Zero means unavailable.
+pub fn sequence_number() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
 
 /// Read the clipboard's Unicode text, when it has any.
 pub fn read_text() -> Result<String, String> {
@@ -17,13 +22,16 @@ pub fn read_text() -> Result<String, String> {
 }
 
 fn read_text_inner() -> Result<String, String> {
+    // A producer's HGLOBAL allocation size is not a string length: cap the scan so a block with
+    // no NUL terminator cannot make the UI walk gigabytes of memory on a paste.
+    const MAX_TEXT_BYTES: usize = 64 * 1024 * 1024;
     // SAFETY: called while ClipboardSession holds the clipboard open on this thread.
     unsafe {
         let handle =
             GetClipboardData(CF_UNICODETEXT.0 as u32).map_err(|error| format!("The clipboard has no text: {error}"))?;
         let shared = HGLOBAL(handle.0);
-        let size = GlobalSize(shared);
-        if size == 0 {
+        let size = GlobalSize(shared).min(MAX_TEXT_BYTES);
+        if size < 2 {
             return Ok(String::new());
         }
         let pointer = GlobalLock(shared);
@@ -40,72 +48,114 @@ fn read_text_inner() -> Result<String, String> {
 
 /// Put an image on the clipboard as a 24-bit device-independent bitmap.
 pub fn copy_image(bytes: &[u8]) -> Result<(), String> {
-    let image = image::load_from_memory(bytes)
-        .map_err(|error| format!("The image could not be decoded: {error}"))?
-        .into_rgba8();
-    let (width, height) = image.dimensions();
-    if width == 0 || height == 0 {
-        return Err("The image is empty.".to_owned());
-    }
-    let dib = build_dib(&image);
-    // Allocate and populate before clearing the previous clipboard. Only SetClipboardData
-    // transfers ownership; every earlier failure must free our allocation.
-    // SAFETY: the allocation is held exclusively on this thread, and unlocked before publication.
-    unsafe {
-        let memory = GlobalAlloc(GMEM_MOVEABLE, dib.len())
-            .map_err(|error| format!("The clipboard memory could not be allocated: {error}"))?;
-        let result = (|| {
-            let pointer = GlobalLock(memory);
-            if pointer.is_null() {
-                return Err("The clipboard memory could not be locked.".to_owned());
-            }
-            // SAFETY: `pointer` points at `dib.len()` writable bytes from the allocation above.
-            std::ptr::copy_nonoverlapping(dib.as_ptr(), pointer.cast::<u8>(), dib.len());
-            let _ = GlobalUnlock(memory);
-            // EmptyClipboard needs a window owner when followed by SetClipboardData.
-            let owner = windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow();
-            OpenClipboard(Some(owner)).map_err(|error| format!("The clipboard could not be opened: {error}"))?;
-            let _session = ClipboardSession;
-            EmptyClipboard().map_err(|error| format!("The clipboard could not be cleared: {error}"))?;
-            // SAFETY: memory is a live HGLOBAL and the system owns it after this succeeds.
-            SetClipboardData(CF_DIB.0 as u32, Some(HANDLE(memory.0)))
-                .map_err(|error| format!("The image could not be placed on the clipboard: {error}"))?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = GlobalFree(Some(memory));
-        }
-        result
+    prepare_image(bytes)?.copy()
+}
+
+/// An owned, unlocked DIB. Dropping a cancelled copy frees it without touching the clipboard.
+pub struct PreparedImage(HGLOBAL);
+
+// SAFETY: a movable global allocation belongs to the process, not an apartment or thread.
+// Only the unique owner can publish/free it, and no locked pointer escapes preparation.
+unsafe impl Send for PreparedImage {}
+
+impl Drop for PreparedImage {
+    fn drop(&mut self) {
+        let _ = unsafe { GlobalFree(Some(self.0)) };
     }
 }
 
-/// Build a 24-bit CF_DIB: a 40-byte BITMAPINFOHEADER followed by bottom-up BGR rows padded to
-/// four bytes. A 24-bit DIB avoids the alpha ambiguity some Windows consumers have with 32-bit
-/// BI_RGB images.
-pub(crate) fn build_dib(image: &image::RgbaImage) -> Vec<u8> {
-    let (width, height) = image.dimensions();
-    let (wide, tall) = (width as usize, height as usize);
-    let row = wide * 3;
-    let stride = row.next_multiple_of(4);
-    let mut out = Vec::with_capacity(40 + stride * tall);
-    out.extend_from_slice(&40u32.to_le_bytes());
-    out.extend_from_slice(&(width as i32).to_le_bytes());
-    out.extend_from_slice(&(height as i32).to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&24u16.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&((stride * tall) as u32).to_le_bytes());
-    for _ in 0..4 {
-        out.extend_from_slice(&0u32.to_le_bytes());
+impl PreparedImage {
+    /// Publish on the UI thread. No decoding, pixel copies or allocation under the clipboard lock.
+    pub fn copy(self) -> Result<(), String> {
+        self.publish(None).map(|_| ())
     }
-    // Rows are copied bottom-up in one pass per row instead of per channel per pixel.
-    for pixels in image.rows().rev() {
-        for pixel in pixels {
-            out.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+
+    /// Publish a worker result only if no newer clipboard operation or loss of focus intervened.
+    pub fn copy_if_unchanged(self, expected: u32) -> Result<bool, String> {
+        self.publish(Some(expected))
+    }
+
+    fn publish(self, expected: Option<u32>) -> Result<bool, String> {
+        if expected == Some(0) {
+            return Ok(false);
         }
-        out.resize(out.len() + (stride - row), 0);
+        // EmptyClipboard with a null owner would discard the old data and prevent publication.
+        let owner = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() };
+        if expected.is_some()
+            && (owner.0.is_null() || unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } != owner)
+        {
+            return Ok(false);
+        }
+        if owner.0.is_null() {
+            return Err("The image could not be copied without an active window.".into());
+        }
+        // SAFETY: this thread owns the active window and closes the clipboard on every exit.
+        unsafe {
+            OpenClipboard(Some(owner)).map_err(|error| format!("The clipboard could not be opened: {error}"))?;
+            let _session = ClipboardSession;
+            // The check and EmptyClipboard must be in the same open session.
+            if expected.is_some_and(|seq| seq != sequence_number()) {
+                return Ok(false);
+            }
+            EmptyClipboard().map_err(|error| format!("The clipboard could not be cleared: {error}"))?;
+            SetClipboardData(CF_DIB.0 as u32, Some(HANDLE(self.0.0)))
+                .map_err(|error| format!("The image could not be placed on the clipboard: {error}"))?;
+            // Only a successful SetClipboardData transfers ownership to Windows.
+            std::mem::forget(self);
+        }
+        Ok(true)
     }
-    out
+}
+
+/// Decode and encode directly into the final global allocation, suitable for a media worker.
+pub fn prepare_image(bytes: &[u8]) -> Result<PreparedImage, String> {
+    let image = image::load_from_memory(bytes).map_err(|error| format!("The image could not be decoded: {error}"))?;
+    let (width, height) = (image.width(), image.height());
+    if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
+        return Err("The image has invalid dimensions.".into());
+    }
+    let stride = (width as usize * 3).next_multiple_of(4);
+    let size = stride * height as usize;
+    if size > u32::MAX as usize {
+        return Err("The image is too large for a clipboard bitmap.".into());
+    }
+    // Preserve the decoder's RGB/RGBA storage where possible; alpha is not part of a 24-bit DIB.
+    let (pixels, channels) = match image {
+        image::DynamicImage::ImageRgba8(rgba) => (rgba.into_raw(), 4),
+        other => (other.into_rgb8().into_raw(), 3),
+    };
+    // SAFETY: the allocation is zeroed (including header fields and row padding) and exclusively
+    // owned. The locked slice never escapes, and the HGLOBAL is unlocked before it can be sent.
+    unsafe {
+        let memory = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 40 + size)
+            .map_err(|error| format!("The clipboard memory could not be allocated: {error}"))?;
+        let prepared = PreparedImage(memory);
+        let pointer = GlobalLock(memory);
+        if pointer.is_null() {
+            return Err("The clipboard memory could not be locked.".to_owned());
+        }
+        let out = std::slice::from_raw_parts_mut(pointer.cast::<u8>(), 40 + size);
+        write_dib(out, width, height, &pixels, channels);
+        let _ = GlobalUnlock(memory);
+        Ok(prepared)
+    }
+}
+
+/// Write a BITMAPINFOHEADER and bottom-up BGR rows into a zeroed, DWORD-padded buffer.
+fn write_dib(out: &mut [u8], width: u32, height: u32, pixels: &[u8], channels: usize) {
+    let size = out.len() - 40;
+    out[..4].copy_from_slice(&40u32.to_le_bytes());
+    out[4..8].copy_from_slice(&width.to_le_bytes());
+    out[8..12].copy_from_slice(&height.to_le_bytes());
+    out[12..14].copy_from_slice(&1u16.to_le_bytes());
+    out[14..16].copy_from_slice(&24u16.to_le_bytes());
+    out[20..24].copy_from_slice(&(size as u32).to_le_bytes());
+    let rows = pixels.chunks_exact(width as usize * channels).rev();
+    for (dst, src) in out[40..].chunks_exact_mut(size / height as usize).zip(rows) {
+        for (bgr, rgb) in dst.as_chunks_mut::<3>().0.iter_mut().zip(src.chunks_exact(channels)) {
+            *bgr = [rgb[2], rgb[1], rgb[0]];
+        }
+    }
 }
 
 /// One selected clipboard format. DIB decoding and encoding must happen *after* the global
@@ -160,9 +210,11 @@ impl ClipboardContent {
             };
         };
         let files = read_files_inner().unwrap_or_default();
-        let image_png = read_image_png_inner().ok().flatten();
+        let image = read_native_image();
         let audio_wav = read_audio_wav_inner();
         let text = read_text_inner().unwrap_or_default();
+        drop(_session);
+        let image_png = image_png(image).ok().flatten();
         Self {
             files,
             image_png,
@@ -247,8 +299,11 @@ fn read_files_inner() -> Result<Vec<PathBuf>, String> {
 
 /// A PNG-encoded image on the clipboard, from native `"PNG"` or `CF_DIB`/`CF_DIBV5`.
 pub fn read_image_png() -> Result<Option<Vec<u8>>, String> {
-    let _session = ClipboardSession::open()?;
-    read_image_png_inner()
+    let image = {
+        let _session = ClipboardSession::open()?;
+        read_native_image()
+    };
+    image_png(image)
 }
 
 fn read_native_image() -> Option<ClipboardImage> {
@@ -270,8 +325,8 @@ fn read_native_image() -> Option<ClipboardImage> {
     None
 }
 
-fn read_image_png_inner() -> Result<Option<Vec<u8>>, String> {
-    match read_native_image() {
+fn image_png(image: Option<ClipboardImage>) -> Result<Option<Vec<u8>>, String> {
+    match image {
         None => Ok(None),
         Some(ClipboardImage::Png(bytes)) => Ok(Some(bytes)),
         Some(ClipboardImage::Dib(bytes)) => {
@@ -429,6 +484,41 @@ pub fn dib_to_rgba(dib: &[u8]) -> Option<image::RgbaImage> {
 mod tests {
     use super::*;
 
+    fn build_dib(image: &image::RgbaImage) -> Vec<u8> {
+        let (width, height) = image.dimensions();
+        let stride = (width as usize * 3).next_multiple_of(4);
+        let mut out = vec![0; 40 + stride * height as usize];
+        write_dib(&mut out, width, height, image.as_raw(), 4);
+        out
+    }
+
+    #[test]
+    fn worker_prepares_rgb_and_rgba_without_opening_the_clipboard() {
+        for channels in [3, 4] {
+            let prepared = std::thread::spawn(move || {
+                let image = image::RgbaImage::from_fn(3, 2, |x, y| image::Rgba([10 + x as u8, 20 + y as u8, 30, 88]));
+                let expected = build_dib(&image);
+                let mut image = image::DynamicImage::ImageRgba8(image);
+                if channels == 3 {
+                    image = image.into_rgb8().into();
+                }
+                let mut encoded = std::io::Cursor::new(Vec::new());
+                image.write_to(&mut encoded, image::ImageFormat::Png).unwrap();
+                (prepare_image(encoded.get_ref()).unwrap(), expected)
+            });
+            let (prepared, expected) = prepared.join().unwrap();
+            // Inspect only our private, still-unpublished allocation.
+            unsafe {
+                let ptr = GlobalLock(prepared.0);
+                assert!(!ptr.is_null());
+                assert_eq!(std::slice::from_raw_parts(ptr.cast::<u8>(), expected.len()), expected);
+                let _ = GlobalUnlock(prepared.0);
+            }
+            assert!(!prepared.copy_if_unchanged(0).unwrap());
+        }
+        assert!(prepare_image(b"invalid").is_err());
+    }
+
     #[test]
     fn every_dib_row_is_bottom_up_bgr_and_padded_to_four_bytes() {
         for (width, height) in [(1, 1), (2, 2), (3, 4), (5, 3)] {
@@ -497,5 +587,42 @@ mod tests {
         let decoded = dib_to_rgba(&dib).unwrap();
         assert_eq!(decoded.dimensions(), (2, 2));
         assert_eq!(decoded.get_pixel(0, 0).0, [10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn dib_palette_bounds_top_down_orientation_and_bitfield_masks_are_checked() {
+        // 8-bit top-down 2x2 image: 40-byte BITMAPINFOHEADER + 2 palette entries + two 4-byte rows.
+        let mut pal = vec![0u8; 56];
+        pal[0..4].copy_from_slice(&40u32.to_le_bytes());
+        pal[4..8].copy_from_slice(&2i32.to_le_bytes());
+        pal[8..12].copy_from_slice(&(-2i32).to_le_bytes()); // top-down
+        pal[12..14].copy_from_slice(&1u16.to_le_bytes());
+        pal[14..16].copy_from_slice(&8u16.to_le_bytes());
+        pal[20..24].copy_from_slice(&8u32.to_le_bytes()); // sizeImage
+        pal[32..36].copy_from_slice(&2u32.to_le_bytes()); // clrUsed = 2
+        pal[40..44].copy_from_slice(&[10, 20, 30, 0]); // palette 0: BGR
+        pal[44..48].copy_from_slice(&[40, 50, 60, 0]); // palette 1: BGR
+        pal[52..56].copy_from_slice(&[1, 1, 0, 0]); // row 1 uses palette 1
+        assert!(dib_to_rgba(&pal[..55]).is_none(), "truncated last row");
+        pal[52] = 2; // palette index 2 is outside clrUsed = 2
+        assert!(dib_to_rgba(&pal).is_none());
+        pal[52] = 1;
+        let decoded = dib_to_rgba(&pal).expect("valid 2-entry top-down palette");
+        assert_eq!(decoded.get_pixel(0, 0).0, [30, 20, 10, 255]);
+        assert_eq!(decoded.get_pixel(0, 1).0, [60, 50, 40, 255]);
+
+        // 32-bit BI_BITFIELDS with non-contiguous red mask is rejected.
+        let mut bf = vec![0u8; 56];
+        bf[0..4].copy_from_slice(&40u32.to_le_bytes());
+        bf[4..8].copy_from_slice(&1i32.to_le_bytes());
+        bf[8..12].copy_from_slice(&1i32.to_le_bytes());
+        bf[12..14].copy_from_slice(&1u16.to_le_bytes());
+        bf[14..16].copy_from_slice(&32u16.to_le_bytes());
+        bf[16..20].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+        bf[20..24].copy_from_slice(&4u32.to_le_bytes());
+        bf[40..44].copy_from_slice(&0x0011_0000u32.to_le_bytes()); // non-contiguous red mask
+        bf[44..48].copy_from_slice(&0x0000_ff00u32.to_le_bytes());
+        bf[48..52].copy_from_slice(&0x0000_00ffu32.to_le_bytes());
+        assert!(dib_to_rgba(&bf).is_none());
     }
 }

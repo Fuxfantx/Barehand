@@ -1,5 +1,6 @@
 //! Quick switcher, activity, workspace, session menus and the small management dialogs.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -15,8 +16,9 @@ use egui::{
     Ui, Vec2,
 };
 
-use crate::gui::git_panel::{QuickAction, QuickKind};
+use crate::gui::git_panel::{QuickAction, QuickKind, menu_separator};
 use crate::gui::i18n::t;
+use crate::gui::{context_menu, dropdown};
 
 use super::shortcuts::{KeyBindings, ShortcutAction};
 use super::{App, with_alpha};
@@ -24,7 +26,8 @@ use barehand_ui::widgets::{self, ButtonKind};
 
 pub struct PaletteState {
     query: String,
-    last_query: String,
+    choices: Vec<Choice>,
+    source: Option<(u64, Language, bool, bool)>,
     selected: usize,
     focus: bool,
     last_pointer: Option<Pos2>,
@@ -35,7 +38,8 @@ impl PaletteState {
     pub fn new() -> Self {
         Self {
             query: String::new(),
-            last_query: String::new(),
+            choices: Vec::new(),
+            source: None,
             selected: 0,
             focus: true,
             last_pointer: None,
@@ -46,18 +50,57 @@ impl PaletteState {
     pub fn refocus(&mut self) {
         self.focus = true;
     }
+
+    pub(super) fn invalidate(&mut self) {
+        self.source = None;
+    }
+
+    fn refresh(&mut self, app: &mut App, ctx: &Context, width: f32) {
+        let sidebar = if width <= 760.0 {
+            app.nav_open
+        } else {
+            app.sidebar_docked(width)
+        };
+        let published = app
+            .palette_search
+            .update(ctx, &app.store, &self.query, &app.cfg.projects);
+        let key = (
+            app.session_revision,
+            app.cfg.language,
+            sidebar,
+            app.palette_search.result.is_some(),
+        );
+        if published || self.source != Some(key) {
+            self.choices = palette_choices(app, &self.query, sidebar);
+            self.source = Some(key);
+        }
+    }
 }
 
 pub struct RenameState {
-    session_id: String,
+    target: RenameTarget,
     title: String,
     focus: bool,
+}
+
+#[derive(Debug, Hash)]
+enum RenameTarget {
+    Session(String),
+    Project(String),
 }
 
 impl RenameState {
     pub fn new(session_id: &str, title: &str) -> Self {
         Self {
-            session_id: session_id.to_owned(),
+            target: RenameTarget::Session(session_id.to_owned()),
+            title: title.to_owned(),
+            focus: true,
+        }
+    }
+
+    pub(super) fn project(path: String, title: &str) -> Self {
+        Self {
+            target: RenameTarget::Project(path),
             title: title.to_owned(),
             focus: true,
         }
@@ -236,6 +279,7 @@ enum MenuKind {
 #[derive(Clone)]
 enum MenuAction {
     Rename(String),
+    RenameProject(String),
     Pin(String, bool),
     MarkUnread(String),
     Archive(String),
@@ -265,7 +309,7 @@ enum MenuEntry {
 
 fn menu_entry_icon(action: Option<&MenuAction>) -> Option<&'static str> {
     Some(match action? {
-        MenuAction::Rename(_) => "pencil",
+        MenuAction::Rename(_) | MenuAction::RenameProject(_) => "pencil",
         MenuAction::Pin(_, _) => "pin",
         MenuAction::MarkUnread(_) => "unread",
         MenuAction::Archive(_) => "archive",
@@ -445,51 +489,44 @@ fn draw_palette(app: &mut App, ctx: &Context, screen: Rect) {
     };
     let suppress = app.overlay_suppress;
     let input_id = Id::unique("command-palette-input");
-    app.palette_search
-        .update(ctx, &app.store, &state.query, &app.cfg.projects);
-    let mut choices = palette_choices(app, &state);
+    state.refresh(app, ctx, screen.width());
     let title_line = 12.0 * 1.45;
     let status_line = 12.0 * 1.45;
     let fixed = 14.0 + title_line + 10.0 + 42.0 + 10.0 + 10.0 + status_line + 10.0;
-    let panel = palette_panel(screen, fixed, choices_height(&choices));
-    let title_top = panel.top() + 14.0 + 2.0;
+    let panel = palette_panel(screen, fixed, choices_height(&state.choices));
+    // 14 px above the title matches `fixed`'s leading 14, so the results viewport gets the full
+    // height the choices were measured for.
+    let title_top = panel.top() + 14.0;
     let input_rect = Rect::from_min_size(
         Pos2::new(panel.left() + 14.0, title_top + title_line + 10.0),
-        Vec2::new(panel.width() - 28.0, 42.0),
+        Vec2::new((panel.width() - 28.0).max(0.0), 42.0),
     );
     let results_top = input_rect.bottom() + 10.0;
     let status_top = panel.bottom() - 10.0 - status_line;
-    let results_rect = Rect::from_min_max(
+    let results_rect = Rect::from_min_size(
         Pos2::new(panel.left() + 8.0, results_top),
-        Pos2::new(panel.right() - 8.0, status_top - 10.0),
+        Vec2::new(
+            (panel.width() - 16.0).max(0.0),
+            (status_top - 10.0 - results_top).max(0.0),
+        ),
     );
 
-    // Keys are consumed before the field is added, so its caret does not take the arrows.
+    // Keys are consumed before the field is added, so its caret does not take the arrows. The
+    // arrow and Enter *intent* is recorded here and resolved after the field has taken this
+    // batch's edits and the choices have been rebuilt from the new query.
     let input_active = state.focus || ctx.memory(|memory| memory.has_focus(input_id));
     if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, egui::Key::Escape)) {
         app.command_palette = None;
         return;
     }
     let mut action: Option<PaletteAction> = None;
+    let mut enter = false;
+    let mut step: i32 = 0;
     if input_active {
         let down = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, egui::Key::ArrowDown));
         let up = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, egui::Key::ArrowUp));
-        let enter = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, egui::Key::Enter));
-        if (down || up) && !choices.is_empty() {
-            if down {
-                state.selected = (state.selected + 1).min(choices.len() - 1);
-            } else {
-                state.selected = state.selected.saturating_sub(1);
-            }
-            state.scroll_selected = true;
-        }
-        if enter && let Some(choice) = choices.get(state.selected) {
-            action = Some(choice.action.clone());
-        }
-    }
-    if let Some(action) = action.take() {
-        apply_palette_action(app, &action, screen.width());
-        return;
+        enter = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, egui::Key::Enter));
+        step = i32::from(down) - i32::from(up);
     }
 
     let mut close = false;
@@ -519,7 +556,7 @@ fn draw_palette(app: &mut App, ctx: &Context, screen: Rect) {
                 FontId::new(12.0, fonts::named(fonts::SEMIBOLD)),
                 palette.muted,
             );
-            painter.galley(Pos2::new(panel.left() + 18.0, title_top), title, Color32::PLACEHOLDER);
+            painter.galley(Pos2::new(panel.left() + 14.0, title_top), title, Color32::PLACEHOLDER);
 
             if state.focus {
                 ctx.memory_mut(|memory| memory.request_focus(input_id));
@@ -531,8 +568,9 @@ fn draw_palette(app: &mut App, ctx: &Context, screen: Rect) {
                 .frame(egui::Frame::NONE.inner_margin(egui::Margin {
                     left: 14,
                     right: 14,
-                    top: 12,
-                    bottom: 12,
+                    // A 42 px field holding a 15 px font needs 22 px of line room, so 10 top/bottom.
+                    top: 10,
+                    bottom: 10,
                 }))
                 .font(FontId::new(15.0, fonts::regular()))
                 .text_color(palette.ink)
@@ -545,7 +583,7 @@ fn draw_palette(app: &mut App, ctx: &Context, screen: Rect) {
                     .color(palette.faint),
                 )
                 .desired_width(f32::INFINITY);
-            let _ = ui.put(input_rect, edit);
+            let edited = ui.put(input_rect, edit).changed();
             if ctx.memory(|memory| memory.has_focus(input_id)) {
                 state.focus = false;
             } else if state.focus {
@@ -561,18 +599,27 @@ fn draw_palette(app: &mut App, ctx: &Context, screen: Rect) {
                 );
             }
 
-            if state.query != state.last_query {
-                state.last_query = state.query.clone();
+            if edited {
                 state.selected = 0;
                 state.scroll_selected = true;
-                app.palette_search
-                    .update(ctx, &app.store, &state.query, &app.cfg.projects);
-                choices = palette_choices(app, &state);
+                state.invalidate();
+                state.refresh(app, ctx, screen.width());
             }
+            let choices = &state.choices;
             if choices.is_empty() {
                 state.selected = 0;
-            } else if state.selected >= choices.len() {
-                state.selected = choices.len() - 1;
+            } else {
+                // Arrows and Enter act on the list the current query just produced, so a paste and
+                // Enter in one batch opens the new query's match instead of the old highlight.
+                if step != 0 {
+                    let next = state.selected as i32 + step;
+                    state.selected = next.clamp(0, choices.len() as i32 - 1) as usize;
+                    state.scroll_selected = true;
+                }
+                state.selected = state.selected.min(choices.len() - 1);
+                if enter {
+                    action = Some(choices[state.selected].action.clone());
+                }
             }
             let pointer = ctx.pointer_interact_pos();
             ui.scope_builder(
@@ -614,7 +661,9 @@ fn draw_palette(app: &mut App, ctx: &Context, screen: Rect) {
                                 }
                                 let selected = state.selected == choice_index;
                                 if selected && state.scroll_selected {
-                                    ui.scroll_to_rect(rect, Some(Align::Center));
+                                    // Keyboard selection reveals the row immediately; travel is
+                                    // only for the log jump, which uses `motion::travel`.
+                                    widgets::scroll_to_rect_now(ui, rect, Align::Center);
                                 }
                                 if ui.is_rect_visible(rect) {
                                     widgets::paint_row(ui, rect, &response, selected, palette);
@@ -652,8 +701,8 @@ fn draw_palette(app: &mut App, ctx: &Context, screen: Rect) {
                 .to_owned()
             };
             let status_rect = Rect::from_min_max(
-                Pos2::new(panel.left() + 18.0, status_top),
-                Pos2::new(panel.right() - 18.0, status_top + status_line),
+                Pos2::new(panel.left() + 14.0, status_top),
+                Pos2::new(panel.right() - 14.0, status_top + status_line),
             );
             let status = widgets::truncated_line(
                 ctx,
@@ -738,9 +787,10 @@ fn paint_choice(painter: &egui::Painter, ctx: &Context, palette: Palette, rect: 
     }
 }
 
-fn palette_choices(app: &App, state: &PaletteState) -> Vec<Choice> {
+fn palette_choices(app: &App, query: &str, sidebar_visible: bool) -> Vec<Choice> {
+    use crate::gui::search::{contains_lower, newest_first};
     let language = app.cfg.language;
-    let query = state.query.trim().to_lowercase();
+    let query = query.trim().to_lowercase();
     let hits: HashMap<&str, &str> = app
         .palette_search
         .result
@@ -759,37 +809,26 @@ fn palette_choices(app: &App, state: &PaletteState) -> Vec<Choice> {
             .as_ref()
             .map_or(&app.sessions[..], |result| &result.sessions)
     };
-    let mut sessions: Vec<&SessionMeta> = catalogue.iter().collect();
-    sessions.sort_by(|a, b| b.updated.total_cmp(&a.updated));
-    let mut session_choices = Vec::new();
-    for session in &sessions {
+    let names = super::projects::SearchNames::new(&app.cfg.projects, &app.ui_state);
+    for session in newest_first(catalogue) {
         let title = if session.title.trim().is_empty() {
             t(language, "(no title)", "（无标题）")
         } else {
             session.title.as_str()
         };
         let line = hits.get(session.id.as_str()).map(|line| (*line).to_owned());
-        if !query.is_empty() && !title.to_lowercase().contains(&query) && line.is_none() {
+        let (project, project_matches) = names.session(session, &query);
+        if line.is_none() && !contains_lower(title, &query) && !project_matches {
             continue;
         }
-        let mut detail = session
-            .project
-            .clone()
-            .or_else(|| {
-                app.cfg
-                    .projects
-                    .iter()
-                    .find(|project| project.path == session.cwd)
-                    .map(|project| project.name.clone())
-            })
-            .unwrap_or_else(|| t(language, "No project", "无项目").to_owned());
+        let mut detail = project.unwrap_or(t(language, "No project", "无项目")).to_owned();
         if session.archived {
             detail.push_str(match language {
                 barehand_core::config::Language::Chinese => " \u{b7} 已归档",
                 barehand_core::config::Language::English => " \u{b7} archived",
             });
         }
-        session_choices.push(Choice {
+        choices.push(Choice {
             group: t(language, "Sessions", "对话"),
             label: title.to_owned(),
             detail,
@@ -801,13 +840,11 @@ fn palette_choices(app: &App, state: &PaletteState) -> Vec<Choice> {
                 PaletteAction::OpenSession(session.id.clone())
             },
         });
-        if session_choices.len() >= 40 {
+        if choices.len() >= 40 {
             break;
         }
     }
-    choices.extend(session_choices);
-
-    let mut projects = Vec::new();
+    let project_limit = choices.len() + 20;
     for project in app
         .palette_search
         .result
@@ -815,34 +852,28 @@ fn palette_choices(app: &App, state: &PaletteState) -> Vec<Choice> {
         .into_iter()
         .flat_map(|result| &result.projects)
     {
-        if !query.is_empty()
-            && !project.name.to_lowercase().contains(&query)
-            && !project.path.to_lowercase().contains(&query)
-        {
+        if !app.ui_state.matches_project(project, &query) && !contains_lower(&project.path, &query) {
             continue;
         }
-        projects.push(Choice {
+        choices.push(Choice {
             group: t(language, "Projects", "项目"),
-            label: project.name.clone(),
+            label: app.ui_state.project_label(project).to_owned(),
             detail: project.path.clone(),
             line: None,
             hint: None,
-            action: PaletteAction::NewInProject(project.name.clone()),
+            action: PaletteAction::NewInProject(project.path.clone()),
         });
-        if projects.len() >= 20 {
+        if choices.len() >= project_limit {
             break;
         }
     }
-    choices.extend(projects);
-
-    let mut actions = Vec::new();
     let bindings = KeyBindings::from_config(&app.cfg.shortcuts);
     let new_hint = bindings.chord(ShortcutAction::New).label();
     let settings_hint = bindings.chord(ShortcutAction::Settings).label();
     let sidebar_hint = bindings.chord(ShortcutAction::Sidebar).label();
     let mut push_action = |label: &str, detail: &str, hint: Option<&str>, action| {
-        if query.is_empty() || label.to_lowercase().contains(&query) || detail.to_lowercase().contains(&query) {
-            actions.push(Choice {
+        if contains_lower(label, &query) || contains_lower(detail, &query) {
+            choices.push(Choice {
                 group: t(language, "Actions", "操作"),
                 label: label.to_owned(),
                 detail: detail.to_owned(),
@@ -883,7 +914,7 @@ fn palette_choices(app: &App, state: &PaletteState) -> Vec<Choice> {
         PaletteAction::Workspace,
     );
     push_action(
-        if app.cfg.window.sidebar_visible {
+        if sidebar_visible {
             t(language, "Hide sidebar", "隐藏侧栏")
         } else {
             t(language, "Show sidebar", "显示侧栏")
@@ -916,7 +947,6 @@ fn palette_choices(app: &App, state: &PaletteState) -> Vec<Choice> {
             PaletteAction::Archived,
         );
     }
-    choices.extend(actions);
     choices
 }
 
@@ -941,8 +971,8 @@ fn apply_palette_action(app: &mut App, action: &PaletteAction, screen_width: f32
                 app.open_session(id);
             }
         }
-        PaletteAction::NewInProject(name) => app.new_conversation_in_project(name),
-        PaletteAction::NewConversation => app.new_conversation(),
+        PaletteAction::NewInProject(path) => app.new_conversation_in_project(path),
+        PaletteAction::NewConversation => app.new_conversation_like_current(),
         PaletteAction::Settings => {
             app.pending_service = Some("settings");
         }
@@ -952,8 +982,7 @@ fn apply_palette_action(app: &mut App, action: &PaletteAction, screen_width: f32
             if screen_width <= 760.0 {
                 app.nav_open = !app.nav_open;
             } else {
-                app.cfg.window.sidebar_visible = !app.cfg.window.sidebar_visible;
-                app.save_config();
+                app.toggle_sidebar(screen_width);
             }
         }
         PaletteAction::Archived => app.open_archived(),
@@ -961,8 +990,7 @@ fn apply_palette_action(app: &mut App, action: &PaletteAction, screen_width: f32
             if screen_width <= 760.0 {
                 app.nav_open = true;
             } else {
-                app.cfg.window.sidebar_visible = true;
-                app.save_config();
+                app.show_sidebar(screen_width);
             }
             app.open_sidebar_filter();
         }
@@ -973,16 +1001,18 @@ pub(super) fn paint_panel_shadow(painter: &egui::Painter, panel: Rect, radius: f
     widgets::elevated_panel(painter, panel, radius, dark, fill);
 }
 
-/// A sheet's entrance: it scales in from 96% on the same clock and id as its fade, so the two
-/// never disagree. Begin after the backdrop is painted and finish once the sheet is complete.
-struct SheetPop {
+/// A sheet's entrance: it rises and scales in from `motion::DIALOG_FROM_SCALE` on the same swift
+/// clock (`motion::ENTER_SECONDS`) and the same presence id as the whole-sheet fade, so fade,
+/// lift and the backdrop dimming all share one clock and one curve. Begin after the backdrop is
+/// painted and finish once the sheet is complete.
+pub(super) struct SheetPop {
     entrance: barehand_ui::motion::Entrance,
     layer: egui::LayerId,
     mark: usize,
 }
 
 impl SheetPop {
-    fn begin(ui: &egui::Ui, name: &str) -> Self {
+    pub(super) fn begin(ui: &egui::Ui, name: &str) -> Self {
         Self {
             entrance: barehand_ui::motion::Entrance::swift(Id::unique(("overlay-enter", name))),
             layer: ui.layer_id(),
@@ -991,7 +1021,7 @@ impl SheetPop {
     }
 
     /// A sheet comes forward about its own centre.
-    fn dialog(self, ui: &egui::Ui, center: Pos2) {
+    pub(super) fn dialog(self, ui: &egui::Ui, center: Pos2) {
         self.entrance.dialog(ui.ctx(), self.layer, self.mark, center);
     }
 
@@ -1004,10 +1034,17 @@ impl SheetPop {
 /// Dim the page behind one sheet and return the click target that closes it.
 ///
 /// Every sheet dims by the same amount over the same area; only the interaction id differs, so the
-/// fill and the id suffix live here instead of being repeated in each `draw_*` function.
-fn sheet_backdrop(ui: &Ui, screen: Rect, name: &str) -> egui::Response {
-    ui.painter()
-        .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(10, 10, 14, 102));
+/// fill and the id suffix live here instead of being repeated in each `draw_*` function. The dim
+/// eases in on the sheet's own swift entrance clock (`overlay-enter` + `name`, the id the sheet's
+/// whole-layer fade already uses), so the backdrop, the sheet's lift and its fade share one clock
+/// and one curve; the window behind a sheet never darkens at full strength on its first frame.
+pub(super) fn sheet_backdrop(ui: &Ui, screen: Rect, name: &str) -> egui::Response {
+    let dim = barehand_ui::motion::appear(ui.ctx(), Id::unique(("overlay-enter", name)));
+    if dim > 0.0 {
+        let alpha = (102.0 * dim).round() as u8;
+        ui.painter()
+            .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(10, 10, 14, alpha));
+    }
     ui.interact(screen, Id::unique(("backdrop", name)), Sense::click())
 }
 
@@ -1047,11 +1084,14 @@ fn session_menu_entries(
         });
     }
     entries.push(MenuEntry::Item {
-            label: t(language, "Archive", "归档").into(),
-            action: Some(MenuAction::Archive(id.to_owned())),
-            danger: false,
-            disabled: false,
-        });
+        label: t(language, "Archive", "归档").into(),
+        action: Some(MenuAction::Archive(id.to_owned())),
+        danger: false,
+        // Archiving drops the conversation out of the live index while its worker is still
+        // running; the reply then has nowhere to land and its queued follow-ups go missing.
+        // The row refuses until the worker is done.
+        disabled: busy,
+    });
     if current {
         entries.push(MenuEntry::Item {
             label: t(language, "Undo those changes", "撤销这些改动").into(),
@@ -1111,7 +1151,7 @@ fn session_menu_entries(
 fn draw_menu(app: &mut App, ctx: &Context, screen: Rect) {
     let suppress = app.overlay_suppress;
     if suppress {
-        app.release_text_focus(ctx);
+        App::release_text_focus(ctx);
     }
     if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, egui::Key::Escape)) {
         app.menu = None;
@@ -1122,7 +1162,13 @@ fn draw_menu(app: &mut App, ctx: &Context, screen: Rect) {
         return;
     };
     let entries: Vec<MenuEntry> = match &menu.kind {
-        MenuKind::Session { id, pinned, cwd, busy, unread } => {
+        MenuKind::Session {
+            id,
+            pinned,
+            cwd,
+            busy,
+            unread,
+        } => {
             let current = app.view_session.as_deref() == Some(id.as_str());
             session_menu_entries(id, *pinned, cwd, *busy, *unread, current, app.cfg.language)
         }
@@ -1131,7 +1177,13 @@ fn draw_menu(app: &mut App, ctx: &Context, screen: Rect) {
             let mut entries = vec![
                 MenuEntry::Item {
                     label: t(app.cfg.language, "New Conversation Here", "在此新建对话").into(),
-                    action: Some(MenuAction::NewInProject(name.clone())),
+                    action: Some(MenuAction::NewInProject(path.clone())),
+                    danger: false,
+                    disabled: !exists,
+                },
+                MenuEntry::Item {
+                    label: t(app.cfg.language, "Rename…", "重命名…").into(),
+                    action: Some(MenuAction::RenameProject(path.clone())),
                     danger: false,
                     disabled: !exists,
                 },
@@ -1179,13 +1231,15 @@ fn draw_menu(app: &mut App, ctx: &Context, screen: Rect) {
                 MenuEntry::Item { .. } => 30.0,
             })
             .sum::<f32>();
-    let mut left = (menu.anchor.x - width).clamp(8.0, (screen.right() - width - 8.0).max(8.0));
+    let left = menu.anchor.x - width;
     let mut top = menu.anchor.y;
     if top + height > screen.bottom() - 8.0 {
-        top = (menu.anchor.y - height - 12.0).max(8.0);
+        top = menu.anchor.y - height - 12.0;
     }
-    left = left.max(8.0);
-    let panel = Rect::from_min_size(Pos2::new(left, top), Vec2::new(width, height));
+    let panel = dropdown::constrain_to_screen(
+        Rect::from_min_size(Pos2::new(left, top), Vec2::new(width, height)),
+        screen,
+    );
     let mut close = false;
     let mut action: Option<MenuAction> = None;
     egui::Area::new(Id::unique("menu-area"))
@@ -1209,70 +1263,42 @@ fn draw_menu(app: &mut App, ctx: &Context, screen: Rect) {
             painter.rect_filled(panel, 10.0, palette.raised);
             painter.rect_stroke(panel, 10.0, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
             let _ = ui.interact(panel, Id::unique("menu-panel"), Sense::click());
-            let mut y = panel.top() + 5.0;
-            let icons = menu_entry_icons(&entries);
-            for (index, (entry, icon)) in entries.iter().zip(icons).enumerate() {
-                match entry {
-                    MenuEntry::Separator => {
-                        painter.rect_filled(
-                            Rect::from_min_size(Pos2::new(panel.left() + 10.0, y + 4.0), Vec2::new(width - 20.0, 1.0)),
-                            0.0,
-                            palette.hair,
-                        );
-                        y += 9.0;
-                    }
-                    MenuEntry::Item {
+            context_menu::menu_rows(ui, panel, Id::unique("sidebar-menu-list"), |ui| {
+                if suppress {
+                    ui.scroll_to_cursor_animation(Some(Align::Min), egui::style::ScrollAnimation::none());
+                }
+                for (index, (entry, icon)) in entries.iter().zip(menu_entry_icons(&entries)).enumerate() {
+                    let MenuEntry::Item {
                         label,
                         action: item_action,
                         danger,
                         disabled,
-                    } => {
-                        let rect = Rect::from_min_size(Pos2::new(panel.left() + 5.0, y), Vec2::new(width - 10.0, 30.0));
-                        let response = ui.interact(rect, Id::unique(("menu-item", index)), Sense::click());
-                        let emphasis = barehand_ui::motion::row_hover(
-                            ctx,
-                            response.id.with("hover"),
-                            response.hovered() && !*disabled,
-                        );
-                        if emphasis > 0.0 {
-                            painter.rect_filled(rect, 7.0, palette.hover.gamma_multiply(emphasis));
-                        }
-                        let color = if *disabled {
-                            with_alpha(palette.ink, 0.35)
-                        } else if *danger {
-                            palette.red
-                        } else {
-                            palette.ink
-                        };
-                        if let Some(icon) = icon {
-                            app.icons.paint_optical(
-                                ctx,
-                                &painter,
-                                icon,
-                                Rect::from_center_size(
-                                    Pos2::new(rect.left() + 18.0, rect.center().y),
-                                    Vec2::splat(15.0),
-                                ),
-                                if *disabled {
-                                    with_alpha(palette.muted, 0.45)
-                                } else {
-                                    palette.muted
-                                },
-                            );
-                        }
-                        let galley = line(ctx, label, FontId::new(13.0, fonts::regular()), color);
-                        painter.galley(
-                            widgets::midline_centered_top(&galley, rect.left() + 36.0, rect.center().y),
-                            galley,
-                            Color32::PLACEHOLDER,
-                        );
-                        if response.clicked() && !*disabled {
-                            action = item_action.clone();
-                        }
-                        y += 30.0;
+                    } = entry
+                    else {
+                        menu_separator(ui, palette);
+                        continue;
+                    };
+                    let (_, rect) = ui.allocate_space(Vec2::new(ui.available_width(), 30.0));
+                    let response = ui.interact(rect, Id::unique(("menu-item", index)), Sense::click());
+                    context_menu::MenuLabel {
+                        text: label,
+                        icon,
+                        shortcut: None,
+                        danger: *danger,
+                        disabled: *disabled,
+                    }
+                    .paint(
+                        ui,
+                        &response,
+                        response.hovered() || response.has_focus(),
+                        &mut app.icons,
+                        palette,
+                    );
+                    if response.clicked() && !*disabled {
+                        action = item_action.clone();
                     }
                 }
-            }
+            });
             if !suppress
                 && backdrop.clicked()
                 && !ctx
@@ -1296,9 +1322,22 @@ fn draw_menu(app: &mut App, ctx: &Context, screen: Rect) {
 fn handle_menu_action(app: &mut App, ctx: &Context, action: MenuAction) {
     match action {
         MenuAction::Rename(id) => app.open_rename_dialog(&id),
+        MenuAction::RenameProject(path) => app.open_project_rename(&path),
         MenuAction::Pin(id, pinned) => app.pin_session(&id, pinned),
         MenuAction::MarkUnread(id) => app.mark_session_unread(&id),
-        MenuAction::Archive(id) => app.archive_session(&id),
+        MenuAction::Archive(id) => {
+            // The menu captured `busy` when it opened; re-check the live worker here so an
+            // action scheduled on the same frame as a new turn still cannot archive a running
+            // conversation.
+            if app.workers.contains_key(&id) {
+                app.notice_l(
+                    "Wait for the reply to finish before archiving.",
+                    "请等回复完成后再归档。",
+                );
+            } else {
+                app.archive_session(&id);
+            }
+        }
         MenuAction::Delete(id) => app.open_delete_dialog(&id),
         MenuAction::Copy(text, message) => {
             ctx.copy_text(text);
@@ -1326,8 +1365,8 @@ fn handle_menu_action(app: &mut App, ctx: &Context, action: MenuAction) {
         }
         MenuAction::Rewind => app.open_rewind_latest(ctx),
         MenuAction::CopyLastReply => app.copy_last_reply(ctx),
-        MenuAction::NewInProject(name) => app.new_conversation_in_project(&name),
-        MenuAction::RemoveProject(path) => app.remove_project(&path),
+        MenuAction::NewInProject(path) => app.new_conversation_in_project(&path),
+        MenuAction::RemoveProject(path) => app.remove_project(ctx, &path),
         MenuAction::ArchivedProject(name, path) => app.open_archived_project(&name, &path),
     }
 }
@@ -1378,7 +1417,10 @@ impl SheetLayout {
             34.0
         }
         .max(0.0);
-        let height = (40.0 + content_height + 16.0 + footer_height).min((screen.height() - 32.0).max(0.0));
+        // A sheet without buttons has nothing to separate the body from: its content gets the
+        // same 20 px above and below instead of the footer's 16 px gap plus 20 px bottom.
+        let body_gap = if labels.is_empty() { 0.0 } else { 16.0 };
+        let height = (40.0 + content_height + body_gap + footer_height).min((screen.height() - 32.0).max(0.0));
         let panel = Rect::from_center_size(screen.center(), Vec2::new(width, height));
         let footer = Rect::from_min_max(
             Pos2::new(
@@ -1411,7 +1453,7 @@ impl SheetLayout {
         let body_top = panel.top() + 20.0;
         let body = Rect::from_min_max(
             Pos2::new(panel.left() + 20.0, body_top),
-            Pos2::new(panel.right() - 20.0, (footer.top() - 16.0).max(body_top)),
+            Pos2::new(panel.right() - 20.0, (footer.top() - body_gap).max(body_top)),
         );
         Self {
             panel,
@@ -1470,11 +1512,19 @@ fn draw_rename(app: &mut App, ctx: &Context, screen: Rect) {
         return;
     };
     let suppress = app.overlay_suppress;
-    let input_id = Id::unique(("rename-input", state.session_id.as_str()));
+    let language = app.cfg.language;
+    let project = matches!(state.target, RenameTarget::Project(_));
+    let input_id = Id::unique(("rename-input", &state.target));
+    let rename = t(language, "Rename", "重命名");
+    let cancel = t(language, "Cancel", "取消");
     let width = SheetLayout::text_width(screen, 480.0);
     let title = layout_text(
         ctx,
-        "Rename",
+        if project {
+            t(language, "Rename project", "重命名项目")
+        } else {
+            rename
+        },
         FontId::new(15.5, fonts::named(fonts::SEMIBOLD)),
         palette.ink,
         width,
@@ -1482,14 +1532,22 @@ fn draw_rename(app: &mut App, ctx: &Context, screen: Rect) {
     );
     let body = layout_text(
         ctx,
-        "A title for this session.",
+        if project {
+            t(
+                language,
+                "Only the display name changes. Leave blank to reset it.",
+                "仅更改显示名称，不移动文件夹。留空可恢复原名。",
+            )
+        } else {
+            t(language, "A title for this session.", "为这段对话设置标题。")
+        },
         FontId::new(13.0, fonts::regular()),
         palette.muted,
         width,
         Some(13.0 * 1.55),
     );
     let content_height = title.size().y + 6.0 + body.size().y + 8.0 + 40.0;
-    let layout = SheetLayout::new(ctx, screen, 480.0, content_height, &["Cancel", "Rename"]);
+    let layout = SheetLayout::new(ctx, screen, 480.0, content_height, &[cancel, rename]);
     let panel = layout.panel;
     let cancel_rect = layout.buttons[0];
     let rename_rect = layout.buttons[1];
@@ -1538,14 +1596,21 @@ fn draw_rename(app: &mut App, ctx: &Context, screen: Rect) {
                         .desired_width(f32::INFINITY),
                 );
                 if state.focus && response.has_focus() {
-                    response.scroll_to_me(Some(Align::Center));
+                    if let Some(mut edit) = egui::TextEdit::load_state(ctx, input_id) {
+                        edit.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                            egui::text::CCursor::new(0),
+                            egui::text::CCursor::new(state.title.chars().count()),
+                        )));
+                        edit.store(ctx, input_id);
+                    }
+                    widgets::scroll_to_me_now(&response, Align::Center);
                     state.focus = false;
                 }
             });
-            if dialog_button(ui, &painter, ctx, cancel_rect, "Cancel", false, false, palette) {
+            if dialog_button(ui, cancel_rect, cancel, ButtonKind::Secondary, palette) {
                 close = true;
             }
-            if dialog_button(ui, &painter, ctx, rename_rect, "Rename", true, false, palette) {
+            if dialog_button(ui, rename_rect, rename, ButtonKind::Primary, palette) {
                 confirm = true;
             }
             if !suppress
@@ -1559,13 +1624,14 @@ fn draw_rename(app: &mut App, ctx: &Context, screen: Rect) {
             pop.dialog(ui, panel.center());
         });
     if confirm {
-        let title = state.title.trim().to_owned();
-        if title.is_empty() {
-            app.notice_l("A title is required.", "标题不能为空。");
-            app.rename_dialog = Some(state);
-        } else {
-            app.rename_session(&state.session_id, &title);
-            app.rename_dialog = None;
+        let title = state.title.trim();
+        match &state.target {
+            RenameTarget::Project(path) => app.rename_project(path, title),
+            RenameTarget::Session(_) if title.is_empty() => {
+                app.notice_l("A title is required.", "标题不能为空。");
+                app.rename_dialog = Some(state);
+            }
+            RenameTarget::Session(id) => app.rename_session(id, title),
         }
     } else if close {
         app.rename_dialog = None;
@@ -1672,14 +1738,14 @@ fn draw_new_branch(app: &mut App, ctx: &Context, screen: Rect) {
                         .desired_width(f32::INFINITY),
                 );
                 if focus && response.has_focus() {
-                    response.scroll_to_me(Some(Align::Center));
+                    widgets::scroll_to_me_now(&response, Align::Center);
                     focus = false;
                 }
             });
-            if dialog_button(ui, &painter, ctx, cancel_rect, cancel_label, false, false, palette) {
+            if dialog_button(ui, cancel_rect, cancel_label, ButtonKind::Secondary, palette) {
                 close = true;
             }
-            if dialog_button(ui, &painter, ctx, create_rect, create_label, true, false, palette) {
+            if dialog_button(ui, create_rect, create_label, ButtonKind::Primary, palette) {
                 confirm = true;
             }
             if !suppress
@@ -1781,10 +1847,10 @@ fn draw_delete(app: &mut App, ctx: &Context, screen: Rect) {
                     );
                 },
             );
-            if dialog_button(ui, &painter, ctx, cancel_rect, "Cancel", false, false, palette) {
+            if dialog_button(ui, cancel_rect, "Cancel", ButtonKind::Secondary, palette) {
                 close = true;
             }
-            if dialog_button(ui, &painter, ctx, delete_rect, "Delete", false, true, palette) {
+            if dialog_button(ui, delete_rect, "Delete", ButtonKind::DangerPrimary, palette) {
                 confirm = true;
             }
             if !suppress
@@ -1810,39 +1876,22 @@ fn draw_delete(app: &mut App, ctx: &Context, screen: Rect) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn dialog_button(
-    ui: &mut Ui,
-    painter: &egui::Painter,
-    ctx: &Context,
-    rect: Rect,
-    label: &str,
-    primary: bool,
-    danger: bool,
-    palette: Palette,
-) -> bool {
+pub(super) fn dialog_button(ui: &mut Ui, rect: Rect, label: &str, kind: ButtonKind, palette: Palette) -> bool {
     dialog_button_with_id(
         ui,
-        painter,
-        ctx,
         rect,
         label,
-        primary,
-        danger,
+        kind,
         palette,
         ui.make_persistent_id(("dialog-button", label)),
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn dialog_button_with_id(
+pub(super) fn dialog_button_with_id(
     ui: &mut Ui,
-    painter: &egui::Painter,
-    ctx: &Context,
     rect: Rect,
     label: &str,
-    primary: bool,
-    danger: bool,
+    kind: ButtonKind,
     palette: Palette,
     id: Id,
 ) -> bool {
@@ -1850,120 +1899,129 @@ fn dialog_button_with_id(
         .interact(rect, id, Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), label));
-    let kind = if danger {
-        ButtonKind::DangerPrimary
-    } else if primary {
-        ButtonKind::Primary
-    } else {
-        ButtonKind::Secondary
-    };
-    let family = if primary || danger {
+    let family = if matches!(kind, ButtonKind::DangerPrimary | ButtonKind::Primary) {
         fonts::named(fonts::SEMIBOLD)
     } else {
         fonts::regular()
     };
     widgets::paint_button_label(ui, rect, &response, label, FontId::new(13.0, family), kind, palette);
-    let _ = (painter, ctx);
     response.clicked()
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum ActivityTarget {
-    Session(String),
-    Transcript(std::path::PathBuf),
+enum ActivityTarget<'a> {
+    Session(&'a str),
+    Transcript(&'a str),
     None,
 }
 
-struct ActivityEntry {
+struct ActivityEntry<'a> {
     id: Id,
-    title: String,
-    detail: String,
+    title: Cow<'a, str>,
+    detail: Cow<'a, str>,
     live: bool,
-    updated: f64,
-    target: ActivityTarget,
+    target: ActivityTarget<'a>,
 }
 
-enum ActivitySource<'a> {
-    Session(&'a SessionMeta),
-    Delegate(&'a barehand_platform::instance_cap::ActiveDelegate),
+#[derive(Clone, Copy)]
+enum ActivitySource {
+    Session(usize),
+    Delegate(usize),
 }
 
-fn activity_sources<'a>(
-    sessions: &'a [SessionMeta],
-    workers: &std::collections::HashSet<&str>,
-    unread: &std::collections::HashSet<String>,
-    delegates: &'a [barehand_platform::instance_cap::ActiveDelegate],
-) -> Vec<ActivitySource<'a>> {
-    let mut sources = Vec::new();
-    for session in sessions {
-        let id = session.id.as_str();
-        if workers.contains(id)
-            || (unread.contains(id)
-                && !delegates
-                    .iter()
-                    .any(|delegate| delegate.progress.session_id.as_deref() == Some(id)))
-        {
-            sources.push(ActivitySource::Session(session));
-        }
+/// Invalidated with the session order, worker set, unread state and delegate list. Only the
+/// visible rows need elapsed-time formatting; the order does not change on each timer tick.
+#[derive(Default)]
+pub(super) struct ActivityIndex {
+    rows: Vec<ActivitySource>,
+    review: usize,
+    sorted: bool,
+}
+
+impl ActivityIndex {
+    fn for_window(app: &App) -> Self {
+        let sessions = if app.workers.is_empty() && app.unread.is_empty() {
+            &[][..]
+        } else {
+            &app.sessions
+        };
+        Self::build(sessions, |id| app.workers.contains_key(id), &app.unread, &app.delegates)
     }
-    for delegate in delegates {
-        if !delegate
-            .progress
-            .session_id
-            .as_deref()
-            .is_some_and(|id| workers.contains(id))
-        {
-            sources.push(ActivitySource::Delegate(delegate));
+
+    fn build(
+        sessions: &[SessionMeta],
+        working: impl Fn(&str) -> bool,
+        unread: &std::collections::HashSet<String>,
+        delegates: &[barehand_platform::instance_cap::ActiveDelegate],
+    ) -> Self {
+        let mut index = Self::default();
+        for (i, session) in sessions.iter().enumerate() {
+            if !working(&session.id) {
+                if !unread.contains(&session.id)
+                    || delegates
+                        .iter()
+                        .any(|d| d.progress.session_id.as_deref() == Some(&session.id))
+                {
+                    continue;
+                }
+                index.review += 1;
+            }
+            index.rows.push(ActivitySource::Session(i));
         }
+        index.rows.extend(
+            delegates
+                .iter()
+                .enumerate()
+                .filter(|(_, delegate)| !delegate.progress.session_id.as_deref().is_some_and(&working))
+                .map(|(i, _)| ActivitySource::Delegate(i)),
+        );
+        index
     }
-    sources
-}
 
-/// Badge and panel share precisely the same source selection, including unread deduplication.
-/// One session is either running or waiting for review, never both.
-fn split_activity_counts(
-    sources: &[ActivitySource<'_>],
-    workers: &std::collections::HashSet<&str>,
-) -> (usize, usize) {
-    let mut running = 0usize;
-    let mut review = 0usize;
-    for source in sources {
-        match source {
-            ActivitySource::Session(session) if workers.contains(session.id.as_str()) => running += 1,
-            ActivitySource::Session(_) => review += 1,
-            ActivitySource::Delegate(_) => running += 1,
-        }
+    fn counts(&self) -> (usize, usize) {
+        (self.rows.len() - self.review, self.review)
     }
-    (running, review)
 }
 
-pub(super) fn activity_counts(app: &App) -> (usize, usize) {
-    let workers = app.workers.keys().map(String::as_str).collect();
-    let sources = activity_sources(&app.sessions, &workers, &app.unread, &app.delegates);
-    split_activity_counts(&sources, &workers)
+pub(super) fn activity_counts(app: &mut App) -> (usize, usize) {
+    if let Some(index) = &app.activity_badges {
+        return index.counts();
+    }
+    app.activity_badges.insert(ActivityIndex::for_window(app)).counts()
 }
 
-fn delegate_detail(delegate: &barehand_platform::instance_cap::ActiveDelegate, now: f64) -> String {
+fn delegate_detail(delegate: &barehand_platform::instance_cap::ActiveDelegate, now: f64, language: Language) -> String {
     use barehand_platform::instance_cap::DelegatePhase;
     let progress = &delegate.progress;
-    let phase = match progress.phase {
-        DelegatePhase::Preparing => "Preparing".to_owned(),
-        DelegatePhase::Connecting => "Connecting".to_owned(),
-        DelegatePhase::Working => "Working".to_owned(),
-        DelegatePhase::Thinking => "Thinking".to_owned(),
-        DelegatePhase::Replying => "Replying".to_owned(),
-        DelegatePhase::Tool => format!("Running: {}", progress.tool_description),
-        DelegatePhase::Retrying => format!("Retry {} ({}s delay)", progress.retry, progress.retry_delay_ms / 1000),
-        DelegatePhase::Finishing => "Finishing".to_owned(),
+    let phase: Cow<'_, str> = match progress.phase {
+        DelegatePhase::Preparing => t(language, "Preparing", "正在准备").into(),
+        DelegatePhase::Connecting => t(language, "Connecting", "正在连接").into(),
+        DelegatePhase::Working => t(language, "Working", "正在处理").into(),
+        DelegatePhase::Thinking => t(language, "Thinking", "正在思考").into(),
+        DelegatePhase::Replying => t(language, "Replying", "正在回复").into(),
+        DelegatePhase::Tool => format!(
+            "{}{}",
+            t(language, "Running: ", "正在运行："),
+            progress.tool_description
+        )
+        .into(),
+        DelegatePhase::Retrying => {
+            let delay = progress.retry_delay_ms / 1000;
+            match language {
+                Language::English => format!("Retry {} ({delay}s delay)", progress.retry),
+                Language::Chinese => format!("第 {} 次重试（等待 {delay} 秒）", progress.retry),
+            }
+            .into()
+        }
+        DelegatePhase::Finishing => t(language, "Finishing", "正在收尾").into(),
     };
     let elapsed = (now - delegate.started).max(0.0) as u64;
     let model = if progress.model.is_empty() {
-        "Resolving model"
+        t(language, "Resolving model", "正在解析模型")
     } else {
         &progress.model
     };
     format!(
-        "{phase} \u{b7} {model} \u{b7} {}m {:02}s \u{b7} PID {}",
+        "{phase} · {model} · {}m {:02}s · PID {}",
         elapsed / 60,
         elapsed % 60,
         delegate.pid
@@ -1979,80 +2037,70 @@ fn delegate_transcript_label(path: &str) -> String {
     }
 }
 
-fn activity_entries(app: &App) -> Vec<ActivityEntry> {
-    let workers = app.workers.keys().map(String::as_str).collect();
-    let sources = activity_sources(&app.sessions, &workers, &app.unread, &app.delegates);
-    let now = barehand_core::time::now_unix();
-    let mut entries = Vec::with_capacity(sources.len());
-    for source in sources {
-        match source {
-            ActivitySource::Session(session) => {
-                let live = app.workers.contains_key(&session.id);
-                let detail = if live {
-                    let detail = app
-                        .live
-                        .get(&session.id)
-                        .map(|live| {
-                            if let Some(retry) = &live.retry {
-                                format!("Retry {}", retry.retry)
-                            } else {
-                                "Working".to_owned()
-                            }
-                        })
-                        .unwrap_or_else(|| "Working".to_owned());
-                    format!("GUI \u{b7} {detail}")
+fn activity_entry(app: &App, source: ActivitySource, now: f64) -> ActivityEntry<'_> {
+    use barehand_agent::TurnStatus;
+    let language = app.cfg.language;
+    match source {
+        ActivitySource::Session(index) => {
+            let session = &app.sessions[index];
+            let live = app.workers.contains_key(&session.id);
+            let detail = if live {
+                if let Some(retry) = app.live.get(&session.id).and_then(|turn| turn.retry.as_ref()) {
+                    format!("GUI · {} {}", t(language, "Retry", "重试"), retry.retry).into()
                 } else {
-                    app.activity_details
-                        .get(&session.id)
-                        .cloned()
-                        .unwrap_or_else(|| "Finished since you looked".to_owned())
-                };
-                entries.push(ActivityEntry {
-                    id: Id::unique(("activity-session", session.id.as_str())),
-                    title: if session.title.trim().is_empty() {
-                        "(no title)".into()
-                    } else {
-                        session.title.clone()
-                    },
-                    detail,
-                    live,
-                    updated: session.updated,
-                    target: ActivityTarget::Session(session.id.clone()),
-                });
+                    Cow::Borrowed(t(language, "GUI · Working", "GUI · 正在处理"))
+                }
+            } else {
+                Cow::Borrowed(match app.activity_details.get(&session.id) {
+                    Some(TurnStatus::Interrupted) => t(language, "Stopped", "已停止"),
+                    Some(TurnStatus::ContextFull) => t(language, "Ran out of context", "上下文已满"),
+                    Some(TurnStatus::Refused) => t(language, "Refused", "已拒绝"),
+                    Some(TurnStatus::Error) => t(language, "Failed", "失败"),
+                    _ if app.manual_unread.contains(&session.id) => t(language, "Marked as unread", "已标为未读"),
+                    _ => t(language, "Finished since you looked", "离开后已完成"),
+                })
+            };
+            ActivityEntry {
+                id: Id::unique(("activity-session", session.id.as_str())),
+                title: if session.title.trim().is_empty() {
+                    t(language, "(no title)", "（无标题）").into()
+                } else {
+                    Cow::Borrowed(&session.title)
+                },
+                detail,
+                live,
+                target: ActivityTarget::Session(&session.id),
             }
-            ActivitySource::Delegate(delegate) => {
-                let session = delegate
-                    .progress
-                    .session_id
-                    .as_deref()
-                    .and_then(|id| app.sessions.iter().find(|session| session.id == id));
-                let title = session.map(|session| session.title.clone()).unwrap_or_else(|| {
-                    if delegate.progress.transcript.is_empty() {
-                        format!("PID {}", delegate.pid)
-                    } else {
-                        delegate_transcript_label(&delegate.progress.transcript)
-                    }
-                });
-                let target = if let Some(session) = session {
-                    ActivityTarget::Session(session.id.clone())
-                } else if !delegate.progress.transcript.is_empty() {
-                    ActivityTarget::Transcript(std::path::PathBuf::from(&delegate.progress.transcript))
-                } else {
-                    ActivityTarget::None
-                };
-                entries.push(ActivityEntry {
-                    id: Id::unique(("activity-delegate", delegate.pid, delegate.started.to_bits())),
-                    title: format!("Delegate \u{b7} {title}"),
-                    detail: delegate_detail(delegate, now),
-                    live: true,
-                    updated: delegate.started,
-                    target,
-                });
+        }
+        ActivitySource::Delegate(index) => {
+            let delegate = &app.delegates[index];
+            let session = delegate
+                .progress
+                .session_id
+                .as_deref()
+                .and_then(|id| app.sessions.iter().find(|session| session.id == id));
+            let (title, target) = if let Some(session) = session {
+                (
+                    Cow::Borrowed(session.title.as_str()),
+                    ActivityTarget::Session(&session.id),
+                )
+            } else if !delegate.progress.transcript.is_empty() {
+                (
+                    Cow::Owned(delegate_transcript_label(&delegate.progress.transcript)),
+                    ActivityTarget::Transcript(&delegate.progress.transcript),
+                )
+            } else {
+                (Cow::Owned(format!("PID {}", delegate.pid)), ActivityTarget::None)
+            };
+            ActivityEntry {
+                id: Id::unique(("activity-delegate", delegate.pid, delegate.started.to_bits())),
+                title: format!("{} · {title}", t(language, "Delegate", "委派")).into(),
+                detail: delegate_detail(delegate, now, language).into(),
+                live: true,
+                target,
             }
         }
     }
-    entries.sort_by(|a, b| b.live.cmp(&a.live).then_with(|| b.updated.total_cmp(&a.updated)));
-    entries
 }
 
 fn draw_activity(app: &mut App, ctx: &Context, screen: Rect) {
@@ -2062,12 +2110,38 @@ fn draw_activity(app: &mut App, ctx: &Context, screen: Rect) {
     }
     let palette = app.palette;
     let suppress = app.overlay_suppress;
-    let entries = activity_entries(app);
-    if entries.iter().any(|entry| entry.live) {
+    let language = app.cfg.language;
+    let now = now_unix();
+    let mut index = app
+        .activity_badges
+        .take()
+        .unwrap_or_else(|| ActivityIndex::for_window(app));
+    if !index.sorted {
+        let key = |source: &ActivitySource| match *source {
+            ActivitySource::Session(i) => (app.workers.contains_key(&app.sessions[i].id), app.sessions[i].updated),
+            ActivitySource::Delegate(i) => (true, app.delegates[i].started),
+        };
+        index.rows.sort_by(|a, b| {
+            let (a_live, a_time) = key(a);
+            let (b_live, b_time) = key(b);
+            b_live.cmp(&a_live).then_with(|| b_time.total_cmp(&a_time))
+        });
+        index.sorted = true;
+    }
+    let entries = &index.rows;
+    if !app.delegates.is_empty() {
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
     }
     let panel_w = SheetLayout::width(screen, 560.0);
-    let title_line = 15.5 * 1.4;
+    let title = line(
+        ctx,
+        t(language, "Activity", "活动"),
+        FontId::new(15.5, fonts::named(fonts::SEMIBOLD)),
+        palette.ink,
+    );
+    // The title's own line box height, not a nominal 15.5 * 1.4: the list below and the panel
+    // height must start exactly where the painted title ends.
+    let title_line = title.size().y;
     let empty_line = 13.0 * 1.55;
     let row_height = 46.0;
     let wanted = if entries.is_empty() {
@@ -2077,19 +2151,13 @@ fn draw_activity(app: &mut App, ctx: &Context, screen: Rect) {
     };
     let panel_h = wanted.min((screen.height() - 32.0).max(0.0));
     let panel = Rect::from_center_size(screen.center(), Vec2::new(panel_w, panel_h));
-    let title = line(
-        ctx,
-        "Activity",
-        FontId::new(15.5, fonts::named(fonts::SEMIBOLD)),
-        palette.ink,
-    );
     let title_top = panel.top() + 20.0;
     let list_rect = Rect::from_min_max(
         Pos2::new(panel.left() + 8.0, title_top + title_line + 10.0),
         Pos2::new(panel.right() - 8.0, panel.bottom() - 20.0),
     );
     let mut close = false;
-    let mut open: Option<&ActivityTarget> = None;
+    let mut open = None;
     egui::Area::new(Id::unique("activity-area"))
         .fade_in(false)
         .order(Order::Foreground)
@@ -2114,7 +2182,7 @@ fn draw_activity(app: &mut App, ctx: &Context, screen: Rect) {
             if entries.is_empty() {
                 let empty = line(
                     ctx,
-                    "Nothing needs your attention.",
+                    t(language, "Nothing needs your attention.", "暂无待处理的活动。"),
                     FontId::new(13.0, fonts::regular()),
                     palette.muted,
                 );
@@ -2134,9 +2202,10 @@ fn draw_activity(app: &mut App, ctx: &Context, screen: Rect) {
                             .max_height(list_rect.height())
                             .auto_shrink([false, false])
                             .scroll_bar_visibility(barehand_ui::widgets::scroll_bar_visibility(ui.ctx()))
-                            .show(ui, |ui| {
+                            .show_rows(ui, row_height, entries.len(), |ui, range| {
                                 let row_width = ui.available_width();
-                                for entry in &entries {
+                                for &source in &entries[range] {
+                                    let entry = activity_entry(app, source, now);
                                     let (rect, _) =
                                         ui.allocate_exact_size(Vec2::new(row_width, row_height), Sense::hover());
                                     let response = ui.interact(rect, entry.id, Sense::click());
@@ -2144,9 +2213,7 @@ fn draw_activity(app: &mut App, ctx: &Context, screen: Rect) {
                                         continue;
                                     }
                                     widgets::paint_row(ui, rect, &response, false, palette);
-                                    if response.clicked() {
-                                        open = Some(&entry.target);
-                                    }
+                                    let clicked = response.clicked();
                                     ui.painter().circle_filled(
                                         Pos2::new(rect.left() + 12.0, rect.center().y),
                                         4.0,
@@ -2154,24 +2221,12 @@ fn draw_activity(app: &mut App, ctx: &Context, screen: Rect) {
                                     );
                                     let text_x = rect.left() + 28.0;
                                     let text_w = (rect.width() - 40.0).max(20.0);
-                                    let tooltip = match &entry.target {
-                                        ActivityTarget::Transcript(path) => {
-                                            format!("{}\n{}\n{}", entry.title, entry.detail, path.display())
-                                        }
-                                        _ => format!("{}\n{}", entry.title, entry.detail),
-                                    };
-                                    let _ = response.on_hover_text(tooltip);
                                     let title = widgets::truncated_line(
                                         ctx,
                                         &entry.title,
                                         FontId::new(13.5, fonts::regular()),
                                         palette.ink,
                                         text_w,
-                                    );
-                                    ui.painter().galley(
-                                        Pos2::new(text_x, rect.top() + 7.0),
-                                        title.clone(),
-                                        Color32::PLACEHOLDER,
                                     );
                                     let detail = widgets::truncated_line(
                                         ctx,
@@ -2180,11 +2235,26 @@ fn draw_activity(app: &mut App, ctx: &Context, screen: Rect) {
                                         palette.muted,
                                         text_w,
                                     );
-                                    ui.painter().galley(
-                                        Pos2::new(text_x, rect.top() + 7.0 + title.size().y + 2.0),
-                                        detail,
-                                        Color32::PLACEHOLDER,
-                                    );
+                                    // The pair is one block centred on the row; the tooltip only
+                                    // appears when something in it was actually cut off.
+                                    let content_h = title.size().y + 2.0 + detail.size().y;
+                                    let top = rect.center().y - content_h * 0.5;
+                                    if (title.elided || detail.elided) && response.hovered() {
+                                        let tooltip = match &entry.target {
+                                            ActivityTarget::Transcript(path) => {
+                                                format!("{}\n{}\n{path}", entry.title, entry.detail)
+                                            }
+                                            _ => format!("{}\n{}", entry.title, entry.detail),
+                                        };
+                                        let _ = response.on_hover_text(tooltip);
+                                    }
+                                    if clicked {
+                                        open = Some(entry.target);
+                                    }
+                                    let detail_y = top + title.size().y + 2.0;
+                                    ui.painter().galley(Pos2::new(text_x, top), title, Color32::PLACEHOLDER);
+                                    ui.painter()
+                                        .galley(Pos2::new(text_x, detail_y), detail, Color32::PLACEHOLDER);
                                 }
                             });
                     },
@@ -2202,15 +2272,21 @@ fn draw_activity(app: &mut App, ctx: &Context, screen: Rect) {
         });
     if let Some(target) = open {
         match target {
-            ActivityTarget::Session(id) => app.open_session(id),
+            ActivityTarget::Session(id) => {
+                let id = id.to_owned();
+                app.open_session(&id);
+            }
             ActivityTarget::Transcript(path) => {
-                app.workbench.open_file(path.clone());
+                app.workbench.open_file(path.into());
             }
             ActivityTarget::None => {}
         }
         app.activity_open = false;
-    } else if close {
-        app.activity_open = false;
+    } else {
+        app.activity_badges = Some(index);
+        if close {
+            app.activity_open = false;
+        }
     }
 }
 
@@ -2253,12 +2329,13 @@ mod activity_tests {
             make("managed", Some("delegated")),
             make("external", None),
         ];
-        let workers = std::collections::HashSet::from(["gui"]);
+        let working = |id: &str| id == "gui";
         let unread = std::collections::HashSet::from(["gui".into(), "delegated".into(), "done".into()]);
-        let sources = activity_sources(&sessions, &workers, &unread, &delegates);
+        let index = ActivityIndex::build(&sessions, working, &unread, &delegates);
+        let sources = &index.rows;
         assert_eq!(sources.len(), 4);
         assert_eq!(
-            split_activity_counts(&sources, &workers),
+            index.counts(),
             (3, 1),
             "one live session and both delegations run; only the finished session needs review"
         );
@@ -2279,7 +2356,7 @@ mod activity_tests {
         assert!(
             sources
                 .iter()
-                .any(|source| matches!(source, ActivitySource::Delegate(entry) if entry.id == "external"))
+                .any(|source| matches!(source, ActivitySource::Delegate(i) if delegates[*i].id == "external"))
         );
     }
 
@@ -2297,13 +2374,14 @@ mod activity_tests {
                 ..DelegateProgress::default()
             },
         };
-        let detail = delegate_detail(&delegate, 225.0);
+        let detail = delegate_detail(&delegate, 225.0, Language::English);
         for expected in ["Retry 3", "5s delay", "provider/model", "2m 05s", "PID 42"] {
             assert!(detail.contains(expected), "{detail}");
         }
         delegate.progress.phase = DelegatePhase::Tool;
         delegate.progress.tool_description = "Run tests".into();
-        assert!(delegate_detail(&delegate, 225.0).contains("Running: Run tests"));
+        assert!(delegate_detail(&delegate, 225.0, Language::English).contains("Running: Run tests"));
+        assert!(delegate_detail(&delegate, 225.0, Language::Chinese).contains("正在运行：Run tests"));
     }
 }
 
@@ -2320,24 +2398,13 @@ fn draw_workspace(app: &mut App, ctx: &Context, screen: Rect) {
     let palette = app.palette;
     let language = app.cfg.language;
     let suppress = app.overlay_suppress;
-    let quick = app.workspace_git_quick();
+    let quick = app.workspace_git_quick(ctx);
     let folder = app.current_folder();
     let project = app
         .current_meta()
-        .and_then(|meta| {
-            meta.project.as_deref().or_else(|| {
-                app.cfg
-                    .projects
-                    .iter()
-                    .find(|project| project.path == meta.cwd)
-                    .map(|project| project.name.as_str())
-            })
-        })
-        .or(if app.view_new {
-            app.pending_project.as_deref()
-        } else {
-            None
-        })
+        .and_then(|meta| super::display_project_index(meta, &app.cfg.projects))
+        .map(|index| app.ui_state.project_label(&app.cfg.projects[index]))
+        .or_else(|| app.pending_label())
         .unwrap_or_else(|| t(language, "No project", "无项目"));
     let choice = app.current_model();
     let model = choice
@@ -2356,19 +2423,15 @@ fn draw_workspace(app: &mut App, ctx: &Context, screen: Rect) {
             format!("{provider} \u{b7} {label}")
         })
         .unwrap_or_else(|| t(language, "No model connected", "未连接模型").to_owned());
-    let effort = app
-        .effort_for_choice(choice.as_ref())
-        .map(|effort| {
-            if let Some(choice) = &choice {
-                super::effort_label(&effort, &choice.model.efforts)
-            } else {
-                effort
-            }
+    let effort = choice
+        .as_ref()
+        .and_then(|choice| {
+            let (offered, effort) = app.effort_options(choice);
+            effort.map(|effort| super::effort_label(&effort, &offered))
         })
         .unwrap_or_else(|| t(language, "Set by the model", "由模型决定").to_owned());
     let folder_value = folder.unwrap_or_else(|| t(language, "No working folder yet.", "还没有工作文件夹。"));
     let action_label = quick_label(&quick, language);
-    let title_line = 15.5 * 1.4;
     let inner_w = SheetLayout::text_width(screen, 540.0);
     let title = line(
         ctx,
@@ -2376,18 +2439,7 @@ fn draw_workspace(app: &mut App, ctx: &Context, screen: Rect) {
         FontId::new(15.5, fonts::named(fonts::SEMIBOLD)),
         palette.ink,
     );
-    let lede = layout_text(
-        ctx,
-        t(
-            language,
-            "The folder Barehand works in, and how it opens.",
-            "查看工作文件夹、当前模型和仓库状态。",
-        ),
-        FontId::new(13.0, fonts::regular()),
-        palette.muted,
-        inner_w,
-        Some(13.0 * 1.55),
-    );
+    let title_line = title.size().y;
     let rows = [
         (t(language, "Working folder", "工作文件夹"), folder_value),
         (t(language, "Project", "项目"), project),
@@ -2425,17 +2477,19 @@ fn draw_workspace(app: &mut App, ctx: &Context, screen: Rect) {
             Some(12.5 * 1.45),
         )
     });
-    let git_label_h = 11.5 * 1.4;
+    let git_label = line(
+        ctx,
+        "Git",
+        FontId::new(11.5, fonts::named(fonts::SEMIBOLD)),
+        palette.faint,
+    );
+    let git_label_h = git_label.size().y;
     // A one-line hint and its eventual action button share one row height; the async Git probe
     // resolve therefore does not resize the sheet when the button replaces "Reading the repository…".
-    let git_action_h = git_hint
-        .as_ref()
-        .map_or(34.0, |hint| hint.size().y.max(34.0));
+    let git_action_h = git_hint.as_ref().map_or(34.0, |hint| hint.size().y.max(34.0));
     let git_height = git_label_h + 6.0 + git_action_h;
-    // Every field row ends with the same 10 pt gap. The Git section's label starts after that gap,
-    // not after an extra one; the old double gap made Worked→Git spacing visibly different from
-    // the other field pairs.
-    let content_height = title_line + 6.0 + lede.size().y + 10.0 + rows_height + git_height;
+    // The labels below already say what each row means; there is no lede to repeat them.
+    let content_height = title_line + 10.0 + rows_height + git_height;
     let editor_label = editor_label(&app.cfg.editor);
     let editor_button = match language {
         Language::Chinese => format!("用 {editor_label} 打开"),
@@ -2480,13 +2534,10 @@ fn draw_workspace(app: &mut App, ctx: &Context, screen: Rect) {
                 content_height,
                 |ui, origin| {
                     let title_top = origin.y;
-                    let lede_top = title_top + title_line + 6.0;
-                    let rows_top = lede_top + lede.size().y + 10.0;
+                    let rows_top = title_top + title_line + 10.0;
                     let git_top = rows_top + rows_height;
                     ui.painter()
                         .galley(Pos2::new(origin.x, title_top), title, Color32::PLACEHOLDER);
-                    ui.painter()
-                        .galley(Pos2::new(origin.x, lede_top), lede, Color32::PLACEHOLDER);
                     let mut y = rows_top;
                     for row in &rows {
                         ui.painter()
@@ -2496,14 +2547,8 @@ fn draw_workspace(app: &mut App, ctx: &Context, screen: Rect) {
                             .galley(Pos2::new(origin.x, y), row.value.clone(), Color32::PLACEHOLDER);
                         y += row.value.size().y + 10.0;
                     }
-                    let git_label = line(
-                        ctx,
-                        "Git",
-                        FontId::new(11.5, fonts::named(fonts::SEMIBOLD)),
-                        palette.faint,
-                    );
                     ui.painter()
-                        .galley(Pos2::new(origin.x, git_top), git_label, Color32::PLACEHOLDER);
+                        .galley(Pos2::new(origin.x, git_top), git_label.clone(), Color32::PLACEHOLDER);
                     let git_action_top = git_top + git_label_h + 6.0;
                     if let Some(hint) = &git_hint {
                         ui.painter()
@@ -2516,44 +2561,17 @@ fn draw_workspace(app: &mut App, ctx: &Context, screen: Rect) {
                             Pos2::new(origin.x, git_action_top),
                             Vec2::new((label_width + 28.0).min(layout.text_width), 34.0),
                         );
-                        if dialog_button(
-                            ui,
-                            &ui.painter().clone(),
-                            ctx,
-                            quick_rect,
-                            action_label,
-                            false,
-                            false,
-                            palette,
-                        ) {
+                        if dialog_button(ui, quick_rect, action_label, ButtonKind::Secondary, palette) {
                             start_quick = Some(quick.clone());
                         }
                     }
                 },
             );
             if folder.is_some() {
-                if dialog_button(
-                    ui,
-                    &painter,
-                    ctx,
-                    layout.buttons[0],
-                    explorer_button,
-                    false,
-                    false,
-                    palette,
-                ) {
+                if dialog_button(ui, layout.buttons[0], explorer_button, ButtonKind::Secondary, palette) {
                     open_explorer = true;
                 }
-                if dialog_button(
-                    ui,
-                    &painter,
-                    ctx,
-                    layout.buttons[1],
-                    &editor_button,
-                    true,
-                    false,
-                    palette,
-                ) {
+                if dialog_button(ui, layout.buttons[1], &editor_button, ButtonKind::Primary, palette) {
                     open_editor = true;
                 }
             }
@@ -2678,7 +2696,7 @@ fn draw_git_quick(app: &mut App, ctx: &Context, screen: Rect) {
                             .desired_width(f32::INFINITY),
                     );
                     if state.focus && response.has_focus() {
-                        response.scroll_to_me(Some(Align::Center));
+                        widgets::scroll_to_me_now(&response, Align::Center);
                         state.focus = false;
                     }
                     ui.painter().rect_stroke(
@@ -2696,10 +2714,10 @@ fn draw_git_quick(app: &mut App, ctx: &Context, screen: Rect) {
                     );
                 }
             });
-            if dialog_button(ui, &painter, ctx, cancel_rect, cancel_label, false, false, palette) {
+            if dialog_button(ui, cancel_rect, cancel_label, ButtonKind::Secondary, palette) {
                 close = true;
             }
-            if dialog_button(ui, &painter, ctx, confirm_rect, confirm_label, true, false, palette) {
+            if dialog_button(ui, confirm_rect, confirm_label, ButtonKind::Primary, palette) {
                 confirm = true;
             }
             if !suppress
@@ -2829,13 +2847,12 @@ fn draw_archived(app: &mut App, ctx: &Context, screen: Rect) {
     );
     let archived = app.archive_rows.value.as_deref().map_or(&[][..], Vec::as_slice);
     let panel_w = SheetLayout::width(screen, 560.0);
-    let title_line = 15.5 * 1.4;
     let body_line = 13.0 * 1.55;
     let row_height = 50.0;
     let inner_w = panel_w - 40.0;
     let heading = t(language, "Archived conversations", "已归档的对话");
     let title_text = match &scope {
-        Some((name, _)) => format!("{heading} · {name}"),
+        Some((name, path)) => format!("{heading} · {}", app.ui_state.project_names.get(path).unwrap_or(name)),
         None => heading.to_owned(),
     };
     let title = widgets::truncated_line(
@@ -2845,6 +2862,8 @@ fn draw_archived(app: &mut App, ctx: &Context, screen: Rect) {
         palette.ink,
         inner_w,
     );
+    // The title's own line box height: the lede and the panel height follow where it ends.
+    let title_line = title.size().y;
     let lede = layout_text(
         ctx,
         t(
@@ -2945,15 +2964,11 @@ fn draw_archived(app: &mut App, ctx: &Context, screen: Rect) {
                                         Pos2::new(rect.right() - 8.0 - 84.0, rect.center().y - 14.0),
                                         Vec2::new(84.0, 28.0),
                                     );
-                                    let row_painter = ui.painter().clone();
                                     let restore_clicked = dialog_button_with_id(
                                         ui,
-                                        &row_painter,
-                                        ctx,
                                         restore_rect,
                                         t(language, "Restore", "恢复"),
-                                        false,
-                                        false,
+                                        ButtonKind::Secondary,
                                         palette,
                                         Id::unique(("archive-restore", session.id.as_str())),
                                     );
@@ -2970,13 +2985,7 @@ fn draw_archived(app: &mut App, ctx: &Context, screen: Rect) {
                                         palette.ink,
                                         text_w,
                                     );
-                                    let _ = response.clone().on_hover_text(&session.title);
-                                    ui.painter().galley(
-                                        Pos2::new(rect.left() + 10.0, rect.top() + 8.0),
-                                        title.clone(),
-                                        Color32::PLACEHOLDER,
-                                    );
-                                    let when = super::relative_when(now_unix() - session.updated);
+                                    let when = super::relative_when(now_unix() - session.updated, language);
                                     let detail = format!("{} · {when}", t(language, "Archived", "已归档"));
                                     let detail = widgets::truncated_line(
                                         ctx,
@@ -2985,8 +2994,32 @@ fn draw_archived(app: &mut App, ctx: &Context, screen: Rect) {
                                         palette.muted,
                                         text_w,
                                     );
+                                    // The title and its "Archived · when" line are one block centred
+                                    // on the row, not a fixed 8 px drop inside a 50 px row.
+                                    let content_h = title.size().y + 2.0 + detail.size().y;
+                                    let top = rect.center().y - content_h * 0.5;
+                                    // Only a cut title needs the tooltip, and only the title
+                                    // region answers for it: hovering Restore must not pop it.
+                                    if title.elided {
+                                        let title_rect = Rect::from_min_size(
+                                            Pos2::new(rect.left() + 10.0, top),
+                                            Vec2::new(text_w, title.size().y),
+                                        );
+                                        ui.interact(
+                                            title_rect,
+                                            Id::unique(("archived-title", session.id.as_str())),
+                                            Sense::hover(),
+                                        )
+                                        .on_hover_text(&session.title);
+                                    }
+                                    let detail_top = top + title.size().y + 2.0;
                                     ui.painter().galley(
-                                        Pos2::new(rect.left() + 10.0, rect.top() + 8.0 + title.size().y + 2.0),
+                                        Pos2::new(rect.left() + 10.0, top),
+                                        title,
+                                        Color32::PLACEHOLDER,
+                                    );
+                                    ui.painter().galley(
+                                        Pos2::new(rect.left() + 10.0, detail_top),
                                         detail,
                                         Color32::PLACEHOLDER,
                                     );
@@ -3135,7 +3168,9 @@ mod tests {
         let icons = menu_entry_icons(&current);
         let icon_for = |wanted: &str| {
             current.iter().zip(icons.iter()).find_map(|(entry, icon)| {
-                matches!(entry, MenuEntry::Item { label, .. } if label == wanted).then_some(*icon).flatten()
+                matches!(entry, MenuEntry::Item { label, .. } if label == wanted)
+                    .then_some(*icon)
+                    .flatten()
             })
         };
         assert_eq!(icon_for("Copy the last reply"), Some("copy"));
@@ -3197,6 +3232,26 @@ mod tests {
     }
 
     #[test]
+    fn a_sheet_without_buttons_centres_its_body_between_equal_gaps() {
+        let ctx = Context::default();
+        fonts::install(&ctx);
+        let mut output = ctx.run_ui(Default::default(), |_| {
+            let screen = Rect::from_min_size(Pos2::new(35.0, 60.0), Vec2::new(720.0, 500.0));
+            let content = 120.0;
+            let sheet = SheetLayout::new(&ctx, screen, 560.0, content, &[]);
+            let above = sheet.body.top() - sheet.panel.top();
+            let below = sheet.panel.bottom() - sheet.body.bottom();
+            assert!((above - below).abs() < 0.01, "top {above} vs bottom {below}");
+            assert!(
+                (above - 20.0).abs() < 0.01,
+                "a buttonless sheet keeps only its 20 px inset"
+            );
+            assert!(sheet.buttons.is_empty());
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
     fn sheet_scroll_reserves_the_same_gutter_when_content_grows() {
         let ctx = Context::default();
         fonts::install(&ctx);
@@ -3213,5 +3268,84 @@ mod tests {
             });
             output.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn a_sheet_backdrop_and_panel_ease_in_on_one_entrance_clock() {
+        let ctx = Context::default();
+        fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, true);
+        let palette = Palette::light();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 640.0));
+        let panel = Rect::from_center_size(screen.center(), Vec2::new(420.0, 240.0));
+        let name = "sheet-pop-test";
+        let run = |time: f64| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    predicted_dt: 1.0 / 60.0,
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    // The sheet's whole-layer fade uses the same `overlay-enter` id the backdrop
+                    // resolves; the interaction id differs.
+                    let fade_id = if name == "sheet-pop-test" {
+                        Id::unique(("overlay-enter", "sheet-pop-test-area"))
+                    } else {
+                        Id::unique(("overlay-enter", name))
+                    };
+                    ui.multiply_opacity(barehand_ui::motion::appear(ui.ctx(), fade_id));
+                    let _backdrop = sheet_backdrop(ui, screen, name);
+                    let pop = SheetPop::begin(ui, "sheet-pop-test-area");
+                    ui.painter().rect_filled(panel, 12.0, palette.raised);
+                    pop.dialog(ui, panel.center());
+                },
+            );
+            output.textures_delta.clear();
+            output.shapes
+        };
+        // Collect the alpha of every painted full-window rectangle from the nested shape tree.
+        fn dims(shapes: &[egui::epaint::ClippedShape]) -> Vec<u8> {
+            fn collect(shape: &egui::Shape, out: &mut Vec<u8>) {
+                match shape {
+                    egui::Shape::Rect(rect) if rect.rect.width() >= 900.0 && rect.rect.height() >= 640.0 => {
+                        out.push(rect.fill.a());
+                    }
+                    egui::Shape::Vec(items) => {
+                        for item in items {
+                            collect(item, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for clipped in shapes {
+                collect(&clipped.shape, &mut out);
+            }
+            out
+        }
+        // First painted frame: the backdrop starts from nothing instead of dimming at full
+        // strength, and the panel arrives through the same clock.
+        let _ = run(0.0);
+        let first = run(1.0 / 60.0);
+        let alphas = dims(&first);
+        assert!(!alphas.is_empty(), "backdrop painted on the first frame");
+        assert!(
+            alphas.iter().all(|alpha| *alpha < 102),
+            "backdrop eases in instead of dimming fully on frame 0: {alphas:?}"
+        );
+        let settled = run(5.0);
+        let alphas = dims(&settled);
+        assert!(!alphas.is_empty(), "backdrop stays painted");
+        assert!(
+            alphas.iter().all(|alpha| *alpha == 102),
+            "settled backdrop is the shared 102 alpha: {alphas:?}"
+        );
+        // The backdrop and the sheet share one entrance: the same `overlay-enter` id resolves to
+        // the same opacity for both the fade and the backdrop dim.
+        let one = barehand_ui::motion::appear(&ctx, Id::unique(("overlay-enter", "sheet-pop-test-area")));
+        assert_eq!(one, 1.0, "settled entrance is at rest");
     }
 }

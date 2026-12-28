@@ -1,12 +1,16 @@
 //! In-conversation find: the query bar above the transcript, its matches and the message the next
 //! or previous match scrolls to. Matching is occurrence-level: every occurrence in user text,
-//! rendered reply text, tool name/arguments/output or turn summary is a step, in transcript order.
-//! One cumulative count per matching row keeps huge repetitive tool output small.
+//! rendered reply text, the tool card's painted fields (description, command, name and output) or
+//! turn summary is a step, in transcript order. One cumulative count per matching row keeps huge
+//! repetitive tool output small.
 
 use std::borrow::Cow;
 use std::ops::Range;
 
-use crate::gui::conversation::ConvItem;
+use barehand_core::config::Language;
+use serde_json::Value;
+
+use crate::gui::conversation::{ConvItem, tool_header_description, turn_end_display_text};
 
 use super::markdown;
 
@@ -50,6 +54,9 @@ pub struct State {
     /// Whether "include work" is on: search tool calls, reasoning, notes and intermediate model
     /// text as well as the person's messages and the final replies. Off by default.
     pub include_work: bool,
+    /// UI language for localized receipt text (turn ends paint localized lines, not raw status).
+    /// Kept in sync with the host's `cfg.language` through `set_language`.
+    pub(super) language: Language,
 }
 
 impl State {
@@ -85,6 +92,15 @@ impl State {
             self.invalidate();
         }
     }
+
+    /// Set the interface language used for rendered receipt text. Changing it rescans because
+    /// the painted strings (e.g. "Stopped" vs "已停止") differ by language.
+    pub fn set_language(&mut self, language: Language) {
+        if self.language != language {
+            self.language = language;
+            self.invalidate();
+        }
+    }
     /// Whether the current query has at least one match in work items (anything outside the
     /// person's messages and the model's final replies). Lets the bar hint that widening the
     /// scope would reveal matches.
@@ -101,7 +117,7 @@ impl State {
         let query = Query::new(&self.query);
         items
             .iter()
-            .any(|item| !in_conversation(item) && item_occurrences(item, &query, true) > 0)
+            .any(|item| !in_conversation(item) && item_occurrences(item, &query, true, self.language) > 0)
     }
 
     pub fn invalidate(&mut self) {
@@ -142,35 +158,47 @@ impl State {
             self.jump_on_finish = true;
             self.invalidate();
         }
+        if self.scanned > items.len() {
+            // A caller that passed a shorter slice without changing the Arc identity must not
+            // publish item indices from the old longer transcript.
+            self.invalidate();
+        }
         if !self.scanning {
             return false;
         }
-        let end = if self.compiled.text.is_empty() {
+        let mut end = if self.compiled.text.is_empty() {
             self.scanned = items.len();
             items.len()
         } else {
             self.scanned.saturating_add(budget.max(1)).min(items.len())
         };
         let mut total = self.matches.last().map_or(0, |hit| hit.end);
+        // A tool result can outweigh hundreds of ordinary messages. Stop between
+        // fields' owning rows, so there is always progress and no half-counted hit.
+        let mut bytes = 0usize;
         for (index, item) in items.iter().enumerate().take(end).skip(self.scanned) {
             let work = !in_conversation(item);
-            if work && !self.include_work {
-                // Work rows never contribute to the default match list, but the bar hints when
-                // widening the scope would find something. Skip them entirely once found, and
-                // never search row payloads for an empty query.
-                if !self.work_matches
-                    && !self.compiled.text.is_empty()
-                    && item_occurrences(item, &self.compiled, true) > 0
-                {
-                    self.work_matches = true;
-                }
+            let hint_only = work && !self.include_work;
+            if hint_only && self.work_matches {
                 continue;
             }
-            let count = item_occurrences(item, &self.compiled, self.include_work);
-            if work && count > 0 {
-                self.work_matches = true;
+            if budget != usize::MAX && bytes >= 256 * 1024 {
+                end = index;
+                break;
             }
-            if count > 0 {
+            let mut count = 0;
+            visit_item_fields(item, self.language, |field| {
+                bytes = bytes.saturating_add(field.len());
+                if hint_only {
+                    if !self.work_matches && self.compiled.contains(field) {
+                        self.work_matches = true;
+                    }
+                } else {
+                    count += self.compiled.count(field);
+                }
+            });
+            if count != 0 {
+                self.work_matches |= work;
                 total += count;
                 self.matches.push(HitRow {
                     item: index,
@@ -227,6 +255,11 @@ impl State {
 /// whitespace-only query matches nothing. A message can appear more than once.
 #[cfg(test)]
 fn find_matches(items: &[ConvItem], query: &str) -> Vec<usize> {
+    find_matches_in(items, query, Language::English)
+}
+
+#[cfg(test)]
+fn find_matches_in(items: &[ConvItem], query: &str, language: Language) -> Vec<usize> {
     let query = Query::new(query);
     if query.text.is_empty() {
         return Vec::new();
@@ -234,13 +267,12 @@ fn find_matches(items: &[ConvItem], query: &str) -> Vec<usize> {
     items
         .iter()
         .enumerate()
-        .flat_map(|(index, item)| std::iter::repeat_n(index, item_occurrences(item, &query, true)))
+        .flat_map(|(index, item)| std::iter::repeat_n(index, item_occurrences(item, &query, true, language)))
         .collect()
 }
 
-/// Compile the ASCII failure table once for the entire history. Sliding windows compare up
-/// to query.len() bytes at every position: repetitive tool output and a nearly-matching long
-/// query made that O(history bytes * query bytes), all on the find interaction's UI thread.
+/// KMP matcher for ASCII queries: a compiled failure table keeps matching linear in field length
+/// on the UI thread, even for repetitive text and nearly-matching prefixes.
 #[derive(Default)]
 pub(super) struct Query {
     text: String,
@@ -288,7 +320,18 @@ impl Query {
         })
     }
 
-    fn count(&self, text: &str) -> usize {
+    fn contains(&self, text: &str) -> bool {
+        if self.text.is_empty() {
+            return false;
+        }
+        if self.text.is_ascii() && text.is_ascii() {
+            self.ascii_matches(text).next().is_some()
+        } else {
+            text.to_lowercase().contains(&self.text)
+        }
+    }
+
+    pub(super) fn count(&self, text: &str) -> usize {
         if self.text.is_empty() {
             return 0;
         }
@@ -300,14 +343,33 @@ impl Query {
         text.to_lowercase().matches(&self.text).count()
     }
 
+    /// Whether the query can match across a newline. Field-separated counting only looks at
+    /// each painted field on its own, so the mapping onto those fields is exact only then.
+    pub(super) fn is_single_line(&self) -> bool {
+        !self.text.contains('\n')
+    }
+
     /// Project matches onto original character indices as they arrive. Walk the
     /// source once, without two offsets per character or a Vec per occurrence.
     pub(super) fn for_each_range(&self, text: &str, mut emit: impl FnMut(Range<usize>)) {
+        self.for_each_range_until(text, |range| {
+            emit(range);
+            true
+        });
+    }
+
+    /// Like [`Self::for_each_range`], stopping early once `emit` returns `false`. Ordinal
+    /// lookups use this so the first hit in a huge output does not scan every later match.
+    fn for_each_range_until(&self, text: &str, mut emit: impl FnMut(Range<usize>) -> bool) {
         if self.text.is_empty() {
             return;
         }
         if self.text.is_ascii() && text.is_ascii() {
-            self.ascii_matches(text).for_each(emit);
+            for range in self.ascii_matches(text) {
+                if !emit(range) {
+                    break;
+                }
+            }
             return;
         }
         // Whole-string conversion preserves contextual case (e.g. final sigma).
@@ -327,7 +389,9 @@ impl Query {
             } else {
                 origin.nth(width - 2).unwrap_or(first)
             };
-            emit(first..last + 1);
+            if !emit(first..last + 1) {
+                break;
+            }
             previous = start + hit.len();
         }
     }
@@ -350,51 +414,174 @@ fn in_conversation(item: &ConvItem) -> bool {
     )
 }
 
-fn item_occurrences(item: &ConvItem, query: &Query, include_work: bool) -> usize {
+fn item_occurrences(item: &ConvItem, query: &Query, include_work: bool, language: Language) -> usize {
     if !include_work && !in_conversation(item) {
         return 0;
     }
-    // Fields are joined with newlines for search. An ordinary single-line query cannot cross
-    // those joins: borrow even very large tool output instead of copying it into a temporary
-    // message-sized haystack. Keep the exact joined form for multiline queries.
-    if query.text.contains('\n') {
-        return query.count(&searchable_text(item));
-    }
+    // Count each rendered field on its own, never a synthetic "\n" join: a match spanning two
+    // separate galleys (command then output, two paragraphs) is never painted and must not count.
+    let mut count = 0;
+    visit_item_fields(item, language, |field| count += query.count(field));
+    count
+}
+
+/// Exactly the strings the card paints for this item, in paint order. Every counted match is
+/// therefore a substring of a painted field rather than raw JSON, raw status codes, or a join
+/// between separate fields.
+fn visit_item_fields(item: &ConvItem, language: Language, mut visit: impl FnMut(&str)) {
     match item {
         ConvItem::User { text, .. }
         | ConvItem::Steer { text, .. }
         | ConvItem::Reasoning { text, .. }
-        | ConvItem::Note { text, .. } => query.count(text),
-        ConvItem::Assistant { text, .. } => query.count(&markdown::searchable_text(text)),
+        | ConvItem::Note { text, .. } => visit(text),
+        // One field per Markdown block: each is its own galley, so a phrase may cross inline
+        // styling inside a block and never two blocks.
+        ConvItem::Assistant { text, .. } => markdown::visit_searchable(text, visit),
         ConvItem::Tool { name, args, result, .. } => {
-            query.count(name)
-                + query.count(&args.to_string())
-                + result.as_ref().map_or(0, |result| query.count(&result.result))
+            let fields = tool_search_fields(name, args, result.as_ref().map_or("", |result| result.result.as_str()));
+            visit(&fields.header);
+            if let Some(command) = fields.command {
+                visit(command);
+            }
+            visit(fields.output);
         }
-        ConvItem::TurnEnd { status, summary, .. } => query.count(status) + query.count(summary),
+        ConvItem::TurnEnd { status, summary, .. } => {
+            visit(&turn_end_display_text(status, summary, language));
+        }
     }
 }
 
-/// The text a find query searches for one message.
-fn searchable_text(item: &ConvItem) -> Cow<'_, str> {
-    match item {
-        ConvItem::User { text, .. } | ConvItem::Steer { text, .. } => Cow::Borrowed(text),
-        ConvItem::Assistant { text, .. } => Cow::Owned(markdown::searchable_text(text)),
-        ConvItem::Reasoning { text, .. } => Cow::Borrowed(text),
-        ConvItem::Note { text, .. } => Cow::Borrowed(text),
-        ConvItem::Tool { name, args, result, .. } => {
-            let mut text = String::new();
-            text.push_str(name);
-            text.push('\n');
-            text.push_str(&args.to_string());
-            if let Some(result) = result {
-                text.push('\n');
-                text.push_str(&result.result);
-            }
-            Cow::Owned(text)
-        }
-        ConvItem::TurnEnd { status, summary, .. } => Cow::Owned(format!("{status}\n{summary}")),
+/// The tool card's painted fields in paint order, built once for both the search scan and the
+/// output target mapper so a field cannot be counted twice (such as a bare tool's name) and
+/// header/command ordinals cannot diverge from output ordinals.
+pub(super) struct ToolSearchFields<'a> {
+    /// Header line text: the single-lined description when non-empty, else the command, else the
+    /// bare tool name. When it is the command (or bare name), that same string is also the command
+    /// or header galley text.
+    pub(super) header: Cow<'a, str>,
+    /// Command galley in the opened body when it is a separate galley from the header (a card with
+    /// a description header). When the header already shows the command, this is `None` so the
+    /// command text is counted once rather than twice.
+    pub(super) command: Option<&'a str>,
+    /// Output text as laid out by the card (`draw_tool` trims trailing CR/LF). Output lines are
+    /// individual galleys; single-line queries cannot cross a line break, and multi-line matches
+    /// are mapped to their starting line rather than a cross-field join.
+    pub(super) output: &'a str,
+}
+
+pub(super) fn tool_search_fields<'a>(name: &'a str, args: &'a Value, raw_output: &'a str) -> ToolSearchFields<'a> {
+    let command = args.get("command").and_then(Value::as_str);
+    let description = tool_header_description(args);
+    let command_body = if description.is_some() {
+        command.map(|text| text.trim_end_matches(['\r', '\n']))
+    } else {
+        None
+    };
+    let header = match description {
+        Some(text) => text,
+        // With no description the header is the command (or bare name); the command text is also
+        // the opened body galley, so a multi-line command match still exists inside a galley.
+        None => Cow::Borrowed(command.unwrap_or(name)),
+    };
+    ToolSearchFields {
+        header,
+        command: command_body,
+        output: raw_output.trim_end_matches(['\r', '\n']),
     }
+}
+
+/// Where a find occurrence inside a tool item lands in the opened card's output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ToolOutputTarget {
+    /// Zero-based output line, in the same split order the card lays out (`ToolCardLayout`).
+    pub(super) line: usize,
+    /// Occurrence within that line, in the same order `Query::for_each_range` emits on the galley.
+    pub(super) occurrence: usize,
+    /// For a multi-line query match in the output: `(start, end)` character range of the match's
+    /// portion on its starting line, relative to that line's galley text. `None` for single-line
+    /// occurrences, which locate by `occurrence` ordinal.
+    pub(super) range: Option<(usize, usize)>,
+    /// Paint the card at least somewhere in the layout bands so the line can be materialized
+    /// even while the item is outside the viewport.
+    pub(super) force_body: bool,
+}
+
+/// Map the `ordinal`-th occurrence of `query` within one tool item onto an output line and the
+/// occurrence inside that line (or, for a multi-line query, the starting line and the local char
+/// range of the match's portion on that line). Both this mapper and `item_occurrences` consume
+/// `ToolSearchFields` built by `tool_search_fields` and count with the same `Query`, so the
+/// ordinal maps identically. Returns `None` for header/command hits (painted normally).
+pub(super) fn tool_output_target(
+    query: &Query,
+    ordinal: usize,
+    fields: &ToolSearchFields<'_>,
+    force_body: bool,
+) -> Option<ToolOutputTarget> {
+    if query.text.is_empty() {
+        return None;
+    }
+    let mut remaining = ordinal;
+    for field in [Some(fields.header.as_ref()), fields.command].into_iter().flatten() {
+        let count = query.count(field);
+        if remaining < count {
+            return None;
+        }
+        remaining -= count;
+    }
+    let output = fields.output;
+    if query.is_single_line() {
+        for (line, text) in output.split('\n').enumerate() {
+            let text = text.strip_suffix('\r').unwrap_or(text);
+            let count = query.count(text);
+            if remaining < count {
+                return Some(ToolOutputTarget {
+                    line,
+                    occurrence: remaining,
+                    range: None,
+                    force_body,
+                });
+            }
+            remaining -= count;
+        }
+        return None;
+    }
+    // Multi-line query: count matches within the output field alone (never across a field join),
+    // then map the ordinal-th match to its starting line and the portion of that match on it.
+    let mut found_range = None;
+    query.for_each_range_until(output, |range| {
+        if remaining == 0 {
+            found_range = Some(range);
+            false
+        } else {
+            remaining -= 1;
+            true
+        }
+    });
+    let char_range = found_range?;
+    let byte_start = output
+        .char_indices()
+        .nth(char_range.start)
+        .map_or(output.len(), |(at, _)| at);
+    let line_start_byte = output[..byte_start].rfind('\n').map_or(0, |at| at + 1);
+    let line = output[..line_start_byte].bytes().filter(|byte| *byte == b'\n').count();
+    let line_end_byte = output[line_start_byte..]
+        .find('\n')
+        .map_or(output.len(), |rel| line_start_byte + rel);
+    let raw_line = &output[line_start_byte..line_end_byte];
+    let text = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    let line_chars = text.chars().count();
+    let line_start_char = output[..line_start_byte].chars().count();
+    if line_chars == 0 || char_range.start < line_start_char || char_range.start >= line_start_char + line_chars {
+        return None;
+    }
+    let local_start = char_range.start - line_start_char;
+    let local_end = (char_range.end - line_start_char).min(line_chars).max(local_start + 1);
+    Some(ToolOutputTarget {
+        line,
+        occurrence: 0,
+        range: Some((local_start, local_end)),
+        force_body,
+    })
 }
 
 #[cfg(test)]
@@ -421,11 +608,11 @@ mod tests {
         }
     }
 
-    fn tool(name: &str, args: &str, output: &str) -> ConvItem {
+    fn tool_args(name: &str, args: serde_json::Value, output: &str) -> ConvItem {
         ConvItem::Tool {
             id: crate::gui::conversation::test_symbol("call-1"),
             name: name.to_owned(),
-            args: json!(args),
+            args,
             result: Some(crate::gui::conversation::ToolResultInfo {
                 result: output.to_owned(),
                 exit_code: Some(0),
@@ -433,6 +620,39 @@ mod tests {
             }),
             ts: 0.0,
         }
+    }
+
+    /// A shell-style tool call whose command is the given text.
+    fn tool(name: &str, args: &str, output: &str) -> ConvItem {
+        let args = if args.is_empty() {
+            json!({})
+        } else {
+            json!({ "command": args })
+        };
+        tool_args(name, args, output)
+    }
+
+    #[test]
+    fn work_search_counts_only_the_fields_the_tool_card_renders() {
+        let items = vec![tool_args(
+            "shell",
+            json!({ "command": "echo ok", "description": "Run" }),
+            "ok",
+        )];
+        // The serialized argument JSON is never drawn: its key must not count or jump.
+        assert!(find_matches(&items, "\"command\"").is_empty());
+        assert!(find_matches(&items, "command").is_empty());
+        assert!(find_matches(&items, "description").is_empty());
+        // The header description, the opened command and the output do count.
+        assert_eq!(find_matches(&items, "Run"), vec![0]);
+        assert_eq!(find_matches(&items, "echo"), vec![0]);
+        assert_eq!(find_matches(&items, "ok"), vec![0, 0]);
+        // A tool whose header shows its name is searchable by that name; one whose header shows
+        // a command or description is not.
+        let bare = vec![tool_args("browser", json!({ "url": "https://example.com" }), "")];
+        assert_eq!(find_matches(&bare, "browser"), vec![0]);
+        assert_eq!(find_matches(&bare, "https"), Vec::<usize>::new());
+        assert!(find_matches(&items, "shell").is_empty());
     }
 
     #[test]
@@ -469,13 +689,18 @@ mod tests {
                 .iter()
                 .enumerate()
                 .flat_map(|(index, item)| {
-                    let text = searchable_text(item).to_lowercase();
-                    let count = text.matches(&normalized).count();
+                    let mut count = 0;
+                    visit_item_fields(item, Language::English, |field| {
+                        count += field.to_lowercase().matches(&normalized).count();
+                    });
                     std::iter::repeat_n(index, count)
                 })
                 .collect();
             assert_eq!(find_matches(&items, query), expected, "query {query:?}");
         }
+        // Cross-field multiline text is never one galley, so it counts nothing even when both
+        // fields individually contain part of the query.
+        assert!(find_matches(&items, "shell\nA").is_empty());
     }
 
     #[test]
@@ -524,6 +749,7 @@ mod tests {
         assert!(state.matches.is_empty());
         assert_eq!(state.counter(), "0/0");
     }
+
     #[test]
     fn linear_ascii_matcher_agrees_with_lowercase_search_for_overlapping_prefixes() {
         for text in ["", "A", "ABABA", "aabaaabaaac", "zzABCabc", "a\nb", "ASCII 123"] {
@@ -581,14 +807,8 @@ mod tests {
             query: "NEEDLE".into(),
             ..Default::default()
         };
-        let started = std::time::Instant::now();
         state.open();
         while state.refresh_budgeted(&items, 512) {}
-        eprintln!(
-            "40,002 rows: find {:?}; {} matches",
-            started.elapsed(),
-            state.matches.len()
-        );
         assert_eq!(state.matches.len(), 10_001);
         assert_eq!(state.scroll_to, Some(1));
         state.previous();
@@ -608,13 +828,8 @@ mod tests {
         output.push('b');
         let items = [tool("shell", "", &output)];
         let query = format!("{}b", "a".repeat(8192));
-        let started = std::time::Instant::now();
         assert_eq!(find_matches(&items, &query), [0]);
         assert!(find_matches(&items, &format!("{}c", "a".repeat(8192))).is_empty());
-        eprintln!(
-            "4 MiB repetitive tool output, two 8 KiB queries: {:?}",
-            started.elapsed()
-        );
     }
 
     #[test]
@@ -676,6 +891,20 @@ mod tests {
     }
 
     #[test]
+    fn search_respects_collapsed_prose_literal_code_and_media_boundaries() {
+        let items = vec![
+            assistant("**one**  `two`   three"),
+            assistant("left![img](photo.png)right"),
+            assistant("before$x$after"),
+            assistant("```rust\none  two   three\n```"),
+        ];
+        assert_eq!(find_matches(&items, "one two three"), [0]);
+        assert_eq!(find_matches(&items, "one  two   three"), [3]);
+        assert!(find_matches(&items, "leftright").is_empty());
+        assert!(find_matches(&items, "beforeafter").is_empty());
+    }
+
+    #[test]
     fn highlight_ranges_keep_original_unicode_character_offsets() {
         let text = "Turkish test: İSTANBUL finalmark";
         let query = Query::new("İSTANBUL");
@@ -712,7 +941,7 @@ mod tests {
     fn reasoning(text: &str) -> ConvItem {
         ConvItem::Reasoning {
             text: text.to_owned(),
-            summary: false,
+            phases: None,
             ts: 0.0,
         }
     }
@@ -769,7 +998,7 @@ mod tests {
             ..State::default()
         };
         state.refresh_budgeted(&items, usize::MAX);
-        // user + reasoning + tool(name, args, output) + intermediate + final
+        // user + reasoning + tool(header, output) + intermediate + final
         let hit_items: Vec<usize> = state.matches.iter().map(|hit| hit.item).collect();
         assert_eq!(hit_items, vec![0, 1, 2, 3, 4]);
         assert_eq!(state.total(), 6);
@@ -876,6 +1105,224 @@ mod tests {
     }
 
     #[test]
+    fn tool_output_target_maps_the_search_ordinal_onto_output_lines() {
+        let query = Query::new("needle");
+        let described = json!({ "description": "Run needle job", "command": "echo needle" });
+        let fields = tool_search_fields("shell", &described, "first\nneedle here\nlast needle too");
+        // Header (description), command body and then the output lines, in card order.
+        let target = tool_output_target(&query, 2, &fields, false).expect("the third occurrence is in the output");
+        assert_eq!((target.line, target.occurrence), (1, 0));
+        assert_eq!(target.range, None);
+        let target =
+            tool_output_target(&query, 3, &fields, true).expect("the fourth occurrence is the last output line");
+        assert_eq!((target.line, target.occurrence), (2, 0));
+        assert!(target.force_body);
+        // Header and command hits are painted normally and need no forced output line.
+        assert_eq!(tool_output_target(&query, 0, &fields, false), None);
+        assert_eq!(tool_output_target(&query, 1, &fields, false), None);
+        // A bare tool shows its name as the header only once, never in two slots.
+        let empty_args = json!({});
+        let bare_fields = tool_search_fields("needle", &empty_args, "needle out");
+        assert_eq!(tool_output_target(&query, 0, &bare_fields, false), None);
+        let second = tool_output_target(&query, 1, &bare_fields, false).expect("the second occurrence is the output");
+        assert_eq!((second.line, second.occurrence), (0, 0));
+        // Several occurrences within one line keep their local ordinal.
+        let plain = tool_search_fields("shell", &empty_args, "needle and NEEDLE");
+        let repeated = tool_output_target(&query, 1, &plain, false).expect("the second output occurrence");
+        assert_eq!((repeated.line, repeated.occurrence), (0, 1));
+        // A multiline query within output maps to its starting line and local portion range.
+        let multiline = Query::new("a\nb");
+        let cross = tool_search_fields("shell", &empty_args, "a\nb");
+        let mapped = tool_output_target(&multiline, 0, &cross, false).expect("cross-line match in output maps");
+        assert_eq!((mapped.line, mapped.range), (0, Some((0, 1))));
+        // Trailing line breaks are trimmed by the card, and both the scan and the mapper use the
+        // same trimmed `ToolSearchFields.output`, so their counts agree.
+        let trailing_nl = tool_search_fields("shell", &empty_args, "needle\n");
+        assert_eq!(
+            tool_output_target(&query, 0, &trailing_nl, false).map(|target| (target.line, target.occurrence)),
+            Some((0, 0))
+        );
+        let two_nl = tool_search_fields("shell", &empty_args, "needle\nneedle");
+        assert_eq!(
+            tool_output_target(&query, 1, &two_nl, false).map(|target| (target.line, target.occurrence)),
+            Some((1, 0))
+        );
+        // A multiline match starting on the first of two lines clamps its range to that line.
+        let trailing = Query::new("needle\nneedle");
+        let mapped = tool_output_target(&trailing, 0, &two_nl, false).expect("cross-line output match maps");
+        assert_eq!((mapped.line, mapped.range), (0, Some((0, 6))));
+        // Beyond the last occurrence.
+        assert_eq!(tool_output_target(&query, 9, &plain, false), None);
+        // Whitespace at either end is trimmed; an internal CRLF is searchable.
+        assert!(Query::new("\nneedle\r\n").is_single_line());
+        // CRLF output strips `\r` for galley text while preserving line indices.
+        let crlf_two = Query::new("needle\r\nlast");
+        let crlf_fields = tool_search_fields("shell", &empty_args, "alpha\r\nneedle\r\nlast");
+        assert_eq!(
+            tool_output_target(&crlf_two, 0, &crlf_fields, false).map(|t| (t.line, t.range)),
+            Some((1, Some((0, 6))))
+        );
+    }
+
+    #[test]
+    fn large_tool_results_yield_between_rows_and_resume_without_double_counting() {
+        let payload = "needle ".repeat(40_000);
+        let items = vec![tool_args("shell", json!({}), &payload), user("needle")];
+        let mut state = State {
+            query: "needle".into(),
+            include_work: true,
+            ..Default::default()
+        };
+        assert!(state.refresh_budgeted(&items, 512));
+        assert_eq!(state.scanned, 1);
+        assert!(state.hit().is_none());
+        assert!(!state.refresh_budgeted(&items, 512));
+        assert_eq!(state.total(), 40_001);
+        assert!(!state.refresh_budgeted(&items[..1], 512));
+        assert_eq!(state.total(), 40_000);
+    }
+
+    #[test]
+    fn turn_end_work_scope_counts_only_the_line_it_paints() {
+        // Replied/interrupted receipts ignore summary; their raw status is never painted either.
+        for status in ["replied", "interrupted"] {
+            let items = vec![turn_end(status, "needle in summary")];
+            assert_eq!(
+                item_occurrences(&items[0], &Query::new("needle"), true, Language::English),
+                0
+            );
+            assert_eq!(
+                item_occurrences(&items[0], &Query::new("summary"), true, Language::English),
+                0
+            );
+            let mut find = State {
+                query: "needle".into(),
+                include_work: true,
+                ..Default::default()
+            };
+            find.refresh_budgeted(&items, usize::MAX);
+            assert_eq!(find.counter(), "0/0", "{status} summary must not count in work scope");
+            assert_eq!(find.hit(), None);
+        }
+        assert_eq!(
+            item_occurrences(
+                &turn_end("replied", "ignored"),
+                &Query::new("turn ended (replied)"),
+                true,
+                Language::English,
+            ),
+            1
+        );
+        assert_eq!(
+            item_occurrences(
+                &turn_end("interrupted", "needle"),
+                &Query::new("Stopped"),
+                true,
+                Language::English
+            ),
+            1
+        );
+        assert_eq!(
+            item_occurrences(
+                &turn_end("interrupted", "needle"),
+                &Query::new("Stopped"),
+                true,
+                Language::Chinese
+            ),
+            0,
+            "Chinese receipt paints 已停止, not Stopped"
+        );
+        assert_eq!(
+            item_occurrences(
+                &turn_end("interrupted", "needle"),
+                &Query::new("已停止"),
+                true,
+                Language::Chinese
+            ),
+            1
+        );
+        // Error shows summary when non-empty; context_full replaces summary with its localized line.
+        assert_eq!(
+            item_occurrences(
+                &turn_end("error", "needle"),
+                &Query::new("needle"),
+                true,
+                Language::English
+            ),
+            1
+        );
+        assert_eq!(
+            item_occurrences(
+                &turn_end("context_full", "needle"),
+                &Query::new("needle"),
+                true,
+                Language::English,
+            ),
+            0
+        );
+        assert_eq!(
+            item_occurrences(
+                &turn_end("context_full", "needle"),
+                &Query::new("context window"),
+                true,
+                Language::English,
+            ),
+            1
+        );
+        // State-level language switching rescans localized receipt text.
+        let mut chinese = State {
+            query: "已停止".into(),
+            include_work: true,
+            ..Default::default()
+        };
+        chinese.set_language(Language::Chinese);
+        chinese.refresh_budgeted(&[turn_end("interrupted", "Stopped")], usize::MAX);
+        assert_eq!(chinese.counter(), "1/1");
+        chinese.set_language(Language::English);
+        while chinese.refresh_budgeted(&[turn_end("interrupted", "Stopped")], usize::MAX) {}
+        assert_eq!(chinese.counter(), "0/0", "English receipt paints Stopped, not 已停止");
+    }
+
+    #[test]
+    fn multiline_queries_count_within_a_field_and_never_across_fields() {
+        // Command ends with "echo ok" and output starts with "ok": the join match lives in no galley.
+        let items = vec![tool("shell", "echo ok", "ok\nnext")];
+        assert!(find_matches(&items, "echo ok\nok").is_empty());
+        assert!(find_matches(&items, "ok\necho").is_empty());
+        // A multiline phrase wholly inside one field still counts.
+        let command_multiline = vec![tool("shell", "first line\nsecond line", "plain output")];
+        assert_eq!(find_matches(&command_multiline, "first line\nsecond line"), vec![0]);
+        let output_multiline = vec![tool("shell", "echo ok", "alpha beta\ngamma delta")];
+        assert_eq!(find_matches(&output_multiline, "beta\ngamma"), vec![0]);
+        // Bare tool name appears once in the shared field list: ordinal 1 is the first output hit.
+        let bare_named = tool_args("grep", json!({}), "plain\ngrep hit");
+        let empty_args = json!({});
+        let fields = tool_search_fields("grep", &empty_args, "plain\ngrep hit");
+        assert_eq!(
+            item_occurrences(&bare_named, &Query::new("grep"), true, Language::English),
+            2
+        );
+        assert_eq!(tool_output_target(&Query::new("grep"), 0, &fields, false), None);
+        let target =
+            tool_output_target(&Query::new("grep"), 1, &fields, false).expect("ordinal 1 is the first output hit");
+        assert_eq!((target.line, target.occurrence), (1, 0));
+    }
+
+    #[test]
+    fn a_reply_counts_within_a_markdown_block_and_never_across_two() {
+        // Two paragraphs are two galleys: a phrase spanning the boundary is painted nowhere.
+        let items = vec![assistant("end of one\n\nstart of two")];
+        assert!(find_matches(&items, "one\nstart").is_empty());
+        // Inline styling is not a block boundary, so a phrase may cross it.
+        let styled = vec![assistant("plain **bold** tail")];
+        assert_eq!(find_matches(&styled, "plain bold tail"), vec![0]);
+        // A hard line break inside a paragraph stays inside one block (the break's own trailing
+        // spaces are not text).
+        let hard = vec![assistant("first  \nsecond")];
+        assert_eq!(find_matches(&hard, "first\nsecond"), vec![0]);
+    }
+
+    #[test]
     fn toggling_scope_asks_for_a_fresh_jump_to_the_first_match_and_clears_reveal_memory() {
         let items = vec![user("alpha alpha"), tool("shell", "alpha", "alpha")];
         let mut state = State {
@@ -893,7 +1340,28 @@ mod tests {
         assert!(state.jump_on_finish, "a scope change requests a fresh first-match jump");
         assert_eq!(state.last_revealed, None, "folds closed earlier must be revealed again");
         assert!(!state.refresh_budgeted(&items, usize::MAX));
-        assert_eq!(state.scroll_to, Some(0), "scroll target published once the wider scan finishes");
+        assert_eq!(
+            state.scroll_to,
+            Some(0),
+            "scroll target published once the wider scan finishes"
+        );
         assert_eq!(state.counter(), "1/4", "2 in user + 2 in tool args/result");
+    }
+
+    #[test]
+    fn shorter_same_identity_items_drop_stale_scanned_offsets() {
+        let mut state = State {
+            query: "needle".into(),
+            ..State::default()
+        };
+        let long = [user("needle"), assistant("other"), user("needle tail")];
+        assert!(state.refresh_budgeted(&long, 2));
+        assert_eq!(state.scanned, 2);
+        let short = [user("miss")];
+        assert!(!state.refresh_budgeted(&short, 8));
+        assert_eq!(state.total(), 0);
+        assert_eq!(state.hit(), None);
+        assert_eq!(state.scanned, 1);
+        assert_eq!(state.counter(), "0/0");
     }
 }

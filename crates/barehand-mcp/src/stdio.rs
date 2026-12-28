@@ -19,6 +19,7 @@ use crate::{McpError, spec::expand};
 const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_QUEUED_MESSAGES: usize = 8;
 const MAX_DIAGNOSTIC_BYTES: usize = 2048;
+const REUSABLE_LINE_BYTES: usize = 64 * 1024;
 
 /// A child process and its line-delimited JSON-RPC pipe.
 pub(crate) struct Stdio {
@@ -128,21 +129,13 @@ impl Stdio {
                                 break;
                             }
                         }
-                        let text = String::from_utf8_lossy(&line);
-                        let text = text.trim();
-                        if text.is_empty() {
-                            continue;
-                        }
-                        match serde_json::from_slice::<Value>(&line) {
-                            Ok(value) if value.is_object() => {
-                                // Backpressure a burst instead of dropping a valid reply.
-                                // close() disconnects the receiver before waiting for the child,
-                                // so a reader blocked on this bounded queue always wakes there.
-                                if tx.send(Some(value)).is_err() {
-                                    break;
-                                }
-                            }
-                            _ => push_said(&said_out, text),
+                        let message = stdout_message(&mut line, &said_out);
+                        // Backpressure a burst without retaining a one-off multi-MiB
+                        // input buffer during a blocked send or the next idle read.
+                        if let Some(value) = message
+                            && tx.send(Some(value)).is_err()
+                        {
+                            break;
                         }
                     }
                     let _ = tx.send(None);
@@ -173,6 +166,13 @@ impl Stdio {
             return Err(McpError::new("could not start all MCP pipe workers"));
         }
         Ok(pipe)
+    }
+
+    // A blocked write cannot deliver stdin EOF, so waiting for graceful
+    // shutdown here only adds two seconds to the configured deadline.
+    fn abort(&mut self) {
+        drop(self.child.take());
+        self.close();
     }
 
     fn said(&self) -> String {
@@ -215,34 +215,41 @@ impl Transport for Stdio {
     }
 
     fn send(&mut self, message: &Value) -> Result<(), McpError> {
+        let started = Instant::now();
+        let Some(writer) = self.writer.as_ref() else {
+            return Err(McpError::new(format!("the server stopped{}", self.said())));
+        };
         let mut message = serde_json::to_vec(message)
             .map_err(|error| McpError::new(format!("could not encode the request ({error})")))?;
         if message.len() >= MAX_MESSAGE_BYTES {
             return Err(McpError::new("the MCP request exceeds 8 MiB"));
         }
         message.push(b'\n');
-        let Some(writer) = self.writer.as_ref() else {
-            return Err(McpError::new(format!("the server stopped{}", self.said())));
-        };
+        if started.elapsed() >= self.timeout {
+            self.abort();
+            return Err(McpError::new(
+                "the server did not read the request before the send deadline",
+            ));
+        }
         if writer.try_send(message).is_err() {
-            self.close();
+            self.abort();
             return Err(McpError::new(format!("the MCP writer stopped{}", self.said())));
         }
         match self
             .written
             .as_ref()
             .expect("live writer has acknowledgements")
-            .recv_timeout(self.timeout)
+            .recv_timeout(self.timeout.saturating_sub(started.elapsed()))
         {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => {
-                self.close();
+                self.abort();
                 Err(McpError::new(format!("the server stopped ({error}){}", self.said())))
             }
             Err(error) => {
                 // A plugin that stops reading stdin must not hang the helper on a pipe write.
                 // Close the client on timeout so a late write cannot be mistaken for a later ack.
-                self.close();
+                self.abort();
                 Err(McpError::new(format!(
                     "the server did not read the request ({error}){}",
                     self.said()
@@ -264,11 +271,14 @@ impl Transport for Stdio {
                     self.said()
                 )))
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(McpError::new(format!(
-                "no answer from the server in {} seconds{}",
-                timeout.as_secs_f64(),
-                self.said()
-            ))),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                self.abort();
+                Err(McpError::new(format!(
+                    "no answer from the server in {} seconds{}",
+                    timeout.as_secs_f64(),
+                    self.said()
+                )))
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 self.close();
                 Err(McpError::new(format!("the server stopped{}", self.said())))
@@ -317,15 +327,31 @@ impl Drop for Stdio {
     }
 }
 
-fn push_said(buffer: &Arc<Mutex<VecDeque<String>>>, line: &str) {
+fn stdout_message(line: &mut Vec<u8>, said: &Mutex<VecDeque<String>>) -> Option<Value> {
+    // Parse valid JSON directly, without a second UTF-8 pass. Only the bounded
+    // diagnostic excerpt may be decoded lossily, never a protocol message.
+    let bytes = line.trim_ascii();
+    let message = if bytes.first() == Some(&b'{') {
+        serde_json::from_slice(line).ok()
+    } else {
+        None
+    };
+    if message.is_none() && !bytes.is_empty() {
+        let excerpt = &bytes[..bytes.len().min(MAX_DIAGNOSTIC_BYTES)];
+        push_said(said, String::from_utf8_lossy(excerpt).trim());
+    }
+    if line.capacity() > REUSABLE_LINE_BYTES {
+        *line = Vec::new();
+    }
+    message
+}
+
+fn push_said(buffer: &Mutex<VecDeque<String>>, line: &str) {
     if let Ok(mut guard) = buffer.lock() {
         if guard.len() >= 40 {
             guard.pop_front();
         }
-        let mut end = line.len().min(MAX_DIAGNOSTIC_BYTES);
-        while !line.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = line.floor_char_boundary(MAX_DIAGNOSTIC_BYTES);
         guard.push_back(line[..end].to_owned());
     }
 }
@@ -343,7 +369,10 @@ fn read_line_limited(
     let mut truncated = false;
     let mut any = false;
     loop {
-        let bytes = reader.fill_buf()?;
+        let bytes = match reader.fill_buf() {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
         if bytes.is_empty() {
             return Ok(any.then_some(truncated));
         }
@@ -438,6 +467,52 @@ fn quote_arg(arg: &str) -> String {
 mod tests {
     use super::*;
     use std::io::{Cursor, Seek};
+
+    #[test]
+    fn stdout_keeps_valid_json_strict_and_releases_large_scratch_before_waiting() {
+        let said = Mutex::new(VecDeque::new());
+        let mut line = format!(" {{\"result\":\"{}\"}}\r\n", "字".repeat(REUSABLE_LINE_BYTES)).into_bytes();
+        let value = stdout_message(&mut line, &said).unwrap();
+        assert_eq!(value["result"].as_str().unwrap().len(), 3 * REUSABLE_LINE_BYTES);
+        assert_eq!(line.capacity(), 0);
+        assert!(said.lock().unwrap().is_empty());
+        line.extend_from_slice(b"{\"id\":7,\"result\":\"\xff\"}\n");
+        assert!(stdout_message(&mut line, &said).is_none());
+        line.resize(MAX_MESSAGE_BYTES, 0xff);
+        assert!(stdout_message(&mut line, &said).is_none());
+        assert_eq!(line.capacity(), 0);
+        assert!(
+            said.lock()
+                .unwrap()
+                .iter()
+                .all(|line| line.len() <= MAX_DIAGNOSTIC_BYTES)
+        );
+    }
+
+    #[test]
+    fn interrupted_reads_preserve_a_partly_read_line() {
+        struct Interrupted(u8);
+        impl std::io::Read for Interrupted {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                let bytes: &[u8] = match self.0 {
+                    1 => b"left",
+                    2 => return Err(std::io::ErrorKind::Interrupted.into()),
+                    3 => b"right\n",
+                    _ => b"",
+                };
+                out[..bytes.len()].copy_from_slice(bytes);
+                Ok(bytes.len())
+            }
+        }
+        let mut input = BufReader::new(Interrupted(0));
+        let mut line = Vec::new();
+        assert_eq!(
+            read_line_limited(&mut input, &mut line, 64, false).unwrap(),
+            Some(false)
+        );
+        assert_eq!(line, b"leftright\n");
+    }
 
     #[test]
     fn oversized_lines_are_bounded_and_the_next_line_survives() {
@@ -566,6 +641,15 @@ mod tests {
         pipe.send(&value).unwrap();
         assert_eq!(pipe.receive(Duration::from_secs(5)).unwrap(), value);
         pipe.close();
+    }
+
+    #[test]
+    fn receive_timeout_releases_the_job_and_all_workers_before_returning() {
+        let mut pipe = Stdio::spawn(&fixture_spec("blocked"), Duration::from_secs(5)).unwrap();
+        let error = pipe.receive(Duration::ZERO).unwrap_err();
+        assert!(error.0.contains("no answer"));
+        assert!(pipe.child.is_none() && pipe.readers.is_empty());
+        assert!(pipe.writer.is_none() && pipe.rx.is_none());
     }
 
     #[test]

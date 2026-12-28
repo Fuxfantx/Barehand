@@ -10,6 +10,7 @@
     reason = "this crate is the Win32 FFI boundary; its public functions are safe"
 )]
 
+pub mod capture;
 pub mod clipboard;
 pub mod console;
 pub mod credentials;

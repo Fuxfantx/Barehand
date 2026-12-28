@@ -1,5 +1,6 @@
 //! Journal history and the live turn state drawn on the conversation surface.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
@@ -8,14 +9,14 @@ use std::sync::Arc;
 
 use barehand_agent::AgentEvent;
 use barehand_core::config::{Density, FontChoice, Language};
-use barehand_core::session::{JournalEvent, SessionStore};
+use barehand_core::session::JournalEvent;
 use barehand_core::time::now_unix;
 use barehand_core::transcript;
 use barehand_ui::fonts;
 use barehand_ui::icons::IconCache;
 use barehand_ui::theme::Palette;
-use barehand_ui::widgets::{layout_text, line, wash};
-use egui::{Color32, CursorIcon, FontId, Galley, Id, Pos2, Rect, Sense, Stroke, StrokeKind, TextureId, Ui, Vec2};
+use barehand_ui::widgets::{fold_body, layout_text, line};
+use egui::{Color32, CursorIcon, FontId, Galley, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 use serde_json::Value;
 
 use super::attachments::AttachmentImages;
@@ -24,10 +25,12 @@ use super::i18n::t;
 use super::markdown;
 use super::pacing;
 use super::selectable::{
-    LayoutBands, WrappedLine, begin_chrome_frame, chrome_cursor, chrome_shapes, line_top, mark_chrome, measure_lines,
+    LayoutBands, WrappedLine, begin_chrome_frame, chrome_cursor, chrome_ranges, in_chrome_ranges, line_top,
+    mark_chrome, measure_lines,
 };
 use super::timeline;
 use crate::sent_files::{SentFile, split_message_files};
+use crate::tool_description;
 
 /// Space between a tool node's header and its opened command/output card.
 const TOOL_CARD_TOP_GAP: f32 = 8.0;
@@ -46,7 +49,6 @@ pub fn at_bottom(offset_y: f32, content_height: f32, viewport_height: f32) -> bo
 /// or out animates, which rewraps and remeasures the whole history on every animation frame and
 /// changes the content height under a stationary reader. Floating bars keep the column width
 /// exactly equal to the viewport width whether a bar is visible or not.
-#[allow(dead_code)] // Wired into `app.rs` by the conversation host; kept callable for that.
 pub fn install_log_scroll_style(ui: &mut Ui) {
     let scroll = &mut ui.spacing_mut().scroll;
     scroll.floating = true;
@@ -72,12 +74,10 @@ pub struct LogColumn {
 /// The row width depends only on `layout_width`, the width the page will have once a sidebar
 /// slide or Workbench opening settles. The current `viewport_width` is used only to center the
 /// column while it is revealed. A mid-slide frame therefore clips or centers the already-wrapped
-/// history instead of rewrapping every row on every frame (which is what happened while the
-/// content width followed the animated sidebar).
+/// history instead of rewrapping every row on every frame.
 pub fn log_column(layout_width: f32, viewport_width: f32) -> LogColumn {
     let (pad_left, pad_right) = log_side_padding(layout_width);
-    let settled_available = (layout_width - pad_left - pad_right).max(0.0);
-    let content_width = settled_available.min(LOG_COLUMN_MAX);
+    let content_width = (layout_width - pad_left - pad_right).clamp(0.0, LOG_COLUMN_MAX);
     let visible_available = (viewport_width - pad_left - pad_right).max(0.0);
     LogColumn {
         content_width,
@@ -86,8 +86,8 @@ pub fn log_column(layout_width: f32, viewport_width: f32) -> LogColumn {
 }
 
 /// Wide windows use the reference 38/32 left/right pads; narrow ones use the tab-strip inset
-/// (52/14). The change ramps over 120 px so resizing the window across the old 760 px switch
-/// moves the column smoothly instead of jumping it sideways and changing its wrap width.
+/// (52/14). The change ramps over 120 px so resizing across the cap moves the column smoothly
+/// without jumping sideways or changing wrap width abruptly.
 fn log_side_padding(layout_width: f32) -> (f32, f32) {
     let t = ((LOG_COLUMN_MAX - layout_width) / LOG_PADDING_RAMP).clamp(0.0, 1.0);
     let eased = t * t * (3.0 - 2.0 * t);
@@ -128,7 +128,8 @@ pub enum ConvItem {
     },
     Reasoning {
         text: String,
-        summary: bool,
+        /// None for raw reasoning; otherwise the phase count, computed once on load.
+        phases: Option<usize>,
         ts: f64,
     },
     Note {
@@ -185,19 +186,31 @@ pub struct RewindRequest {
     pub ts: f64,
 }
 
-/// A request from the latest failed turn's Try again action: rewind the conversation to before
-/// this user message and send it again with the same images.
-#[derive(Clone, Debug)]
-pub struct RetryRequest {
-    pub user_index: u32,
-    pub text: String,
-    pub images: Vec<String>,
-    pub audio: Vec<String>,
-    pub ts: f64,
+impl RewindRequest {
+    pub(super) fn from_user(item: &ConvItem) -> Option<Self> {
+        let ConvItem::User {
+            user_index,
+            text,
+            images,
+            audio,
+            ts,
+            ..
+        } = item
+        else {
+            return None;
+        };
+        Some(Self {
+            user_index: *user_index,
+            text: text.clone(),
+            images: images.clone(),
+            audio: audio.clone(),
+            ts: *ts,
+        })
+    }
 }
 
-/// The message a failed latest turn can try again with, if the failure is the last row.
-pub fn retry_target(items: &[ConvItem]) -> Option<RetryRequest> {
+/// Return a borrowed row: a failed turn's prompt and attachments are copied only on activation.
+fn retry_source(items: &[ConvItem]) -> Option<&ConvItem> {
     let ConvItem::TurnEnd {
         status,
         summary: _,
@@ -220,23 +233,9 @@ pub fn retry_target(items: &[ConvItem]) -> Option<RetryRequest> {
         })
         .map(|index| index + 1)
         .unwrap_or(0);
-    items[start..end].iter().find_map(|item| match item {
-        ConvItem::User {
-            text,
-            images,
-            audio,
-            user_index,
-            queued: false,
-            ts,
-        } => Some(RetryRequest {
-            user_index: *user_index,
-            text: text.clone(),
-            images: images.clone(),
-            audio: audio.clone(),
-            ts: *ts,
-        }),
-        _ => None,
-    })
+    items[start..end]
+        .iter()
+        .find(|item| matches!(item, ConvItem::User { queued: false, .. }))
 }
 
 /// A request from a final assistant reply's Branch action.
@@ -261,7 +260,7 @@ pub fn branch_cut(items: &[Value], assistant: usize, expected_text: &str) -> Res
                 .nth(ordinal)
         })
         .ok_or("That reply is no longer in the transcript.")?;
-    if transcript::text_of(selected) != expected_text {
+    if transcript::message_text(selected) != expected_text {
         return Err("The transcript no longer matches the conversation.".into());
     }
     let after = items.len() - remaining.len();
@@ -312,56 +311,57 @@ fn retry_note_text(retry: &RetryInfo, language: Language) -> String {
     }
 }
 
-/// Display labels and resolved on-disk names of one steer message's attachments.
-struct SteerLink {
-    label: String,
-    kind: SteerLinkKind,
-}
-
-enum SteerLinkKind {
+enum SteerLink<'a> {
     Image(usize),
-    Audio,
-    File(String),
+    Audio(usize, &'a str),
+    File(&'a str),
 }
 
-fn steer_links(images: &[String], audio: &[String], files: &[String]) -> Vec<SteerLink> {
-    let mut links = Vec::with_capacity(images.len() + audio.len() + files.len());
-    for (index, _) in images.iter().enumerate() {
-        links.push(SteerLink {
-            label: format!("Image {}", index + 1),
-            kind: SteerLinkKind::Image(index),
-        });
+impl SteerLink<'_> {
+    fn label(&self, language: Language) -> Cow<'_, str> {
+        match self {
+            Self::Image(i) => format!("{} {}", t(language, "Image", "图片"), i + 1).into(),
+            Self::Audio(i, _) => format!("{} {}", t(language, "Audio Clip", "音频"), i + 1).into(),
+            Self::File(path) => crate::file_label(path).into(),
+        }
     }
-    for (index, _) in audio.iter().enumerate() {
-        links.push(SteerLink {
-            label: format!("Audio Clip {}", index + 1),
-            kind: SteerLinkKind::Audio,
-        });
-    }
-    for name in files {
-        let display = Path::new(name)
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| name.clone());
-        links.push(SteerLink {
-            label: display,
-            kind: SteerLinkKind::File(name.clone()),
-        });
-    }
-    links
 }
 
-/// Process notes carry no kind in the journal. A model switched mid-turn is informational and a
-/// retry/connection warning is the one note the person must be able to spot in a completed
-/// timeline, so both keep the live status's amber ink and dot instead of fading into the ordinary
-/// grey notes.
+/// The journal has no severity field. The old recovery event also lacked a prefix.
+fn timeline_note(text: String) -> String {
+    if text.starts_with("the API rejected the edited transcript;") {
+        format!("{} {text}", transcript::NOTE_PREFIX)
+    } else {
+        transcript::display_note(Cow::Owned(text)).into_owned()
+    }
+}
+
+/// One colour drives the mark and label for both live and persisted process notes.
 fn note_color(text: &str, palette: Palette) -> Color32 {
-    let lower = text.to_lowercase();
-    if lower.starts_with("new model \u{b7}")
-        || lower.contains("retry")
-        || lower.contains("retrying")
-        || lower.contains("connection problem")
+    const MODEL_SWITCH: &str = "new model \u{b7}";
+    let bytes = text.as_bytes();
+    let contains = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle));
+    // Inspect the diagnostic lead, not potentially long provider details or quoted content.
+    let warning = text.strip_prefix(transcript::NOTE_PREFIX).is_some_and(|body| {
+        let body = body.trim_start();
+        [
+            "the API rejected",
+            "image not sent",
+            "error:",
+            "warning:",
+            "failed to",
+            "could not",
+        ]
+        .iter()
+        .any(|lead| body.get(..lead.len()).is_some_and(|s| s.eq_ignore_ascii_case(lead)))
+    });
+    if warning
+        || text.starts_with("Per-turn undo is unavailable:")
+        || bytes
+            .get(..MODEL_SWITCH.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(MODEL_SWITCH.as_bytes()))
+        || contains(b"retry")
+        || contains(b"connection problem")
         || text.contains("重试")
         || text.contains("连接")
     {
@@ -377,7 +377,7 @@ fn note_color(text: &str, palette: Palette) -> Color32 {
 pub enum LiveNode {
     Reasoning,
     Summary,
-    Note(usize),
+    Note(String),
     Retry,
     Tool(usize),
 }
@@ -389,18 +389,16 @@ pub struct LiveTurn {
     pub reasoning_text: String,
     /// Provider-generated reasoning summary, when that is all the model exposes.
     pub reasoning_summary: String,
+    pub summary_phases: usize,
     pub tools: Vec<LiveTool>,
     pub nodes: Vec<LiveNode>,
     pub retry: Option<RetryInfo>,
-    pub notices: Vec<String>,
     pub model_call: u32,
     /// Unix time when the running turn began, for the Working line's elapsed time.
     pub started: f64,
     /// The tool most recently addressed by an output/end event, so a streaming node does not
     /// scan every earlier node in a large Working block. Cleared whenever tools are cleared.
     pub(crate) last_tool: Option<usize>,
-    pub(crate) has_reasoning_node: bool,
-    pub(crate) has_summary_node: bool,
 }
 
 const MAX_LIVE_TOOL_BYTES: usize = 256 * 1024;
@@ -431,85 +429,83 @@ impl LiveTurn {
         self.last_tool
     }
 
-    /// Fold one agent event into the live state. Completed calls are journaled separately; this is
-    /// only what the window needs between reloads.
-    pub fn apply(&mut self, event: &AgentEvent) {
+    fn reset_call(&mut self) {
+        self.assistant_text.clear();
+        self.reasoning_text.clear();
+        self.reasoning_summary.clear();
+        self.summary_phases = 0;
+        self.tools.clear();
+        self.nodes.clear();
+        self.retry = None;
+        self.last_tool = None;
+    }
+
+    fn resume_stream(&mut self) {
+        if self.retry.take().is_some() && matches!(self.nodes.first(), Some(LiveNode::Retry)) {
+            self.nodes.remove(0);
+        }
+    }
+
+    fn add_tool(&mut self, tool: LiveTool) {
+        let index = self.tools.len();
+        self.tools.push(tool);
+        self.nodes.push(LiveNode::Tool(index));
+        self.last_tool = Some(index);
+    }
+
+    /// Consume the worker event so the live row can own its arguments and completed result
+    /// without copying arbitrarily large strings on the window thread.
+    pub fn apply(&mut self, event: AgentEvent) {
         match event {
             AgentEvent::TurnStarted { model_call } => {
-                self.model_call = *model_call;
-                self.assistant_text.clear();
-                self.reasoning_text.clear();
-                self.reasoning_summary.clear();
-                self.tools.clear();
-                self.notices.clear();
-                self.nodes.clear();
-                self.retry = None;
-                self.last_tool = None;
-                self.has_reasoning_node = false;
-                self.has_summary_node = false;
+                self.model_call = model_call;
+                self.reset_call();
             }
             AgentEvent::Retrying {
                 retry,
                 delay_ms,
                 message,
             } => {
-                // The host must discard partial text from the failed attempt.
-                self.assistant_text.clear();
-                self.reasoning_text.clear();
-                self.reasoning_summary.clear();
-                self.tools.clear();
-                self.notices.clear();
-                self.nodes.clear();
-                self.last_tool = None;
-                self.has_reasoning_node = false;
-                self.has_summary_node = false;
+                self.reset_call();
                 self.retry = Some(RetryInfo {
-                    retry: *retry,
-                    delay_ms: *delay_ms,
-                    message: message.clone(),
+                    retry,
+                    delay_ms,
+                    message,
                 });
                 self.nodes.push(LiveNode::Retry);
             }
             AgentEvent::TextDelta { text } => {
-                self.retry = None;
-                self.assistant_text.push_str(text);
+                self.resume_stream();
+                self.assistant_text.push_str(&text);
             }
-            AgentEvent::ReasoningDelta { text } => {
-                self.reasoning_text.push_str(text);
-                if !self.has_reasoning_node {
+            AgentEvent::ReasoningDelta { text } if !text.is_empty() => {
+                self.resume_stream();
+                if self.reasoning_text.is_empty() {
                     self.nodes.push(LiveNode::Reasoning);
-                    self.has_reasoning_node = true;
                 }
+                self.reasoning_text.push_str(&text);
             }
-            AgentEvent::ReasoningSummaryDelta { text } => {
-                self.reasoning_summary.push_str(text);
-                if !self.has_summary_node {
+            AgentEvent::ReasoningSummaryDelta { text, phases } if !text.is_empty() => {
+                self.resume_stream();
+                if self.reasoning_summary.is_empty() {
                     self.nodes.push(LiveNode::Summary);
-                    self.has_summary_node = true;
                 }
+                self.reasoning_summary.push_str(&text);
+                self.summary_phases = phases;
             }
-            AgentEvent::ToolCall {
-                id,
-                name,
-                arguments: _,
-                args,
-            } => {
-                self.retry = None;
-                self.tools.push(LiveTool {
-                    id: id.clone(),
-                    name: name.clone(),
-                    args: args.clone(),
+            AgentEvent::ToolCall { id, name, args, .. } => {
+                self.resume_stream();
+                self.add_tool(LiveTool {
+                    id,
+                    name,
+                    args,
                     output: String::new(),
                     result: None,
                 });
-                self.nodes.push(LiveNode::Tool(self.tools.len() - 1));
-                self.last_tool = Some(self.tools.len() - 1);
             }
             AgentEvent::ToolOutput { id, text } => {
-                if let Some(index) = self.tool_index(id)
-                    && let Some(tool) = self.tools.get_mut(index)
-                {
-                    append_live_output(&mut tool.output, text);
+                if let Some(index) = self.tool_index(&id) {
+                    append_live_output(&mut self.tools[index].output, &text);
                 }
             }
             AgentEvent::ToolEnd {
@@ -521,37 +517,27 @@ impl LiveTurn {
                 result,
                 ..
             } => {
-                if let Some(index) = self.tool_index(id)
-                    && let Some(tool) = self.tools.get_mut(index)
-                {
+                let result = Some(ToolResultInfo {
+                    exit_code,
+                    killed,
+                    cancelled,
+                    result,
+                });
+                if let Some(index) = self.tool_index(&id) {
+                    let tool = &mut self.tools[index];
                     tool.output = String::new();
-                    tool.result = Some(ToolResultInfo {
-                        exit_code: *exit_code,
-                        killed: *killed,
-                        cancelled: *cancelled,
-                        result: result.clone(),
-                    });
+                    tool.result = result;
                 } else {
-                    self.tools.push(LiveTool {
-                        id: id.clone(),
-                        name: name.clone(),
+                    self.add_tool(LiveTool {
+                        id,
+                        name,
                         args: Value::Null,
                         output: String::new(),
-                        result: Some(ToolResultInfo {
-                            exit_code: *exit_code,
-                            killed: *killed,
-                            cancelled: *cancelled,
-                            result: result.clone(),
-                        }),
+                        result,
                     });
-                    self.nodes.push(LiveNode::Tool(self.tools.len() - 1));
-                    self.last_tool = Some(self.tools.len() - 1);
                 }
             }
-            AgentEvent::Notice { text } => {
-                self.notices.push(text.clone());
-                self.nodes.push(LiveNode::Note(self.notices.len() - 1));
-            }
+            AgentEvent::Notice { text } => self.nodes.push(LiveNode::Note(timeline_note(text))),
             _ => {}
         }
     }
@@ -561,14 +547,16 @@ impl LiveTurn {
 pub struct ConversationUiState {
     pub open_tools: HashSet<Symbol>,
     /// Completed tool runs the person opened; they are folded by default.
-    open_work: HashSet<String>,
+    open_work: HashSet<WorkKey>,
     /// The live turn's work section; open while the model works unless the person folds it.
     pub live_work_open: bool,
     /// Whether the live work section was closed automatically when output text began.
     pub live_text_auto_folded: bool,
     /// Reasoning nodes the person opened, keyed by item or live identity.
-    pub open_reasoning: HashSet<String>,
-    pub open_steers: HashSet<String>,
+    open_reasoning: HashSet<usize>,
+    live_reasoning_open: bool,
+    live_summary_open: bool,
+    open_steers: HashSet<usize>,
     /// Content-relative tops stay valid when the viewport moves. Convert only
     /// the anchors that a caller actually needs into screen space.
     item_tops: Vec<Option<f32>>,
@@ -579,6 +567,15 @@ pub struct ConversationUiState {
     /// Screen-space rectangle of the current find occurrence in the last render. The app scrolls
     /// to this exact text before falling back to the item's top.
     pub find_target_rect: Option<Rect>,
+    /// Per-frame find target inside an opened tool card's virtualized output: which item, which
+    /// output line, which occurrence within that line, and whether the card should paint even
+    /// outside the viewport bands. Cleared at the start of every render and filled only while
+    /// find has a target, so stale state never forces a line on an idle frame.
+    find_output_target: Option<FindOutputTarget>,
+    /// The forced output line the card actually painted this frame, identified by its galley and
+    /// the occurrence within the line. None when the line was not painted (closed card,
+    /// offscreen item, fold mid-animation): the overlay then paints no current match at all.
+    find_output_painted: Option<FindOutputPainted>,
     /// How much of the live reply is currently revealed.
     pub pacing: pacing::Pacer,
     pacing_call: Option<(u64, u32)>,
@@ -600,14 +597,9 @@ pub struct ConversationUiState {
     structure: HistoryStructure,
     /// The row the reader is looking at, kept across column-width changes.
     reading_anchor: Option<ReadingAnchor>,
-    /// The width of the previous rendered frame. During a continuous resize only the first
-    /// frame of a width-change run requests a multi-pass replay; repeating that every frame
-    /// doubles layout work and triggers egui's repeated-discard warning. The flags below are
-    /// recorded once per displayed frame so the passes of a replayed frame agree.
+    /// The width and offset of a displayed layout must change together.
     last_reflow_width: Option<f32>,
-    last_reflow_width_changed: bool,
-    reflow_frame: Option<u64>,
-    reflow_frame_repeated: bool,
+    last_replay: Option<u64>,
     /// Scalar row geometry, retained until the card finishes collapsing.
     tool_cards: HashMap<Id, ToolCardLayout>,
     gutter_numbers: GutterNumbers,
@@ -658,6 +650,66 @@ struct ToolCardLayout {
     gutter: f32,
 }
 
+/// A find occurrence inside a tool card's virtualized output, resolved from the search ordinal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FindOutputTarget {
+    item: usize,
+    id: Symbol,
+    line: usize,
+    occurrence: usize,
+    range: Option<(usize, usize)>,
+    force_body: bool,
+}
+
+/// The forced output line the card painted this frame and the occurrence inside it.
+struct FindOutputPainted {
+    item: usize,
+    galley: Arc<Galley>,
+    /// Screen-space position of the galley's top-left, so the overlay can highlight the row even
+    /// when the label's own text shape was not emitted (a Label outside the clip rect paints
+    /// nothing, which is the case for a forced line far below the viewport).
+    pos: Pos2,
+    occurrence: usize,
+    range: Option<(usize, usize)>,
+}
+
+impl FindOutputPainted {
+    fn matches(&self, galley: &Arc<Galley>, pos: Pos2) -> bool {
+        // Label layout may snap to a device pixel. The next logical line is at least
+        // TOOL_LINE_HEIGHT away, so this tolerance cannot alias a neighbouring row.
+        Arc::ptr_eq(&self.galley, galley) && (self.pos - pos).abs().max_elem() <= 1.0
+    }
+}
+
+/// Resolve a find occurrence on `item` onto its virtualized tool output target. Uses the exact
+/// `ToolSearchFields` list the search scan counted, so a bare tool's name is never subtracted
+/// twice and multi-line matches map to their starting output line.
+fn find_tool_output_target(
+    query: &super::find::Query,
+    item_index: usize,
+    ordinal: usize,
+    item: &ConvItem,
+    force_body: bool,
+) -> Option<FindOutputTarget> {
+    let ConvItem::Tool {
+        id, name, args, result, ..
+    } = item
+    else {
+        return None;
+    };
+    let raw_output = result.as_ref().map_or("", |result| result.result.as_str());
+    let fields = super::find::tool_search_fields(name, args, raw_output);
+    let mapped = super::find::tool_output_target(query, ordinal, &fields, force_body)?;
+    Some(FindOutputTarget {
+        item: item_index,
+        id: *id,
+        line: mapped.line,
+        occurrence: mapped.occurrence,
+        range: mapped.range,
+        force_body: mapped.force_body,
+    })
+}
+
 impl Default for ConversationUiState {
     fn default() -> Self {
         Self {
@@ -666,11 +718,15 @@ impl Default for ConversationUiState {
             live_work_open: true,
             live_text_auto_folded: false,
             open_reasoning: HashSet::new(),
+            live_reasoning_open: false,
+            live_summary_open: false,
             open_steers: HashSet::new(),
             item_tops: Vec::new(),
             origin: 0.0,
             live_reply_rect: None,
             find_target_rect: None,
+            find_output_target: None,
+            find_output_painted: None,
             pacing: pacing::Pacer::default(),
             pacing_call: None,
             settled: None,
@@ -683,9 +739,7 @@ impl Default for ConversationUiState {
             structure: HistoryStructure::default(),
             reading_anchor: None,
             last_reflow_width: None,
-            last_reflow_width_changed: false,
-            reflow_frame: None,
-            reflow_frame_repeated: false,
+            last_replay: None,
             tool_cards: HashMap::new(),
             gutter_numbers: GutterNumbers::default(),
         }
@@ -693,15 +747,48 @@ impl Default for ConversationUiState {
 }
 
 impl ConversationUiState {
-    pub(super) fn toggle_work(&mut self, key: &str) {
-        if !self.open_work.remove(key) {
-            self.open_work.insert(key.to_owned());
+    pub(super) fn toggle_work(&mut self, key: WorkKey) {
+        if !self.open_work.remove(&key) {
+            self.open_work.insert(key);
         }
         self.layout.disclosures_changed = true;
     }
 
     pub fn item_top(&self, index: usize) -> Option<f32> {
         Some(self.origin + self.item_tops.get(index).copied().flatten()?)
+    }
+
+    /// The top of `index` relative to the content's first row: the same position as
+    /// [`Self::item_top`] without the viewport's origin, so it stays valid while the log scrolls.
+    pub fn item_content_top(&self, index: usize) -> Option<f32> {
+        self.item_tops.get(index).copied().flatten()
+    }
+
+    /// [`Self::item_content_top`], or the top of the settled page that contains `index` when the
+    /// row itself has not been laid out yet (a culled page of a long history). A jump aimed at the
+    /// page brings the row into the laid-out range, and the next frame refines the aim.
+    pub fn item_content_top_or_page(&self, index: usize) -> Option<f32> {
+        if let Some(top) = self.item_content_top(index) {
+            return Some(top);
+        }
+        let page = self
+            .layout
+            .pages
+            .partition_point(|page| page.index <= index)
+            .checked_sub(1)?;
+        self.layout.pages.get(page).map(|page| page.y)
+    }
+
+    /// The screen y of the content's first row in the last render. Subtract it from a screen
+    /// position to get a content-relative one.
+    pub fn content_origin(&self) -> f32 {
+        self.origin
+    }
+
+    /// Whether the current find target sits in this card's virtualized output, so the card must
+    /// paint even outside the layout bands to materialize its line.
+    fn find_forces_card(&self, id: Symbol) -> bool {
+        self.find_output_target.is_some_and(|found| found.id == id)
     }
 
     /// The column width the last rendered frame laid its rows out at.
@@ -718,7 +805,6 @@ impl ConversationUiState {
     /// invalidation; not calling this at all is safe, it just costs a full-text fingerprint per
     /// cacheable row per frame. Call it before every render (the revision is consumed, so a missed
     /// frame falls back to hashing rather than trusting a stale one).
-    #[allow(dead_code)] // Wired into `app.rs` by the conversation host; kept callable for that.
     pub fn note_items_revision(&mut self, revision: u64) {
         self.items_revision = Some(revision);
     }
@@ -773,40 +859,38 @@ impl ConversationUiState {
         ((target - offset).abs() > 0.5).then_some(target)
     }
 
-    /// [`Self::settle_viewport`] for a live frame: when it returns a correction, ask egui to run
-    /// the frame again at that offset. The app's captured frame is then the one at the reader's
-    /// old row and screen position; the half-reflowed pass is never displayed (nor is its input
-    /// handled, if the app follows egui's multi-pass convention). Without this the offset would
-    /// only land on the following frame, which is the visible two-step twitch on a width change.
-    #[allow(clippy::too_many_arguments)]
-    #[allow(dead_code)] // Wired into `app.rs` by the conversation host; kept callable for that.
+    /// During a resize, coalesce the next width after a corrected frame, not the correction.
+    /// Reuse the complete layout for one frame instead of painting new rows at an old offset.
+    pub fn wrap_width(&self, ctx: &egui::Context, requested: f32) -> f32 {
+        if let Some(previous) = self.last_reflow_width
+            && previous != requested
+            && self
+                .last_replay
+                .is_some_and(|frame| frame + 1 == ctx.cumulative_frame_nr())
+        {
+            ctx.request_repaint();
+            return previous;
+        }
+        requested
+    }
+
+    /// The scroll area knows its viewport, not the wrap width adopted ahead of a drawer slide.
+    /// It already stores the corrected end offset, but we still need to paint at that offset.
     pub fn settle_viewport_reflow(
         &mut self,
         ctx: &egui::Context,
         width: f32,
         offset: f32,
         viewport_top: f32,
-        following: bool,
+        followed_offset: Option<f32>,
         user_moved: bool,
     ) -> Option<f32> {
-        let frame = ctx.cumulative_frame_nr();
-        if self.reflow_frame != Some(frame) {
-            let width_changed = self
-                .last_reflow_width
-                .is_some_and(|previous| (previous - width).abs() > 0.01);
-            self.reflow_frame = Some(frame);
-            self.reflow_frame_repeated = width_changed && self.last_reflow_width_changed;
-            self.last_reflow_width = Some(width);
-            self.last_reflow_width_changed = width_changed;
-        }
-        let target = self.settle_viewport(width, offset, viewport_top, following, user_moved);
-        if target.is_some() {
-            if !self.reflow_frame_repeated {
-                ctx.request_discard("conversation: keep the reading anchor across a width reflow");
-            }
-            // If multi-pass is unavailable, or this is a continuous resize, the override lands
-            // on the next frame. The first frame of a width-change run still gets the exact
-            // same-frame replay, so the reader never sees a half-reflowed frame.
+        let changed = self.last_reflow_width.replace(width).is_some_and(|old| old != width);
+        let target = self.settle_viewport(width, offset, viewport_top, followed_offset.is_some(), user_moved);
+        let moved_end = changed && !user_moved && followed_offset.is_some_and(|end| (end - offset).abs() > 0.5);
+        if target.is_some() || moved_end {
+            self.last_replay = Some(ctx.cumulative_frame_nr());
+            ctx.request_discard("conversation: paint rewrapped rows at the corrected scroll offset");
             ctx.request_repaint();
         }
         target
@@ -886,6 +970,7 @@ struct Page {
     index: usize,
     widgets: usize,
     assistants: usize,
+    user_stamp: u64,
     y: f32,
     margin: f32,
 }
@@ -965,8 +1050,8 @@ impl HistoryLayout {
 struct HistoryStructure {
     revision: Option<(u64, usize)>,
     rows: Vec<StructureRow>,
-    runs: Vec<ToolRun>,
-    folded: Vec<FoldedTurn>,
+    runs: Vec<WorkGroup>,
+    folded: Vec<WorkGroup>,
     #[cfg(test)]
     rebuilds: usize,
 }
@@ -1032,14 +1117,13 @@ impl HistoryStructure {
         }
         // The same mutation contract used for fingerprints covers topology. No
         // shadow copy of every row and no linear validation on every scroll tick.
-        self.rows = Vec::new();
+        self.rows.clear();
         self.revision = Some(stamp);
         self.rebuild(items);
     }
 
     fn rebuild(&mut self, items: &[ConvItem]) {
-        self.runs = work_runs(items);
-        self.folded = folded_turns(items);
+        group_history(items, &mut self.runs, &mut self.folded);
         #[cfg(test)]
         {
             self.rebuilds += 1;
@@ -1102,8 +1186,8 @@ fn row_fingerprint(item: &ConvItem) -> u64 {
     hash.finish()
 }
 
-/// Called after the leading gap, so neither adjacent margin is cached. Only immutable,
-/// non-interactive node heights are reusable; open folds and async images measure normally.
+/// Called after the leading gap so neither adjacent margin is cached. Only stable
+/// heights are reusable; animating folds and async images measure normally.
 fn process_node(
     ui: &mut Ui,
     layout: &mut HistoryLayout,
@@ -1137,14 +1221,25 @@ fn process_node(
     }
 }
 
-fn paint_timeline(ui: &Ui, x: f32, dots: &[f32], palette: Palette) {
-    let clip = ui.clip_rect();
-    for pair in dots.windows(2) {
-        let start = pair[0] + 5.5;
-        let end = pair[1] - 5.5;
+/// Only the preceding dot is needed to connect a timeline. Drawing in order also keeps
+/// a live tool card from painting a second line over the shared connector.
+#[derive(Default)]
+struct Timeline(Option<f32>);
+
+impl Timeline {
+    fn dot(&mut self, ui: &Ui, color: Color32) {
+        let point = ui.cursor().min + Vec2::new(3.5, 11.0);
+        let Some(previous) = self.0.replace(point.y) else {
+            return;
+        };
+        let start = previous + 5.5;
+        let end = point.y - 5.5;
+        let clip = ui.clip_rect();
         if end > start && end >= clip.top() && start <= clip.bottom() {
-            ui.painter()
-                .line_segment([Pos2::new(x, start), Pos2::new(x, end)], Stroke::new(1.0, palette.edge));
+            ui.painter().line_segment(
+                [Pos2::new(point.x, start), Pos2::new(point.x, end)],
+                Stroke::new(1.0, color),
+            );
         }
     }
 }
@@ -1180,6 +1275,29 @@ impl CulledRows {
             self.count = 0;
         }
     }
+}
+
+/// Yield the cards' sorted row indices with the one forced logical line merged in at its sorted
+/// position. The existing `skip_ahead_auto_ids` bookkeeping stays exactly sequential and every
+/// other row stays virtualized.
+fn merge_forced_line(lines: impl Iterator<Item = usize>, forced: Option<usize>) -> impl Iterator<Item = usize> {
+    let mut lines = lines.peekable();
+    let mut forced = forced;
+    std::iter::from_fn(move || {
+        // The forced line can trail every band-visible row (the virtualized output ends long
+        // before it), so exhaustion of `lines` must still yield it rather than end the iterator.
+        let Some(&line) = lines.peek() else {
+            return forced.take();
+        };
+        if forced.is_some_and(|forced| forced < line) {
+            return forced.take();
+        }
+        let line = lines.next()?;
+        if forced == Some(line) {
+            forced = None;
+        }
+        Some(line)
+    })
 }
 
 fn tool_card_layout_key(width: f32, scale: f32, command: Option<&str>, output: &str) -> u64 {
@@ -1275,7 +1393,7 @@ thread_local! {
 
 /// Opacity of a row that is arriving: it starts at `from` and eases to fully opaque.
 fn arriving_opacity(elapsed_s: f32, seconds: f32, from: f32) -> f32 {
-    from + (1.0 - from) * barehand_ui::motion::ease_out((elapsed_s / seconds).clamp(0.0, 1.0))
+    from + (1.0 - from) * barehand_ui::motion::ease((elapsed_s / seconds).clamp(0.0, 1.0))
 }
 
 /// Paint a row that has just arrived: it rises into place and fades in from `from_opacity` over
@@ -1288,7 +1406,8 @@ fn paint_arriving_row(ui: &mut Ui, elapsed: Option<f32>, seconds: f32, from_opac
         draw(ui);
         return;
     };
-    let t = barehand_ui::motion::ease_out(elapsed / seconds);
+    // The one arrival curve: the same `motion::ease` every entrance in the app samples.
+    let t = barehand_ui::motion::ease(elapsed / seconds);
     let layer = ui.layer_id();
     let mark = barehand_ui::motion::mark(ui.ctx(), layer);
     let opacity = ui.opacity();
@@ -1331,97 +1450,107 @@ fn cacheable_row(item: &ConvItem) -> bool {
     }
 }
 
-/// Draw a node-timeline body in a real layout region whose height eases between closed and its
-/// measured content height. Expansion and collapse are the same clip/fade of the same measured
-/// body, so the nodes below move with it rather than jumping when the fold state flips. `lift`
-/// raises the painted body while it closes (and lets it settle from that offset when it opens)
-/// without leaving a second, independently positioned copy of the body around.
-fn fold_body<R>(
-    ui: &mut Ui,
-    id: Id,
-    open: bool,
-    width: f32,
-    lift: f32,
-    trim_trailing: bool,
-    draw: impl FnOnce(&mut Ui) -> R,
-) -> Option<R> {
-    let ctx = ui.ctx().clone();
-    // Call every frame, open or closed: a closed disclosure must keep a zero target registered so
-    // its first open starts at zero instead of jumping straight to the fully open layout.
-    let progress = barehand_ui::motion::fraction_with(
-        &ctx,
-        id.with("progress"),
-        if open { 1.0 } else { 0.0 },
-        barehand_ui::motion::ENTER_SECONDS,
-    );
-    if !open && progress <= 0.0 {
-        return None;
-    }
-    let height_id = id.with("height");
-    let stored = ctx.data(|data| data.get_temp::<f32>(height_id)).unwrap_or(0.0);
-    let start = ui.cursor().min;
-    // While open, use the height measured in this frame. A body that grows (streaming reasoning,
-    // a late tool result) must push the rows below immediately instead of being clipped for one
-    // frame by last frame's measurement. During the eased transition the stored height is the
-    // full extent that the clip interpolates.
-    let fully_open = progress >= 1.0;
-    // Fully open bodies can be taller than 100k points. Clip to the viewport, not a
-    // synthetic maximum document height.
-    let visible = if fully_open { f32::INFINITY } else { stored * progress };
-    // Node dots sit at x=3.5 and reach a little past the body's left edge; a clip exactly at the
-    // body edge cut their left arcs into a C at some DPIs. Keep the vertical clip (the unfold
-    // height) but give the rail's discs their overhang on both sides.
-    let clip = Rect::from_min_max(
-        Pos2::new(start.x - 8.0, start.y),
-        Pos2::new(start.x + width + 8.0, start.y + visible),
+const USER_BUBBLE_EXTRA: f32 = 22.0;
+const REPLY_FOOTER_GAP: f32 = 8.0;
+const REPLY_FOOTER_HEIGHT: f32 = 28.0;
+
+fn user_galley(ctx: &egui::Context, style: LogStyle, text: &str, width: f32) -> Arc<egui::Galley> {
+    layout_text(
+        ctx,
+        text,
+        FontId::new(style.font_size, fonts::regular()),
+        style.palette.ink,
+        (width - 28.0).max(10.0),
+        Some(style.font_size * 1.55),
     )
-    .intersect(ui.clip_rect());
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .scope_id(id.with("body"))
-            .max_rect(Rect::from_min_size(start, Vec2::new(width, f32::INFINITY)))
-            .layout(egui::Layout::top_down(egui::Align::Min)),
-    );
-    child.set_clip_rect(clip);
-    child.multiply_opacity(progress);
-    let layer = child.layer_id();
-    let mark = barehand_ui::motion::mark(&ctx, layer);
-    let result = draw(&mut child);
-    if lift != 0.0 && progress < 1.0 {
-        barehand_ui::motion::transform_since(
-            &ctx,
-            layer,
-            mark,
-            egui::emath::TSTransform::from_translation(Vec2::new(0.0, -lift * (1.0 - progress))),
-        );
-    }
-    let measured = child.min_rect().height().max(0.0);
-    if measured > 0.0 {
-        ctx.data_mut(|data| data.insert_temp(height_id, measured));
-    }
-    let allocated = if fully_open { measured } else { visible };
-    if allocated > 0.0 {
-        ui.allocate_space(Vec2::new(width, allocated));
-        if trim_trailing {
-            // An allocation advances the cursor by the item spacing after it. Bodies that include
-            // their trailing spacing in `measured` trim that duplicate so the allocated height is
-            // exactly `allocated` all the way down to zero, with no last-frame spacing snap.
-            ui.add_space(-ui.spacing().item_spacing.y);
-        }
-    }
-    Some(result)
 }
 
-/// One contiguous run of tool rows, folded into a single "Worked" line once it is complete.
+/// Cold layout must know exact wrapped heights for jumps. Use the renderer’s
+/// actual font job, but no child UI or interaction tree for out-of-band prose.
+fn simple_row_height(ui: &Ui, item: &ConvItem, view: &LogView<'_>) -> Option<f32> {
+    let style = view.style;
+    match item {
+        ConvItem::User {
+            text, images, audio, ..
+        } if !text.is_empty() && images.is_empty() && audio.is_empty() && !text.contains(['/', '\\']) => {
+            Some(user_galley(ui.ctx(), style, text, view.width).size().y + USER_BUBBLE_EXTRA)
+        }
+        ConvItem::Assistant { text, final_reply, .. } => {
+            let galley = markdown::plain_galley(
+                ui.ctx(),
+                text,
+                view.width,
+                style.font,
+                style.font_size,
+                style.palette.ink,
+            )?;
+            let footer = if *final_reply {
+                ui.spacing().item_spacing.y + REPLY_FOOTER_GAP + REPLY_FOOTER_HEIGHT
+            } else {
+                0.0
+            };
+            Some(galley.size().y + footer)
+        }
+        _ => None,
+    }
+}
+
+/// A live run can grow without losing its fold. A completed turn is identified by
+/// both ends, including the final reply it belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum WorkKey {
+    Run(usize),
+    Turn { start: usize, end: usize },
+}
+
 #[derive(Clone, Debug, PartialEq)]
-struct ToolRun {
+struct WorkGroup {
     start: usize,
     end: usize,
-    key: String,
     started: f64,
     ended: f64,
     failed: usize,
     stopped: usize,
+    assistants: usize,
+}
+
+impl WorkGroup {
+    fn run_key(&self) -> WorkKey {
+        WorkKey::Run(self.start)
+    }
+    fn turn_key(&self) -> WorkKey {
+        WorkKey::Turn {
+            start: self.start,
+            end: self.end,
+        }
+    }
+
+    fn new(items: &[ConvItem], start: usize, end: usize, started: f64) -> Self {
+        let mut group = Self {
+            start,
+            end,
+            started,
+            ended: items
+                .get(end)
+                .map_or_else(|| items[start..].iter().map(item_ts).fold(started, f64::max), item_ts),
+            failed: 0,
+            stopped: 0,
+            assistants: 0,
+        };
+        for item in &items[start..end] {
+            match item {
+                ConvItem::Tool {
+                    result: Some(result), ..
+                } if result.cancelled || result.killed => group.stopped += 1,
+                ConvItem::Tool {
+                    result: Some(result), ..
+                } if result.exit_code.is_some_and(|code| code != 0) => group.failed += 1,
+                ConvItem::Assistant { .. } => group.assistants += 1,
+                _ => {}
+            }
+        }
+        group
+    }
 }
 
 fn item_ts(item: &ConvItem) -> f64 {
@@ -1443,188 +1572,80 @@ fn is_process_item(item: &ConvItem) -> bool {
     )
 }
 
-/// Find every contiguous tool run. The boundary after a run supplies its end time; a run at the
-/// very end of the list is the live turn's trailing work.
-fn work_runs(items: &[ConvItem]) -> Vec<ToolRun> {
-    let mut runs = Vec::new();
-    let mut boundary_ts: Option<f64> = None;
-    let mut index = 0usize;
-    while index < items.len() {
-        if is_process_item(&items[index]) {
-            let start = index;
-            let mut end = start + 1;
-            while end < items.len() && is_process_item(&items[end]) {
-                end += 1;
-            }
-            let started = boundary_ts.unwrap_or_else(|| item_ts(&items[start]));
-            let ended = if end < items.len() {
-                item_ts(&items[end])
-            } else {
-                items[start..end]
-                    .iter()
-                    .map(item_ts)
-                    .fold(f64::NEG_INFINITY, f64::max)
-                    .max(started)
-            };
-            let mut failed = 0usize;
-            let mut stopped = 0usize;
-            for item in &items[start..end] {
-                if let ConvItem::Tool {
-                    result: Some(result), ..
-                } = item
-                {
-                    if result.cancelled || result.killed {
-                        stopped += 1;
-                    } else if result.exit_code.is_some_and(|code| code != 0) {
-                        failed += 1;
-                    }
-                }
-            }
-            let key = format!("work-{start}");
-            runs.push(ToolRun {
-                start,
-                end,
-                key,
-                started,
-                ended,
-                failed,
-                stopped,
-            });
-            index = end;
-        } else {
-            boundary_ts = Some(item_ts(&items[index]));
-            index += 1;
-        }
-    }
-    runs
-}
-
-/// A completed turn folds every intermediate model message and tool call before its final answer
-/// into one disclosure, exactly like FreeHand's `.turn`.
-struct FoldedTurn {
-    start: usize,
-    end: usize,
-    answer: usize,
-    key: String,
-    started: f64,
-    ended: f64,
-    failed: usize,
-    stopped: usize,
-    assistants: usize,
-}
-
-fn folded_turns(items: &[ConvItem]) -> Vec<FoldedTurn> {
-    let mut turns = Vec::new();
-    let mut start: Option<usize> = None;
+/// A steering message is a visible user row, never part of a collapsed model turn.
+/// Runs inside a completed fold are painted directly by that fold, so only store runs
+/// before, between and after the folds. Keep the two sorted indexes for viewport seeks.
+fn group_history(items: &[ConvItem], runs: &mut Vec<WorkGroup>, folded: &mut Vec<WorkGroup>) {
+    runs.clear();
+    folded.clear();
+    let mut start = 0;
     let mut has_work = false;
     for (index, item) in items.iter().enumerate() {
         match item {
-            ConvItem::User { .. } | ConvItem::TurnEnd { .. } => {
-                start = None;
-                has_work = false;
+            ConvItem::User { .. } | ConvItem::Steer { .. } | ConvItem::TurnEnd { .. } => {
+                append_runs(items, start..index, runs);
             }
-            ConvItem::Steer { .. } => {}
             ConvItem::Assistant { final_reply: true, .. } => {
-                if let Some(begin) = start
-                    && has_work
-                    && begin < index
-                {
-                    let mut failed = 0usize;
-                    let mut stopped = 0usize;
-                    let mut assistants = 0usize;
-                    for item in &items[begin..index] {
-                        assistants += usize::from(matches!(item, ConvItem::Assistant { .. }));
-                        if let ConvItem::Tool {
-                            result: Some(result), ..
-                        } = item
-                        {
-                            if result.cancelled || result.killed {
-                                stopped += 1;
-                            } else if result.exit_code.is_some_and(|code| code != 0) {
-                                failed += 1;
-                            }
-                        }
-                    }
-                    turns.push(FoldedTurn {
-                        start: begin,
-                        end: index,
-                        answer: index,
-                        assistants,
-                        key: format!("turn-{begin}-{index}"),
-                        started: item_ts(&items[begin]),
-                        ended: item_ts(item),
-                        failed,
-                        stopped,
-                    });
+                if has_work {
+                    folded.push(WorkGroup::new(items, start, index, item_ts(&items[start])));
                 }
-                start = None;
-                has_work = false;
             }
-            ConvItem::Assistant { final_reply: false, .. } => {
-                start.get_or_insert(index);
+            _ => {
+                has_work |= is_process_item(item);
+                continue;
             }
-            ConvItem::Reasoning { .. } => {
-                start.get_or_insert(index);
-                has_work = true;
-            }
-            ConvItem::Note { .. } => {
-                start.get_or_insert(index);
-                has_work = true;
-            }
-            ConvItem::Tool { .. } => {
-                start.get_or_insert(index);
-                has_work = true;
-            }
+        }
+        start = index + 1;
+        has_work = false;
+    }
+    append_runs(items, start..items.len(), runs);
+    for groups in [runs, folded] {
+        if groups.capacity() > groups.len().saturating_mul(2).max(1024) {
+            groups.shrink_to_fit();
         }
     }
-    turns
 }
 
-fn folded_label(turn: &FoldedTurn, language: Language) -> String {
-    let elapsed = (turn.ended - turn.started).max(0.0);
-    if elapsed >= 1.0 {
-        match language {
-            Language::Chinese => format!("用了 {}", format_duration(elapsed)),
-            Language::English => format!("Worked for {}", format_duration(elapsed)),
+fn append_runs(items: &[ConvItem], range: Range<usize>, runs: &mut Vec<WorkGroup>) {
+    let mut index = range.start;
+    while index < range.end {
+        if !is_process_item(&items[index]) {
+            index += 1;
+            continue;
         }
-    } else {
+        let start = index;
+        while index < range.end && is_process_item(&items[index]) {
+            index += 1;
+        }
+        let started = item_ts(&items[start.saturating_sub(1)]);
+        runs.push(WorkGroup::new(items, start, index, started));
+    }
+}
+
+fn worked_label(run: &WorkGroup, language: Language) -> String {
+    let elapsed = run.ended - run.started;
+    if elapsed < 1.0 {
         t(language, "Worked", "已工作").to_owned()
-    }
-}
-
-fn folded_counts(turn: &FoldedTurn, language: Language) -> String {
-    let mut parts = Vec::new();
-    if turn.failed > 0 {
-        parts.push(match language {
-            Language::Chinese => format!("{} 个失败", turn.failed),
-            Language::English => format!("{} failed", turn.failed),
-        });
-    }
-    if turn.stopped > 0 {
-        parts.push(match language {
-            Language::Chinese => format!("{} 个已停止", turn.stopped),
-            Language::English => format!("{} stopped", turn.stopped),
-        });
-    }
-    if parts.is_empty() {
-        String::new()
     } else {
-        format!(" · {}", parts.join(" · "))
+        format!("{} {}", t(language, "Worked for", "用了"), crate::Elapsed(elapsed))
     }
 }
 
-fn format_duration(seconds: f64) -> String {
-    let seconds = seconds.round().max(0.0) as u64;
-    if seconds >= 3600 {
-        format!("{}h {}m", seconds / 3600, (seconds % 3600) / 60)
-    } else if seconds >= 60 {
-        format!("{}m {}s", seconds / 60, seconds % 60)
-    } else {
-        format!("{seconds}s")
+fn run_counts(run: &WorkGroup, language: Language) -> String {
+    use std::fmt::Write;
+    let mut counts = String::new();
+    for (count, label) in [
+        (run.failed, t(language, "failed", "个失败")),
+        (run.stopped, t(language, "stopped", "个已停止")),
+    ] {
+        if count > 0 {
+            write!(counts, " · {count} {label}").unwrap();
+        }
     }
+    counts
 }
 
-/// How long until the Working line's elapsed label next changes. `format_duration` rounds to the
+/// How long until the Working line's elapsed label next changes. `Elapsed` rounds to the
 /// nearest second and the label only appears once a second has elapsed, so its visible boundaries
 /// are the first second and then every half-second after it. Scheduling to those boundaries
 /// replaces an unconditional 500 ms wake-up for the whole turn; once the label reaches minutes it
@@ -1645,39 +1666,6 @@ fn working_repaint_delay(elapsed: f64) -> Option<std::time::Duration> {
     };
     // A hair late guarantees the repainted frame is past the boundary, not one frame before it.
     Some(std::time::Duration::from_secs_f64((next - elapsed).max(0.0) + 0.005))
-}
-
-fn worked_label(run: &ToolRun, language: Language) -> String {
-    let elapsed = (run.ended - run.started).max(0.0);
-    if elapsed >= 1.0 {
-        match language {
-            Language::Chinese => format!("用了 {}", format_duration(elapsed)),
-            Language::English => format!("Worked for {}", format_duration(elapsed)),
-        }
-    } else {
-        t(language, "Worked", "已工作").to_owned()
-    }
-}
-
-fn run_counts(run: &ToolRun, language: Language) -> String {
-    let mut parts = Vec::new();
-    if run.failed > 0 {
-        parts.push(match language {
-            Language::Chinese => format!("{} 个失败", run.failed),
-            Language::English => format!("{} failed", run.failed),
-        });
-    }
-    if run.stopped > 0 {
-        parts.push(match language {
-            Language::Chinese => format!("{} 个已停止", run.stopped),
-            Language::English => format!("{} stopped", run.stopped),
-        });
-    }
-    if parts.is_empty() {
-        String::new()
-    } else {
-        format!(" · {}", parts.join(" · "))
-    }
 }
 
 /// Indexed changes to already-persisted rows. A result may complete a call from an older batch.
@@ -1780,7 +1768,7 @@ fn push_tool_call(
     parser.tools.insert(id, index);
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct JournalParser {
     tools: HashMap<String, usize>,
     last_assistant: Option<usize>,
@@ -1829,14 +1817,32 @@ impl JournalParser {
                     );
                 }
             }
-            JournalEvent::Reasoning { text, summary, ts } => {
+            JournalEvent::Reasoning {
+                text,
+                summary,
+                phases,
+                ts,
+            } => {
                 if !text.trim().is_empty() {
-                    self.push(delta, ConvItem::Reasoning { text, summary, ts });
+                    // Legacy journals joined provider parts with blank lines. This fallback
+                    // runs once on the history reader, not on every frame or streamed token.
+                    let phases = summary.then(|| {
+                        phases
+                            .filter(|n| *n > 0)
+                            .unwrap_or_else(|| text.split("\n\n").filter(|part| !part.trim().is_empty()).count().max(1))
+                    });
+                    self.push(delta, ConvItem::Reasoning { text, phases, ts });
                 }
             }
             JournalEvent::Note { text, ts } => {
                 if !text.trim().is_empty() {
-                    self.push(delta, ConvItem::Note { text, ts });
+                    self.push(
+                        delta,
+                        ConvItem::Note {
+                            text: timeline_note(text),
+                            ts,
+                        },
+                    );
                 }
             }
             JournalEvent::Steer {
@@ -1900,27 +1906,6 @@ impl JournalParser {
     }
 }
 
-/// File IDs distinguish atomic replacement even if creation/modified timestamps were preserved.
-#[cfg(windows)]
-#[allow(unsafe_code)] // Narrow native identity query; never maps or mutates journal memory.
-fn journal_file_id(file: &std::fs::File) -> std::io::Result<(u32, u64)> {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: File owns a live handle for the duration of the call; info is writable storage.
-    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.map_err(std::io::Error::from)?;
-    Ok((
-        info.dwVolumeSerialNumber,
-        ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
-    ))
-}
-
-#[cfg(not(windows))]
-fn journal_file_id(_file: &std::fs::File) -> std::io::Result<(u32, u64)> {
-    Ok((0, 0))
-}
-
 /// Bytes per verification block. A block is digested once and then stands for itself.
 const VERIFY_BLOCK: usize = 64 * 1024;
 
@@ -1929,12 +1914,12 @@ const RECHECK_BLOCKS: usize = 2;
 
 /// The journal is append-only in normal use. Keep only fingerprints and the unfinished
 /// JSONL record, not a second copy of all the strings already owned by `ConvItem`.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct JournalCursor {
     bytes: usize,
     pending: Vec<u8>,
     blocks: Vec<u64>,
-    file_id: Option<(u32, u64)>,
+    file_id: Option<(u64, u64)>,
     parser: JournalParser,
     created: Option<std::time::SystemTime>,
     modified: Option<std::time::SystemTime>,
@@ -1950,6 +1935,10 @@ fn block_digest(bytes: &[u8]) -> u64 {
     hash.finish()
 }
 
+fn journal_read_cancelled() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Interrupted, "journal read cancelled")
+}
+
 impl JournalCursor {
     pub fn source_len(&self) -> u64 {
         self.bytes as u64
@@ -1957,7 +1946,13 @@ impl JournalCursor {
 
     /// Leave the file at the append point and its final partial block in `buffer`.
     /// A changed timestamp *without* growth warrants checking the middle as well.
-    fn verify(&mut self, file: &mut std::fs::File, buffer: &mut [u8], full: bool) -> std::io::Result<bool> {
+    fn verify(
+        &mut self,
+        file: &mut std::fs::File,
+        buffer: &mut [u8],
+        full: bool,
+        cancel: &barehand_core::cancel::CancelToken,
+    ) -> std::io::Result<bool> {
         use std::io::{Read, Seek, SeekFrom};
         let first = if full {
             0
@@ -1965,6 +1960,9 @@ impl JournalCursor {
             self.blocks.len().saturating_sub(RECHECK_BLOCKS)
         };
         for index in (0..first.min(1)).chain(first..self.blocks.len()) {
+            if cancel.is_cancelled() {
+                return Err(journal_read_cancelled());
+            }
             let offset = index * VERIFY_BLOCK;
             if index == first && index > 1 {
                 file.seek(SeekFrom::Start(offset as u64))?;
@@ -2004,21 +2002,51 @@ impl JournalCursor {
         }
     }
 
+    #[cfg(test)]
     pub fn refresh(&mut self, path: &Path) -> std::io::Result<JournalDelta> {
-        // No partially parsed batch can become the base of a subsequent append.
-        // The UI retains its last committed rows until a complete replacement arrives.
-        self.read_snapshot(path).map_err(|error| {
-            *self = Self::default();
-            if error.kind() == std::io::ErrorKind::UnexpectedEof {
-                std::io::ErrorKind::WouldBlock.into()
-            } else {
-                error
-            }
-        })
+        self.refresh_cancellable(path, &barehand_core::cancel::CancelToken::new())
     }
 
-    fn read_snapshot(&mut self, path: &Path) -> std::io::Result<JournalDelta> {
+    /// Read and parse one journal snapshot on the caller's worker, stopping between 64 KiB
+    /// blocks when `cancel` fires. A cancelled read returns `ErrorKind::Interrupted` and commits
+    /// nothing: `self` keeps its last fully committed snapshot (or stays default if none yet).
+    /// Parse/verify runs on a staged clone of the cursor so no partial blocks or rows land on
+    /// `self` before the whole snapshot is committed.
+    pub fn refresh_cancellable(
+        &mut self,
+        path: &Path,
+        cancel: &barehand_core::cancel::CancelToken,
+    ) -> std::io::Result<JournalDelta> {
+        // No partially parsed batch can become the base of a subsequent append.
+        // The UI retains its last committed rows until a complete replacement arrives.
+        let mut working = self.clone();
+        match working.read_snapshot(path, cancel) {
+            Ok(delta) => {
+                *self = working;
+                Ok(delta)
+            }
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::Interrupted {
+                    *self = Self::default();
+                }
+                Err(if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                    std::io::ErrorKind::WouldBlock.into()
+                } else {
+                    error
+                })
+            }
+        }
+    }
+
+    fn read_snapshot(
+        &mut self,
+        path: &Path,
+        cancel: &barehand_core::cancel::CancelToken,
+    ) -> std::io::Result<JournalDelta> {
         use std::io::{Read, Seek};
+        if cancel.is_cancelled() {
+            return Err(journal_read_cancelled());
+        }
         let mut file = match std::fs::File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -2031,7 +2059,7 @@ impl JournalCursor {
             Err(error) => return Err(error),
         };
         let before = file.metadata()?;
-        let file_id = journal_file_id(&file)?;
+        let file_id = barehand_agent::file_identity(&file)?;
         let created = before.created().ok();
         let modified = before.modified().ok();
         let len = before.len() as usize;
@@ -2043,7 +2071,12 @@ impl JournalCursor {
         let reset = self.file_id != Some(file_id)
             || created != self.created
             || len < self.bytes
-            || !self.verify(&mut file, &mut buffer, len == self.bytes && modified != self.modified)?;
+            || !self.verify(
+                &mut file,
+                &mut buffer,
+                len == self.bytes && modified != self.modified,
+                cancel,
+            )?;
         if reset {
             file.rewind()?;
             *self = Self::default();
@@ -2059,6 +2092,9 @@ impl JournalCursor {
             self.last_read = self.verified + len - self.bytes;
         }
         while self.bytes < len {
+            if cancel.is_cancelled() {
+                return Err(journal_read_cancelled());
+            }
             let start = self.bytes % VERIFY_BLOCK;
             let end = start + (len - self.bytes).min(VERIFY_BLOCK - start);
             file.read_exact(&mut buffer[start..end])?;
@@ -2083,8 +2119,8 @@ impl JournalCursor {
         let mut current_file = current_file;
         if !stable(&after)
             || !stable(&current)
-            || journal_file_id(&current_file)? != file_id
-            || (delta.more && !self.verify(&mut current_file, &mut buffer, false)?)
+            || barehand_agent::file_identity(&current_file)? != file_id
+            || (delta.more && !self.verify(&mut current_file, &mut buffer, false, cancel)?)
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
@@ -2096,17 +2132,6 @@ impl JournalCursor {
         self.file_id = Some(file_id);
         Ok(delta)
     }
-}
-
-/// Read the journal of one session into drawable rows (one-shot consumers).
-pub fn load_items(store: &SessionStore, id: &str) -> Vec<ConvItem> {
-    let Ok(files) = store.files(id) else {
-        return Vec::new();
-    };
-    let mut parser = JournalParser::default();
-    let mut delta = JournalDelta::default();
-    barehand_core::session::visit_journal(&files, |event| parser.event(event, &mut delta));
-    delta.appended
 }
 
 /// Opening a session raises its latest row once. A cached session has no delta to notice, so the
@@ -2130,34 +2155,64 @@ fn schedule_open_rise(state: &mut ConversationUiState, items: &[ConvItem], now: 
     }
 }
 
-/// Paint the log rows. `width` is the conversation column width, not the viewport width.
-#[allow(clippy::too_many_arguments)]
-pub fn render(
+/// Immutable settings shared by each row in a log pass.
+#[derive(Clone, Copy)]
+pub(super) struct LogStyle {
+    pub palette: Palette,
+    pub language: Language,
+    pub font: FontChoice,
+    pub font_size: f32,
+    pub density: Density,
+}
+
+pub(super) struct LogView<'a> {
+    pub items: &'a [ConvItem],
+    pub live: Option<&'a LiveTurn>,
+    pub base_id: Id,
+    pub width: f32,
+    pub content_top: f32,
+    pub style: LogStyle,
+    pub images_dir: &'a Path,
+    pub link_base: Option<&'a Path>,
+    pub find: Option<(&'a super::find::Query, usize, usize)>,
+}
+
+#[derive(Default)]
+pub(super) struct LogActions {
+    pub open_image: Option<ImageOpen>,
+    pub rewind: Option<RewindRequest>,
+    pub branch: Option<BranchRequest>,
+    pub retry: Option<RewindRequest>,
+    pub open_file: Option<PathBuf>,
+    pub open_reply_image: Option<super::reply_images::ReplyImage>,
+    pub menu: Option<ContextMenu>,
+}
+
+pub(super) fn render(
     ui: &mut Ui,
-    items: &[ConvItem],
-    live: Option<&LiveTurn>,
-    width: f32,
-    content_top: f32,
-    palette: Palette,
-    language: Language,
-    font: FontChoice,
-    font_size: f32,
-    density: Density,
-    icons: &mut IconCache,
-    base_id: Id,
+    view: LogView<'_>,
     state: &mut ConversationUiState,
+    icons: &mut IconCache,
     images_cache: &mut AttachmentImages,
-    images_dir: &Path,
-    open_image: &mut Option<ImageOpen>,
-    rewind_request: &mut Option<RewindRequest>,
-    branch_request: &mut Option<BranchRequest>,
-    retry_request: &mut Option<RetryRequest>,
-    open_file_request: &mut Option<PathBuf>,
-    open_image_path_request: &mut Option<PathBuf>,
-    link_base: Option<&Path>,
-    context_menu: &mut Option<ContextMenu>,
-    find: Option<(&super::find::Query, usize, usize)>,
-) {
+) -> LogActions {
+    let LogView {
+        items,
+        live,
+        width,
+        content_top,
+        style,
+        base_id,
+        find,
+        ..
+    } = view;
+    let LogStyle {
+        palette,
+        language,
+        font,
+        font_size,
+        density,
+    } = style;
+    let mut actions = LogActions::default();
     // Record where this conversation's shapes begin, so the find highlight can inspect only the
     // text painted by this call after the layout has assigned every item its final rows.
     let highlight_layer = ui.layer_id();
@@ -2170,10 +2225,32 @@ pub fn render(
     begin_chrome_frame(ui.ctx(), find.is_some());
     state.live_reply_rect = None;
     state.find_target_rect = None;
+    state.find_output_painted = None;
+    // Resolve the find target once per frame, before anything paints: a hit in the opened tool
+    // card's output lives on a virtualized row the default bands would never build, so the card
+    // is told which line to materialize. Only the one target item is examined, and nothing is
+    // read at all while find is closed.
+    state.find_output_target = find.and_then(|(query, target, ordinal)| {
+        let item = items.get(target)?;
+        let ConvItem::Tool { id, .. } = item else {
+            return None;
+        };
+        // A card hidden by a collapsed group that the reveal has not opened yet still needs its
+        // forced line measured; the same outside-viewport test doubles as that flag, because a
+        // card whose item is offscreen would otherwise skip before painting anything.
+        let force_body = !state.open_tools.contains(id) || outside_viewport(ui, 22.0);
+        find_tool_output_target(query, target, ordinal, item, force_body)
+    });
     let pacing_call = live.map(|turn| (turn.started.to_bits(), turn.model_call));
     if pacing_call != state.pacing_call || live.is_some_and(|turn| turn.assistant_text.is_empty()) {
+        // A turn this panel has not been pacing is text the reader never watched arrive: coming
+        // back to a conversation shows what is already there at once.
+        let arriving = state.pacing_call.map(|call| call.0) != pacing_call.map(|call| call.0);
         state.pacing.reset();
         state.pacing_call = pacing_call;
+        if arriving && let Some(turn) = live {
+            state.pacing.catch_up(&turn.assistant_text);
+        }
     }
     // The header is painted over the top of the scrolling log. A secondary click there belongs
     // to the window chrome, never to the hidden row underneath it.
@@ -2181,7 +2258,6 @@ pub fn render(
         .ctx()
         .input(|input| input.pointer.latest_pos())
         .is_none_or(|position| position.y >= content_top);
-    let retry = retry_target(items);
     let gap = |ui: &mut Ui, top: f32, pending: &mut f32| {
         let gap = top.max(*pending);
         if gap > 0.0 {
@@ -2324,6 +2400,7 @@ pub fn render(
     let mut index = start.index;
     let mut widgets = start.widgets;
     let mut assistant_number = start.assistants;
+    let mut user_stamp = start.user_stamp;
     let mut pending_margin = start.margin;
     let mut culled = CulledRows {
         count: widgets,
@@ -2350,6 +2427,7 @@ pub fn render(
             culled.next = origin + last.y;
             pending_margin = last.margin;
             assistant_number = last.assistants;
+            user_stamp = last.user_stamp;
             widgets = last.widgets;
             index = last.index;
             runs_at = runs[runs.partition_point(|run| run.start < index)..].iter().peekable();
@@ -2363,6 +2441,7 @@ pub fn render(
                 index,
                 widgets,
                 assistants: assistant_number,
+                user_stamp,
                 y: culled.top(ui) - origin,
                 margin: pending_margin,
             });
@@ -2379,10 +2458,10 @@ pub fn render(
             folded_at.next();
             let turn_top = culled.top(ui) + pending_margin.max(12.0);
             state.item_tops[turn.start..turn.end].fill(Some(turn_top - origin));
-            let key = turn.key.as_str();
-            let open = state.open_work.contains(key);
-            // Count the assistants over the complete turn even while it is collapsed or animating.
-            // The body uses the same numbers but no longer advances this outer counter.
+            let key = turn.turn_key();
+            let open = state.open_work.contains(&key);
+            // Count assistants over the complete turn; the body reuses these counts without
+            // advancing the outer counter.
             let first_assistant = assistant_number;
             assistant_number += turn.assistants;
             let body_id = Id::unique((base_id, "turn-body", key));
@@ -2390,7 +2469,7 @@ pub fn render(
             if state.layout.skip_group(ui, body_id, open, can_skip && outside) {
                 culled.push(turn_top + header_advance);
                 pending_margin = 4.0;
-                index = turn.answer;
+                index = turn.end;
                 continue;
             }
             // Keep the settled prefix seekable even while the latest Working
@@ -2400,8 +2479,8 @@ pub fn render(
             gap(ui, 12.0, &mut pending_margin);
             let header_clicked = draw_work_header(
                 ui,
-                &folded_label(turn, language),
-                &folded_counts(turn, language),
+                &worked_label(turn, language),
+                &run_counts(turn, language),
                 open,
                 width,
                 palette,
@@ -2419,8 +2498,7 @@ pub fn render(
                 ui.set_width(body_width);
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let mut body_margin = 0.0_f32;
-                let node_x = ui.cursor().min.x + 3.5;
-                let mut node_dots = Vec::new();
+                let mut timeline = Timeline::default();
                 for item_index in turn.start..turn.end {
                     let item = &items[item_index];
                     let top: f32 = match item {
@@ -2430,7 +2508,7 @@ pub fn render(
                     gap(ui, top, &mut body_margin);
                     let node_top_y = ui.cursor().top();
                     if is_process_item(item) {
-                        node_dots.push(node_top_y + 11.0);
+                        timeline.dot(ui, palette.edge);
                     }
                     state.item_tops[item_index] = Some(node_top_y - origin);
                     match item {
@@ -2452,63 +2530,35 @@ pub fn render(
                                             ui.set_width(inner_width);
                                             draw_assistant(
                                                 ui,
-                                                text,
-                                                *final_reply,
-                                                *ts,
-                                                inner_width,
-                                                palette,
-                                                language,
-                                                font,
-                                                font_size,
+                                                &view,
+                                                Reply {
+                                                    text,
+                                                    width: inner_width,
+                                                    id: Id::unique((base_id, "item", item_index)),
+                                                    number: number_in_body,
+                                                    user_stamp,
+                                                    footer: final_reply.then_some(*ts),
+                                                },
                                                 icons,
-                                                Id::unique((base_id, "item", item_index)),
-                                                number_in_body,
-                                                branch_request,
-                                                link_base,
-                                                open_file_request,
-                                                open_image_path_request,
                                                 images_cache,
+                                                &mut actions,
                                             );
                                         });
                                     });
                                 },
                             );
                         }
-                        ConvItem::Tool { .. } => {
-                            let header_id = Id::unique((base_id, "tool", item_index, "header"));
-                            history_tool(ui, state, item, header_id, body_width, palette, language, can_skip);
+                        _ => {
+                            let open = history_node(ui, state, &view, item_index, body_width, icons, can_skip);
+                            body_margin = if open { TOOL_CARD_BOTTOM_GAP } else { top };
+                            continue;
                         }
-                        ConvItem::Reasoning { .. } => history_reasoning(
-                            ui,
-                            state,
-                            item,
-                            item_index,
-                            base_id,
-                            "fold-reasoning",
-                            body_width,
-                            palette,
-                            language,
-                            icons,
-                            can_skip,
-                        ),
-                        ConvItem::Note { text, .. } => {
-                            process_node(ui, &mut state.layout, item_index, body_width, can_skip, |ui| {
-                                draw_note(ui, text, body_width, note_color(text, palette));
-                            });
-                        }
-                        _ => {}
                     }
-                    let open_card = matches!(
-                        item,
-                        ConvItem::Tool { id, args, result, .. }
-                            if tool_card_is_open(state, *id, args, result.as_ref(), None)
-                    );
-                    body_margin = if open_card { TOOL_CARD_BOTTOM_GAP } else { top };
+                    body_margin = top;
                 }
-                paint_timeline(ui, node_x, &node_dots, palette);
-                // Preserve the old scope's trailing item spacing and the turn's closing rule
-                // inside the measured region. The enclosing allocation supplies the rule's own
-                // spacing, so the open layout is exactly the closed layout plus this body.
+                // Keep trailing item spacing and the turn's closing rule inside the measured
+                // region. The enclosing allocation supplies the rule's own spacing, so the open
+                // layout is exactly the closed layout plus this body.
                 ui.add_space(body_spacing);
                 ui.add_space(10.0);
                 let (line, _) = ui.allocate_exact_size(Vec2::new(width, 1.0), Sense::hover());
@@ -2516,7 +2566,7 @@ pub fn render(
                 ui.add_space(4.0);
             });
             pending_margin = pending_margin.max(4.0);
-            index = turn.answer;
+            index = turn.end;
             continue;
         }
         while runs_at.peek().is_some_and(|run| run.start < index) {
@@ -2526,8 +2576,8 @@ pub fn render(
             runs_at.next();
             let run_top = culled.top(ui) + pending_margin.max(4.0);
             state.item_tops[run.start..run.end].fill(Some(run_top - origin));
-            let open = state.open_work.contains(&run.key);
-            let body_id = Id::unique((base_id, "work-body", run.key.as_str()));
+            let open = state.open_work.contains(&run.run_key());
+            let body_id = Id::unique((base_id, "work-body", run.run_key()));
             let outside = !bands.overlaps(run_top, 22.0);
             if state.layout.skip_group(ui, body_id, open, can_skip && outside) {
                 culled.push(run_top + header_advance);
@@ -2546,7 +2596,7 @@ pub fn render(
                 open,
                 width,
                 palette,
-                Id::unique((base_id, "work-header", run.key.as_str())),
+                Id::unique((base_id, "work-header", run.run_key())),
             );
             let header_end = ui.cursor().min;
             if pointer_in_content
@@ -2555,62 +2605,35 @@ pub fn render(
                 && Rect::from_min_size(header_start, Vec2::new(width, (header_end.y - header_start.y).max(1.0)))
                     .contains(anchor)
             {
-                *context_menu = Some(work_context_menu(run, items, open, anchor, language));
+                actions.menu = Some(work_context_menu(run, items, open, anchor, language));
             }
             if header_clicked {
-                state.toggle_work(&run.key);
+                state.toggle_work(run.run_key());
             }
             let body_spacing = ui.spacing().item_spacing.y;
             let _ = fold_body(ui, body_id, open, width.max(1.0), 0.0, false, |ui| {
-                let node_x = ui.cursor().min.x + 3.5;
-                let mut node_dots = Vec::new();
+                let mut timeline = Timeline::default();
                 let mut body_margin = 0.0_f32;
                 for tool_index in run.start..run.end {
                     let item = &items[tool_index];
                     gap(ui, 2.0, &mut body_margin);
                     let tool_start = ui.cursor().min;
                     state.item_tops[tool_index] = Some(tool_start.y - origin);
-                    node_dots.push(tool_start.y + 11.0);
-                    if let ConvItem::Tool { id, args, result, .. } = item {
-                        let header_id = Id::unique((base_id, "tool", tool_index, "header"));
-                        history_tool(ui, state, item, header_id, width, palette, language, can_skip);
-                        let tool_end = ui.cursor().min;
-                        if pointer_in_content
-                            && ui.input(|input| input.pointer.secondary_clicked())
-                            && let Some(anchor) = ui.ctx().input(|input| input.pointer.latest_pos())
-                            && Rect::from_min_size(tool_start, Vec2::new(width, (tool_end.y - tool_start.y).max(1.0)))
-                                .contains(anchor)
-                        {
-                            *context_menu = Some(item_context_menu(item, anchor, language, None, None));
-                        }
-                        body_margin = if tool_card_is_open(state, *id, args, result.as_ref(), None) {
-                            TOOL_CARD_BOTTOM_GAP
-                        } else {
-                            2.0
-                        };
-                    } else if matches!(item, ConvItem::Reasoning { .. }) {
-                        history_reasoning(
-                            ui,
-                            state,
-                            item,
-                            tool_index,
-                            base_id,
-                            "reasoning",
-                            width,
-                            palette,
-                            language,
-                            icons,
-                            can_skip,
-                        );
-                        body_margin = 2.0;
-                    } else if let ConvItem::Note { text, .. } = item {
-                        process_node(ui, &mut state.layout, tool_index, width, can_skip, |ui| {
-                            draw_note(ui, text, width, note_color(text, palette));
-                        });
-                        body_margin = 2.0;
+                    timeline.dot(ui, palette.edge);
+                    let open = history_node(ui, state, &view, tool_index, width, icons, can_skip);
+                    body_margin = if open { TOOL_CARD_BOTTOM_GAP } else { 2.0 };
+                    if pointer_in_content
+                        && ui.input(|input| input.pointer.secondary_clicked())
+                        && let Some(anchor) = ui.ctx().input(|input| input.pointer.latest_pos())
+                        && Rect::from_min_size(
+                            tool_start,
+                            Vec2::new(width, (ui.cursor().top() - tool_start.y).max(1.0)),
+                        )
+                        .contains(anchor)
+                    {
+                        actions.menu = Some(item_context_menu(item, anchor, language, None, None));
                     }
                 }
-                paint_timeline(ui, node_x, &node_dots, palette);
                 // The helper advances the parent by one item spacing; the last row already
                 // added its own below, so remove that duplicate from the measured body.
                 ui.add_space(-body_spacing);
@@ -2621,7 +2644,10 @@ pub fn render(
         }
         let item = &items[index];
         let (top, bottom) = match item {
-            ConvItem::User { .. } => (if density == Density::Compact { 14.0 } else { 28.0 }, 30.0),
+            ConvItem::User { ts, .. } => {
+                user_stamp = ts.to_bits();
+                (if density == Density::Compact { 14.0 } else { 28.0 }, 30.0)
+            }
             ConvItem::Assistant { .. } => (12.0, 12.0),
             ConvItem::Reasoning { .. } => (4.0, 4.0),
             ConvItem::Note { .. } => (4.0, 4.0),
@@ -2661,47 +2687,36 @@ pub fn render(
         gap(ui, top, &mut pending_margin);
         let row_top = ui.cursor().top();
         state.item_tops[index] = Some(row_top - origin);
+        if can_skip
+            && cacheable
+            && cached.is_none()
+            && !bands.overlaps(row_top, 0.0)
+            && let Some(height) = simple_row_height(ui, item, &view)
+            && !bands.overlaps(row_top, height)
+        {
+            ui.allocate_space(Vec2::new(width, height));
+            state.layout.rows[index] = Some(RowSize {
+                fingerprint,
+                height: ui.cursor().top() - row_top,
+            });
+            #[cfg(test)]
+            {
+                state.layout.measured += 1;
+            }
+            pending_margin = bottom;
+            index += 1;
+            continue;
+        }
         ui.scope_builder(egui::UiBuilder::new().scope_id(Id::unique((base_id, index))), |ui| {
             let item_start = ui.cursor().min;
             match item {
-                ConvItem::User {
-                    text,
-                    images,
-                    audio,
-                    queued,
-                    ts,
-                    user_index,
-                } => {
+                ConvItem::User { .. } => {
                     let rising = state
                         .fresh
                         .filter(|(fresh_index, _)| *fresh_index == index)
                         .map(|(_, started)| (settle_now - started) as f32);
                     paint_arriving_row(ui, rising, barehand_ui::motion::CALM_SECONDS, 0.0, |ui| {
-                        draw_user(
-                            ui,
-                            &mut UserBubble {
-                                text,
-                                images,
-                                audio,
-                                queued: *queued,
-                                ts: *ts,
-                                user_index: *user_index,
-                                base_id,
-                                item_index: index,
-                                open_image: &mut *open_image,
-                                rewind_request: &mut *rewind_request,
-                                open_file_request: &mut *open_file_request,
-                            },
-                            &mut BubbleMedia {
-                                image_cache: &mut *images_cache,
-                                image_dir: images_dir,
-                                icons: &mut *icons,
-                            },
-                            width,
-                            palette,
-                            language,
-                            font_size,
-                        )
+                        draw_user(ui, &view, index, icons, images_cache, &mut actions)
                     });
                 }
                 ConvItem::Assistant { text, ts, final_reply } => {
@@ -2712,109 +2727,49 @@ pub fn render(
                     paint_settled_reply(ui, settling, |ui| {
                         draw_assistant(
                             ui,
-                            text,
-                            *final_reply,
-                            *ts,
-                            width,
-                            palette,
-                            language,
-                            font,
-                            font_size,
+                            &view,
+                            Reply {
+                                text,
+                                width,
+                                id: Id::unique((base_id, "item", index)),
+                                number: assistant_number,
+                                user_stamp,
+                                footer: final_reply.then_some(*ts),
+                            },
                             icons,
-                            Id::unique((base_id, "item", index)),
-                            assistant_number,
-                            branch_request,
-                            link_base,
-                            open_file_request,
-                            open_image_path_request,
                             images_cache,
+                            &mut actions,
                         );
                     });
                 }
-                ConvItem::Tool {
-                    id,
-                    name,
-                    args,
-                    result,
-                    ts: _,
-                } => draw_tool(
-                    ui,
-                    *id,
-                    name,
-                    args,
-                    result.as_ref(),
-                    None,
-                    false,
-                    false,
-                    width,
-                    palette,
-                    language,
-                    Id::unique((base_id, "tool", index, "header")),
-                    state,
-                ),
-                ConvItem::Reasoning { .. } => history_reasoning(
-                    ui,
-                    state,
-                    item,
-                    index,
-                    base_id,
-                    "reasoning",
-                    width,
-                    palette,
-                    language,
-                    icons,
-                    can_skip,
-                ),
-                ConvItem::Note { text, ts: _ } => {
-                    draw_note(ui, text, width, palette.muted);
+                ConvItem::Tool { .. } | ConvItem::Reasoning { .. } | ConvItem::Note { .. } => {
+                    history_node(ui, state, &view, index, width, icons, can_skip);
                 }
-                ConvItem::Steer {
-                    text,
-                    images,
-                    audio,
-                    files,
-                    ts: _,
-                } => {
-                    let key = format!("steer-{index}");
-                    let open = state.open_steers.contains(&key);
-                    if draw_steer(
-                        ui,
-                        text,
-                        images,
-                        audio,
-                        files,
-                        images_dir,
-                        open_image,
-                        open_file_request,
-                        link_base,
-                        Id::unique((base_id, "steer", index)),
-                        open,
-                        width,
-                        palette,
-                        language,
-                    ) {
+                ConvItem::Steer { .. } => {
+                    let open = state.open_steers.contains(&index);
+                    if draw_steer(ui, &view, index, open, &mut actions) {
                         state.layout.disclosures_changed = true;
                         if open {
-                            state.open_steers.remove(&key);
+                            state.open_steers.remove(&index);
                         } else {
-                            state.open_steers.insert(key);
+                            state.open_steers.insert(index);
                         }
                     }
                 }
-                ConvItem::TurnEnd { status, summary, ts: _ } => {
+                ConvItem::TurnEnd { .. } => {
+                    let retry = (index + 1 == items.len() && live.is_none())
+                        .then(|| retry_source(items))
+                        .flatten();
                     if draw_turn_end(
                         ui,
-                        status,
-                        summary,
-                        retry.as_ref(),
+                        item,
+                        retry.is_some(),
                         width,
-                        palette,
-                        language,
+                        &style,
                         icons,
                         Id::unique((base_id, "turn-end", index)),
-                    ) && let Some(target) = retry.as_ref()
-                    {
-                        *retry_request = Some(target.clone());
+                    ) {
+                        actions.retry = retry.and_then(RewindRequest::from_user);
                     }
                 }
             }
@@ -2825,7 +2780,7 @@ pub fn render(
                 && Rect::from_min_size(item_start, Vec2::new(width, (item_end.y - item_start.y).max(1.0)))
                     .contains(anchor)
             {
-                *context_menu = Some(item_context_menu(
+                actions.menu = Some(item_context_menu(
                     item,
                     anchor,
                     language,
@@ -2834,7 +2789,11 @@ pub fn render(
                     } else {
                         None
                     },
-                    retry.as_ref(),
+                    if index + 1 == items.len() && live.is_none() {
+                        retry_source(items)
+                    } else {
+                        None
+                    },
                 ));
             }
         });
@@ -2857,6 +2816,7 @@ pub fn render(
             index: history_len,
             widgets,
             assistants: assistant_number,
+            user_stamp,
             y: culled.top(ui) - origin,
             margin: pending_margin,
         });
@@ -2864,7 +2824,7 @@ pub fn render(
     culled.flush(ui, width);
     // The highest edge of the persisted history. The live turn below can add text of its own,
     // which is not part of an index-based find hit.
-    let history_bottom = ui.cursor().top();
+    let mut history_bottom = ui.cursor().top();
 
     if let Some(live) = live {
         // Keep the Working line's elapsed time moving while a turn is in progress, but wake at
@@ -2887,11 +2847,13 @@ pub fn render(
         if let Some(elapsed) = elapsed
             && elapsed >= 1.0
         {
-            took = format!(" · {}", format_duration(elapsed));
+            took = format!(" · {}", crate::Elapsed(elapsed));
         }
         gap(ui, 14.0, &mut pending_margin);
         if let Some(run) = trailing {
-            // A find hit in persisted trailing work targets the live disclosure when collapsed.
+            if find.is_some_and(|(_, target, _)| (run.start..run.end).contains(&target)) {
+                state.live_work_open = true;
+            }
             state.item_tops[run.start..run.end].fill(Some(ui.cursor().top() - origin));
         }
         if draw_work_header(
@@ -2905,105 +2867,58 @@ pub fn render(
         ) {
             state.live_work_open = !state.live_work_open;
         }
-        if state.live_work_open {
-            if !live.nodes.is_empty() {
+        // Live tool/reasoning rows ease open and closed on the fold clock (like the chevron's
+        // quick rotation and the header's dissolving label) instead of cutting in one frame.
+        let _ = fold_body(
+            ui,
+            Id::unique((base_id, "live-work-fold")),
+            state.live_work_open,
+            width,
+            FOLD_LIFT,
+            true,
+            |ui| {
+                let mut timeline = Timeline::default();
                 if let Some(run) = trailing {
-                    for tool_index in run.start..run.end {
-                        if let ConvItem::Tool {
-                            id,
-                            name,
-                            args,
-                            result,
-                            ts: _,
-                        } = &items[tool_index]
-                        {
-                            gap(ui, 2.0, &mut pending_margin);
-                            state.item_tops[tool_index] = Some(ui.cursor().top() - origin);
-                            draw_tool(
-                                ui,
-                                *id,
-                                name,
-                                args,
-                                result.as_ref(),
-                                None,
-                                false,
-                                tool_index + 1 < run.end || !live.nodes.is_empty(),
-                                width,
-                                palette,
-                                language,
-                                Id::unique((base_id, "tool", tool_index, "header")),
-                                state,
-                            );
-                            pending_margin = if tool_card_is_open(state, *id, args, result.as_ref(), None) {
-                                TOOL_CARD_BOTTOM_GAP
-                            } else {
-                                2.0
-                            };
-                        }
+                    for index in run.start..run.end {
+                        gap(ui, 2.0, &mut pending_margin);
+                        state.item_tops[index] = Some(ui.cursor().top() - origin);
+                        timeline.dot(ui, palette.edge);
+                        let open = history_node(ui, state, &view, index, width, icons, can_skip);
+                        pending_margin = if open { TOOL_CARD_BOTTOM_GAP } else { 2.0 };
                     }
+                    history_bottom = ui.cursor().top();
                 }
-                let node_x = ui.cursor().min.x + 3.5;
-                let mut node_dots = Vec::new();
-                for (node_index, node) in live.nodes.iter().enumerate() {
-                    let has_next = node_index + 1 < live.nodes.len();
-                    // Every process node uses the same 2 px lead as the tool header uses above
-                    // its own card. The old Retry=4 special case made the gap after a failed tool
-                    // twice the header/card gap in the same timeline.
+                for node in &live.nodes {
                     gap(ui, 2.0, &mut pending_margin);
-                    let node_top = ui.cursor().min;
-                    node_dots.push(node_top.y + 11.0);
+                    timeline.dot(ui, palette.edge);
                     match node {
-                        LiveNode::Reasoning => {
-                            let reasoning = live.reasoning_text.trim();
-                            if !reasoning.is_empty() {
-                                let key = "live-reasoning".to_owned();
-                                let open = state.open_reasoning.contains(&key);
-                                if draw_reasoning_node(
-                                    ui,
-                                    &ReasoningNode {
-                                        text: reasoning,
-                                        summary: false,
-                                        open,
-                                        width,
-                                        id: Id::unique((base_id, "live-reasoning")),
-                                    },
-                                    palette,
-                                    language,
-                                    icons,
-                                ) {
-                                    if open {
-                                        state.open_reasoning.remove(&key);
-                                    } else {
-                                        state.open_reasoning.insert(key);
-                                    }
+                        LiveNode::Reasoning | LiveNode::Summary => {
+                            let (text, phases, open) = if matches!(node, LiveNode::Summary) {
+                                (
+                                    live.reasoning_summary.trim(),
+                                    Some(live.summary_phases.max(1)),
+                                    &mut state.live_summary_open,
+                                )
+                            } else {
+                                (live.reasoning_text.trim(), None, &mut state.live_reasoning_open)
+                            };
+                            if !text.is_empty() {
+                                let node = ReasoningNode {
+                                    text,
+                                    phases,
+                                    open: *open,
+                                    width,
+                                    id: Id::unique((base_id, "live-reasoning", phases.is_some())),
+                                };
+                                if draw_reasoning_node(ui, &node, palette, language, icons) {
+                                    *open = !*open;
                                 }
                                 pending_margin = 8.0;
                             }
                         }
-                        LiveNode::Summary => {
-                            let summary = live.reasoning_summary.trim();
-                            if !summary.is_empty() {
-                                draw_reasoning_node(
-                                    ui,
-                                    &ReasoningNode {
-                                        text: summary,
-                                        summary: true,
-                                        open: true,
-                                        width,
-                                        id: Id::unique((base_id, "live-reasoning-summary")),
-                                    },
-                                    palette,
-                                    language,
-                                    icons,
-                                );
-                                pending_margin = 8.0;
-                            }
-                        }
-                        LiveNode::Note(index) => {
-                            if let Some(note) = live.notices.get(*index) {
-                                draw_note(ui, note, width, note_color(note, palette));
-                                pending_margin = 6.0;
-                            }
+                        LiveNode::Note(note) => {
+                            draw_note(ui, note, width, note_color(note, palette));
+                            pending_margin = 6.0;
                         }
                         LiveNode::Retry => {
                             if let Some(retry) = &live.retry {
@@ -3023,218 +2938,56 @@ pub fn render(
                             }
                         }
                         LiveNode::Tool(index) => {
-                            if let Some(tool) = live.tools.get(*index) {
-                                let card = Symbol::Live(*index);
-                                let header_id = Id::unique((base_id, "tool", "live", index, "header"));
-                                draw_tool(
-                                    ui,
-                                    card,
-                                    &tool.name,
-                                    &tool.args,
-                                    tool.result.as_ref(),
-                                    if tool.result.is_some() {
-                                        None
-                                    } else {
-                                        Some(tool.output.as_str())
-                                    },
-                                    tool.result.is_none(),
-                                    has_next,
-                                    width,
-                                    palette,
-                                    language,
-                                    header_id,
-                                    state,
-                                );
-
-                                pending_margin = if tool_card_is_open(
-                                    state,
-                                    card,
-                                    &tool.args,
-                                    tool.result.as_ref(),
-                                    if tool.result.is_some() {
-                                        None
-                                    } else {
-                                        Some(tool.output.as_str())
-                                    },
-                                ) {
-                                    TOOL_CARD_BOTTOM_GAP
-                                } else {
-                                    2.0
-                                };
-                            }
-                        }
-                    }
-                }
-                paint_timeline(ui, node_x, &node_dots, palette);
-            } else {
-                let reasoning = live.reasoning_text.trim();
-                if !reasoning.is_empty() {
-                    gap(ui, 6.0, &mut pending_margin);
-                    let key = "live-reasoning".to_owned();
-                    let open = state.open_reasoning.contains(&key);
-                    if draw_reasoning_node(
-                        ui,
-                        &ReasoningNode {
-                            text: reasoning,
-                            summary: false,
-                            open,
-                            width,
-                            id: Id::unique((base_id, "live-reasoning")),
-                        },
-                        palette,
-                        language,
-                        icons,
-                    ) {
-                        if open {
-                            state.open_reasoning.remove(&key);
-                        } else {
-                            state.open_reasoning.insert(key);
-                        }
-                    }
-                    pending_margin = 8.0;
-                }
-                let summary = live.reasoning_summary.trim();
-                if !summary.is_empty() {
-                    gap(ui, 6.0, &mut pending_margin);
-                    draw_reasoning_node(
-                        ui,
-                        &ReasoningNode {
-                            text: summary,
-                            summary: true,
-                            open: true,
-                            width,
-                            id: Id::unique((base_id, "live-reasoning-summary")),
-                        },
-                        palette,
-                        language,
-                        icons,
-                    );
-                    pending_margin = 8.0;
-                }
-                for notice in &live.notices {
-                    gap(ui, 6.0, &mut pending_margin);
-                    draw_note(ui, notice, width, palette.muted);
-                    pending_margin = 6.0;
-                }
-                if let Some(retry) = &live.retry {
-                    gap(ui, 8.0, &mut pending_margin);
-                    let notice = retry_note_text(retry, language);
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        ui.add_space(16.0);
-                        super::status_card::draw_retry_status(ui, icons, &notice, (width - 16.0).max(1.0), palette);
-                    });
-                    pending_margin = 8.0;
-                }
-                if let Some(run) = trailing {
-                    for tool_index in run.start..run.end {
-                        if let ConvItem::Tool {
-                            id,
-                            name,
-                            args,
-                            result,
-                            ts: _,
-                        } = &items[tool_index]
-                        {
-                            gap(ui, 2.0, &mut pending_margin);
-                            state.item_tops[tool_index] = Some(ui.cursor().top() - origin);
-                            let header_id = Id::unique((base_id, "tool", tool_index, "header"));
-                            draw_tool(
-                                ui,
-                                *id,
-                                name,
-                                args,
-                                result.as_ref(),
-                                None,
-                                false,
-                                tool_index + 1 < run.end,
-                                width,
-                                palette,
-                                language,
-                                header_id,
-                                state,
-                            );
-
-                            pending_margin = if tool_card_is_open(state, *id, args, result.as_ref(), None) {
-                                TOOL_CARD_BOTTOM_GAP
-                            } else {
-                                2.0
+                            let tool = &live.tools[*index];
+                            let card = Symbol::Live(*index);
+                            let output = tool.result.is_none().then_some(tool.output.as_str());
+                            let header = Id::unique((base_id, "tool", "live", index, "header"));
+                            let row = ToolRow {
+                                id: card,
+                                name: &tool.name,
+                                args: &tool.args,
+                                result: tool.result.as_ref(),
+                                live_output: output,
                             };
+                            draw_tool(ui, row, width, palette, language, header, state);
+                            pending_margin = if row.is_open(state) { TOOL_CARD_BOTTOM_GAP } else { 2.0 };
                         }
                     }
                 }
-                for (live_index, tool) in live.tools.iter().enumerate() {
-                    gap(ui, 2.0, &mut pending_margin);
-                    let card = Symbol::Live(live_index);
-                    let header_id = Id::unique((base_id, "tool", "live", live_index, "header"));
-                    draw_tool(
-                        ui,
-                        card,
-                        &tool.name,
-                        &tool.args,
-                        tool.result.as_ref(),
-                        if tool.result.is_some() {
-                            None
-                        } else {
-                            Some(tool.output.as_str())
-                        },
-                        tool.result.is_none(),
-                        live_index + 1 < live.tools.len(),
-                        width,
-                        palette,
-                        language,
-                        header_id,
-                        state,
-                    );
-
-                    pending_margin = if tool_card_is_open(
-                        state,
-                        card,
-                        &tool.args,
-                        tool.result.as_ref(),
-                        if tool.result.is_some() {
-                            None
-                        } else {
-                            Some(tool.output.as_str())
-                        },
-                    ) {
-                        TOOL_CARD_BOTTOM_GAP
-                    } else {
-                        2.0
-                    };
-                }
-            }
-        }
+            },
+        );
         if !live.assistant_text.is_empty() {
-            let dt = ui.input(|input| input.stable_dt);
+            let (dt, absence) = ui.input(|input| (input.stable_dt, input.unstable_dt));
             let shown = if barehand_ui::motion::enabled(ui.ctx()) {
-                state.pacing.advance(&live.assistant_text, dt)
+                if absence > pacing::ABSENCE_SECONDS {
+                    // The window was not painting (hidden, minimised, another conversation): what
+                    // the model wrote meanwhile is there to read, not to watch arrive.
+                    state.pacing.catch_up(&live.assistant_text)
+                } else {
+                    state.pacing.advance(&live.assistant_text, dt)
+                }
             } else {
                 live.assistant_text.len()
             };
             if shown < live.assistant_text.len() {
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+                ui.ctx().request_repaint_after(pacing::TICK);
             }
             gap(ui, 12.0, &mut pending_margin);
             let reply_top = ui.cursor().top();
             draw_assistant(
                 ui,
-                &live.assistant_text[..shown],
-                false,
-                0.0,
-                width,
-                palette,
-                language,
-                font,
-                font_size,
+                &view,
+                Reply {
+                    text: &live.assistant_text[..shown],
+                    width,
+                    id: Id::unique((base_id, "live-md")),
+                    number: assistant_number + 1,
+                    user_stamp,
+                    footer: None,
+                },
                 icons,
-                Id::unique((base_id, "live-md")),
-                0,
-                branch_request,
-                link_base,
-                open_file_request,
-                open_image_path_request,
                 images_cache,
+                &mut actions,
             );
             state.live_reply_rect = Some(Rect::from_min_max(
                 Pos2::new(ui.cursor().min.x, reply_top),
@@ -3248,38 +3001,38 @@ pub fn render(
     if pending_margin > 0.0 {
         ui.add_space(pending_margin);
     }
-    if let Some((query, target, current_ordinal)) = find {
-        state.find_target_rect = paint_find_highlights(
-            ui,
-            query,
-            highlight_layer,
-            highlight_start,
-            state,
-            target,
-            history_bottom,
-            palette.find_highlight(),
-            current_ordinal,
-        );
+    if let Some(hit) = find {
+        state.find_target_rect = paint_find_highlights(ui, hit, highlight_start, state, history_bottom, &palette);
     }
+    state.find_output_target = None;
     ui.set_selection_rect(previous_selection);
     state.structure = structure;
+    actions
 }
 
 /// Paint the current find match over the exact glyph runs of its target item. The target item's
 /// rows have already been laid out, so the shape list carries the real wrapped rows, inline chips
 /// and syntax galleys instead of the raw Markdown source.
-#[allow(clippy::too_many_arguments)]
 fn paint_find_highlights(
     ui: &Ui,
-    query: &super::find::Query,
-    layer: egui::LayerId,
+    (query, target, current_ordinal): (&super::find::Query, usize, usize),
     start: usize,
     state: &ConversationUiState,
-    target: usize,
     history_bottom: f32,
-    color: Color32,
-    current_ordinal: usize,
+    palette: &Palette,
 ) -> Option<Rect> {
+    let color = palette.find_highlight();
+    let current_color = Color32::from_rgba_unmultiplied(
+        palette.amber.r(),
+        palette.amber.g(),
+        palette.amber.b(),
+        palette.select.a(),
+    );
+    let layer = ui.layer_id();
+    let explicit = state
+        .find_output_painted
+        .as_ref()
+        .filter(|painted| painted.item == target);
     let top = state.item_top(target)?;
     let mut later = state.item_tops[target + 1..]
         .iter()
@@ -3295,9 +3048,9 @@ fn paint_find_highlights(
     if bottom <= top + 0.5 {
         return None;
     }
-    let chrome = chrome_shapes(ui.ctx());
+    let chrome = chrome_ranges(ui.ctx(), layer);
     let mut seen = HashSet::new();
-    let texts: Vec<(Arc<Galley>, Pos2, egui::emath::TSTransform)> = ui.ctx().graphics_mut(|graphics| {
+    let mut texts: Vec<(Arc<Galley>, Pos2, egui::emath::TSTransform)> = ui.ctx().graphics_mut(|graphics| {
         graphics
             .get(layer)
             .map(|list| {
@@ -3305,7 +3058,7 @@ fn paint_find_highlights(
                     .enumerate()
                     .skip(start)
                     .filter_map(|(index, clipped)| {
-                        if chrome.contains(&(layer, index)) {
+                        if in_chrome_ranges(&chrome, index) {
                             return None;
                         }
                         let egui::Shape::Text(text) = &clipped.shape else {
@@ -3325,6 +3078,17 @@ fn paint_find_highlights(
             })
             .unwrap_or_default()
     });
+    // A forced output line far below the viewport is laid out and remembered by the card, but its
+    // Label emits no text shape (egui skips painting widgets outside the clip rect). Add it to the
+    // overlay's texts from the remembered galley and position so its highlight and exact target
+    // rect exist before the reading jump has brought the line on screen. Sorting by y keeps the
+    // item-local order deterministic (the overlay only uses identity to find the explicit row).
+    if let Some(painted) = explicit
+        && !texts.iter().any(|(galley, pos, _)| painted.matches(galley, *pos))
+    {
+        texts.push((painted.galley.clone(), painted.pos, egui::emath::TSTransform::IDENTITY));
+        texts.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
+    }
     if texts.is_empty() {
         return None;
     }
@@ -3332,23 +3096,53 @@ fn paint_find_highlights(
     let mut visual_ordinal = 0usize;
     let mut target_rect = None;
     let clip = ui.clip_rect();
+    let ctx = ui.ctx();
+    let by_galley = explicit.is_some() || state.find_output_target.is_some_and(|found| found.item == target);
     for (galley, pos, transform) in texts {
+        let output = explicit.filter(|painted| painted.matches(&galley, pos));
+        // Anchor the animation to the item-relative position so repeated galleys stay distinct
+        // and scrolling does not restart it, without hashing galley text every frame.
+        let line_id = Id::unique(("find-highlight", target, (pos.y - top).to_bits(), pos.x.to_bits()));
         let mut cursor = (0, 0);
-        query.for_each_range(galley.text(), |range| {
-            let current = visual_ordinal == current_ordinal;
+        let mut draw_match = |range: Range<usize>, current: bool| {
+            let id = line_id.with((range.start, range.end));
+            let mut tint = None;
             galley_char_rects(&galley, range, &mut cursor, |rect| {
                 let rect = transform.mul_rect(rect.translate(pos.to_vec2()));
-                if current && target_rect.is_none() {
-                    target_rect = Some(rect);
+                if current {
+                    target_rect.get_or_insert(rect);
                 }
-                if clip.intersects(rect) {
-                    painter.rect_filled(rect, 3.0, color);
-                    if current {
-                        painter.rect_filled(rect, 3.0, color);
+                if !clip.intersects(rect) {
+                    return;
+                }
+                let (fade, current_t) = *tint.get_or_insert_with(|| {
+                    (
+                        barehand_ui::motion::appear(ctx, id),
+                        barehand_ui::motion::toggle(ctx, id.with("current"), current),
+                    )
+                });
+                if fade > 0.01 {
+                    painter.rect_filled(rect, 3.0, color.gamma_multiply(fade));
+                    if current_t > 0.01 {
+                        painter.rect_filled(rect, 3.0, current_color.gamma_multiply(fade * current_t));
                     }
                 }
             });
+        };
+        if let Some((start, end)) = output.and_then(|painted| painted.range) {
+            draw_match(start..end, true);
+            continue;
+        }
+        let mut galley_ordinal = 0usize;
+        query.for_each_range(galley.text(), |range| {
+            let current = if by_galley {
+                output.is_some_and(|row| row.occurrence == galley_ordinal)
+            } else {
+                visual_ordinal == current_ordinal
+            };
+            draw_match(range, current);
             visual_ordinal += 1;
+            galley_ordinal += 1;
         });
     }
     target_rect
@@ -3393,29 +3187,24 @@ pub(crate) fn reveal_find_target(items: &[ConvItem], index: usize, state: &mut C
         .get(turns.partition_point(|t| t.end <= index))
         .filter(|t| t.start <= index);
     if let Some(turn) = turn {
-        state.layout.disclosures_changed |= state.open_work.insert(turn.key.clone());
+        state.layout.disclosures_changed |= state.open_work.insert(turn.turn_key());
     }
     let runs = &state.structure.runs;
     if let Some(run) = runs
         .get(runs.partition_point(|r| r.end <= index))
         .filter(|r| r.start <= index)
     {
-        state.layout.disclosures_changed |= state.open_work.insert(run.key.clone());
+        state.layout.disclosures_changed |= state.open_work.insert(run.run_key());
     }
     match &items[index] {
         ConvItem::Tool { id, .. } => {
             state.layout.disclosures_changed |= state.open_tools.insert(*id);
         }
         ConvItem::Reasoning { .. } => {
-            let key = if turn.is_some() {
-                format!("fold-reasoning-{index}")
-            } else {
-                format!("reasoning-{index}")
-            };
-            state.layout.disclosures_changed |= state.open_reasoning.insert(key);
+            state.layout.disclosures_changed |= state.open_reasoning.insert(index);
         }
         ConvItem::Steer { .. } => {
-            state.layout.disclosures_changed |= state.open_steers.insert(format!("steer-{index}"));
+            state.layout.disclosures_changed |= state.open_steers.insert(index);
         }
         _ => {}
     }
@@ -3426,7 +3215,7 @@ fn item_context_menu(
     anchor: Pos2,
     language: Language,
     assistant: Option<usize>,
-    retry: Option<&RetryRequest>,
+    retry: Option<&ConvItem>,
 ) -> ContextMenu {
     let mut menu = ContextMenu::new(anchor);
     match item {
@@ -3490,12 +3279,16 @@ fn item_context_menu(
                 );
             }
         }
-        ConvItem::Reasoning { text, summary, .. } => {
+        ConvItem::Reasoning { text, phases, .. } => {
             menu.heading = Some(
                 t(
                     language,
-                    if *summary { "Reasoning summary" } else { "Reasoning" },
-                    if *summary { "推理摘要" } else { "推理" },
+                    if phases.is_some() {
+                        "Reasoning summary"
+                    } else {
+                        "Reasoning"
+                    },
+                    if phases.is_some() { "推理摘要" } else { "推理" },
                 )
                 .to_owned(),
             );
@@ -3557,13 +3350,13 @@ fn item_context_menu(
                 );
             }
             if matches!(status.as_str(), "error" | "refused" | "context_full")
-                && let Some(retry) = retry
+                && let Some(retry) = retry.and_then(RewindRequest::from_user)
             {
                 menu.item(
                     t(language, "Try again", "重试"),
                     Some("refresh"),
                     None,
-                    ContextAction::Retry(retry.clone()),
+                    ContextAction::Retry(retry),
                 );
             }
         }
@@ -3571,7 +3364,7 @@ fn item_context_menu(
     menu
 }
 
-fn work_context_menu(run: &ToolRun, items: &[ConvItem], open: bool, anchor: Pos2, language: Language) -> ContextMenu {
+fn work_context_menu(run: &WorkGroup, items: &[ConvItem], open: bool, anchor: Pos2, language: Language) -> ContextMenu {
     let mut calls = String::new();
     let mut output = String::new();
     for item in &items[run.start..run.end] {
@@ -3592,14 +3385,15 @@ fn work_context_menu(run: &ToolRun, items: &[ConvItem], open: bool, anchor: Pos2
     }
     let mut menu = ContextMenu::new(anchor);
     menu.heading = Some(t(language, "Work", "工作").to_owned());
-    if calls.trim().is_empty() {
+    calls.truncate(calls.trim_end().len());
+    if calls.is_empty() {
         menu.disabled(t(language, "Copy the calls", "复制调用"), Some("copy"), None);
     } else {
         menu.item(
             t(language, "Copy the calls", "复制调用"),
             Some("copy"),
             None,
-            ContextAction::Copy(calls.trim_end().to_owned()),
+            ContextAction::Copy(calls),
         );
     }
     if !output.trim().is_empty() {
@@ -3618,108 +3412,78 @@ fn work_context_menu(run: &ToolRun, items: &[ConvItem], open: bool, anchor: Pos2
         },
         Some(if open { "up" } else { "down" }),
         None,
-        ContextAction::ToggleWork(run.key.clone()),
+        ContextAction::ToggleWork(run.run_key()),
     );
     menu
 }
 
-/// The media a user bubble paints with: its image cache, the session's image folder and the glyph cache.
-struct BubbleMedia<'a> {
-    image_cache: &'a mut AttachmentImages,
-    image_dir: &'a Path,
-    icons: &'a mut IconCache,
-}
-
-/// One user bubble: its content, its identity in the layout and the requests its controls raise.
-struct UserBubble<'a> {
-    text: &'a str,
-    images: &'a [String],
-    audio: &'a [String],
-    queued: bool,
-    ts: f64,
-    user_index: u32,
-    base_id: Id,
-    item_index: usize,
-    open_image: &'a mut Option<ImageOpen>,
-    rewind_request: &'a mut Option<RewindRequest>,
-    open_file_request: &'a mut Option<PathBuf>,
+/// Borrow a user message's bubble text without `split_message_files`'s full-text allocation
+/// unless the text can actually contain a file path (`/` or `\`).
+fn user_display_text(text: &str) -> (Cow<'_, str>, Vec<SentFile>) {
+    if !text.contains(['/', '\\']) {
+        return (Cow::Borrowed(text), Vec::new());
+    }
+    let (body, files) = split_message_files(text);
+    if files.is_empty() {
+        (Cow::Borrowed(text), files)
+    } else {
+        (Cow::Owned(body), files)
+    }
 }
 
 fn draw_user(
     ui: &mut Ui,
-    bubble: &mut UserBubble,
-    media: &mut BubbleMedia,
-    width: f32,
-    palette: Palette,
-    language: Language,
-    font_size: f32,
+    view: &LogView<'_>,
+    item_index: usize,
+    icons: &mut IconCache,
+    images_cache: &mut AttachmentImages,
+    actions: &mut LogActions,
 ) {
-    let (text, images, audio, queued, ts, user_index, base_id, item_index) = (
-        bubble.text,
-        bubble.images,
-        bubble.audio,
-        bubble.queued,
-        bubble.ts,
-        bubble.user_index,
-        bubble.base_id,
-        bubble.item_index,
-    );
-    let open_image = &mut *bubble.open_image;
-    let rewind_request = &mut *bubble.rewind_request;
-    let open_file_request = &mut *bubble.open_file_request;
-    let images_cache = &mut *media.image_cache;
-    let images_dir = media.image_dir;
-    let icons = &mut *media.icons;
-    let (display_text, files) = split_message_files(text);
-    if let Some(path) = draw_sent_file_pills(ui, &files, width, palette, icons, base_id, item_index) {
-        *open_file_request = Some(path);
-    }
-    let line_height = font_size * 1.55;
-    let text_width = (width - 28.0).max(10.0);
-    let galley = if display_text.is_empty() {
-        None
-    } else {
-        Some(layout_text(
-            ui.ctx(),
-            &display_text,
-            FontId::new(font_size, fonts::regular()),
-            palette.ink,
-            text_width,
-            Some(line_height),
-        ))
+    let item = &view.items[item_index];
+    let ConvItem::User {
+        text,
+        images,
+        audio,
+        queued,
+        ..
+    } = item
+    else {
+        return;
     };
+    let LogStyle { palette, language, .. } = view.style;
+    let (width, base_id) = (view.width, view.base_id);
+    let (display_text, files) = user_display_text(text);
+    if let Some(path) = draw_sent_file_pills(ui, &files, width, palette, icons, base_id, item_index) {
+        actions.open_file = Some(path);
+    }
+    let text_width = (width - 28.0).max(10.0);
+    let galley = (!display_text.is_empty()).then(|| user_galley(ui.ctx(), view.style, &display_text, width));
     let text_height = galley.as_ref().map(|g| g.size().y).unwrap_or(0.0);
     let thumb_height = 84.0;
     let thumb_gap = 8.0;
-    let available_width = (width - 28.0).max(10.0);
-    let loaded: Vec<Option<(TextureId, Vec2)>> = images
-        .iter()
-        .map(|name| images_cache.texture(ui.ctx(), &images_dir.join(name)))
-        .collect();
-    let mut placed: Vec<(Rect, Option<(TextureId, Vec2)>)> = Vec::new();
+    let available_width = text_width;
+    let mut placed = Vec::with_capacity(images.len());
     let mut picture_height = 0.0;
-    if !loaded.is_empty() {
+    if !images.is_empty() {
         let mut x = 0.0;
         let mut y = 0.0;
-        let mut row_height = 0.0;
-        for entry in &loaded {
+        for name in images {
+            let entry = images_cache.texture(ui.ctx(), &view.images_dir.join(name));
             let aspect = entry
                 .map(|(_, size)| if size.y > 0.0 { size.x / size.y } else { 1.0 })
                 .unwrap_or(1.0);
             let width = (aspect * thumb_height).clamp(48.0, 240.0).min(available_width);
             if x > 0.0 && x + width > available_width {
                 x = 0.0;
-                y += row_height + thumb_gap;
-                row_height = 0.0;
+                y += thumb_height + thumb_gap;
             }
             placed.push((
                 Rect::from_min_size(Pos2::new(x, y), Vec2::new(width, thumb_height)),
-                *entry,
+                entry,
             ));
             x += width + thumb_gap;
-            row_height = row_height.max(thumb_height);
         }
-        picture_height = y + row_height;
+        picture_height = y + thumb_height;
     }
     let mut bubble_rect = Rect::from_min_size(ui.cursor().min, Vec2::ZERO);
     let mut bubble_hovered = false;
@@ -3735,7 +3499,7 @@ fn draw_user(
     };
     if galley.is_some() || !images.is_empty() || !audio.is_empty() {
         let picture_gap = if images.is_empty() { 0.0 } else { 8.0 };
-        let height = 20.0 + text_height + picture_gap + picture_height + audio_gap + audio_height + 2.0;
+        let height = USER_BUBBLE_EXTRA + text_height + picture_gap + picture_height + audio_gap + audio_height;
         let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
         if !ui.is_rect_visible(rect.expand(26.0)) && !ui.selection_rect().intersects(rect) {
             return;
@@ -3744,7 +3508,7 @@ fn draw_user(
         bubble_hovered = ui.rect_contains_pointer(rect);
         let painter = ui.painter().clone();
         painter.rect_filled(rect, 12.0, palette.side);
-        let border = if queued { palette.muted } else { palette.hair };
+        let border = if *queued { palette.muted } else { palette.hair };
         painter.rect_stroke(rect, 12.0, Stroke::new(1.0, border), StrokeKind::Inside);
         let mut y = rect.top() + 10.0;
         if let Some(galley) = galley {
@@ -3769,11 +3533,23 @@ fn draw_user(
                     let shape = egui::epaint::RectShape::filled(target, 8.0, Color32::WHITE).with_texture(texture, uv);
                     painter.add(shape);
                     painter.rect_stroke(target, 8.0, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
-                    if response.hovered() {
-                        painter.rect_stroke(target, 8.0, Stroke::new(1.5, palette.accent), StrokeKind::Inside);
+                    // The hover accent eases on the control clock over the resting hairline instead
+                    // of appearing in one frame.
+                    let accent = barehand_ui::motion::hover(
+                        ui.ctx(),
+                        Id::unique((base_id, "image-hover", item_index, image_index)),
+                        response.hovered(),
+                    );
+                    if accent > 0.01 {
+                        painter.rect_stroke(
+                            target,
+                            8.0,
+                            Stroke::new(1.5, palette.accent.gamma_multiply(accent)),
+                            StrokeKind::Inside,
+                        );
                     }
                     if response.clicked() {
-                        *open_image = Some(ImageOpen {
+                        actions.open_image = Some(ImageOpen {
                             images: images.to_vec(),
                             index: image_index,
                         });
@@ -3832,12 +3608,18 @@ fn draw_user(
         Pos2::new(bubble_rect.left(), bubble_rect.bottom() + 2.0),
         Vec2::new(width, 24.0),
     );
-    let reveal = bubble_hovered
+    let actions_hovered = bubble_hovered
         || ui
             .ctx()
             .pointer_hover_pos()
             .is_some_and(|position| action_rect.contains(position));
-    if reveal {
+    // The action row eases in and out under the pointer instead of popping in one frame.
+    let reveal = barehand_ui::motion::hover(
+        ui.ctx(),
+        Id::unique((base_id, "question-actions", item_index)),
+        actions_hovered,
+    );
+    if reveal > 0.01 {
         if !text.trim().is_empty() {
             let copy_rect = Rect::from_min_size(
                 Pos2::new(action_rect.right() - 52.0, action_rect.top()),
@@ -3847,9 +3629,9 @@ fn draw_user(
             let copy = ui
                 .interact(copy_rect, copy_id, Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
-            if copy.hovered() {
-                wash(&ui.painter().clone(), copy_rect, 6.0, palette.hover);
-            }
+            // The row fades as one piece: the plate and the glyph share `reveal` so the hover wash
+            // never pops ahead of the icon or lingers after it.
+            let copy_color = paint_action_button(ui, copy_rect, &copy, palette, reveal);
             let clicked = copy.clicked();
             let feedback = markdown::copy_feedback(ui.ctx(), copy_id, clicked);
             markdown::paint_copy_glyph(
@@ -3858,7 +3640,7 @@ fn draw_user(
                 icons,
                 copy_rect.center(),
                 15.0,
-                if copy.hovered() { palette.ink } else { palette.faint },
+                copy_color,
                 feedback,
             );
             if clicked {
@@ -3873,29 +3655,41 @@ fn draw_user(
         let rewind = ui
             .interact(rewind_rect, Id::unique((base_id, "rewind", item_index)), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
-        if rewind.hovered() {
-            wash(&ui.painter().clone(), rewind_rect, 6.0, palette.hover);
-        }
+        let rewind_color = paint_action_button(ui, rewind_rect, &rewind, palette, reveal);
         icons.paint(
             ui.ctx(),
             &ui.painter().clone(),
             "rewind",
             Rect::from_center_size(rewind_rect.center(), Vec2::splat(15.0)),
-            if rewind.hovered() { palette.ink } else { palette.faint },
+            rewind_color,
         );
-        rewind
-            .clone()
-            .on_hover_text(t(language, "Rewind to this message", "回退到这条消息"));
         if rewind.clicked() {
-            *rewind_request = Some(RewindRequest {
-                user_index,
-                text: text.to_owned(),
-                images: images.to_vec(),
-                audio: audio.to_vec(),
-                ts,
-            });
+            actions.rewind = RewindRequest::from_user(item);
         }
+        rewind.on_hover_text(t(language, "Rewind to this message", "回退到这条消息"));
     }
+}
+
+/// A quiet action button painted at `opacity`: the shared `paint_button` plate, press scale and
+/// focus ring, faded as one piece so a row that is still easing in does not show its hover wash
+/// ahead of its glyph. The response is untouched, so hit targets and hover behave as usual.
+fn paint_action_button(ui: &mut Ui, rect: Rect, response: &egui::Response, palette: Palette, opacity: f32) -> Color32 {
+    let opacity = opacity.clamp(0.0, 1.0);
+    if opacity >= 1.0 {
+        return barehand_ui::widgets::paint_button(
+            ui,
+            rect,
+            response,
+            barehand_ui::widgets::ButtonKind::Quiet,
+            palette,
+        );
+    }
+    // A child UI shares the parent's layer and clip but owns its own painter, which carries the
+    // reveal opacity; nothing is allocated in the parent.
+    let mut faded = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
+    faded.multiply_opacity(opacity);
+    barehand_ui::widgets::paint_button(&faded, rect, response, barehand_ui::widgets::ButtonKind::Quiet, palette)
+        .gamma_multiply(opacity)
 }
 
 fn draw_sent_file_pills(
@@ -3961,15 +3755,16 @@ fn draw_sent_file_pills(
                 )
                 .on_hover_cursor(CursorIcon::PointingHand);
             let hovered = response.hovered();
+            let hover = barehand_ui::motion::hover(&ctx, response.id.with("pill-hover"), hovered);
             painter.rect_filled(
                 rect,
                 PILL_HEIGHT * 0.5,
-                if hovered { palette.hover } else { palette.side },
+                palette.side.lerp_to_gamma(palette.hover, hover),
             );
             painter.rect_stroke(
                 rect,
                 PILL_HEIGHT * 0.5,
-                Stroke::new(1.0, if hovered { palette.faint } else { palette.hair }),
+                Stroke::new(1.0, palette.hair.lerp_to_gamma(palette.faint, hover)),
                 StrokeKind::Inside,
             );
             icons.paint(
@@ -3980,7 +3775,7 @@ fn draw_sent_file_pills(
                     Pos2::new(rect.left() + PILL_PAD + ICON * 0.5, rect.center().y),
                     Vec2::splat(ICON),
                 ),
-                if hovered { palette.ink } else { palette.muted },
+                palette.muted.lerp_to_gamma(palette.ink, hover),
             );
             let name = pills[index].1.clone();
             painter.galley(
@@ -3990,7 +3785,7 @@ fn draw_sent_file_pills(
                     rect.center().y,
                 ),
                 name,
-                if hovered { palette.ink } else { palette.soft },
+                palette.soft.lerp_to_gamma(palette.ink, hover),
             );
             if response.clicked() {
                 clicked = Some(files[index].path.clone());
@@ -4019,79 +3814,90 @@ fn cover_uv(size: Vec2, target: Vec2) -> Rect {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct Reply<'a> {
+    text: &'a str,
+    width: f32,
+    id: Id,
+    /// One-based journal reply ordinal, also used by branching. Not the visual row index.
+    number: usize,
+    /// Rewinding or interrupting a stream can reuse a reply ordinal, not its user timestamp.
+    user_stamp: u64,
+    footer: Option<f64>,
+}
+
 fn draw_assistant(
     ui: &mut Ui,
-    text: &str,
-    final_reply: bool,
-    ts: f64,
-    width: f32,
-    palette: Palette,
-    language: Language,
-    font: FontChoice,
-    font_size: f32,
+    view: &LogView<'_>,
+    reply: Reply<'_>,
     icons: &mut IconCache,
-    base_id: Id,
-    assistant: usize,
-    branch_request: &mut Option<BranchRequest>,
-    link_base: Option<&Path>,
-    _open_file_request: &mut Option<PathBuf>,
-    open_image_path_request: &mut Option<PathBuf>,
     images_cache: &mut AttachmentImages,
+    actions: &mut LogActions,
 ) {
-    if let Some(click) = markdown::render(
-        ui,
+    let Reply {
         text,
         width,
+        id: base_id,
+        number: assistant,
+        user_stamp,
+        footer,
+    } = reply;
+    let LogStyle {
         palette,
+        language,
         font,
         font_size,
-        base_id,
-        icons,
-        link_base,
-        Some(images_cache),
-    ) {
-        match click {
-            markdown::MarkdownOpen::Image(path) => *open_image_path_request = Some(path),
-        }
+        ..
+    } = view.style;
+    let renderer = markdown::Renderer::new(palette, font, font_size, base_id, icons);
+    let images = view.images_dir.parent().map(|session| markdown::ReplyImages {
+        session,
+        number: assistant,
+        user_stamp,
+        cache: images_cache,
+    });
+    if let Some(image) = renderer.reply(ui, text, width, view.link_base, images) {
+        actions.open_reply_image = Some(image);
     }
-    if !final_reply {
-        return;
-    }
-    ui.add_space(8.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::hover());
+    let Some(ts) = footer else { return };
+    ui.add_space(REPLY_FOOTER_GAP);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, REPLY_FOOTER_HEIGHT), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
     }
     let painter = ui.painter().clone();
     let branch_rect = Rect::from_min_size(Pos2::new(rect.left() + 24.0, rect.top()), Vec2::new(28.0, 28.0));
-    let branch = ui.interact(branch_rect, Id::unique((base_id, "branch-answer")), Sense::click());
-    if branch.hovered() {
-        painter.rect_filled(branch_rect, 6.0, palette.hover);
-    }
+    let branch = ui
+        .interact(branch_rect, Id::unique((base_id, "branch-answer")), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let branch_color = barehand_ui::widgets::paint_button(
+        ui,
+        branch_rect,
+        &branch,
+        barehand_ui::widgets::ButtonKind::Quiet,
+        palette,
+    );
     icons.paint(
         ui.ctx(),
         &painter,
         "branch",
         Rect::from_center_size(branch_rect.center(), Vec2::splat(15.0)),
-        if branch.hovered() { palette.ink } else { palette.faint },
+        branch_color,
     );
     if branch.clicked() {
-        *branch_request = Some(BranchRequest {
+        actions.branch = Some(BranchRequest {
             assistant,
             text: text.to_owned(),
         });
     }
-    branch
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(t(language, "Branch in new chat", "在新对话中分支"));
+    branch.on_hover_text(t(language, "Branch in new chat", "在新对话中分支"));
 
     let copy_rect = Rect::from_min_size(Pos2::new(rect.left() - 6.0, rect.top()), Vec2::new(28.0, 28.0));
     let copy_id = Id::unique((base_id, "copy-answer"));
-    let copy = ui.interact(copy_rect, copy_id, Sense::click());
-    if copy.hovered() {
-        painter.rect_filled(copy_rect, 6.0, palette.hover);
-    }
+    let copy = ui
+        .interact(copy_rect, copy_id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let copy_color =
+        barehand_ui::widgets::paint_button(ui, copy_rect, &copy, barehand_ui::widgets::ButtonKind::Quiet, palette);
     let clicked = copy.clicked();
     let feedback = markdown::copy_feedback(ui.ctx(), copy_id, clicked);
     markdown::paint_copy_glyph(
@@ -4100,14 +3906,13 @@ fn draw_assistant(
         icons,
         copy_rect.center(),
         15.0,
-        if copy.hovered() { palette.ink } else { palette.faint },
+        copy_color,
         feedback,
     );
     if clicked {
         ui.ctx().copy_text(text.to_owned());
     }
-    copy.on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(t(language, "Copy reply", "复制回复"));
+    copy.on_hover_text(t(language, "Copy reply", "复制回复"));
 
     let time = barehand_platform::system::local_hhmm(ts);
     if !time.is_empty() {
@@ -4123,7 +3928,7 @@ fn draw_assistant(
     }
 }
 
-fn live_description(items: &[ConvItem], live: &LiveTurn, trailing: Option<&ToolRun>, language: Language) -> String {
+fn live_description(items: &[ConvItem], live: &LiveTurn, trailing: Option<&WorkGroup>, language: Language) -> String {
     let current = live
         .tools
         .iter()
@@ -4138,75 +3943,94 @@ fn live_description(items: &[ConvItem], live: &LiveTurn, trailing: Option<&ToolR
     {
         return tool_description(name, args);
     }
-    // The reasoning node below this header already carries the text. Repeating its first line in
-    // the header is what made the opening words look duplicated in both node states.
-    if !live.reasoning_text.trim().is_empty() {
-        return t(language, "Thinking", "思考中").to_owned();
+    // The reasoning node below already carries the text; keep the header from repeating it.
+    if !live.reasoning_text.trim().is_empty() || !live.reasoning_summary.trim().is_empty() {
+        t(language, "Thinking", "思考中").to_owned()
+    } else {
+        t(language, "Working", "正在工作").to_owned()
     }
-    if !live.reasoning_summary.trim().is_empty() {
-        return t(language, "Thinking", "思考中").to_owned();
-    }
-    t(language, "Working", "正在工作").to_owned()
 }
 
 /// One reasoning note: its text, whether it is a summary, whether the disclosure is open, and the
 /// width and id it paints under.
 struct ReasoningNode<'a> {
     text: &'a str,
-    summary: bool,
+    phases: Option<usize>,
     open: bool,
     width: f32,
     id: Id,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn history_reasoning(
+/// The same persisted nodes can sit in a completed fold, a standalone run, or at the
+/// head of the live timeline. Keep their identity, hit testing and content identical.
+fn history_node(
     ui: &mut Ui,
     state: &mut ConversationUiState,
-    item: &ConvItem,
+    view: &LogView<'_>,
     index: usize,
-    base: Id,
-    kind: &str,
     width: f32,
-    palette: Palette,
-    language: Language,
     icons: &mut IconCache,
     can_skip: bool,
-) {
-    let ConvItem::Reasoning { text, summary, .. } = item else {
-        unreachable!()
-    };
-    let id = Id::unique((base, kind, index));
-    if *summary {
-        // Summary Markdown has no disclosure. It is as static as a note and
-        // otherwise gets parsed and shaped on every frame of a long open turn.
-        process_node(ui, &mut state.layout, index, width, can_skip, |ui| {
-            let node = ReasoningNode {
-                text,
-                summary: true,
-                open: true,
-                width,
-                id,
+) -> bool {
+    let LogStyle { palette, language, .. } = view.style;
+    let (text, phases) = match &view.items[index] {
+        ConvItem::Tool {
+            id, name, args, result, ..
+        } => {
+            let header = Id::unique((view.base_id, "tool", index, "header"));
+            let row = ToolRow {
+                id: *id,
+                name,
+                args,
+                result: result.as_ref(),
+                live_output: None,
             };
-            draw_reasoning_node(ui, &node, palette, language, icons);
-        });
-    } else {
-        let key = format!("{kind}-{index}");
-        let open = state.open_reasoning.contains(&key);
-        let node = ReasoningNode {
-            text,
-            summary: false,
-            open,
-            width,
-            id,
-        };
-        if draw_reasoning_node(ui, &node, palette, language, icons) && !state.open_reasoning.remove(&key) {
-            state.open_reasoning.insert(key);
+            history_tool(ui, state, row, header, width, &view.style, can_skip);
+            return row.is_open(state);
         }
+        ConvItem::Note { text, .. } => {
+            process_node(ui, &mut state.layout, index, width, can_skip, |ui| {
+                draw_note(ui, text, width, note_color(text, palette));
+            });
+            return false;
+        }
+        ConvItem::Reasoning { text, phases, .. } => (text, *phases),
+        _ => return false,
+    };
+    let id = Id::unique((view.base_id, "reasoning", index));
+    let open = state.open_reasoning.contains(&index);
+    let node = ReasoningNode {
+        text,
+        phases,
+        open,
+        width,
+        id,
+    };
+    // Only settled, expanded summaries have a reusable Markdown height. Never skip a
+    // closing body or cache an intermediate frame as the fully open height.
+    let clicked = if phases.is_some()
+        && open
+        && barehand_ui::motion::fraction_at_rest(ui.ctx(), id.with("unfold").with("progress"), 1.0)
+    {
+        let mut clicked = false;
+        process_node(ui, &mut state.layout, index, width, can_skip, |ui| {
+            clicked = draw_reasoning_node(ui, &node, palette, language, icons);
+        });
+        clicked
+    } else {
+        draw_reasoning_node(ui, &node, palette, language, icons)
+    };
+    if clicked {
+        state.layout.process_heights.remove(&index);
+        if !state.open_reasoning.remove(&index) {
+            state.open_reasoning.insert(index);
+        }
+        state.layout.disclosures_changed = true;
     }
+    false
 }
 
-/// A quiet summary or a disclosure for raw reasoning. Summaries are deliberately always visible.
+/// Both kinds share one disclosure; a closed summary never needs Markdown layout.
 fn draw_reasoning_node(
     ui: &mut Ui,
     node: &ReasoningNode,
@@ -4216,41 +4040,45 @@ fn draw_reasoning_node(
 ) -> bool {
     let ReasoningNode {
         text,
-        summary,
+        phases,
         open,
         width,
         id,
     } = *node;
-    if !summary && closed_fold_offscreen(ui, id.with("unfold"), open) {
+    if closed_fold_offscreen(ui, id.with("unfold"), open) {
         ui.allocate_space(Vec2::new(width, 22.0));
         return false;
     }
-    let title = if summary {
-        t(language, "Reasoning summary", "推理摘要").to_owned()
-    } else if open {
-        t(language, "Reasoning", "推理").to_owned()
+    let title = if open {
+        Cow::Borrowed(if phases.is_some() {
+            t(language, "Reasoning summary", "推理摘要")
+        } else {
+            t(language, "Reasoning", "推理")
+        })
+    } else if let Some(count) = phases {
+        Cow::Owned(match language {
+            Language::English => format!("Reasoning · {count} {}", if count > 1 { "Phases" } else { "Phase" }),
+            Language::Chinese => format!("推理 · {count} 个阶段"),
+        })
     } else {
         // Only the visible first line is needed for the collapsed row; do not scan/copy a
         // streaming multi-megabyte reasoning body just to make an ellipsis.
-        let first = text.lines().find(|line| !line.trim().is_empty()).unwrap_or("");
-        let first = &first[..first.floor_char_boundary(512)];
-        format!("{} · {}", t(language, "Reasoning", "推理"), single_line(first))
+        let text = text.trim_start();
+        let first = text[..text.floor_char_boundary(512)].lines().next().unwrap_or_default();
+        Cow::Owned(format!("{} · {}", t(language, "Reasoning", "推理"), first.trim_end()))
     };
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
-    // Summaries are always visible: a pointer hand and click sense falsely promised a fold.
-    let response = ui.interact(rect, id, if summary { Sense::hover() } else { Sense::click() });
-    let hover = barehand_ui::motion::hover(
-        ui.ctx(),
-        id.with("hover"),
-        !summary && (response.hovered() || response.has_focus()),
-    );
+    let response = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let hover = barehand_ui::motion::hover(ui.ctx(), id.with("hover"), response.hovered() || response.has_focus());
     let ink = palette.soft.lerp_to_gamma(palette.ink, hover);
     let galley = barehand_ui::widgets::truncated_line(
         ui.ctx(),
         &title,
         FontId::new(
             12.5,
-            if summary {
+            if phases.is_some() && open {
                 fonts::named(fonts::SEMIBOLD)
             } else {
                 fonts::regular()
@@ -4270,24 +4098,26 @@ fn draw_reasoning_node(
         galley.clone(),
     );
     mark_chrome(ui, chrome);
-    if !summary {
-        let center = Pos2::new(rect.left() + 18.0 + galley.size().x + 9.0, rect.center().y);
-        barehand_ui::widgets::disclosure(ui, &painter, id, center, open, palette.faint);
-    }
-    if summary {
+    let center = Pos2::new(rect.left() + 18.0 + galley.size().x + 9.0, rect.center().y);
+    barehand_ui::widgets::disclosure(ui, &painter, id, center, open, palette.faint);
+    let _ = fold_body(ui, id.with("unfold"), open, width, FOLD_LIFT, true, |ui| {
         ui.add_space(3.0);
         let top = ui.cursor().min.y;
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.add_space(18.0);
-            ui.vertical(|ui| {
-                ui.set_width((width - 18.0).max(0.0));
-                markdown::render_summary(ui, text, (width - 18.0).max(0.0), palette, id.with("body"), icons);
+        if phases.is_some() {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.add_space(18.0);
+                ui.vertical(|ui| {
+                    ui.set_width((width - 18.0).max(0.0));
+                    markdown::render_summary(ui, text, (width - 18.0).max(0.0), palette, id.with("body"), icons);
+                });
             });
-        });
+        } else {
+            draw_note_body(ui, text, width, palette.muted);
+        }
         let bottom = ui.cursor().min.y;
         if bottom > top {
-            painter.line_segment(
+            ui.painter().line_segment(
                 [
                     Pos2::new(rect.left() + 3.5, top),
                     Pos2::new(rect.left() + 3.5, bottom - 2.0),
@@ -4296,106 +4126,222 @@ fn draw_reasoning_node(
             );
         }
         ui.add_space(5.0);
-    }
-    // A raw-reasoning body is a real fold: its measured height eases while the nodes below move
-    // with it, and the same clip fades/lifts the content instead of leaving a detached ghost.
-    // Summaries stay outside the fold because they are always visible.
-    if !summary {
-        let _ = fold_body(ui, id.with("unfold"), open, width, FOLD_LIFT, true, |ui| {
-            ui.add_space(3.0);
-            let top = ui.cursor().min.y;
-            draw_note_body(ui, text, width, palette.muted);
-            let bottom = ui.cursor().min.y;
-            if bottom > top {
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(rect.left() + 3.5, top),
-                        Pos2::new(rect.left() + 3.5, bottom - 2.0),
-                    ],
-                    Stroke::new(1.0, palette.hair),
-                );
-            }
-            ui.add_space(5.0);
-        });
-    }
-    let clicked = !summary && response.clicked();
-    if !summary {
-        response.on_hover_cursor(CursorIcon::PointingHand);
-    }
-    clicked
+    });
+    response.clicked()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_work_header(ui: &mut Ui, label: &str, counts: &str, open: bool, width: f32, palette: Palette, id: Id) -> bool {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
     let painter = ui.painter().clone();
     let response = ui
         .interact(rect, id, Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand);
+        .on_hover_cursor(CursorIcon::PointingHand)
+        // The model's status sentence can be cut short by an ellipsis; hovering still shows it whole.
+        .on_hover_text(label.to_owned());
     let font = FontId::new(13.0, fonts::regular());
     let text_x = rect.left();
     let available = rect.width().max(0.0);
-    let counts_galley = (!counts.is_empty()).then(|| {
-        barehand_ui::widgets::truncated_line(
-            ui.ctx(),
-            counts,
-            font.clone(),
-            palette.faint,
-            (available * 0.45).max(0.0),
-        )
-    });
-    let counts_width = counts_galley.as_ref().map_or(0.0, |galley| galley.size().x);
-    let hover = barehand_ui::motion::hover(ui.ctx(), id.with("hover"), response.hovered() || response.has_focus());
-    let label_galley = barehand_ui::widgets::truncated_line(
+    // The counts (elapsed time, failed/stopped tally) fade in when they first appear and dissolve
+    // from the value they replaced instead of re-inking once a second. Layout keeps using the
+    // current value's width, so the chevron only moves when the new value is genuinely wider.
+    let counts = dissolving_label(
         ui.ctx(),
+        id,
+        counts,
+        font.clone(),
+        palette.faint,
+        (available * 0.45).max(0.0),
+        barehand_ui::motion::ENTER_SECONDS,
+    );
+    let counts_width = counts.width();
+    // The slot the counts occupy eases like the label's own width, so the chevron, and the room
+    // the label leaves for it, glide when the counts first appear or change width instead of
+    // jumping one frame.
+    let counts_slot = barehand_ui::motion::scalar(ui.ctx(), id.with("counts-slot"), counts_width);
+    // Only an existing counts block owns an entrance, so the elapsed time fading in for the first
+    // time starts its clock then rather than at the header's own appearance.
+    let counts_appear = if counts_width > 0.0 {
+        barehand_ui::motion::appear(ui.ctx(), id.with("counts-enter"))
+    } else {
+        1.0
+    };
+    let now = ui.ctx().input(|input| input.time);
+    let hover = barehand_ui::motion::hover(ui.ctx(), id.with("hover"), response.hovered() || response.has_focus());
+    let label_ink = palette.muted.lerp_to_gamma(palette.ink, hover);
+    let label_max_w = (available - counts_slot - 21.0).max(0.0);
+    let label_item = dissolving_label(
+        ui.ctx(),
+        id.with("label"),
         label,
         font,
-        palette.muted.lerp_to_gamma(palette.ink, hover),
-        (available - counts_width - 21.0).max(0.0),
+        label_ink,
+        label_max_w,
+        barehand_ui::motion::ENTER_SECONDS,
     );
-    let label_width = label_galley.size().x;
+    // The label gives way first: counts and clock keep their measured width and never shrink.
+    let label_width = barehand_ui::motion::scalar(ui.ctx(), id.with("label-width"), label_item.width());
     let painter = painter.with_clip_rect(rect.intersect(ui.clip_rect()));
     let chrome = chrome_cursor(ui);
-    barehand_ui::widgets::paint_galley_text_band_centered(&painter, text_x, rect.center().y, label_galley);
-    if let Some(counts_galley) = counts_galley {
-        barehand_ui::widgets::paint_galley_text_band_centered(
-            &painter,
-            text_x + label_width,
-            rect.center().y,
-            counts_galley,
-        );
+    if label_item.previous.is_none() {
+        if let Some(galley) = &label_item.galley {
+            barehand_ui::widgets::paint_galley_text_band_centered(&painter, text_x, rect.center().y, galley.clone());
+        }
+    } else {
+        label_item.paint(&painter, now, text_x, rect.center().y, label_ink, 1.0);
+    }
+    counts.paint(
+        &painter,
+        now,
+        text_x + label_width,
+        rect.center().y,
+        palette.faint,
+        counts_appear,
+    );
+    if counts.dissolving(now) || label_item.dissolving(now) {
+        ui.ctx().request_repaint();
     }
     mark_chrome(ui, chrome);
     barehand_ui::widgets::disclosure(
         ui,
         &painter,
         id,
-        Pos2::new(text_x + label_width + counts_width + 14.0, rect.center().y),
+        Pos2::new(text_x + label_width + counts_slot + 14.0, rect.center().y),
         open,
         palette.faint,
     );
     response.clicked()
 }
 
+/// A one-line header label whose value dissolves from the string it replaced instead of cutting.
+#[derive(Clone, Default)]
+struct WorkCounts {
+    galley: Option<Arc<Galley>>,
+    /// The value this one replaced; painted over the current value while it dissolves.
+    previous: Option<Arc<Galley>>,
+    /// Frame time the value last changed.
+    changed: f64,
+    seconds: f32,
+}
+
+impl WorkCounts {
+    fn width(&self) -> f32 {
+        self.galley.as_ref().map_or(0.0, |galley| galley.size().x)
+    }
+
+    /// Whether the replaced value is still fading out and the next frame is needed.
+    fn dissolving(&self, now: f64) -> bool {
+        self.previous.is_some() && now - self.changed < f64::from(self.seconds)
+    }
+
+    /// Paint the current value left-aligned, with the replaced one dissolving over it on the same
+    /// clock. `appear` fades the whole block in when it first shows.
+    fn paint(&self, painter: &egui::Painter, now: f64, x: f32, center_y: f32, color: Color32, appear: f32) {
+        let t = self.progress(now);
+        if let Some(galley) = &self.galley {
+            painter.galley_with_override_text_color(
+                barehand_ui::widgets::text_band_centered_top(galley, x, center_y),
+                galley.clone(),
+                color.gamma_multiply(appear),
+            );
+        }
+        if let Some(previous) = &self.previous
+            && t < 1.0
+        {
+            painter.galley_with_override_text_color(
+                barehand_ui::widgets::text_band_centered_top(previous, x, center_y),
+                previous.clone(),
+                color.gamma_multiply((1.0 - t) * appear),
+            );
+        }
+    }
+
+    /// True crossfade for a right-aligned label (a tool node's status): incoming fades in while
+    /// outgoing fades out, both anchored to the fixed right edge.
+    fn paint_crossfade_right(&self, painter: &egui::Painter, now: f64, right_x: f32, center_y: f32, color: Color32) {
+        let t = if self.previous.is_some() {
+            self.progress(now)
+        } else {
+            1.0
+        };
+        if let Some(galley) = &self.galley {
+            painter.galley_with_override_text_color(
+                barehand_ui::widgets::text_band_centered_top(galley, right_x - galley.size().x, center_y),
+                galley.clone(),
+                color.gamma_multiply(t),
+            );
+        }
+        if let Some(previous) = &self.previous
+            && t < 1.0
+        {
+            painter.galley_with_override_text_color(
+                barehand_ui::widgets::text_band_centered_top(previous, right_x - previous.size().x, center_y),
+                previous.clone(),
+                color.gamma_multiply(1.0 - t),
+            );
+        }
+    }
+
+    fn progress(&self, now: f64) -> f32 {
+        barehand_ui::motion::ease(((now - self.changed) / f64::from(self.seconds.max(0.001))) as f32)
+    }
+}
+
+/// Stored crossfade state in egui's temp data; the per-frame view above needs no text copy.
+#[derive(Clone, Default)]
+struct LabelDissolve {
+    text: String,
+    galley: Option<Arc<Galley>>,
+    previous: Option<Arc<Galley>>,
+    changed: f64,
+}
+
+/// Lay out `text` and remember the galley it replaces so successive values dissolve on `seconds`.
+fn dissolving_label(
+    ctx: &egui::Context,
+    id: Id,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+    seconds: f32,
+) -> WorkCounts {
+    let galley = (!text.is_empty()).then(|| barehand_ui::widgets::truncated_line(ctx, text, font, color, max_width));
+    let now = ctx.input(|input| input.time);
+    let motion_on = barehand_ui::motion::enabled(ctx);
+    let (previous, changed) = ctx.data_mut(|data| {
+        let entry = data.get_temp_mut_or_default::<LabelDissolve>(id.with("counts-value"));
+        if entry.text != text {
+            entry.previous = entry.galley.take();
+            entry.text = text.to_owned();
+            entry.changed = now;
+        }
+        entry.galley.clone_from(&galley);
+        // Drop the dissolved value once its clock has run out (or at once with motion disabled).
+        if entry.previous.is_some() && (!motion_on || now - entry.changed >= f64::from(seconds)) {
+            entry.previous = None;
+        }
+        (entry.previous.clone(), entry.changed)
+    });
+    WorkCounts {
+        galley,
+        previous,
+        changed,
+        seconds,
+    }
+}
+
 /// Fast path for persisted Working nodes only. Streaming tools always recheck the current
 /// output. Cached advances include the exact spacing of this parent and expire on edits/reflow.
-#[allow(clippy::too_many_arguments)]
 fn history_tool(
     ui: &mut Ui,
     state: &mut ConversationUiState,
-    item: &ConvItem,
+    row: ToolRow<'_>,
     header: Id,
     width: f32,
-    palette: Palette,
-    language: Language,
+    style: &LogStyle,
     can_skip: bool,
 ) {
-    let ConvItem::Tool {
-        id, name, args, result, ..
-    } = item
-    else {
-        unreachable!()
-    };
+    let id = &row.id;
     let fold = Id::unique((header, "tool-unfold", *id));
     let top = ui.cursor().top();
     let open = state.open_tools.contains(id);
@@ -4403,27 +4349,14 @@ fn history_tool(
         && open
         && let Some(&height) = state.layout.open_card_heights.get(&header)
         && outside_viewport(ui, height)
+        && !state.find_forces_card(*id)
         && barehand_ui::motion::fraction_at_rest(ui.ctx(), fold.with("progress"), 1.0)
     {
         ui.allocate_space(Vec2::new(width, height - ui.spacing().item_spacing.y));
         return;
     }
     ui.with_auto_id_scope(header.with("tool"), |ui| {
-        draw_tool(
-            ui,
-            *id,
-            name,
-            args,
-            result.as_ref(),
-            None,
-            false,
-            false,
-            width,
-            palette,
-            language,
-            header,
-            state,
-        );
+        draw_tool(ui, row, width, style.palette, style.language, header, state);
     });
     if open
         && state.open_tools.contains(id)
@@ -4435,29 +4368,41 @@ fn history_tool(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct ToolRow<'a> {
+    id: Symbol,
+    name: &'a str,
+    args: &'a Value,
+    result: Option<&'a ToolResultInfo>,
+    live_output: Option<&'a str>,
+}
+
 fn draw_tool(
     ui: &mut Ui,
-    id: Symbol,
-    name: &str,
-    args: &Value,
-    result: Option<&ToolResultInfo>,
-    live_output: Option<&str>,
-    running: bool,
-    thread: bool,
+    row: ToolRow<'_>,
     width: f32,
     palette: Palette,
     language: Language,
-
     base_id: Id,
     state: &mut ConversationUiState,
 ) {
+    let ToolRow {
+        id,
+        name,
+        args,
+        result,
+        live_output,
+    } = row;
+    let running = live_output.is_some();
     let open = state.open_tools.contains(&id);
     let fold_id = Id::unique((base_id, "tool-unfold", id));
     let progress_id = fold_id.with("progress");
-    let step_top = ui.cursor().min.y;
+    // The find target lives in this card's output: paint the card even outside the viewport
+    // bands so its virtualized line can be materialized and measured.
+    let find_target = state.find_output_target.filter(|found| found.id == id);
     if !open
         && outside_viewport(ui, 22.0)
+        && find_target.is_none()
         && (!state.tool_cards.contains_key(&base_id)
             || barehand_ui::motion::fraction_at_rest(ui.ctx(), progress_id, 0.0))
     {
@@ -4469,46 +4414,62 @@ fn draw_tool(
     }
     let command = args.get("command").and_then(Value::as_str);
     let raw_command = command.unwrap_or(name);
-    let description = args
-        .get("description")
-        .and_then(Value::as_str)
-        .map(single_line)
-        .filter(|s| !s.is_empty());
+    let description = tool_header_description(args);
     let status = tool_status(result, running, language);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
     let painter = ui.painter().clone();
     let header = ui.interact(rect, Id::unique((base_id, "tool-header", id)), Sense::click());
     let step_failed = result.is_some_and(|result| result.exit_code.unwrap_or(0) != 0 || result.killed);
-    let (dot_fill, dot_border) = if running {
-        (palette.pink, palette.pink)
-    } else if step_failed {
-        (palette.red, palette.red)
-    } else if raw_command != name {
-        (palette.bg, palette.ink)
-    } else {
-        (palette.bg, palette.faint)
-    };
+    // A node's state is a cross-fade on the control clock: the resting disc stays underneath and
+    // each live state fades over it, so running → failed → done never snaps between four colours.
+    let running_t = barehand_ui::motion::toggle(ui.ctx(), base_id.with("state-running"), running);
+    let failed_t = barehand_ui::motion::toggle(ui.ctx(), base_id.with("state-failed"), !running && step_failed);
+    let shelved_t = barehand_ui::motion::toggle(
+        ui.ctx(),
+        base_id.with("state-shelved"),
+        !running && !step_failed && raw_command != name,
+    );
     let dot = Pos2::new(rect.left() + 3.5, rect.top() + 11.0);
-    painter.circle_filled(dot, 3.5, dot_fill);
-    painter.circle_stroke(dot, 3.5, Stroke::new(1.5, dot_border));
-    let status_galley = if status.is_empty() {
-        None
-    } else {
-        Some(barehand_ui::widgets::truncated_line(
-            ui.ctx(),
-            &status,
-            FontId::new(12.0, fonts::regular()),
-            if step_failed { palette.red } else { palette.faint },
-            width * 0.35,
-        ))
-    };
-    let status_width = status_galley.as_ref().map(|g| g.size().x + 12.0).unwrap_or(8.0);
+    painter.circle_filled(dot, 3.5, palette.bg);
+    painter.circle_stroke(dot, 3.5, Stroke::new(1.5, palette.faint));
+    // A command node keeps its background disc and darkens its ring; a live or failed node fills
+    // the disc as well. Both fade over the resting disc rather than replacing it.
+    if shelved_t > 0.01 {
+        painter.circle_stroke(dot, 3.5, Stroke::new(1.5, palette.ink.gamma_multiply(shelved_t)));
+    }
+    for (color, t) in [(palette.red, failed_t), (palette.pink, running_t)] {
+        if t > 0.01 {
+            painter.circle_filled(dot, 3.5, color.gamma_multiply(t));
+            painter.circle_stroke(dot, 3.5, Stroke::new(1.5, color.gamma_multiply(t)));
+        }
+    }
+    // The status text follows the same clock: its ink lerps to the failed red and successive status
+    // strings crossfade on `CONTROL_SECONDS` while their width eases with `motion::scalar`, so the
+    // summary's truncation width beside it glides instead of snapping.
+    let status_ink = palette.faint.lerp_to_gamma(palette.red, failed_t);
+    let status_label = dissolving_label(
+        ui.ctx(),
+        base_id.with("status"),
+        &status,
+        FontId::new(12.0, fonts::regular()),
+        status_ink,
+        width * 0.35,
+        barehand_ui::motion::CONTROL_SECONDS,
+    );
+    let status_text_width = status_label.width();
+    let eased_text_width = barehand_ui::motion::scalar(ui.ctx(), base_id.with("status-width"), status_text_width);
+    let eased_pad = barehand_ui::motion::scalar(
+        ui.ctx(),
+        base_id.with("status-pad"),
+        if status.is_empty() { 8.0 } else { 12.0 },
+    );
+    let status_width = eased_text_width + eased_pad;
     let text_x = rect.left() + 18.0;
     let arrow_width = if description.is_some() { 18.0 } else { 0.0 };
     let chip_width = if description.is_none() { 8.0 } else { 0.0 };
     let summary_width = (width - 18.0 - status_width - arrow_width - chip_width).max(0.0);
-    let (header_text, header_font) = match &description {
-        Some(description) => (description.as_str(), FontId::new(13.0, fonts::regular())),
+    let (header_text, header_font) = match description.as_deref() {
+        Some(description) => (description, FontId::new(13.0, fonts::regular())),
         None => (raw_command, FontId::new(12.5, fonts::named(fonts::MONO))),
     };
     let hover = barehand_ui::motion::hover(ui.ctx(), base_id.with("hover"), header.hovered() || header.has_focus());
@@ -4542,13 +4503,16 @@ fn draw_tool(
     barehand_ui::widgets::paint_galley_text_band_centered(&header_painter, text_x, rect.center().y, summary_galley);
     mark_chrome(ui, summary_chrome);
     let status_chrome = chrome_cursor(ui);
-    if let Some(status_galley) = status_galley {
-        barehand_ui::widgets::paint_galley_text_band_centered(
-            &header_painter,
-            rect.right() - 8.0 - status_galley.size().x,
-            rect.center().y,
-            status_galley,
-        );
+    let status_now = ui.ctx().input(|input| input.time);
+    status_label.paint_crossfade_right(
+        &header_painter,
+        status_now,
+        rect.right() - 8.0,
+        rect.center().y,
+        status_ink,
+    );
+    if status_label.dissolving(status_now) || eased_text_width != status_text_width {
+        ui.ctx().request_repaint();
     }
     mark_chrome(ui, status_chrome);
     if description.is_some() {
@@ -4614,7 +4578,14 @@ fn draw_tool(
         // Allocate the entire card exactly once above. Labels below are positioned within it;
         // only their drawing and hit registration are virtualized, never the fold's height.
         let bands = LayoutBands::new(ui);
-        if !bands.overlaps(box_rect.top(), box_rect.height()) {
+        // A find target in this card's virtualized output is one extra line: it is painted
+        // alongside the visible bands (sorted so the auto-id bookkeeping stays sequential) so
+        // the overlay can highlight it and the app's reading jump can aim at its exact row.
+        // Without a target the bands play out unchanged.
+        let forced_line = find_target
+            .map(|found| found.line)
+            .filter(|&line| line < layout.output.len() && !output.is_empty());
+        if !bands.overlaps(box_rect.top(), box_rect.height()) && !find_target.is_some_and(|found| found.force_body) {
             return ui.cursor().min.y;
         }
         let painter = ui.painter().clone();
@@ -4646,13 +4617,24 @@ fn draw_tool(
         // Keep the row identity independent of the viewport and selected span.
         let mut next = 0;
         let scale = ui.ctx().pixels_per_point();
-        for index in bands.lines(&layout.output, y) {
+        for index in merge_forced_line(bands.lines(&layout.output, y), forced_line) {
             ui.skip_ahead_auto_ids(index - next);
             next = index + 1;
             let line = output[layout.output[index].start..].lines().next().unwrap_or_default();
             let galley = tool_line(ui.ctx(), line, layout.output_width, palette);
-            let number = state.gutter_numbers.get(ui.ctx(), index + 1, scale);
             let top = y + line_top(&layout.output, index);
+            if let Some(found) = find_target
+                && found.line == index
+            {
+                state.find_output_painted = Some(FindOutputPainted {
+                    item: found.item,
+                    galley: galley.clone(),
+                    pos: Pos2::new(output_text_x, top),
+                    occurrence: found.occurrence,
+                    range: found.range,
+                });
+            }
+            let number = state.gutter_numbers.get(ui.ctx(), index + 1, scale);
             let number_top = barehand_ui::widgets::gutter_number_top(Some(&galley), &number, top, TOOL_LINE_HEIGHT);
             let chrome = chrome_cursor(ui);
             painter.galley_with_override_text_color(
@@ -4669,128 +4651,104 @@ fn draw_tool(
     if !open_now && barehand_ui::motion::fraction_at_rest(ui.ctx(), progress_id, 0.0) {
         state.tool_cards.remove(&base_id);
     }
-    let step_bottom = ui.cursor().min.y;
-    if thread {
-        painter.line_segment(
-            [
-                Pos2::new(rect.left() + 3.5, step_top + 17.0),
-                Pos2::new(rect.left() + 3.5, step_bottom + 12.0),
-            ],
-            Stroke::new(1.0, palette.hair),
-        );
-    }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_turn_end(
     ui: &mut Ui,
-    status: &str,
-    summary: &str,
-    retry: Option<&RetryRequest>,
+    item: &ConvItem,
+    retry: bool,
     width: f32,
-    palette: Palette,
-    language: Language,
+    style: &LogStyle,
     icons: &mut IconCache,
     id: Id,
 ) -> bool {
-    match status {
+    let ConvItem::TurnEnd { status, summary, .. } = item else {
+        unreachable!()
+    };
+    let LogStyle { language, palette, .. } = *style;
+    // The one line the receipt actually paints is shared with find's corpus (`item_occurrences`).
+    let text = turn_end_display_text(status, summary, language);
+    match status.as_str() {
         "error" | "context_full" | "refused" => {
-            let text = match status {
-                "context_full" => t(
-                    language,
-                    "The conversation no longer fits the model's context window.",
-                    "对话已超出模型的上下文窗口。",
-                )
-                .to_owned(),
-                "refused" if summary.trim().is_empty() => t(
-                    language,
-                    "The provider's safety classifier stopped this response; nothing from it was kept.",
-                    "服务商的安全分类器拦截了此回复；没有保留其中任何内容。",
-                )
-                .to_owned(),
-                _ if summary.trim().is_empty() => t(language, "The turn failed.", "本轮失败。").to_owned(),
-                _ => summary.to_owned(),
-            };
-            super::status_card::draw_failed_turn(
-                ui,
-                icons,
-                id,
-                &text,
-                retry.is_some(),
-                t(language, "Try again", "重试"),
-                t(
-                    language,
-                    "Rewind the conversation to before this message and send it again",
-                    "把对话回退到此消息之前，然后重新发送",
-                ),
-                width,
-                palette,
-            )
+            super::status_card::draw_failed_turn(ui, icons, id, &text, retry.then_some(language), width, palette)
         }
-        "interrupted" => {
-            draw_note(ui, t(language, "Stopped", "已停止"), width, palette.muted);
-            false
-        }
-        other => {
-            let text = match language {
-                Language::Chinese => format!("本轮已结束（{other}）。"),
-                Language::English => format!("The turn ended ({other})."),
-            };
+        _ => {
             draw_note(ui, &text, width, palette.muted);
             false
         }
     }
 }
 
+/// The exact line `draw_turn_end` paints for a turn end, in the active language: the failed-turn
+/// receipt body for error/context_full/refused (summary only where the receipt shows it), the
+/// localized "Stopped" note for interrupted, and the localized ended line otherwise. Shared with
+/// `find` so search never counts raw status strings or summaries that are not displayed.
+pub(super) fn turn_end_display_text(status: &str, summary: &str, language: Language) -> String {
+    match status {
+        "context_full" => t(
+            language,
+            "The conversation no longer fits the model's context window.",
+            "对话已超出模型的上下文窗口。",
+        )
+        .to_owned(),
+        "refused" if summary.trim().is_empty() => t(
+            language,
+            "The provider's safety classifier stopped this response; nothing from it was kept.",
+            "服务商的安全分类器拦截了此回复；没有保留其中任何内容。",
+        )
+        .to_owned(),
+        "error" | "refused" if summary.trim().is_empty() => t(language, "The turn failed.", "本轮失败。").to_owned(),
+        "error" | "refused" => summary.to_owned(),
+        "interrupted" => t(language, "Stopped", "已停止").to_owned(),
+        other => match language {
+            Language::Chinese => format!("本轮已结束（{other}）。"),
+            Language::English => format!("The turn ended ({other})."),
+        },
+    }
+}
+
 /// Whether a tool node is showing its command/output card. The timeline gives those nodes more
 /// breathing room before the next node; compact headers stay close.
-fn tool_card_is_open(
-    state: &ConversationUiState,
-    id: Symbol,
-    args: &Value,
-    result: Option<&ToolResultInfo>,
-    live_output: Option<&str>,
-) -> bool {
-    if !state.open_tools.contains(&id) {
-        return false;
+impl ToolRow<'_> {
+    fn is_open(self, state: &ConversationUiState) -> bool {
+        state.open_tools.contains(&self.id)
+            && (self.args.get("command").and_then(Value::as_str).is_some()
+                || self
+                    .result
+                    .map(|r| r.result.as_str())
+                    .or(self.live_output)
+                    .is_some_and(|text| !text.trim_end_matches(['\r', '\n']).is_empty()))
     }
-    let command = args.get("command").and_then(Value::as_str).is_some();
-    let output = result.is_some_and(|result| !result.result.trim_end_matches(['\r', '\n']).is_empty())
-        || live_output.is_some_and(|output| !output.trim_end_matches(['\r', '\n']).is_empty());
-    command || output
 }
 
 /// A steering message mid-turn: amber node mark and header like a model switch, reasoning-style
 /// collapsible body. Only the expanded body shows full text and attachment links.
-#[allow(clippy::too_many_arguments)]
-fn draw_steer(
-    ui: &mut Ui,
-    text: &str,
-    images: &[String],
-    audio: &[String],
-    files: &[String],
-    images_dir: &Path,
-    open_image: &mut Option<ImageOpen>,
-    open_file_request: &mut Option<PathBuf>,
-    link_base: Option<&Path>,
-    id: Id,
-    open: bool,
-    width: f32,
-    palette: Palette,
-    language: Language,
-) -> bool {
+fn draw_steer(ui: &mut Ui, view: &LogView<'_>, index: usize, open: bool, actions: &mut LogActions) -> bool {
+    let ConvItem::Steer {
+        text,
+        images,
+        audio,
+        files,
+        ..
+    } = &view.items[index]
+    else {
+        return false;
+    };
+    let id = Id::unique((view.base_id, "steer", index));
+    let LogStyle { palette, language, .. } = view.style;
+    let (width, images_dir, link_base) = (view.width, view.images_dir, view.link_base);
     if closed_fold_offscreen(ui, id.with("unfold"), open) {
         ui.allocate_space(Vec2::new(width, 22.0));
         return false;
     }
-    let title = t(language, "Steer", "插话").to_owned();
+    let title = t(language, "Steer", "插话");
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
     let response = ui.interact(rect, id, Sense::click());
     let hover = barehand_ui::motion::hover(ui.ctx(), id.with("hover"), response.hovered() || response.has_focus());
     let ink = palette.amber.lerp_to_gamma(palette.ink, hover * 0.25);
     let galley = barehand_ui::widgets::truncated_line(
         ui.ctx(),
-        &title,
+        title,
         FontId::new(12.5, fonts::regular()),
         ink,
         (width - 40.0).max(0.0),
@@ -4813,10 +4771,6 @@ fn draw_steer(
     barehand_ui::widgets::disclosure(ui, &painter, id, center, open, palette.faint);
     // The "Steer" title is chrome; the message body below stays selectable and searchable.
 
-    let audio_dir = images_dir
-        .parent()
-        .map(|dir| dir.join("audio"))
-        .unwrap_or_else(|| images_dir.to_path_buf());
     let mut action = None;
     let _ = fold_body(ui, id.with("unfold"), open, width, FOLD_LIFT, true, |ui| {
         ui.add_space(3.0);
@@ -4824,10 +4778,13 @@ fn draw_steer(
         if !text.trim().is_empty() {
             draw_note_body(ui, text, width, palette.soft);
         }
-        let links = steer_links(images, audio, files);
-        if !links.is_empty() {
+        if !(images.is_empty() && audio.is_empty() && files.is_empty()) {
+            let links = (0..images.len())
+                .map(SteerLink::Image)
+                .chain(audio.iter().enumerate().map(|(i, name)| SteerLink::Audio(i, name)))
+                .chain(files.iter().map(|name| SteerLink::File(name)));
             ui.add_space(4.0);
-            for (link_index, link) in links.iter().enumerate() {
+            for (link_index, link) in links.enumerate() {
                 let inner_width = (width - 18.0).max(20.0);
                 let font = FontId::new(13.0, fonts::regular());
                 let row = Rect::from_min_size(
@@ -4846,7 +4803,7 @@ fn draw_steer(
                 );
                 let galley = barehand_ui::widgets::truncated_line(
                     ui.ctx(),
-                    &link.label,
+                    &link.label(language),
                     font,
                     palette.link.lerp_to_gamma(palette.ink, link_hover * 0.35),
                     inner_width,
@@ -4855,26 +4812,21 @@ fn draw_steer(
                 let response_clicked = link_response.clicked();
                 link_response.on_hover_cursor(CursorIcon::PointingHand);
                 if response_clicked || label_response.clicked() {
-                    action = Some(match &link.kind {
-                        SteerLinkKind::Image(index) => SteerAction::OpenImage(ImageOpen {
+                    action = Some(match link {
+                        SteerLink::Image(index) => SteerAction::OpenImage(ImageOpen {
                             images: images.to_vec(),
-                            index: *index,
+                            index,
                         }),
-                        SteerLinkKind::Audio => {
-                            let clip = audio.get(audio_idx_for_link(&links[..link_index])).unwrap_or(&audio[0]);
-                            SteerAction::Path(audio_dir.join(clip))
+                        SteerLink::Audio(_, clip) => {
+                            let path = images_dir
+                                .parent()
+                                .map_or_else(|| images_dir.join(clip), |dir| dir.join("audio").join(clip));
+                            SteerAction::Path(path)
                         }
-                        SteerLinkKind::File(name) => {
-                            let candidate = PathBuf::from(name);
-                            let resolved = if candidate.is_absolute() || candidate.exists() {
-                                candidate
-                            } else {
-                                link_base
-                                    .map(|base| base.join(name))
-                                    .filter(|path| path.exists())
-                                    .unwrap_or(candidate)
-                            };
-                            SteerAction::File(resolved)
+                        // Recorded relative paths refer to this session, not Barehand's own
+                        // working directory. Opening the workbench will resolve the file off-thread.
+                        SteerLink::File(name) => {
+                            SteerAction::File(link_base.map_or_else(|| PathBuf::from(name), |base| base.join(name)))
                         }
                     });
                 }
@@ -4894,12 +4846,12 @@ fn draw_steer(
     });
     match action {
         Some(SteerAction::OpenImage(open_request)) => {
-            *open_image = Some(open_request);
+            actions.open_image = Some(open_request);
         }
         Some(SteerAction::Path(path)) => {
             let _ = barehand_platform::system::open_path(&path);
         }
-        Some(SteerAction::File(path)) => *open_file_request = Some(path),
+        Some(SteerAction::File(path)) => actions.open_file = Some(path),
         None => {}
     }
     let clicked = response.clicked();
@@ -4911,13 +4863,6 @@ enum SteerAction {
     OpenImage(ImageOpen),
     Path(PathBuf),
     File(PathBuf),
-}
-
-fn audio_idx_for_link(prior: &[SteerLink]) -> usize {
-    prior
-        .iter()
-        .filter(|link| matches!(link.kind, SteerLinkKind::Audio))
-        .count()
 }
 
 fn draw_note(ui: &mut Ui, text: &str, width: f32, color: Color32) {
@@ -4958,50 +4903,60 @@ fn draw_note_inner(ui: &mut Ui, text: &str, width: f32, color: Color32, marked: 
     );
 }
 
-fn tool_description(name: &str, args: &Value) -> String {
+pub(super) fn tool_header_description(args: &Value) -> Option<Cow<'_, str>> {
     args.get("description")
         .and_then(Value::as_str)
-        .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
+        .map(crate::single_line)
         .filter(|text| !text.is_empty())
-        .unwrap_or_else(|| name.to_owned())
 }
 
-fn tool_status(result: Option<&ToolResultInfo>, running: bool, language: Language) -> String {
-    // Every status is a sentence: the row reads "Exit 0", "Stopped", "Running", never a mix.
+fn tool_status(result: Option<&ToolResultInfo>, running: bool, language: Language) -> Cow<'static, str> {
     let Some(result) = result else {
         return if running {
             t(language, "Running", "运行中").into()
         } else {
-            String::new()
+            "".into()
         };
     };
     if result.cancelled || result.killed {
         return t(language, "Stopped", "已停止").into();
     }
     match result.exit_code {
-        Some(0) => match language {
-            Language::Chinese => "退出码0".into(),
-            Language::English => "Exit 0".into(),
-        },
-        Some(code) => match language {
-            Language::Chinese => format!("退出码{code}"),
-            Language::English => format!("Exit {code}"),
-        },
+        Some(0) => t(language, "Exit 0", "退出码0").into(),
+        Some(code) => format!("{}{code}", t(language, "Exit ", "退出码")).into(),
         None => t(language, "Done", "完成").into(),
     }
-}
-
-fn single_line(text: &str) -> String {
-    text.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ⏎ ")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_log_style() -> LogStyle {
+        LogStyle {
+            palette: Palette::light(),
+            language: Language::English,
+            font: FontChoice::System,
+            font_size: 14.0,
+            density: Density::Comfortable,
+        }
+    }
+
+    fn retry_target(items: &[ConvItem]) -> Option<RewindRequest> {
+        retry_source(items).and_then(RewindRequest::from_user)
+    }
+
+    fn work_runs(items: &[ConvItem]) -> Vec<WorkGroup> {
+        let mut runs = Vec::new();
+        append_runs(items, 0..items.len(), &mut runs);
+        runs
+    }
+
+    fn folded_turns(items: &[ConvItem]) -> Vec<WorkGroup> {
+        let mut turns = Vec::new();
+        group_history(items, &mut Vec::new(), &mut turns);
+        turns
+    }
 
     fn render_frame(
         ctx: &egui::Context,
@@ -5035,38 +4990,57 @@ mod tests {
         live: Option<&LiveTurn>,
         events: Vec<egui::Event>,
     ) -> (f32, Option<ContextMenu>) {
-        let (bottom, menu, _) = render_with_menu_and_find(ctx, items, state, width, origin_y, live, events, None, 0.0);
+        let (bottom, menu, _) = render_find_frame(
+            ctx,
+            items,
+            state,
+            FindFrame::new(width, origin_y, 0.0),
+            live,
+            events,
+            None,
+        );
         (bottom, menu)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn render_with_menu_and_find(
-        ctx: &egui::Context,
-        items: &[ConvItem],
-        state: &mut ConversationUiState,
+    #[derive(Clone, Copy)]
+    struct FindFrame {
         width: f32,
         origin_y: f32,
-        live: Option<&LiveTurn>,
-        events: Vec<egui::Event>,
-        find: Option<(&str, usize, usize)>,
         origin_x: f32,
-    ) -> (f32, Option<ContextMenu>, Vec<egui::epaint::ClippedShape>) {
-        render_with_menu_and_find_at(ctx, None, items, state, width, origin_y, live, events, find, origin_x)
+        time: Option<f64>,
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn render_with_menu_and_find_at(
+    impl FindFrame {
+        fn new(width: f32, origin_y: f32, origin_x: f32) -> Self {
+            Self {
+                width,
+                origin_y,
+                origin_x,
+                time: None,
+            }
+        }
+
+        fn at_time(mut self, time: f64) -> Self {
+            self.time = Some(time);
+            self
+        }
+    }
+
+    fn render_find_frame(
         ctx: &egui::Context,
-        time: Option<f64>,
         items: &[ConvItem],
         state: &mut ConversationUiState,
-        width: f32,
-        origin_y: f32,
+        frame: FindFrame,
         live: Option<&LiveTurn>,
         events: Vec<egui::Event>,
         find: Option<(&str, usize, usize)>,
-        origin_x: f32,
     ) -> (f32, Option<ContextMenu>, Vec<egui::epaint::ClippedShape>) {
+        let FindFrame {
+            width,
+            origin_y,
+            origin_x,
+            time,
+        } = frame;
         let mut menu = None;
         let mut bottom = 0.0;
         let find = find.map(|(query, target, ordinal)| (super::super::find::Query::new(query), target, ordinal));
@@ -5091,32 +5065,24 @@ mod tests {
             ));
             let mut icons = IconCache::default();
             let mut images = AttachmentImages::default();
-            render(
+            menu = render(
                 &mut ui,
-                items,
-                live,
-                width,
-                0.0,
-                Palette::light(),
-                Language::English,
-                FontChoice::System,
-                14.0,
-                Density::Comfortable,
-                &mut icons,
-                Id::unique(10001),
+                LogView {
+                    items,
+                    live,
+                    width,
+                    content_top: 0.0,
+                    style: test_log_style(),
+                    base_id: Id::unique(10001),
+                    images_dir: Path::new(""),
+                    link_base: None,
+                    find: find.as_ref().map(|(query, target, ordinal)| (query, *target, *ordinal)),
+                },
                 state,
+                &mut icons,
                 &mut images,
-                &PathBuf::new(),
-                &mut None,
-                &mut None,
-                &mut None,
-                &mut None,
-                &mut None,
-                &mut None,
-                None,
-                &mut menu,
-                find.as_ref().map(|(query, target, ordinal)| (query, *target, *ordinal)),
-            );
+            )
+            .menu;
             bottom = ui.cursor().top() - origin_y;
         });
         output.textures_delta.clear();
@@ -5248,7 +5214,7 @@ mod tests {
         });
         items.push(ConvItem::Reasoning {
             text: "Reasoning summary below the tool".into(),
-            summary: true,
+            phases: Some(1),
             ts: 2.0,
         });
         let mut state = ConversationUiState::default();
@@ -5256,7 +5222,7 @@ mod tests {
         // The card lives inside a "Worked" run body, so the run itself must be expanded too
         // (this is the real screenshot scenario: Working block expanded + its tool card expanded).
         for run in work_runs(&items) {
-            state.open_work.insert(run.key);
+            state.open_work.insert(run.run_key());
         }
         // Render a few times to warm measurements, then drive scroll offsets that place the tool
         // card header above the viewport while its body still spans the screen.
@@ -5289,29 +5255,20 @@ mod tests {
                                     state.note_items_revision(1);
                                     render(
                                         ui,
-                                        &items,
-                                        None,
-                                        700.0,
-                                        0.0,
-                                        Palette::light(),
-                                        Language::English,
-                                        FontChoice::System,
-                                        14.0,
-                                        Density::Comfortable,
-                                        &mut icons,
-                                        Id::unique(90001),
+                                        LogView {
+                                            items: &items,
+                                            live: None,
+                                            width: 700.0,
+                                            content_top: 0.0,
+                                            style: test_log_style(),
+                                            base_id: Id::unique(90001),
+                                            images_dir: Path::new(""),
+                                            link_base: None,
+                                            find: None,
+                                        },
                                         &mut state,
+                                        &mut icons,
                                         &mut images,
-                                        &PathBuf::new(),
-                                        &mut None,
-                                        &mut None,
-                                        &mut None,
-                                        &mut None,
-                                        &mut None,
-                                        &mut None,
-                                        None,
-                                        &mut None,
-                                        None,
                                     );
                                 });
                             });
@@ -5372,36 +5329,199 @@ mod tests {
     }
 
     #[test]
-    fn summary_nodes_render_formatted_text_without_a_false_fold_action() {
+    fn summary_nodes_fold_by_phase_and_render_markdown_only_when_open() {
         let ctx = egui::Context::default();
         barehand_ui::install(&ctx, false);
         barehand_ui::motion::set_enabled(&ctx, false);
         let mut icons = IconCache::new();
         for width in [180.0, 360.0, 760.0] {
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 600.0))),
-                    ..Default::default()
-                },
-                |ui| {
-                    assert!(!draw_reasoning_node(
-                        ui,
-                        &ReasoningNode {
+            let id = Id::unique("summary-qa");
+            let mut open = false;
+            for (phases, click, label) in [
+                (1, false, "Reasoning · 1 Phase"),
+                (2, true, "Reasoning · 2 Phases"),
+                (2, true, "Reasoning summary"),
+                (2, false, "Reasoning · 2 Phases"),
+            ] {
+                let was_open = open;
+                let pos = Pos2::new(24.0, 11.0);
+                let events = if click {
+                    let button = |pressed| egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    };
+                    vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+                } else {
+                    vec![]
+                };
+                let output = ctx.run_ui(
+                    egui::RawInput {
+                        events,
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 600.0))),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let node = ReasoningNode {
                             text: "**Checking layout**\n\nAlign `code` with surrounding 中文 text.",
-                            summary: true,
-                            open: false,
+                            phases: Some(phases),
+                            open,
                             width,
-                            id: Id::unique("summary-qa")
-                        },
-                        Palette::light(),
-                        Language::English,
-                        &mut icons,
-                    ));
-                    assert!(ui.min_rect().right() <= width + 0.01);
-                },
-            );
-            output.textures_delta.clear();
+                            id,
+                        };
+                        if draw_reasoning_node(ui, &node, Palette::light(), Language::English, &mut icons) {
+                            open = !open;
+                        }
+                        assert!(ui.min_rect().right() <= width + 0.01);
+                    },
+                );
+                let shown = |s: &str| {
+                    output
+                        .shapes
+                        .iter()
+                        .any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == s))
+                };
+                assert!(shown(label), "{label}");
+                assert_eq!(shown("Checking layout"), was_open);
+                assert_eq!(open, was_open ^ click);
+                output.drop_without_applying_deltas();
+            }
         }
+    }
+
+    #[test]
+    fn live_and_saved_phase_counts_agree_and_legacy_summaries_still_open_for_find() {
+        let mut live = LiveTurn::default();
+        for (text, phases) in [("**One**", 1), ("\n\nDetails", 1), ("\n\n**Two**", 2)] {
+            live.apply(AgentEvent::ReasoningSummaryDelta {
+                text: text.into(),
+                phases,
+            });
+            assert_eq!(live.summary_phases, phases);
+        }
+        assert_eq!(live.nodes, [LiveNode::Summary]);
+        let mut parser = JournalParser::default();
+        let mut delta = JournalDelta::default();
+        parser.event(
+            JournalEvent::Reasoning {
+                text: live.reasoning_summary.clone(),
+                summary: true,
+                phases: Some(2),
+                ts: 1.0,
+            },
+            &mut delta,
+        );
+        parser.event(
+            serde_json::from_value(
+                serde_json::json!({"kind":"reasoning", "text":"First\n\nSecond", "summary":true,"ts":2.0}),
+            )
+            .unwrap(),
+            &mut delta,
+        );
+        assert!(
+            delta
+                .appended
+                .iter()
+                .all(|item| matches!(item, ConvItem::Reasoning { phases: Some(2), .. }))
+        );
+        let mut state = ConversationUiState::default();
+        reveal_find_target(&delta.appended, 1, &mut state);
+        assert!(state.open_reasoning.contains(&1) && !state.open_reasoning.contains(&0));
+        live.apply(AgentEvent::TurnStarted { model_call: 2 });
+        assert_eq!(live.summary_phases, 0);
+    }
+
+    #[test]
+    fn opening_a_streaming_summary_leaves_raw_reasoning_folded_as_new_phases_arrive() {
+        let ctx = egui::Context::default();
+        barehand_ui::install(&ctx, false);
+        barehand_ui::motion::set_enabled(&ctx, false);
+        let mut state = ConversationUiState::default();
+        let mut live = LiveTurn::default();
+        live.apply(AgentEvent::ReasoningDelta { text: "raw".into() });
+        live.apply(AgentEvent::ReasoningSummaryDelta {
+            text: "**First stage**".into(),
+            phases: 1,
+        });
+        let draw = |state: &mut ConversationUiState, live: &LiveTurn, events| {
+            render_find_frame(
+                &ctx,
+                &[],
+                state,
+                FindFrame::new(520.0, 0.0, 40.0),
+                Some(live),
+                events,
+                None,
+            )
+            .2
+        };
+        let shapes = draw(&mut state, &live, vec![]);
+        let pos = text_shape_rect(&shapes, "Reasoning · 1 Phase").center();
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(
+            &mut state,
+            &live,
+            vec![egui::Event::PointerMoved(pos), press(true), press(false)],
+        );
+        assert!(state.live_summary_open && !state.live_reasoning_open);
+        live.apply(AgentEvent::ReasoningSummaryDelta {
+            text: "\n\nSecond stage".into(),
+            phases: 2,
+        });
+        let shapes = draw(&mut state, &live, vec![]);
+        assert!(text_shape_rect(&shapes, "First stage").top() < text_shape_rect(&shapes, "Second stage").top());
+        assert!(text_shape_rect(&shapes, "Reasoning · raw").is_positive());
+    }
+
+    #[test]
+    fn bh_recovery_notes_paint_the_same_amber_dot_and_text_live_and_from_history() {
+        let ctx = egui::Context::default();
+        barehand_ui::install(&ctx, false);
+        barehand_ui::motion::set_enabled(&ctx, false);
+        let mut parser = JournalParser::default();
+        let mut delta = JournalDelta::default();
+        parser.event(event_user("request"), &mut delta);
+        parser.event(
+            JournalEvent::Note {
+                text: "the API rejected the edited transcript; restored".into(),
+                ts: 2.0,
+            },
+            &mut delta,
+        );
+        let mut live = LiveTurn::default();
+        live.apply(AgentEvent::Notice {
+            text: "[harness] Error: fixture".into(),
+        });
+        let (_, _, shapes) = render_find_frame(
+            &ctx,
+            &delta.appended,
+            &mut ConversationUiState::default(),
+            FindFrame::new(650.0, 0.0, 50.0),
+            Some(&live),
+            vec![],
+            None,
+        );
+        let palette = test_log_style().palette;
+        let amber = palette.amber;
+        let notes = shapes
+            .iter()
+            .filter(|s| {
+                matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().starts_with("[BH]")
+                && t.galley.job.sections[0].format.color == amber)
+            })
+            .count();
+        let dots = shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.stroke.color == amber))
+            .count();
+        assert_eq!((notes, dots), (2, 2));
+        assert_eq!(note_color("[BH] Turn 2", palette), palette.soft);
     }
 
     #[test]
@@ -5445,14 +5565,14 @@ mod tests {
         render_frame(&ctx, &items, &mut state, 500.0, 0.0, Some(&live));
         let positions = state.item_tops.clone();
         assert!(positions.last().unwrap().is_some());
-        live.apply(&AgentEvent::TextDelta {
+        live.apply(AgentEvent::TextDelta {
             text: "A live **reply**".repeat(20),
         });
         render_frame(&ctx, &items, &mut state, 500.0, 0.0, Some(&live));
         assert_eq!(positions[..items.len() - 1], state.item_tops[..items.len() - 1]);
         assert!(state.item_tops.last().unwrap().is_some());
         assert!(!state.live_work_open);
-        live.apply(&AgentEvent::Retrying {
+        live.apply(AgentEvent::Retrying {
             retry: 2,
             delay_ms: 1000,
             message: "retry".into(),
@@ -5462,6 +5582,55 @@ mod tests {
         assert!(state.item_tops.last().unwrap().is_some());
         assert!(state.live_work_open);
         assert!(live.assistant_text.is_empty());
+    }
+
+    #[test]
+    fn a_pre_cancelled_journal_read_stops_before_blocks_and_commits_nothing() {
+        use barehand_core::cancel::CancelToken;
+        let path = cursor_path("cancelled-read");
+        let mut source = Vec::new();
+        for turn in 0..4_000 {
+            source.extend(journal_line(&event_user(&format!(
+                "prompt {turn} with some extra text bytes"
+            ))));
+            source.extend(journal_line(&event_assistant(
+                "a reply long enough to cross many 64 KiB blocks",
+            )));
+        }
+        std::fs::write(&path, &source).unwrap();
+
+        // 1. A pre-cancelled fresh read returns Interrupted and commits nothing at all.
+        let token = CancelToken::new();
+        token.cancel();
+        let mut fresh = JournalCursor::default();
+        let error = fresh
+            .refresh_cancellable(&path, &token)
+            .expect_err("pre-cancelled read is refused");
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(fresh.source_len(), 0);
+        assert_eq!(fresh.last_read, 0);
+
+        // 2. A cursor that already committed a snapshot keeps it untouched on a cancelled append read.
+        let mut cursor = JournalCursor::default();
+        let first = cursor.refresh(&path).unwrap();
+        assert!(!first.appended.is_empty());
+        let committed_bytes = cursor.source_len();
+        let committed_rows = cursor.parser.rows;
+        append_bytes(
+            &path,
+            &journal_line(&event_assistant("tail appended after the committed snapshot")),
+        );
+        let error = cursor
+            .refresh_cancellable(&path, &token)
+            .expect_err("cancelled append read is refused");
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(cursor.source_len(), committed_bytes, "partial tail must not commit");
+        assert_eq!(cursor.parser.rows, committed_rows);
+
+        // 3. An uncancelled token still reads normally, and `refresh` delegates cleanly.
+        cursor.refresh(&path).unwrap();
+        assert!(cursor.source_len() > committed_bytes);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
@@ -5481,15 +5650,7 @@ mod tests {
         }
         std::fs::write(&path, &source).unwrap();
         let mut cursor = JournalCursor::default();
-        let load = std::time::Instant::now();
         let first = cursor.refresh(&path).unwrap();
-        let cold = load.elapsed();
-        eprintln!(
-            "20,000 turns ({} KB journal): cold load {:?}, {} rows",
-            source.len() / 1024,
-            cold,
-            first.appended.len()
-        );
         let mut items = Vec::new();
         first.apply(&mut items);
         // One more full turn: three events, two new rows, one late result.
@@ -5498,20 +5659,10 @@ mod tests {
             bytes.extend(journal_line(&event));
         }
         append_bytes(&path, &bytes);
-        let turn = std::time::Instant::now();
         let delta = cursor.refresh(&path).unwrap();
-        let apply = turn.elapsed();
         let read = cursor.last_read;
-        let verified = cursor.verified;
         assert!(cursor.pending.capacity() <= VERIFY_BLOCK);
         delta.apply(&mut items);
-        eprintln!(
-            "next turn: {:?}, read {} bytes of {}, re-verified {}",
-            apply,
-            read,
-            cursor.source_len(),
-            verified
-        );
         assert!(read < 5 * VERIFY_BLOCK + bytes.len(), "an append reads a tail");
         std::fs::remove_file(&path).unwrap();
     }
@@ -5825,17 +5976,108 @@ mod tests {
     }
 
     #[test]
+    fn streamed_and_replayed_images_use_the_same_reply_not_the_same_source_path() {
+        let root = crate::test_support::temp_dir("inline-reply");
+        let session = root.join("sessions").join("test");
+        let images_dir = session.join("images");
+        std::fs::create_dir_all(&images_dir).unwrap();
+        let source = root.join("chart.png");
+        let write_image = |width| {
+            image::RgbaImage::from_pixel(width, 24, image::Rgba([1, 10, 80, 255]))
+                .save(&source)
+                .unwrap()
+        };
+        write_image(100);
+        let text = "![Chart](chart.png)\n\n`![example](example.png)`\n\n![remote](https://example.invalid/a.png)";
+        std::fs::copy(&source, root.join("example.png")).unwrap();
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, false);
+        let mut icons = IconCache::default();
+        let mut images = AttachmentImages::default();
+        let mut state = ConversationUiState::default();
+        let mut render_widths = |items: &[ConvItem], live: Option<&LiveTurn>, cold: bool, expected: &[u32]| {
+            if cold {
+                images.clear();
+                state = ConversationUiState::default();
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    render(
+                        ui,
+                        LogView {
+                            items,
+                            live,
+                            width: 500.0,
+                            content_top: 0.0,
+                            style: test_log_style(),
+                            base_id: Id::unique("inline-reply"),
+                            images_dir: &images_dir,
+                            link_base: Some(&root),
+                            find: None,
+                        },
+                        &mut state,
+                        &mut icons,
+                        &mut images,
+                    );
+                });
+                frame.textures_delta.clear();
+                let widths = frame
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Mesh(m) if m.calc_bounds().height() == 24.0 => {
+                            Some(m.calc_bounds().width() as u32)
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                if widths == expected {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "expected {expected:?}, got {widths:?}"
+                );
+                std::thread::yield_now();
+            }
+        };
+        let mut history = vec![text_user("chart", 0)];
+        let live = LiveTurn {
+            assistant_text: text.into(),
+            model_call: 3,
+            ..Default::default()
+        };
+        render_widths(&history, Some(&live), false, &[100]);
+        std::fs::remove_file(&source).unwrap();
+        history.push(ConvItem::Assistant {
+            text: text.into(),
+            ts: 2.0,
+            final_reply: true,
+        });
+        render_widths(&history, None, true, &[100]);
+        write_image(60);
+        history.push(text_user("again", 1));
+        history.push(ConvItem::Assistant {
+            text: text.into(),
+            ts: 4.0,
+            final_reply: true,
+        });
+        render_widths(&history, None, false, &[100, 60]);
+        std::fs::remove_file(&source).unwrap();
+        render_widths(&history, None, true, &[100, 60]);
+        assert_eq!(std::fs::read_dir(session.join("reply-thumbnails")).unwrap().count(), 2);
+        assert_eq!(std::fs::read_dir(images_dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn streaming_journal_loading_keeps_tool_pairing_final_flags_and_user_indices() {
         use std::io::{BufWriter, Write};
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("barehand-history-{}-{nonce}", std::process::id()));
-        let store = SessionStore::new(barehand_core::paths::Paths::rooted(&root));
-        let files = store.files("stress").unwrap();
-        std::fs::create_dir_all(files.journal().parent().unwrap()).unwrap();
-        let mut file = BufWriter::new(std::fs::File::create(files.journal()).unwrap());
+        let fixture = crate::test_support::TempSession::new();
+        let journal = fixture.files.journal();
+        let mut file = BufWriter::new(std::fs::File::create(&journal).unwrap());
         for turn in 0..20_001 {
             let id = turn.to_string();
             let events = [
@@ -5870,12 +6112,12 @@ mod tests {
         file.write_all(b"\n{\"kind\":").unwrap();
         file.flush().unwrap();
         drop(file);
-        let items = load_items(&store, "stress");
+        let mut items = Vec::new();
+        JournalCursor::default().refresh(&journal).unwrap().apply(&mut items);
         assert_eq!(items.len(), 20_001 * 3 + 1);
         assert!(matches!(&items[1], ConvItem::Tool { result: Some(result), .. } if result.exit_code == Some(0)));
         assert!(matches!(&items[2], ConvItem::Assistant { final_reply: true, .. }));
         assert!(matches!(items.last(), Some(ConvItem::User { user_index: 20_001, .. })));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -5987,7 +6229,7 @@ mod tests {
         assert_eq!(state.item_tops[1], state.item_tops[2]);
         let turn = &folded_turns(&items)[15_000];
         let offset = -positions[turn.start].unwrap();
-        state.open_work.insert(turn.key.clone());
+        state.open_work.insert(turn.turn_key());
         render_frame(&ctx, &items, &mut state, 500.0, offset, None);
         assert!(state.item_tops[turn.start].unwrap() > 0.0);
         assert!(state.item_tops[turn.start + 1] > state.item_tops[turn.start]);
@@ -5995,7 +6237,7 @@ mod tests {
         render_frame(&ctx, &items, &mut state, 500.0, 0.0, None);
         // Closing offscreen must not cut the animation short. Once settled, the original
         // anchor positions must be restored exactly.
-        assert!(state.item_tops[turn.answer] > positions[turn.answer]);
+        assert!(state.item_tops[turn.end] > positions[turn.end]);
         barehand_ui::motion::set_enabled(&ctx, false);
         render_frame(&ctx, &items, &mut state, 500.0, 0.0, None);
         assert_eq!(positions, state.item_tops);
@@ -6041,7 +6283,7 @@ mod tests {
             match rev {
                 2 => items.push(ConvItem::Reasoning {
                     text: "new tail".into(),
-                    summary: false,
+                    phases: None,
                     ts: 5.0,
                 }),
                 3 => items.truncate(110 * 4),
@@ -6062,8 +6304,8 @@ mod tests {
                     assert!((a.unwrap() - b.unwrap()).abs() < 1.0, "{rev} {target}: {a:?} vs {b:?}");
                 }
             }
-            let key = folded_turns(&items).pop().unwrap().key;
-            state.toggle_work(&key);
+            let key = folded_turns(&items).pop().unwrap().turn_key();
+            state.toggle_work(key);
             state.note_items_revision(rev);
             let expanded = render_frame(&ctx, &items, &mut state, width, 0.0, None);
             assert!(expanded > height);
@@ -6071,12 +6313,78 @@ mod tests {
             let warm = render_frame(&ctx, &items, &mut state, width, -expanded + 500.0, None);
             assert!((warm - expanded).abs() < 1.0);
             assert!(state.layout.visited < PAGE_ROWS * 2, "{}", state.layout.visited);
-            state.toggle_work(&key);
+            state.toggle_work(key);
             for _ in 0..3 {
                 state.note_items_revision(rev);
                 render_frame(&ctx, &items, &mut state, width, 0.0, None);
             }
             assert!(!state.layout.pages.is_empty());
+        }
+    }
+
+    #[test]
+    fn cold_prose_layout_matches_the_full_widget_tree_at_fractional_scales() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        let mut items = Vec::new();
+        for i in 0..60 {
+            let text = match i % 3 {
+                0 => "A short reply".to_owned(),
+                1 => "这是一段需要换行的中文内容。".repeat(4),
+                _ => "measured prose ".repeat(8).trim_end().to_owned(),
+            };
+            items.push(text_user(&text, i));
+            items.push(ConvItem::Assistant {
+                text,
+                ts: f64::from(i),
+                final_reply: true,
+            });
+        }
+        for (width, scale, font) in [
+            (180.0, 1.25, FontChoice::System),
+            (401.0, 1.5, FontChoice::Serif),
+            (580.0, 1.75, FontChoice::Mono),
+        ] {
+            ctx.set_pixels_per_point(scale);
+            let measure = |clip_height| {
+                let mut state = ConversationUiState::default();
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    ui.set_clip_rect(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, clip_height)));
+                    ui.set_width(width);
+                    render(
+                        ui,
+                        LogView {
+                            items: &items,
+                            live: None,
+                            base_id: Id::unique("row-height"),
+                            width,
+                            content_top: 0.0,
+                            style: LogStyle {
+                                font_size: 15.5,
+                                font,
+                                ..test_log_style()
+                            },
+                            images_dir: Path::new(""),
+                            link_base: None,
+                            find: None,
+                        },
+                        &mut state,
+                        &mut IconCache::default(),
+                        &mut AttachmentImages::default(),
+                    );
+                });
+                output.textures_delta.clear();
+                state.item_tops
+            };
+            let culled = measure(400.0);
+            let visible = measure(100_000.0);
+            assert_eq!(culled.len(), items.len());
+            for (i, (a, b)) in culled.into_iter().zip(visible).enumerate() {
+                assert!(
+                    (a.unwrap() - b.unwrap()).abs() < 0.1,
+                    "width={width} scale={scale} row={i} clipped={a:?} visible={b:?}"
+                );
+            }
         }
     }
 
@@ -6103,8 +6411,7 @@ mod tests {
         let started = std::time::Instant::now();
         let warm = render_frame(&ctx, &items, &mut state, 500.0, 0.0, None);
         eprintln!(
-            "40,002 rows: cold {:?}; warm {:?}; measured {}; skipped {}",
-            cold_time,
+            "40,002 rows: cold {cold_time:?}; warm {:?}; measured {}; skipped {}",
             started.elapsed(),
             state.layout.measured,
             state.layout.skipped
@@ -6120,16 +6427,15 @@ mod tests {
         assert!(state.item_top(target).unwrap().abs() < 1.0);
         assert!(state.layout.measured < 30);
         assert!(state.item_tops.iter().all(Option::is_some));
-        // The application supplies a revision on every render, unlike the
-        // deliberately unversioned compatibility checks above.
-        let mut elapsed = Vec::new();
+        // Versioned renders skip fingerprinting when the revision is unchanged.
+        let mut samples = [std::time::Duration::ZERO; 16];
         for i in 0..=16 {
             state.note_items_revision(42);
-            let start = std::time::Instant::now();
+            let started = std::time::Instant::now();
             let target = 20_000 + i * 1000;
             let height = render_frame(&ctx, &items, &mut state, 500.0, -positions[target].unwrap(), None);
             if i > 0 {
-                elapsed.push(start.elapsed());
+                samples[i - 1] = started.elapsed();
                 assert_eq!(state.layout.hashed, 0);
             }
             assert!((height - cold).abs() < 1.0, "{height} vs {cold}");
@@ -6143,10 +6449,10 @@ mod tests {
                 );
             }
         }
-        elapsed.sort_unstable();
+        samples.sort_unstable();
         eprintln!(
             "40,002 rows, versioned viewport sweep: median {:?}, max {:?}",
-            elapsed[8], elapsed[15]
+            samples[8], samples[15]
         );
     }
 
@@ -6182,6 +6488,50 @@ mod tests {
             status: "replied".to_owned(),
             summary: String::new(),
             ts: 0.0,
+        }
+    }
+
+    #[test]
+    fn user_display_text_borrows_prose_and_matches_file_splitting() {
+        for text in [
+            "0",
+            "explain channels in Rust",
+            "C:\\work\\report.pdf",
+            "look\n\n\"C:\\\\Program Files\\\\notes.txt\"",
+            "C:\\work\\report.pdf and notes",
+            "/tmp/a.txt",
+            "\\\\server\\share\\file.zip",
+            "```text\nC:\\work\\code.rs\n```",
+            "CRLF\r\n\r\nC:\\a\\b.png\r\n",
+        ] {
+            let (body, files) = split_message_files(text);
+            let (fast, fast_files) = user_display_text(text);
+            assert_eq!(fast, body, "{text:?}");
+            assert_eq!(fast_files, files, "{text:?}");
+            if !text.contains(['/', '\\']) {
+                assert!(matches!(fast, Cow::Borrowed(_)), "prose borrows without allocating");
+            }
+        }
+        // Parity for allocation-free note colour matching.
+        for note in [
+            "New Model · gpt",
+            "RETRY scheduled",
+            "Connection Problem: timeout",
+            "plain reasoning note",
+            "重试一次",
+            "已连接",
+        ] {
+            let lower = note.to_lowercase();
+            let expected = lower.starts_with("new model \u{b7}")
+                || lower.contains("retry")
+                || lower.contains("connection problem")
+                || note.contains("重试")
+                || note.contains("连接");
+            assert_eq!(
+                note_color(note, Palette::light()) == Palette::light().amber,
+                expected,
+                "{note}"
+            );
         }
     }
 
@@ -6306,7 +6656,7 @@ mod tests {
         assert_eq!(runs.len(), 1);
         let run = &runs[0];
         assert_eq!((run.start, run.end), (1, 3));
-        assert_eq!(run.key, "work-1");
+        assert_eq!(run.run_key(), WorkKey::Run(1));
         assert_eq!(run.started, 1.0);
         assert_eq!(run.ended, 5.0);
         assert_eq!(run.failed, 1);
@@ -6323,7 +6673,7 @@ mod tests {
             user("question", 0, false),
             ConvItem::Reasoning {
                 text: "inspect".to_owned(),
-                summary: false,
+                phases: None,
                 ts: 2.0,
             },
             ConvItem::Note {
@@ -6370,10 +6720,10 @@ mod tests {
         let turns = folded_turns(&items);
         assert_eq!(turns.len(), 1);
         let turn = &turns[0];
-        assert_eq!((turn.start, turn.end, turn.answer), (1, 4, 4));
-        assert_eq!(folded_label(turn, Language::English), "Worked for 6s");
-        assert_eq!(folded_counts(turn, Language::English), " · 1 failed");
-        assert_eq!(folded_counts(turn, Language::Chinese), " · 1 个失败");
+        assert_eq!((turn.start, turn.end), (1, 4));
+        assert_eq!(worked_label(turn, Language::English), "Worked for 6s");
+        assert_eq!(run_counts(turn, Language::English), " · 1 failed");
+        assert_eq!(run_counts(turn, Language::Chinese), " · 1 个失败");
     }
 
     #[test]
@@ -6397,40 +6747,103 @@ mod tests {
     }
 
     #[test]
+    fn a_retry_ends_on_resumed_reasoning_and_the_timeline_has_no_empty_retry_row() {
+        let mut live = LiveTurn::default();
+        live.apply(AgentEvent::Retrying {
+            retry: 1,
+            delay_ms: 50,
+            message: "wait".into(),
+        });
+        live.apply(AgentEvent::Notice {
+            text: "model changed".into(),
+        });
+        live.apply(AgentEvent::ReasoningDelta { text: "step".into() });
+        live.apply(AgentEvent::ReasoningDelta { text: " two".into() });
+        assert!(live.retry.is_none());
+        assert_eq!(
+            live.nodes,
+            [LiveNode::Note("model changed".into()), LiveNode::Reasoning]
+        );
+        assert_eq!(live.reasoning_text, "step two");
+    }
+
+    #[test]
+    fn persisted_notes_and_reasoning_remain_searchable_during_the_next_live_call() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, false);
+        let items = [
+            text_user("request", 0),
+            ConvItem::Reasoning {
+                text: "past reasoning".into(),
+                phases: None,
+                ts: 1.0,
+            },
+            ConvItem::Note {
+                text: "persisted message".into(),
+                ts: 2.0,
+            },
+        ];
+        let mut state = ConversationUiState::default();
+        let mut live = LiveTurn::default();
+        live.apply(AgentEvent::Notice {
+            text: "live notice".into(),
+        });
+        live.apply(AgentEvent::TextDelta {
+            text: "new answer".into(),
+        });
+        reveal_find_target(&items, 1, &mut state);
+        reveal_find_target(&items, 2, &mut state);
+        let (_, _, shapes) = render_find_frame(
+            &ctx,
+            &items,
+            &mut state,
+            FindFrame::new(500.0, 0.0, 72.0),
+            Some(&live),
+            vec![],
+            Some(("persisted", 2, 0)),
+        );
+        let note = text_shape_rect(&shapes, "persisted message");
+        assert!(text_shape_rect(&shapes, "past reasoning").top() < note.top());
+        assert!(text_shape_rect(&shapes, "live notice").top() > note.top());
+        assert!(state.find_target_rect.is_some_and(|rect| rect.intersects(note)));
+    }
+
+    #[test]
     fn live_nodes_are_ordered_by_events_not_by_kind() {
         let mut live = LiveTurn::default();
-        live.apply(&AgentEvent::ReasoningDelta {
+        live.apply(AgentEvent::ReasoningDelta {
             text: "first".to_owned(),
         });
-        live.apply(&AgentEvent::Notice {
+        live.apply(AgentEvent::Notice {
             text: "network retry".to_owned(),
         });
-        live.apply(&AgentEvent::ToolCall {
+        live.apply(AgentEvent::ToolCall {
             id: "t1".to_owned(),
             name: "shell".to_owned(),
             arguments: "{}".to_owned(),
             args: serde_json::json!({}),
         });
-        live.apply(&AgentEvent::Notice {
+        live.apply(AgentEvent::Notice {
             text: "after tool".to_owned(),
         });
         assert_eq!(
             live.nodes,
             vec![
                 LiveNode::Reasoning,
-                LiveNode::Note(0),
+                LiveNode::Note("network retry".into()),
                 LiveNode::Tool(0),
-                LiveNode::Note(1)
+                LiveNode::Note("after tool".into())
             ]
         );
     }
 
     #[test]
     fn durations_and_live_descriptions_match_the_working_line() {
-        assert_eq!(format_duration(0.6), "1s");
-        assert_eq!(format_duration(59.0), "59s");
-        assert_eq!(format_duration(61.0), "1m 1s");
-        assert_eq!(format_duration(3605.0), "1h 0m");
+        assert_eq!(crate::Elapsed(0.6).to_string(), "1s");
+        assert_eq!(crate::Elapsed(59.0).to_string(), "59s");
+        assert_eq!(crate::Elapsed(61.0).to_string(), "1m 1s");
+        assert_eq!(crate::Elapsed(3605.0).to_string(), "1h 0m");
         let items = vec![user("question", 0, false), tool("a", 2.0, None)];
         let trailing = work_runs(&items);
         let live = LiveTurn {
@@ -6459,6 +6872,36 @@ mod tests {
         };
         assert_eq!(live_description(&[], &reasoning, None, Language::English), "Thinking");
         assert_eq!(live_description(&[], &idle, None, Language::Chinese), "正在工作");
+    }
+
+    #[test]
+    fn only_the_latest_failed_receipt_offers_retry() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, false);
+        let items = [
+            text_user("first", 0),
+            turn_end("error"),
+            text_user("second", 1),
+            turn_end("error"),
+        ];
+        let (_, _, shapes) = render_find_frame(
+            &ctx,
+            &items,
+            &mut ConversationUiState::default(),
+            FindFrame::new(500.0, 0.0, 72.0),
+            None,
+            vec![],
+            None,
+        );
+        assert_eq!(
+            shapes
+                .iter()
+                .filter(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "Try again"))
+                .count(),
+            1
+        );
+        assert!(std::ptr::eq(retry_source(&items).unwrap(), &items[2]));
     }
 
     #[test]
@@ -6544,17 +6987,17 @@ mod tests {
         let fold_allocation = structure.folded.as_ptr();
         let started = std::time::Instant::now();
         structure.prepare(&items);
-        let warm = started.elapsed();
+        let unchanged = started.elapsed();
+        let mut uncached_runs = Vec::new();
+        let mut uncached_folded = Vec::new();
         let started = std::time::Instant::now();
-        let uncached_runs = work_runs(&items);
-        let uncached_folded = folded_turns(&items);
+        group_history(&items, &mut uncached_runs, &mut uncached_folded);
         eprintln!(
-            "20,001 work turns: cold topology {:?}; unchanged validation {:?}; uncached traversal {:?}",
-            cold,
-            warm,
+            "20,001 work turns: cold topology {cold:?}; unchanged validation {unchanged:?}; uncached traversal {:?}",
             started.elapsed()
         );
-        assert_eq!(uncached_runs.len(), structure.runs.len());
+        assert_eq!(uncached_runs, structure.runs);
+        assert!(structure.runs.is_empty(), "folded turns need no second run index");
         assert_eq!(uncached_folded.len(), structure.folded.len());
         assert_eq!(structure.rebuilds, 1);
         assert_eq!(structure.runs.as_ptr(), run_allocation);
@@ -6595,7 +7038,7 @@ mod tests {
         structure.prepare(&items);
         assert_eq!(structure.rebuilds, 3);
         assert_eq!(structure.folded[0].stopped, 1);
-        let answer = structure.folded[0].answer;
+        let answer = structure.folded[0].end;
         if let ConvItem::Assistant { final_reply, .. } = &mut items[answer] {
             *final_reply = false;
         }
@@ -6657,7 +7100,9 @@ mod tests {
         let middle = frame(0.15, Some(0.11));
         assert_eq!(start.0, middle.0, "fade must not move the row hit target");
         assert!((start.1 - 0.8 * 0.55).abs() < 0.001);
-        assert!((middle.1 - 0.8 * 0.94375).abs() < 0.001);
+        // The arrival curve is the app's one entrance `motion::ease` at half the settle clock.
+        let half = 0.55 + 0.45 * barehand_ui::motion::ease(0.5);
+        assert!((middle.1 - 0.8 * half).abs() < 0.001);
         assert!(start.2 < middle.2);
         assert_eq!(
             start.3,
@@ -6725,6 +7170,9 @@ mod tests {
         assert!(
             at(barehand_ui::motion::SETTLE_SECONDS * 0.5) > 0.55 && at(barehand_ui::motion::SETTLE_SECONDS * 0.5) < 1.0
         );
+        // Arriving rows ride the app's one entrance curve, sampled at the same clock.
+        let half = 0.55 + 0.45 * barehand_ui::motion::ease(0.5);
+        assert!((at(barehand_ui::motion::SETTLE_SECONDS * 0.5) - half).abs() < 0.001);
         assert!((at(barehand_ui::motion::SETTLE_SECONDS) - 1.0).abs() < 0.001);
         assert!((at(5.0) - 1.0).abs() < 0.001);
         assert!(at(-1.0) >= 0.54);
@@ -6784,6 +7232,420 @@ mod tests {
     }
 
     #[test]
+    fn working_header_counts_fade_in_and_dissolve_between_values() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, true);
+        let palette = Palette::light();
+        let id = Id::unique("header-counts-test");
+        // The counts are the only header text painted with an override ink (the label keeps the
+        // galley colour); pair each piece of text with that ink.
+        let counts = |time: f64, value: &str| -> Vec<(String, Color32)> {
+            let input = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 300.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                draw_work_header(ui, "Working", value, true, 400.0, palette, id);
+            });
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.fallback_color != Color32::PLACEHOLDER => {
+                        Some((text.galley.text().to_owned(), text.fallback_color))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        assert!(counts(0.0, "").is_empty(), "no elapsed time to show yet");
+        // The elapsed value appears mid-fade rather than at full strength.
+        let enter = f64::from(barehand_ui::motion::ENTER_SECONDS);
+        let start = counts(0.1, " · 1s");
+        let mid = counts(0.1 + enter * 0.5, " · 1s");
+        assert!(
+            mid.iter()
+                .any(|(text, ink)| text == " · 1s" && ink.a() > start[0].1.a() && ink.a() < 255),
+            "the first elapsed value fades in: start={start:?} mid={mid:?}"
+        );
+        let settled = counts(0.1 + enter, " · 1s");
+        assert!(
+            settled
+                .iter()
+                .any(|(text, ink)| text == " · 1s" && *ink == palette.faint),
+            "the value settles on the faint ink: {settled:?}"
+        );
+        // A new value dissolves over the one it replaces: the old text is still there, fading.
+        let change = 0.1 + enter + 0.02;
+        counts(change, " · 2s");
+        let dissolve = counts(change + 0.02, " · 2s");
+        assert!(
+            dissolve.iter().any(|(text, _)| text == " · 2s"),
+            "the new value is painted at once underneath: {dissolve:?}"
+        );
+        assert!(
+            dissolve
+                .iter()
+                .any(|(text, ink)| text == " · 1s" && ink.a() > 0 && ink.a() < 255),
+            "the replaced value fades out over it: {dissolve:?}"
+        );
+        let mut rest = dissolve;
+        for step in 1..=14 {
+            rest = counts(change + 0.02 + step as f64 * 0.02, " · 2s");
+        }
+        assert!(
+            rest.iter().all(|(text, _)| text != " · 1s")
+                && rest.iter().any(|(text, ink)| text == " · 2s" && *ink == palette.faint),
+            "only the current value remains once the dissolve settles: {rest:?}"
+        );
+        barehand_ui::motion::set_enabled(&ctx, false);
+    }
+
+    #[test]
+    fn a_fading_bubble_action_button_fades_its_plate_with_its_glyph() {
+        let ctx = egui::Context::default();
+        // Hover snaps off so the only opacity difference is the row's own reveal.
+        barehand_ui::motion::set_enabled(&ctx, false);
+        let palette = Palette::light();
+        let rect = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::splat(24.0));
+        let point = rect.center();
+        let plates = |opacity: f32| -> Vec<u8> {
+            let input = egui::RawInput {
+                events: vec![egui::Event::PointerMoved(point)],
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let response = ui.interact(rect, Id::unique("action-row-button"), Sense::click());
+                paint_action_button(ui, rect, &response, palette, opacity);
+            });
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(plate) if plate.rect.width() <= rect.width() + 0.01 => Some(plate.fill.a()),
+                    _ => None,
+                })
+                .collect()
+        };
+        // The first frame registers the widget; the second resolves the hover against it.
+        plates(1.0);
+        let full = plates(1.0);
+        assert!(
+            full.contains(&palette.hover.a()),
+            "a hovered quiet action button paints its plate whole: {full:?}"
+        );
+        let faded = plates(0.5);
+        assert!(
+            faded.contains(&palette.hover.gamma_multiply(0.5).a()) && !faded.contains(&palette.hover.a()),
+            "the plate fades with the row's reveal instead of popping ahead of the glyph: {faded:?}"
+        );
+        barehand_ui::motion::set_enabled(&ctx, true);
+    }
+
+    #[test]
+    fn a_tool_node_status_crossfades_between_running_failed_and_done() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, true);
+        let palette = Palette::light();
+        let base_id = Id::unique("tool-state-test");
+        let symbol = test_symbol("t-state");
+        let args = serde_json::json!({"description": "Run the tests"});
+        let failed = ToolResultInfo {
+            exit_code: Some(1),
+            result: "boom".into(),
+            ..Default::default()
+        };
+        let mut state = ConversationUiState::default();
+        type Dots = Vec<(Color32, Color32)>;
+        type Labels = Vec<(String, Color32)>;
+        let frame = |time: f64, running: bool, state: &mut ConversationUiState| -> (Dots, Labels) {
+            let input = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 400.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                draw_tool(
+                    ui,
+                    ToolRow {
+                        id: symbol,
+                        name: "run_command",
+                        args: &args,
+                        result: if running { None } else { Some(&failed) },
+                        live_output: running.then_some(""),
+                    },
+                    400.0,
+                    palette,
+                    Language::English,
+                    base_id,
+                    state,
+                );
+            });
+            output.textures_delta.clear();
+            let circles = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Circle(circle) if circle.radius <= 4.0 => Some((circle.fill, circle.stroke.color)),
+                    _ => None,
+                })
+                .collect();
+            let texts = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.fallback_color)),
+                    _ => None,
+                })
+                .collect();
+            (circles, texts)
+        };
+        // Running: the disc and ring are the live pink, and the status reads "Running".
+        let (running, running_text) = frame(0.0, true, &mut state);
+        assert!(
+            running.iter().any(|(fill, _)| *fill == palette.pink)
+                && running.iter().any(|(_, stroke)| *stroke == palette.pink),
+            "a running node shows its pink disc: {running:?}"
+        );
+        assert!(running_text.iter().any(|(text, _)| text == "Running"));
+        // The step fails: retarget on the switch frame, then sample a mid-crossfade frame where
+        // red is partial, pink has not gone, and both status galleys carry partial alpha.
+        let _ = frame(0.02, false, &mut state);
+        let (switching, switching_text) = frame(0.04, false, &mut state);
+        let partial = |color: Color32| color.a() > 0 && color.a() < 255;
+        assert!(
+            switching
+                .iter()
+                .any(|(fill, _)| partial(*fill) && fill.b() == fill.g() && fill.r() > fill.g()),
+            "the failed disc eases in: {switching:?}"
+        );
+        assert!(
+            switching.iter().any(|(fill, _)| partial(*fill) && fill.b() > fill.g()),
+            "the running disc eases out: {switching:?}"
+        );
+        assert!(
+            switching_text
+                .iter()
+                .any(|(text, ink)| text == "Running" && partial(*ink)),
+            "outgoing 'Running' status galley is still painted while fading: {switching_text:?}"
+        );
+        assert!(
+            switching_text
+                .iter()
+                .any(|(text, ink)| text == "Exit 1" && partial(*ink)),
+            "incoming 'Exit 1' status galley crossfades in rather than snapping: {switching_text:?}"
+        );
+        let mut settled = switching;
+        let mut settled_text = switching_text;
+        for step in 1..=12 {
+            let next = frame(0.04 + step as f64 * 0.02, false, &mut state);
+            settled = next.0;
+            settled_text = next.1;
+        }
+        assert!(
+            settled.iter().any(|(fill, _)| *fill == palette.red)
+                && settled.iter().any(|(_, stroke)| *stroke == palette.red),
+            "the failed node settles on red: {settled:?}"
+        );
+        assert!(
+            !settled.iter().any(|(fill, _)| fill.a() > 0 && fill.b() > fill.g()),
+            "the running pink is gone once the step failed: {settled:?}"
+        );
+        assert!(
+            settled_text.iter().all(|(text, _)| text != "Running")
+                && settled_text
+                    .iter()
+                    .any(|(text, ink)| text == "Exit 1" && ink.a() == 255),
+            "only the settled status text remains at full strength after the crossfade: {settled_text:?}"
+        );
+        barehand_ui::motion::set_enabled(&ctx, false);
+    }
+
+    #[test]
+    fn live_work_fold_eases_its_body_height_on_open_and_close() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, true);
+        let mut live = LiveTurn::default();
+        for index in 0..4 {
+            live.apply(AgentEvent::Notice {
+                text: format!("Working notice line {index} with measurable height"),
+            });
+        }
+        let items: Vec<ConvItem> = Vec::new();
+        let mut state = ConversationUiState::default();
+        let frame = |time: f64, state: &mut ConversationUiState| {
+            render_find_frame(
+                &ctx,
+                &items,
+                state,
+                FindFrame::new(500.0, 0.0, 0.0).at_time(time),
+                Some(&live),
+                Vec::new(),
+                None,
+            )
+            .0
+        };
+        let open_bottom = frame(0.0, &mut state);
+        // Simulate the auto-fold/manual flip closing the live work group.
+        state.live_work_open = false;
+        let _ = frame(0.03, &mut state); // transition start frame (`progress == 1.0`)
+        let first_step = frame(0.06, &mut state);
+        let second_step = frame(0.09, &mut state);
+        let third_step = frame(0.12, &mut state);
+        let closed_bottom = frame(0.45, &mut state);
+        assert!(
+            open_bottom > closed_bottom + 40.0,
+            "open body has real height above the collapsed header: open={open_bottom} closed={closed_bottom}"
+        );
+        assert!(
+            first_step < open_bottom - 1.0
+                && first_step > closed_bottom + 1.0
+                && second_step < first_step - 1.0
+                && second_step > closed_bottom + 1.0
+                && third_step < second_step - 1.0
+                && third_step >= closed_bottom,
+            "fold height eases smoothly rather than cutting: open={open_bottom} t1={first_step} t2={second_step} t3={third_step} closed={closed_bottom}"
+        );
+        barehand_ui::motion::set_enabled(&ctx, false);
+    }
+
+    #[test]
+    fn working_header_label_dissolves_and_never_squeezes_counts_or_clock() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, true);
+        let palette = Palette::light();
+        let id = Id::unique("header-label-dissolve-test");
+        let header = |time: f64, width: f32, label: &str| -> Vec<(String, egui::Vec2, Color32)> {
+            let input = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, 300.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                draw_work_header(ui, label, " · 12 failed · 3s", true, width, palette, id);
+            });
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => {
+                        Some((text.galley.text().to_owned(), text.galley.size(), text.fallback_color))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let counts_w = |rows: &[(String, egui::Vec2, Color32)]| {
+            rows.iter()
+                .find(|(text, _, _)| text == " · 12 failed · 3s")
+                .map_or(0.0, |(_, size, _)| size.x)
+        };
+        let long_label = "Inspecting every module in the repository and reading every single test file carefully";
+        let wide = header(0.0, 600.0, long_label);
+        let narrow = header(0.02, 240.0, long_label);
+        let label_w = |rows: &[(String, egui::Vec2, Color32)]| {
+            rows.iter()
+                .find(|(text, _, _)| text == long_label)
+                .map_or(0.0, |(_, size, _)| size.x)
+        };
+        assert!(
+            label_w(&narrow) < label_w(&wide) - 50.0,
+            "long label truncates to fit the narrow row"
+        );
+        assert!(
+            label_w(&narrow) <= 240.0 - counts_w(&narrow),
+            "label leaves room for the chevron and counts"
+        );
+        assert!(
+            (counts_w(&narrow) - counts_w(&wide)).abs() < 0.01 && counts_w(&narrow) > 0.0,
+            "counts and clock never shrink when the label gets long"
+        );
+
+        let old_label = "Running unit tests";
+        let new_label = "Editing source files";
+        let _ = header(0.1, 500.0, old_label);
+        let _ = header(0.12, 500.0, new_label);
+        let mid = header(0.13, 500.0, new_label);
+        let t_enter = f64::from(barehand_ui::motion::ENTER_SECONDS);
+        let rest = header(0.13 + t_enter, 500.0, new_label);
+        assert!(
+            mid.iter()
+                .any(|(text, _, ink)| text == old_label && ink.a() > 0 && ink.a() < 255)
+                && mid.iter().any(|(text, _, _)| text == new_label),
+            "header label crossfades between stage sentences: {mid:?}"
+        );
+        assert!(
+            rest.iter().all(|(text, _, _)| text != old_label),
+            "old header label is gone after the dissolve clock settles: {rest:?}"
+        );
+        barehand_ui::motion::set_enabled(&ctx, false);
+    }
+
+    #[test]
+    fn a_failed_turn_receipt_paints_a_red_tinted_rounded_ground_behind_plain_ink() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, false);
+        let palette = Palette::light();
+        let tint = palette.bg.lerp_to_gamma(palette.red, 0.09);
+        let mut icons = IconCache::new();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(500.0);
+            draw_turn_end(
+                ui,
+                &ConvItem::TurnEnd {
+                    status: "error".into(),
+                    summary: "Model request failed with a timeout".into(),
+                    ts: 0.0,
+                },
+                false,
+                500.0,
+                &LogStyle {
+                    palette,
+                    ..test_log_style()
+                },
+                &mut icons,
+                Id::unique("failed-ground-test"),
+            );
+        });
+        output.textures_delta.clear();
+        let ground_index = output.shapes.iter().position(|shape| {
+            matches!(
+                &shape.shape,
+                egui::Shape::Rect(rect)
+                    if rect.fill == tint
+                        && rect.corner_radius.nw == barehand_ui::theme::ROW_RADIUS as u8
+                        && rect.rect.width() > 490.0
+            )
+        });
+        let text_index = output.shapes.iter().position(|shape| {
+            matches!(
+                &shape.shape,
+                egui::Shape::Text(text) if text.galley.text().contains("Model request failed with a timeout")
+            )
+        });
+        assert!(ground_index.is_some(), "the receipt has a low-alpha red rounded ground");
+        let (Some(ground), Some(text)) = (ground_index, text_index) else {
+            panic!("expected both ground and receipt text");
+        };
+        assert!(ground < text, "ground is painted behind the words");
+        assert!(
+            !matches!(&output.shapes[text].shape, egui::Shape::Text(text) if text.fallback_color == palette.red),
+            "the words stay normal ink, not red"
+        );
+        barehand_ui::motion::set_enabled(&ctx, false);
+    }
+
+    #[test]
     fn timeline_headers_share_one_optical_axis_in_both_palettes() {
         let ctx = egui::Context::default();
         fonts::install(&ctx);
@@ -6800,7 +7662,7 @@ mod tests {
                         ui,
                         &ReasoningNode {
                             text: "Fixture",
-                            summary: false,
+                            phases: None,
                             open: false,
                             width,
                             id: Id::unique("axis-reasoning"),
@@ -6812,18 +7674,18 @@ mod tests {
                     centers.push(ui.cursor().top() + 11.0);
                     draw_tool(
                         ui,
-                        test_symbol("t1"),
-                        "shell",
-                        &serde_json::json!({"description":"检查 alignment", "command":"pwd"}),
-                        Some(&ToolResultInfo {
-                            result: "ok".into(),
-                            exit_code: Some(0),
-                            killed: false,
-                            cancelled: false,
-                        }),
-                        None,
-                        false,
-                        false,
+                        ToolRow {
+                            id: test_symbol("t1"),
+                            name: "shell",
+                            args: &serde_json::json!({"description":"检查 alignment", "command":"pwd"}),
+                            result: Some(&ToolResultInfo {
+                                result: "ok".into(),
+                                exit_code: Some(0),
+                                killed: false,
+                                cancelled: false,
+                            }),
+                            live_output: None,
+                        },
                         width,
                         palette,
                         Language::English,
@@ -6855,6 +7717,7 @@ mod tests {
     fn find_hit_is_a_weak_wash_on_the_matched_text() {
         let ctx = egui::Context::default();
         fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, false);
         let items = vec![
             text_user("first row", 0),
             ConvItem::Assistant {
@@ -6865,16 +7728,14 @@ mod tests {
         ];
         let mut state = ConversationUiState::default();
         let expected = Palette::light().find_highlight();
-        let (_, _, shapes) = render_with_menu_and_find(
+        let (_, _, shapes) = render_find_frame(
             &ctx,
             &items,
             &mut state,
-            500.0,
-            0.0,
+            FindFrame::new(500.0, 0.0, 72.0),
             None,
             Vec::new(),
             Some(("second", 1, 0)),
-            72.0,
         );
         let washed: Vec<_> = shapes
             .iter()
@@ -6893,13 +7754,96 @@ mod tests {
             "the current match has a text-level scroll target"
         );
 
-        let (_, _, plain) =
-            render_with_menu_and_find(&ctx, &items, &mut state, 500.0, 0.0, None, Vec::new(), None, 72.0);
+        let (_, _, plain) = render_find_frame(
+            &ctx,
+            &items,
+            &mut state,
+            FindFrame::new(500.0, 0.0, 72.0),
+            None,
+            Vec::new(),
+            None,
+        );
         assert!(
             !plain
                 .iter()
                 .any(|shape| { matches!(&shape.shape, egui::Shape::Rect(rect) if rect.fill == expected) })
         );
+    }
+
+    #[test]
+    fn find_highlights_fade_in_and_the_current_match_eases_its_tint() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, true);
+        let items = vec![
+            text_user("first row", 0),
+            ConvItem::Assistant {
+                text: "second row second".into(),
+                ts: 1.0,
+                final_reply: true,
+            },
+        ];
+        let palette = Palette::light();
+        let base = palette.find_highlight();
+        let current = Color32::from_rgba_unmultiplied(
+            palette.amber.r(),
+            palette.amber.g(),
+            palette.amber.b(),
+            palette.select.a(),
+        );
+        let fills = |shapes: &[egui::epaint::ClippedShape]| -> Vec<Color32> {
+            shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(rect) => Some(rect.fill),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut state = ConversationUiState::default();
+        let render = |time: f64, state: &mut ConversationUiState, ordinal: usize| {
+            render_find_frame(
+                &ctx,
+                &items,
+                state,
+                FindFrame::new(500.0, 0.0, 72.0).at_time(time),
+                None,
+                Vec::new(),
+                Some(("second", 1, ordinal)),
+            )
+            .2
+        };
+        let enter = f64::from(barehand_ui::motion::ENTER_SECONDS);
+        // The frame a match first appears paints nothing: the highlight fades in on the entrance
+        // clock instead of flashing on whole.
+        let first = fills(&render(0.0, &mut state, 0));
+        assert!(!first.contains(&base) && !first.contains(&current), "{first:?}");
+        let half = barehand_ui::motion::ease(0.5);
+        let mid = fills(&render(enter * 0.5, &mut state, 0));
+        assert!(mid.contains(&base.gamma_multiply(half)), "{mid:?}");
+        assert!(mid.contains(&current.gamma_multiply(half)), "{mid:?}");
+        let settled = fills(&render(enter, &mut state, 0));
+        assert!(settled.contains(&base), "{settled:?}");
+        assert!(settled.contains(&current), "{settled:?}");
+
+        // Stepping to the other match moves the stronger tint on the control clock: a partial tint
+        // on the first frame, the full stronger amber once it settles.
+        let step = fills(&render(enter + 0.02, &mut state, 1));
+        assert!(
+            step.contains(&base),
+            "the newly current match keeps its base wash: {step:?}"
+        );
+        assert!(
+            !step.contains(&current),
+            "the stronger tint must ease in rather than snap: {step:?}"
+        );
+        let mut tinted = false;
+        for frame in 1..=12 {
+            let shapes = fills(&render(enter + 0.02 + frame as f64 * 0.02, &mut state, 1));
+            tinted |= shapes.contains(&current);
+        }
+        assert!(tinted, "the stronger tint settles on the current match");
+        barehand_ui::motion::set_enabled(&ctx, false);
     }
 
     fn find_highlight_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<Rect> {
@@ -6936,16 +7880,14 @@ mod tests {
             final_reply: true,
         }];
         let mut state = ConversationUiState::default();
-        let (_, _, shapes) = render_with_menu_and_find(
+        let (_, _, shapes) = render_find_frame(
             &ctx,
             &items,
             &mut state,
-            500.0,
-            0.0,
+            FindFrame::new(500.0, 0.0, 72.0),
             None,
             Vec::new(),
             Some(("1", 0, 0)),
-            72.0,
         );
         let highlights = find_highlight_rects(&shapes);
         assert!(!highlights.is_empty(), "the code line is highlighted");
@@ -6984,7 +7926,7 @@ mod tests {
             text_user("question", 0),
             ConvItem::Reasoning {
                 text: "reasoning".into(),
-                summary: true,
+                phases: Some(1),
                 ts: 0.0,
             },
             ConvItem::Assistant {
@@ -7000,18 +7942,16 @@ mod tests {
         ];
         let mut state = ConversationUiState::default();
         let turn = folded_turns(&items).remove(0);
-        assert_eq!(folded_label(&turn, Language::English), "Worked for 3s");
-        state.open_work.insert(turn.key);
-        let (_, _, shapes) = render_with_menu_and_find(
+        assert_eq!(worked_label(&turn, Language::English), "Worked for 3s");
+        state.open_work.insert(turn.turn_key());
+        let (_, _, shapes) = render_find_frame(
             &ctx,
             &items,
             &mut state,
-            500.0,
-            0.0,
+            FindFrame::new(500.0, 0.0, 72.0),
             None,
             Vec::new(),
             Some(("3", 2, 0)),
-            72.0,
         );
         let highlights = find_highlight_rects(&shapes);
         let header = text_shape_rect(&shapes, "Worked for 3s");
@@ -7020,6 +7960,52 @@ mod tests {
         assert!(
             highlights.iter().all(|rect| !rect.intersects(header)),
             "the Worked duration is chrome, not a reply match: {highlights:?}"
+        );
+    }
+
+    #[test]
+    fn steering_between_work_and_a_final_reply_remains_visible_and_searchable() {
+        let items = vec![
+            user("question", 0, false),
+            tool("before", 2.0, None),
+            ConvItem::Steer {
+                text: "keep this instruction".into(),
+                images: Vec::new(),
+                audio: Vec::new(),
+                files: Vec::new(),
+                ts: 3.0,
+            },
+            tool("after", 4.0, None),
+            ConvItem::Assistant {
+                text: "done".into(),
+                ts: 5.0,
+                final_reply: true,
+            },
+            turn_end("replied"),
+        ];
+        let mut state = ConversationUiState::default();
+        reveal_find_target(&items, 2, &mut state);
+        assert!(state.open_steers.contains(&2));
+        assert!(state.open_work.is_empty());
+        assert_eq!(state.structure.runs[0].end, 2);
+        assert_eq!(state.structure.folded[0].start, 3);
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, false);
+        let (_, _, shapes) = render_find_frame(
+            &ctx,
+            &items,
+            &mut state,
+            FindFrame::new(500.0, 0.0, 72.0),
+            None,
+            Vec::new(),
+            Some(("instruction", 2, 0)),
+        );
+        let instruction = text_shape_rect(&shapes, "keep this instruction");
+        assert!(
+            find_highlight_rects(&shapes)
+                .iter()
+                .any(|rect| rect.intersects(instruction))
         );
     }
 
@@ -7042,9 +8028,13 @@ mod tests {
         ];
         let mut state = ConversationUiState::default();
         reveal_find_target(&items, 1, &mut state);
-        assert!(state.open_work.contains("turn-1-3"), "{:?}", state.open_work);
+        assert!(
+            state.open_work.contains(&WorkKey::Turn { start: 1, end: 3 }),
+            "{:?}",
+            state.open_work
+        );
         reveal_find_target(&items, 2, &mut state);
-        assert!(state.open_work.contains("turn-1-3"));
+        assert!(state.open_work.contains(&WorkKey::Turn { start: 1, end: 3 }));
         assert!(state.open_tools.contains(&test_symbol("t1")));
     }
 
@@ -7054,7 +8044,7 @@ mod tests {
             text_user("question", 0),
             ConvItem::Reasoning {
                 text: "needle in thought".into(),
-                summary: false,
+                phases: None,
                 ts: 1.0,
             },
             tool(
@@ -7085,6 +8075,711 @@ mod tests {
         );
     }
 
+    /// A shell-shaped tool item whose header shows a description and whose command is painted in
+    /// the opened body, with the given raw output.
+    fn find_tool_item(id: &str, result: &str) -> ConvItem {
+        ConvItem::Tool {
+            id: test_symbol(id),
+            name: "shell".to_owned(),
+            args: serde_json::json!({"description": "Run the release script", "command": "cargo run --release"}),
+            result: Some(ToolResultInfo {
+                result: result.to_owned(),
+                exit_code: Some(0),
+                ..Default::default()
+            }),
+            ts: 2.0,
+        }
+    }
+
+    /// `[question, tool, "next question"]`: the tool sits alone between two plain user messages,
+    /// its own mid-history tool run, with no folded turn and no trailing live group. Index 1.
+    fn find_tool_items(id: &str, result: &str) -> Vec<ConvItem> {
+        vec![
+            text_user("question", 0),
+            find_tool_item(id, result),
+            text_user("next question", 1),
+        ]
+    }
+
+    /// Open the tool run the fixture places at index 1 (what `reveal_find_target` does for a hit
+    /// in work), so the card body is painted by the normal render path.
+    fn open_find_tool_run(state: &mut ConversationUiState, items: &[ConvItem]) {
+        for run in work_runs(items) {
+            state.open_work.insert(run.run_key());
+        }
+    }
+
+    fn current_find_color() -> Color32 {
+        let palette = Palette::light();
+        Color32::from_rgba_unmultiplied(
+            palette.amber.r(),
+            palette.amber.g(),
+            palette.amber.b(),
+            palette.select.a(),
+        )
+    }
+
+    /// The `find` tuple for the one occurrence of `query` in `items`.
+    fn unique_find_hit(items: &[ConvItem], query: &str) -> (usize, usize) {
+        let mut find = super::super::find::State {
+            open: true,
+            query: query.to_owned(),
+            include_work: true,
+            ..Default::default()
+        };
+        while find.refresh_budgeted(items, usize::MAX) {}
+        assert_eq!(find.counter(), "1/1", "the query must have exactly one occurrence");
+        find.hit().expect("a unique hit resolves")
+    }
+
+    #[test]
+    fn merge_forced_line_keeps_sorted_order_and_skips_duplicates() {
+        let rows = [2usize, 5, 9];
+        assert_eq!(
+            merge_forced_line(rows.into_iter(), Some(0)).collect::<Vec<_>>(),
+            vec![0, 2, 5, 9]
+        );
+        assert_eq!(
+            merge_forced_line(rows.into_iter(), Some(5)).collect::<Vec<_>>(),
+            vec![2, 5, 9]
+        );
+        assert_eq!(
+            merge_forced_line(rows.into_iter(), Some(7)).collect::<Vec<_>>(),
+            vec![2, 5, 7, 9]
+        );
+        assert_eq!(
+            merge_forced_line(rows.into_iter(), Some(20)).collect::<Vec<_>>(),
+            vec![2, 5, 9, 20]
+        );
+        assert_eq!(
+            merge_forced_line(rows.into_iter(), None).collect::<Vec<_>>(),
+            vec![2, 5, 9]
+        );
+        assert_eq!(merge_forced_line([].into_iter(), Some(3)).collect::<Vec<_>>(), vec![3]);
+    }
+
+    #[test]
+    fn find_materializes_a_distant_virtualized_tool_output_line_without_painting_the_whole_output() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, false);
+        let mut output = String::new();
+        for line in 0..4_000 {
+            if line == 3_850 {
+                output.push_str("distant token targetlineunique here\n");
+            } else {
+                output.push_str(&format!("output line {line} with ordinary text\n"));
+            }
+        }
+        let items = find_tool_items("late-find", &output);
+        let (find_target, ordinal) = unique_find_hit(&items, "targetlineunique");
+        assert_eq!(find_target, 1);
+        let token = "distant token targetlineunique here";
+        let mut state = ConversationUiState::default();
+        state.open_tools.insert(test_symbol("late-find"));
+        open_find_tool_run(&mut state, &items);
+        // Lay the card out once to learn where its run header lands, then put that header near the
+        // top of the 600-point viewport for the find frame: the target output line is thousands
+        // of points below it, outside the bands the card normally paints. (The warm-up render
+        // itself is at the bottom of the big card, where the line is inside the bands.)
+        let _ = render_with_menu(&ctx, &items, &mut state, 500.0, 0.0, None, Vec::new());
+        let tool_top = state.item_content_top(find_target).expect("item top laid out");
+        let origin_y = 20.0 - tool_top + 12.0;
+        // A find frame with no target at this origin must not paint the distant line: the line is
+        // outside the virtualized bands, so only the forced target can bring it in.
+        let (_, _, no_find_shapes) = render_find_frame(
+            &ctx,
+            &items,
+            &mut state,
+            FindFrame::new(500.0, origin_y, 72.0),
+            None,
+            Vec::new(),
+            None,
+        );
+        assert!(
+            !no_find_shapes
+                .iter()
+                .any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text().contains("targetlineunique"))),
+            "the distant line must be outside the virtualized bands without find"
+        );
+        let (_, _, shapes) = render_find_frame(
+            &ctx,
+            &items,
+            &mut state,
+            FindFrame::new(500.0, origin_y, 72.0),
+            None,
+            Vec::new(),
+            Some(("targetlineunique", find_target, ordinal)),
+        );
+        // The forced line is far below the clip, so its Label emits no text shape; its highlight
+        // and the recorded target rect are the proof that the line was materialized and located.
+        let current = current_find_color();
+        let strong: Vec<Rect> = shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.fill == current => Some(rect.rect),
+                _ => None,
+            })
+            .collect();
+        // Only highlights that fall inside the viewport are painted; the target rect is the
+        // record the overlay computes even when the match is offscreen.
+        let exact = state
+            .find_target_rect
+            .expect("the distant match resolves an exact text rectangle");
+        assert!(
+            exact.width() > 0.0 && exact.width() < 400.0,
+            "target rect {exact:?} must cover the token glyphs, not a whole block"
+        );
+        // The target line is the token line, thousands of points below the card header: the
+        // header's description box is near the top of the viewport, while the target is far below.
+        let header = text_shape_rect(&shapes, "Run the release script");
+        assert!(
+            exact.top() > header.bottom() + 1000.0,
+            "target {exact:?} must be the distant output line, not the header {header:?}"
+        );
+        let row = 20.0; // TOOL_LINE_HEIGHT
+        assert!(
+            strong.iter().all(|rect| rect.top() >= header.bottom()),
+            "no strong highlight on the header: {strong:?}"
+        );
+        let _ = (token, row);
+        // Virtualization stays: only the band rows plus the one forced line are painted, not the
+        // thousands of logical lines in the card.
+        let painted_lines = shapes
+            .iter()
+            .filter(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text().starts_with("output line ")))
+            .count();
+        assert!(
+            painted_lines < 50,
+            "the card must not paint the whole output, painted {painted_lines} lines"
+        );
+        // The header and command are painted and searchable too, but the target is the distant
+        // output line, thousands of points below them.
+        let header = text_shape_rect(&shapes, "Run the release script");
+        assert!(
+            header.bottom() < exact.top(),
+            "the target is below the item header: {exact:?} vs {header:?}"
+        );
+    }
+
+    #[test]
+    fn find_maps_a_bare_tool_name_hit_once_so_ordinal_one_is_the_first_output_hit() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, false);
+        let mut output = String::new();
+        for line in 0..5_100 {
+            if line == 5_000 {
+                output.push_str("needle on the five-thousandth line\n");
+            } else {
+                output.push_str(&format!("ordinary output row {line}\n"));
+            }
+        }
+        // Neither description nor command: the header is the bare tool name "needle".
+        let items = vec![
+            text_user("look", 0),
+            ConvItem::Tool {
+                id: test_symbol("bare-needle-find"),
+                name: "needle".to_owned(),
+                args: serde_json::json!({}),
+                result: Some(ToolResultInfo {
+                    result: output,
+                    exit_code: Some(0),
+                    ..Default::default()
+                }),
+                ts: 1.0,
+            },
+        ];
+        let mut find = super::super::find::State {
+            open: true,
+            query: "needle".into(),
+            include_work: true,
+            ..Default::default()
+        };
+        while find.refresh_budgeted(&items, usize::MAX) {}
+        assert_eq!(find.counter(), "1/2", "bare name header plus one output match");
+        find.next();
+        let (item_index, ordinal) = find.hit().expect("second hit resolves");
+        assert_eq!((item_index, ordinal), (1, 1));
+
+        // Direct mapping through the helper `render` uses: name counted once, not twice.
+        let mapped = find_tool_output_target(
+            &super::super::find::Query::new("needle"),
+            item_index,
+            ordinal,
+            &items[item_index],
+            true,
+        )
+        .expect("ordinal 1 maps to the first output hit, not swallowed by a second name slot");
+        assert_eq!((mapped.line, mapped.occurrence), (5_000, 0));
+
+        let mut state = ConversationUiState::default();
+        reveal_find_target(&items, item_index, &mut state);
+        let _ = render_with_menu(&ctx, &items, &mut state, 500.0, 0.0, None, Vec::new());
+        let item_top = state.item_content_top(item_index).expect("item top laid out");
+        let origin_y = 20.0 - item_top;
+        let (_, _, _) = render_find_frame(
+            &ctx,
+            &items,
+            &mut state,
+            FindFrame::new(500.0, origin_y, 72.0),
+            None,
+            Vec::new(),
+            Some(("needle", item_index, ordinal)),
+        );
+        let exact = state
+            .find_target_rect
+            .expect("distant bare-tool output hit resolves exact rect");
+        let screen_top = state.item_top(item_index).expect("item screen top");
+        assert!(
+            exact.width() > 0.0 && exact.width() < 200.0,
+            "target rect covers glyphs: {exact:?}"
+        );
+        assert!(
+            exact.top() > screen_top + 80_000.0,
+            "target {exact:?} is line 5000 of output, far below the header at {screen_top}"
+        );
+    }
+
+    #[test]
+    fn find_forces_a_multiline_query_near_the_end_of_virtualized_output() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, false);
+        let mut output = String::new();
+        for line in 0..5_000 {
+            if line == 4_988 {
+                output.push_str("prefix alpha\n");
+            } else if line == 4_989 {
+                output.push_str("beta suffix\n");
+            } else {
+                output.push_str(&format!("ordinary output row {line}\n"));
+            }
+        }
+        let items = find_tool_items("multiline-late-find", &output);
+        let mut find = super::super::find::State {
+            open: true,
+            query: "alpha\nbeta".into(),
+            include_work: true,
+            ..Default::default()
+        };
+        while find.refresh_budgeted(&items, usize::MAX) {}
+        assert_eq!(find.counter(), "1/1", "cross-line match inside output counts once");
+        let (item_index, ordinal) = find.hit().expect("multiline hit resolves");
+        assert_eq!((item_index, ordinal), (1, 0));
+
+        let mapped = find_tool_output_target(
+            &super::super::find::Query::new("alpha\nbeta"),
+            item_index,
+            ordinal,
+            &items[item_index],
+            true,
+        )
+        .expect("multiline query maps to its starting output line");
+        assert_eq!((mapped.line, mapped.range), (4_988, Some((7, 12))));
+
+        let mut state = ConversationUiState::default();
+        state.open_tools.insert(test_symbol("multiline-late-find"));
+        open_find_tool_run(&mut state, &items);
+        let _ = render_with_menu(&ctx, &items, &mut state, 500.0, 0.0, None, Vec::new());
+        let item_top = state.item_content_top(item_index).expect("item top laid out");
+        let origin_y = 20.0 - item_top;
+        let (_, _, _) = render_find_frame(
+            &ctx,
+            &items,
+            &mut state,
+            FindFrame::new(500.0, origin_y, 72.0),
+            None,
+            Vec::new(),
+            Some(("alpha\nbeta", item_index, ordinal)),
+        );
+        let exact = state
+            .find_target_rect
+            .expect("multiline match produces an exact target rectangle on its starting line");
+        assert!(
+            exact.width() > 10.0 && exact.width() < 120.0,
+            "target rect covers the 'alpha' portion glyphs: {exact:?}"
+        );
+        assert!(
+            exact.top() > state.item_top(item_index).unwrap_or_default() + 80_000.0,
+            "target {exact:?} is the distant starting line, not the card header near {item_top}"
+        );
+    }
+
+    #[test]
+    fn find_current_match_ignores_earlier_visible_matches_in_incomplete_virtualized_output() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, false);
+        // Two early lines match near the top of the card, and one line far below carries a long
+        // phrase that crosses a wrap boundary inside the narrow output column. The card paints
+        // only the viewport band plus the forced target, so the global ordinal among the painted
+        // shapes (0 = first early line) differs from the search ordinal (2 = the distant line).
+        let output = concat!(
+            "match early one\n",
+            "match early two\n",
+            "filler line\nfiller line\nfiller line\nfiller line\nfiller line\n",
+            "prefix words then wrapped phrase that is deliberately long enough that it cannot ",
+            "fit on a single visual row inside the narrow output column of this card x"
+        );
+        let query = "wrapped phrase that is deliberately long enough";
+        let items = find_tool_items("wrapped-find", output);
+        let mut find = super::super::find::State {
+            open: true,
+            query: query.into(),
+            include_work: true,
+            ..Default::default()
+        };
+        while find.refresh_budgeted(&items, usize::MAX) {}
+        assert_eq!(
+            find.counter(),
+            "1/1",
+            "only the distant line carries the wrapped phrase"
+        );
+        let (find_target, ordinal) = find.hit().expect("the wrapped occurrence resolves");
+        assert_eq!((find_target, ordinal), (1, 0));
+
+        let mut state = ConversationUiState::default();
+        state.open_tools.insert(test_symbol("wrapped-find"));
+        open_find_tool_run(&mut state, &items);
+        let _ = render_with_menu(&ctx, &items, &mut state, 320.0, 0.0, None, Vec::new());
+        let top = state.item_content_top(find_target).expect("item top laid out");
+        let origin_y = 20.0 - top + 12.0;
+        let (_, _, shapes) = render_find_frame(
+            &ctx,
+            &items,
+            &mut state,
+            FindFrame::new(320.0, origin_y, 72.0),
+            None,
+            Vec::new(),
+            Some((query, find_target, ordinal)),
+        );
+        let current = current_find_color();
+        let strong: Vec<Rect> = shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.fill == current => Some(rect.rect),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !strong.is_empty(),
+            "the distant occurrence is highlighted strongly: {strong:?}"
+        );
+        let early = text_shape_rect(&shapes, "match early one");
+        assert!(
+            strong.iter().all(|rect| rect.top() >= early.bottom()),
+            "the strong highlight must not fall on the early visible lines: {strong:?} vs {early:?}"
+        );
+        // The wrapped phrase spans more than one visual row; its highlight covers every row and
+        // the recorded target rect is the union the app centers.
+        let exact = state
+            .find_target_rect
+            .expect("the wrapped match resolves an exact text rectangle");
+        assert!(
+            exact.top() >= early.bottom(),
+            "the target rect is on the distant wrapped line"
+        );
+        assert!(
+            strong.iter().all(|rect| rect.width() < 320.0),
+            "the highlight covers the glyphs, not a whole block: {strong:?}"
+        );
+        // The wrapped phrase spans rows: the highlight is split across one visual row per
+        // wrapped segment, at distinct tops, all beyond the early visible lines. The recorded
+        // target rect is the first segment's rect (the app centers the match from its top).
+        let rows: std::collections::HashSet<i32> = strong
+            .iter()
+            .filter(|rect| rect.top() >= exact.top() - 0.5)
+            .map(|rect| (rect.top() * 2.0) as i32)
+            .collect();
+        assert!(
+            rows.len() >= 2,
+            "the wrapped phrase highlights its visual rows: strong {strong:?}, target {exact:?}"
+        );
+    }
+
+    #[test]
+    fn repeated_tool_lines_have_distinct_highlights_even_when_the_galley_is_shared() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, false);
+        let items = find_tool_items("same-line", &"中文 repeat\n".repeat(1_000));
+        let mut state = ConversationUiState::default();
+        reveal_find_target(&items, 1, &mut state);
+        for ordinal in [0, 2, 950] {
+            let (_, _, shapes) = render_find_frame(
+                &ctx,
+                &items,
+                &mut state,
+                FindFrame::new(500.0, 0.0, 72.0),
+                None,
+                vec![],
+                Some(("repeat", 1, ordinal)),
+            );
+            let row = state.find_output_painted.as_ref().expect("target row");
+            let target = state
+                .find_target_rect
+                .expect("a repeated match still gets its own target");
+            assert!(
+                (target.top() - row.pos.y).abs() < 2.0,
+                "{ordinal}: {target:?} vs {:?}",
+                row.pos
+            );
+            let strong = shapes
+                .iter()
+                .filter(|shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.fill == current_find_color()))
+                .count();
+            assert_eq!(
+                strong,
+                usize::from(ordinal != 950),
+                "each visible target should be painted once"
+            );
+        }
+    }
+
+    #[test]
+    fn find_unpainted_output_target_does_not_pick_a_visible_occurrence_as_current() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, false);
+        let current_fill = current_find_color();
+        let output = "match early one\nmatch early two";
+        let items = find_tool_items("closed-find", output);
+        let mut find = super::super::find::State {
+            open: true,
+            query: "match".into(),
+            include_work: true,
+            ..Default::default()
+        };
+        while find.refresh_budgeted(&items, usize::MAX) {}
+        assert_eq!(find.counter(), "1/2", "two matches in the output only");
+        let (find_target, ordinal) = find.hit().expect("first occurrence resolves");
+        let mut state = ConversationUiState::default();
+        // The card stays closed: the target line is not painted, so nothing may become current.
+        let (_, _, shapes) = render_find_frame(
+            &ctx,
+            &items,
+            &mut state,
+            FindFrame::new(500.0, 0.0, 72.0),
+            None,
+            Vec::new(),
+            Some(("match", find_target, ordinal)),
+        );
+        let current = current_find_color();
+        assert!(
+            !shapes
+                .iter()
+                .any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.fill == current)),
+            "a closed card paints no strong highlight"
+        );
+        // A header/command hit is not a virtualized output target: once the card is open, the
+        // command match is painted normally. With a query that occurs in the command
+        // ("cargo run --release") and in the output's first line, the command occurrence is the
+        // first search occurrence, and the explicit target must take the current highlight on
+        // the command, not on the visible output line.
+        // "run --release" occurs only in the command (the description says "release script"),
+        // so ordinal 0 is the command body and the explicit target must be None for it.
+        let command_query = "run --release";
+        let mut command_find = super::super::find::State {
+            open: true,
+            query: command_query.into(),
+            include_work: true,
+            ..Default::default()
+        };
+        while command_find.refresh_budgeted(&items, usize::MAX) {}
+        let (command_target, command_ordinal) = command_find.hit().expect("the command occurrence resolves");
+        assert_eq!((command_target, command_ordinal), (1, 0));
+        state.open_tools.insert(test_symbol("closed-find"));
+        open_find_tool_run(&mut state, &items);
+        let (_, _, shapes) = render_find_frame(
+            &ctx,
+            &items,
+            &mut state,
+            FindFrame::new(500.0, 0.0, 72.0),
+            None,
+            Vec::new(),
+            Some((command_query, command_target, command_ordinal)),
+        );
+        let command = text_shape_rect(&shapes, "cargo run --release");
+        let exact = state.find_target_rect.expect("the command match resolves");
+        assert!(
+            exact.intersects(command),
+            "a command hit is painted normally: {exact:?} vs {command:?}"
+        );
+        let strong: Vec<Rect> = shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.fill == current_fill => Some(rect.rect),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            strong.iter().all(|rect| rect.intersects(command) || rect.top() < 0.0),
+            "the strong highlight follows the command occurrence, not the visible output: {strong:?}"
+        );
+    }
+
+    #[test]
+    fn find_target_in_a_hidden_group_paints_the_card_once_and_keeps_auto_ids_stable() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, false);
+        let mut output = String::new();
+        for line in 0..2_000 {
+            if line == 1_950 {
+                output.push_str("hidden group lineunique\n");
+            } else {
+                output.push_str(&format!("ordinary output {line}\n"));
+            }
+        }
+        // `[question, assistant(work), tool, assistant(work), final, next question]`: items 1..5
+        // form a folded turn [1, 5) whose tool index is 2 inside the turn body.
+        let items = vec![
+            text_user("question", 0),
+            ConvItem::Assistant {
+                text: "working".into(),
+                ts: 1.5,
+                final_reply: false,
+            },
+            find_tool_item("hidden-find", &output),
+            ConvItem::Assistant {
+                text: "reasoning step".into(),
+                ts: 2.5,
+                final_reply: false,
+            },
+            ConvItem::Assistant {
+                text: "answer".into(),
+                ts: 4.0,
+                final_reply: true,
+            },
+            text_user("next question", 1),
+        ];
+        let (find_target, _) = unique_find_hit(&items, "lineunique");
+        assert_eq!(find_target, 2);
+        let mut state = ConversationUiState::default();
+        // What the app does for a find hit in work: open the folded turn and the tool card.
+        reveal_find_target(&items, find_target, &mut state);
+        assert!(state.open_tools.contains(&test_symbol("hidden-find")));
+        // Warm up at the top of the document so the card's open height is cached, then scroll the
+        // group far above the viewport. The open group still folds its body in; without a find
+        // target the card's own offscreen skip would fire (height cached + outside the bands).
+        let _ = render_with_menu(&ctx, &items, &mut state, 500.0, 0.0, None, Vec::new());
+        let origin_y = -3_000.0;
+        let (_, _, plain) = render_find_frame(
+            &ctx,
+            &items,
+            &mut state,
+            FindFrame::new(500.0, origin_y, 72.0),
+            None,
+            Vec::new(),
+            None,
+        );
+        assert!(
+            !plain.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "hidden group lineunique")),
+            "the offscreen card was skipped without find"
+        );
+        let (_, _, hidden) = render_find_frame(
+            &ctx,
+            &items,
+            &mut state,
+            FindFrame::new(500.0, origin_y, 72.0),
+            None,
+            Vec::new(),
+            Some(("lineunique", find_target, 0)),
+        );
+        let hidden_exact = state
+            .find_target_rect
+            .expect("a target in an offscreen card still resolves its line");
+        // The forced line is laid out far below the clip (no text shape emitted), but its target
+        // rect is recorded and is not the item header: it lies hundreds of points down from it.
+        let item_top = state.item_top(find_target).expect("item top");
+        assert!(
+            hidden_exact.top() > item_top + 1_000.0,
+            "target {hidden_exact:?} must be the distant line, not the header near {item_top}"
+        );
+        let _ = hidden;
+        // Auto-id stability: with the card in a history position (painted by `history_tool`) and
+        // no target, the output rows are numbered from the header; with the forced line merged
+        // in, the row above and below keep their place in that sequence (merging sorts the one
+        // extra index, and `skip_ahead_auto_ids` stays sequential). egui itself panics on
+        // duplicate auto-ids, and the header/command rows are painted with the same ids.
+        let control_items = find_tool_items("auto-id", &output);
+        let mut plain_state = ConversationUiState::default();
+        plain_state.open_tools.insert(test_symbol("auto-id"));
+        open_find_tool_run(&mut plain_state, &control_items);
+        let mut find_state = ConversationUiState::default();
+        find_state.open_tools.insert(test_symbol("auto-id"));
+        open_find_tool_run(&mut find_state, &control_items);
+        let (_, _, plain_shapes) = render_find_frame(
+            &ctx,
+            &control_items,
+            &mut plain_state,
+            FindFrame::new(500.0, 0.0, 72.0),
+            None,
+            Vec::new(),
+            None,
+        );
+        let (_, _, find_shapes) = render_find_frame(
+            &ctx,
+            &control_items,
+            &mut find_state,
+            FindFrame::new(500.0, 0.0, 72.0),
+            None,
+            Vec::new(),
+            Some(("lineunique", 1, 0)),
+        );
+        assert!(
+            find_state.find_output_painted.is_some(),
+            "the control render forced its line"
+        );
+        // egui asserts unique widget ids while building the frame, and the interactive widgets
+        // (the tool header, the card's labels, the item below) are allocated by `Label::new`
+        // and `ui.interact` in a fixed order. The forced output row is the one extra widget in
+        // the output loop; the loop's `skip_ahead_auto_ids` keeps its numbering sequential, so
+        // the card's header response id and every other widget keep their identity. (Shape
+        // records do not carry the widget id; a collision or shift would show up as a changed
+        // `next_auto_id` below.)
+        let plain_body = plain_shapes
+            .iter()
+            .filter(|shape| matches!(shape.shape, egui::Shape::Rect(_)))
+            .count();
+        let find_body = find_shapes
+            .iter()
+            .filter(|shape| matches!(shape.shape, egui::Shape::Rect(_)))
+            .count();
+        assert!(
+            find_body >= plain_body,
+            "the find frame only adds shapes (plain {plain_body} rects, find {find_body} rects)"
+        );
+        // The forced line is far below the clip, so no text shape for it is emitted; the target
+        // rect lands on it and is not the header, and a second find frame keeps it stable.
+        let first_exact = find_state
+            .find_target_rect
+            .expect("the forced line resolves an exact rect");
+        let item_top = find_state.item_top(1).expect("item top");
+        assert!(
+            first_exact.top() > item_top + 1_000.0,
+            "target {first_exact:?} is the distant line, not the header near {item_top}"
+        );
+        let (_, _, _) = render_find_frame(
+            &ctx,
+            &control_items,
+            &mut find_state,
+            FindFrame::new(500.0, 0.0, 72.0),
+            None,
+            Vec::new(),
+            Some(("lineunique", 1, 0)),
+        );
+        let again_exact = find_state
+            .find_target_rect
+            .expect("the forced line stays resolved on the next frame");
+        assert_eq!(
+            again_exact.top().to_bits(),
+            first_exact.top().to_bits(),
+            "the forced row keeps its measured position across frames"
+        );
+    }
+
     #[test]
     fn widening_scope_to_a_folded_tool_unfolds_it_and_reveals_exact_match_after_motion() {
         use super::super::find::State as FindState;
@@ -7095,7 +8790,7 @@ mod tests {
             text_user("please check the release", 0),
             ConvItem::Reasoning {
                 text: "let me inspect".into(),
-                summary: false,
+                phases: None,
                 ts: 1.0,
             },
             tool(
@@ -7140,17 +8835,14 @@ mod tests {
                 reveal_find_target(&items, target, &mut state);
                 find.last_revealed = Some((target, ordinal));
             }
-            let (_, _, shapes) = render_with_menu_and_find_at(
+            let (_, _, shapes) = render_find_frame(
                 &ctx,
-                Some(time),
                 &items,
                 &mut state,
-                500.0,
-                0.0,
+                FindFrame::new(500.0, 0.0, 72.0).at_time(time),
                 None,
                 Vec::new(),
                 Some(("needleunique", target, ordinal)),
-                72.0,
             );
             if frame == 1 {
                 early_exact = state.find_target_rect;
@@ -7179,8 +8871,7 @@ mod tests {
         let palette = Palette::light();
         assert_eq!(note_color("New Model · Claude Sonnet 4.5", palette), palette.amber);
         assert_eq!(note_color("New Model · 通义千问", palette), palette.amber);
-        // Model switches used to be painted as errors. The old producer text now falls through to
-        // the ordinary note ink rather than staying red.
+        // Non-prefixed model-switch notes use the ordinary note ink rather than error red.
         assert_eq!(
             note_color("Model switch during work: old → new. The next step uses new.", palette),
             palette.soft
@@ -7192,78 +8883,6 @@ mod tests {
         // Retry and connection notes keep their amber warning colour.
         assert_eq!(note_color("Retrying the request", palette), palette.amber);
         assert_eq!(note_color("Ordinary process note", palette), palette.soft);
-    }
-
-    #[test]
-    fn fold_body_eases_height_and_lift_without_a_last_frame_spacing_snap() {
-        let ctx = egui::Context::default();
-        barehand_ui::motion::set_enabled(&ctx, true);
-        let id = Id::unique("test-fold-body");
-        let frame = |time: f64, open: bool| -> (f32, Option<f32>, u8) {
-            let mut height = 0.0;
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    time: Some(time),
-                    ..Default::default()
-                },
-                |ui| {
-                    ui.spacing_mut().item_spacing.y = 3.0;
-                    let top = ui.cursor().top();
-                    fold_body(ui, id, open, 200.0, 4.0, true, |ui| {
-                        ui.add_space(5.0);
-                        let (rect, _) = ui.allocate_exact_size(Vec2::new(200.0, 60.0), Sense::hover());
-                        ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(1, 2, 3));
-                    });
-                    height = ui.cursor().top() - top;
-                },
-            );
-            let mut painted = None;
-            for clipped in &output.shapes {
-                if let egui::Shape::Rect(rect) = &clipped.shape
-                    && (rect.rect.width() - 200.0).abs() < 0.01
-                    && (rect.rect.height() - 60.0).abs() < 0.01
-                {
-                    painted = Some((clipped.transform_after_tessellation.translation.y, rect.fill.a()));
-                }
-            }
-            output.textures_delta.clear();
-            (
-                height,
-                painted.map(|(top, _)| top),
-                painted.map_or(0, |(_, alpha)| alpha),
-            )
-        };
-        assert_eq!(frame(0.0, false), (0.0, None, 0));
-        assert_eq!(frame(0.01, true).0, 0.0);
-        let (early, early_lift, early_alpha) = frame(0.05, true);
-        let (mid, _, _) = frame(0.10, true);
-        let (open, resting_lift, open_alpha) = frame(0.20, true);
-        assert!(
-            early > 0.0 && early < mid && mid < open,
-            "height eases open: {early}, {mid}, {open}"
-        );
-        assert!(
-            early_alpha > 0 && early_alpha < open_alpha,
-            "the body fades while it moves: {early_alpha} of {open_alpha}"
-        );
-        assert!(
-            early_lift.unwrap() + 0.5 < resting_lift.unwrap(),
-            "the opening body settles down from its lift: {:?} vs {:?}",
-            early_lift,
-            resting_lift
-        );
-        assert_eq!(frame(0.21, false).0, open);
-        let closing = frame(0.30, false).0;
-        assert!(closing > 0.0 && closing < open);
-        let near = frame(0.385, false).0;
-        let closed = frame(0.40, false);
-        assert!(near < 3.0, "closing does not hold on to the 3 pt item spacing: {near}");
-        assert_eq!(closed, (0.0, None, 0));
-        barehand_ui::motion::set_enabled(&ctx, false);
-        assert_eq!(frame(0.50, false).0, 0.0);
-        assert_eq!(frame(0.51, true).0, open);
-        assert_eq!(frame(0.52, false).0, 0.0);
-        barehand_ui::motion::set_enabled(&ctx, true);
     }
 
     #[test]
@@ -7288,7 +8907,7 @@ mod tests {
                         ui,
                         &ReasoningNode {
                             text: reasoning_text,
-                            summary: false,
+                            phases: None,
                             open,
                             width: 300.0,
                             id: reasoning_id,
@@ -7351,13 +8970,13 @@ mod tests {
                     let top = ui.cursor().top();
                     draw_tool(
                         ui,
-                        tool_id,
-                        "shell",
-                        &tool_args,
-                        Some(&tool_result),
-                        None,
-                        false,
-                        false,
+                        ToolRow {
+                            id: tool_id,
+                            name: "shell",
+                            args: &tool_args,
+                            result: Some(&tool_result),
+                            live_output: None,
+                        },
                         300.0,
                         Palette::light(),
                         Language::English,
@@ -7418,13 +9037,13 @@ mod tests {
                 |ui| {
                     draw_tool(
                         ui,
-                        card,
-                        "shell",
-                        &args,
-                        Some(result),
-                        None,
-                        false,
-                        false,
+                        ToolRow {
+                            id: card,
+                            name: "shell",
+                            args: &args,
+                            result: Some(result),
+                            live_output: None,
+                        },
                         300.0,
                         Palette::light(),
                         Language::English,
@@ -7503,13 +9122,13 @@ mod tests {
             assert_eq!(state.layout.fingerprints, fingerprints);
             assert!(state.layout.skipped > 0, "offscreen rows are still skipped");
         }
-        // The legacy entry point, with no revision supplied, keeps hashing as its safe fallback.
-        let mut legacy = ConversationUiState::default();
-        render_frame(&ctx, &items, &mut legacy, 500.0, 0.0, None);
-        assert_eq!(legacy.layout.hashed, items.len());
-        render_frame(&ctx, &items, &mut legacy, 500.0, 0.0, None);
+        // Without a supplied revision, renders fall back to full-text hashing.
+        let mut unversioned = ConversationUiState::default();
+        render_frame(&ctx, &items, &mut unversioned, 500.0, 0.0, None);
+        assert_eq!(unversioned.layout.hashed, items.len());
+        render_frame(&ctx, &items, &mut unversioned, 500.0, 0.0, None);
         assert_eq!(
-            legacy.layout.hashed,
+            unversioned.layout.hashed,
             items.len(),
             "an un-revised render cannot skip the full-text fingerprint"
         );
@@ -7544,7 +9163,7 @@ mod tests {
         assert!((delay(0.0) - 1.005).abs() < 1e-9);
         assert!((delay(0.4) - 0.605).abs() < 1e-9);
         assert!((delay(0.8) - 0.205).abs() < 1e-9);
-        // `format_duration` rounds, so the label changes on half-second boundaries too.
+        // `Elapsed` rounds, so the label changes on half-second boundaries too.
         assert!((delay(1.0) - 0.505).abs() < 1e-9);
         assert!((delay(1.2) - 0.305).abs() < 1e-9);
         assert!((delay(1.5) - 1.005).abs() < 1e-9);
@@ -7582,17 +9201,25 @@ mod tests {
         settled: Option<String>,
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[derive(Clone, Copy)]
+    struct LogFrameSpec {
+        width: f32,
+        offset: Option<f32>,
+    }
+
     fn log_frame(
         ctx: &egui::Context,
         state: &mut ConversationUiState,
         items: &[ConvItem],
         live: Option<&LiveTurn>,
-        width: f32,
         time: f64,
+        spec: LogFrameSpec,
         events: Vec<egui::Event>,
-        override_offset: Option<f32>,
     ) -> LogProbe {
+        let LogFrameSpec {
+            width,
+            offset: override_offset,
+        } = spec;
         let mut probe = LogProbe::default();
         let mut icons = IconCache::default();
         let mut images = AttachmentImages::default();
@@ -7629,29 +9256,20 @@ mod tests {
                                 ui.set_width(width);
                                 render(
                                     ui,
-                                    items,
-                                    live,
-                                    width,
-                                    0.0,
-                                    Palette::light(),
-                                    Language::English,
-                                    FontChoice::System,
-                                    14.0,
-                                    Density::Comfortable,
-                                    &mut icons,
-                                    Id::unique(10001),
+                                    LogView {
+                                        items,
+                                        live,
+                                        width,
+                                        content_top: 0.0,
+                                        style: test_log_style(),
+                                        base_id: Id::unique(10001),
+                                        images_dir: Path::new(""),
+                                        link_base: None,
+                                        find: None,
+                                    },
                                     state,
+                                    &mut icons,
                                     &mut images,
-                                    &PathBuf::new(),
-                                    &mut None,
-                                    &mut None,
-                                    &mut None,
-                                    &mut None,
-                                    &mut None,
-                                    &mut None,
-                                    None,
-                                    &mut None,
-                                    None,
                                 );
                             });
                         });
@@ -7743,6 +9361,85 @@ mod tests {
     }
 
     #[test]
+    fn user_message_drag_keeps_short_lines_and_blank_margins_clear_until_release() {
+        use egui::{Event, PointerButton, Shape};
+        let text = "从这里开始选择一段较长的 User Message 并跨过下方的空行。\n\n短行\n\
+                    This paragraph wraps around the edge of the bubble. Continue dragging through \
+                    a second line without releasing the left mouse button.\n\n最后一行：结束选择。";
+        let items = [text_user(text, 0)];
+        for reverse in [false, true] {
+            let ctx = egui::Context::default();
+            barehand_ui::install(&ctx, false);
+            ctx.set_pixels_per_point(1.5);
+            barehand_ui::motion::set_enabled(&ctx, true);
+            let mut state = ConversationUiState::default();
+            let mut frame = |time, events| {
+                let spec = FindFrame::new(410.0, 0.0, 0.0).at_time(time);
+                render_find_frame(&ctx, &items, &mut state, spec, None, events, None)
+                    .2
+                    .into_iter()
+                    .find_map(|s| match s.shape {
+                        Shape::Text(t) if t.galley.text() == text => Some(t),
+                        _ => None,
+                    })
+                    .expect("user bubble")
+            };
+            frame(0.0, vec![]);
+            let initial = frame(1.0, vec![]);
+            let point = |index| {
+                initial.pos
+                    + initial
+                        .galley
+                        .pos_from_cursor(egui::text::CCursor::new(index))
+                        .center()
+                        .to_vec2()
+            };
+            let (a, b) = (point(1), point(text.chars().count() - 1));
+            let (from, to) = if reverse { (b, a) } else { (a, b) };
+            let press = |pos, pressed| Event::PointerButton {
+                pos,
+                pressed,
+                button: PointerButton::Primary,
+                modifiers: Default::default(),
+            };
+            frame(1.1, vec![Event::PointerMoved(from), press(from, true)]);
+            frame(1.2, vec![Event::PointerMoved(to)]);
+            let wash = ctx.global_style().visuals.selection.bg_fill;
+            let inspect = |shape: &egui::epaint::TextShape| {
+                let rows = &shape.galley.rows;
+                let last = rows.last().unwrap();
+                let mesh = &last.visuals.mesh;
+                let mut area = 0.0;
+                let mut emphasis = false;
+                for tri in mesh.triangles() {
+                    let vertices = tri.map(|i| mesh.vertices[i as usize]);
+                    if vertices[0].uv != egui::epaint::WHITE_UV {
+                        continue;
+                    }
+                    emphasis |= vertices[0].color != wash;
+                    let [a, b, c] = vertices.map(|v| v.pos + last.pos.to_vec2());
+                    let p = a + ((b - a) + (c - a)) / 3.0;
+                    let row = rows
+                        .iter()
+                        .find(|r| p.y >= r.pos.y && p.y < r.pos.y + r.size.y)
+                        .unwrap();
+                    let newline = if row.ends_with_newline { row.size.y * 0.5 } else { 0.0 };
+                    assert!(p.x <= row.pos.x + row.size.x + newline + 8.01, "leaked triangle: {p:?}");
+                    area += (b - a).rot90().dot(c - a).abs() * 0.5;
+                }
+                (area, emphasis)
+            };
+            for tick in 1..=10 {
+                inspect(&frame(1.2 + f64::from(tick) / 60.0, vec![]));
+            }
+            let (drag, active) = inspect(&frame(1.6, vec![]));
+            let (rest, still_active) = inspect(&frame(1.7, vec![press(to, false)]));
+            assert!(active && !still_active);
+            assert!(drag > 0.0 && (drag - rest).abs() < 0.5, "{drag} vs {rest}");
+        }
+    }
+
+    #[test]
     fn session_log_first_mouse_gesture_selects_the_same_word_in_either_direction() {
         use egui::{Event, PointerButton, TouchPhase};
         let button = |pos, pressed| Event::PointerButton {
@@ -7788,7 +9485,18 @@ mod tests {
                 let mut run = |events| {
                     t += 0.016;
                     state.note_items_revision(1);
-                    log_frame(&ctx, &mut state, &items, None, 520.0, t, events, None)
+                    log_frame(
+                        &ctx,
+                        &mut state,
+                        &items,
+                        None,
+                        t,
+                        LogFrameSpec {
+                            width: 520.0,
+                            offset: None,
+                        },
+                        events,
+                    )
                 };
                 if layout == "touch-then-mouse" {
                     for phase in [TouchPhase::Start, TouchPhase::End] {
@@ -7883,7 +9591,20 @@ mod tests {
         }];
         let mut state = ConversationUiState::default();
         let mut t = 0.0;
-        let mut tick = |events| log_tick(&ctx, &mut state, &items, None, 520.0, &mut t, events, None);
+        let mut tick = |events| {
+            log_tick(
+                &ctx,
+                &mut state,
+                &items,
+                None,
+                &mut t,
+                LogFrameSpec {
+                    width: 520.0,
+                    offset: None,
+                },
+                events,
+            )
+        };
         tick(vec![]);
         tick(vec![]);
         let initial = tick(vec![]);
@@ -7942,7 +9663,15 @@ mod tests {
         let mut t = 0.0;
         let mut tick = |events, offset| {
             state.note_items_revision(1);
-            let probe = log_tick(&ctx, &mut state, &items, None, 520.0, &mut t, events, offset);
+            let probe = log_tick(
+                &ctx,
+                &mut state,
+                &items,
+                None,
+                &mut t,
+                LogFrameSpec { width: 520.0, offset },
+                events,
+            );
             (probe, state.layout.visited)
         };
         tick(vec![], None);
@@ -7981,19 +9710,17 @@ mod tests {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn log_tick(
         ctx: &egui::Context,
         state: &mut ConversationUiState,
         items: &[ConvItem],
         live: Option<&LiveTurn>,
-        width: f32,
         time: &mut f64,
+        spec: LogFrameSpec,
         events: Vec<egui::Event>,
-        override_offset: Option<f32>,
     ) -> LogProbe {
         *time += 0.016;
-        log_frame(ctx, state, items, live, width, *time, events, override_offset)
+        log_frame(ctx, state, items, live, *time, spec, events)
     }
 
     fn long_history(turns: u32) -> Vec<ConvItem> {
@@ -8019,13 +9746,8 @@ mod tests {
         items
     }
 
-    /// A burst of quick trackpad pulls at the very top must not shiver or drift outward.
-    ///
-    /// The physics returned to the edge from wherever the fingers left it. A release, though, used
-    /// to feed the gesture's own momentum back into the spring, so the content kept sliding away
-    /// from the finger after it stopped and settled about twice as far out. Repeating that every
-    /// few frames read as a shiver, and the viewport never got back before the next pull, which is
-    /// what made the scrolling that followed feel like it had lost its place.
+    /// Releasing quick trackpad pulls at the top must not feed gesture momentum back into the
+    /// edge spring, shiver, or drift outward.
     #[test]
     fn rapid_repeated_top_pulls_in_the_log_return_instead_of_drifting() {
         let ctx = egui::Context::default();
@@ -8036,7 +9758,18 @@ mod tests {
         let mut time = 0.0;
         macro_rules! frame {
             ($events:expr) => {
-                log_tick(&ctx, &mut state, &items, None, 500.0, &mut time, $events, None)
+                log_tick(
+                    &ctx,
+                    &mut state,
+                    &items,
+                    None,
+                    &mut time,
+                    LogFrameSpec {
+                        width: 500.0,
+                        offset: None,
+                    },
+                    $events,
+                )
             };
         }
         let trackpad = |phase: egui::TouchPhase, delta: f32| egui::Event::MouseWheel {
@@ -8141,7 +9874,15 @@ mod tests {
             let mut state = ConversationUiState::default();
             let mut frame = |time, events, offset| {
                 state.note_items_revision(1);
-                log_frame(&ctx, &mut state, &items, None, 500.0, time, events, offset)
+                log_frame(
+                    &ctx,
+                    &mut state,
+                    &items,
+                    None,
+                    time,
+                    LogFrameSpec { width: 500.0, offset },
+                    events,
+                )
             };
             let max = frame(0.0, vec![log_pointer()], None).max;
             let (edge, expected, forbidden) = if sign > 0.0 { (0.0, 0, 3) } else { (max, 3, 0) };
@@ -8196,7 +9937,15 @@ mod tests {
             let mut state = ConversationUiState::default();
             let mut frame = |time, events, offset| {
                 state.note_items_revision(1);
-                log_frame(&ctx, &mut state, &items, None, 500.0, time, events, offset)
+                log_frame(
+                    &ctx,
+                    &mut state,
+                    &items,
+                    None,
+                    time,
+                    LogFrameSpec { width: 500.0, offset },
+                    events,
+                )
             };
             let max = frame(0.0, vec![log_pointer()], None).max;
             let (edge, expected, forbidden) = if sign > 0.0 { (0.0, 0, 3) } else { (max, 3, 0) };
@@ -8255,7 +10004,15 @@ mod tests {
                         });
                     }
                 }
-                log_frame(&ctx, &mut state, &items, None, 500.0, time, events, offset)
+                log_frame(
+                    &ctx,
+                    &mut state,
+                    &items,
+                    None,
+                    time,
+                    LogFrameSpec { width: 500.0, offset },
+                    events,
+                )
             };
             let max = frame(0.0, None, None).max;
             let edge = if direction > 0.0 { 0.0 } else { max };
@@ -8289,8 +10046,20 @@ mod tests {
             source: egui::MouseWheelSource::Trackpad,
             modifiers: egui::Modifiers::default(),
         };
-        let mut frame =
-            |events: Vec<egui::Event>| log_tick(&ctx, &mut state, &items, None, 500.0, &mut time, events, None);
+        let mut frame = |events: Vec<egui::Event>| {
+            log_tick(
+                &ctx,
+                &mut state,
+                &items,
+                None,
+                &mut time,
+                LogFrameSpec {
+                    width: 500.0,
+                    offset: None,
+                },
+                events,
+            )
+        };
 
         let _ = frame(vec![log_pointer()]);
         // Park at top with follow disarmed.
@@ -8376,7 +10145,15 @@ mod tests {
             modifiers: egui::Modifiers::default(),
         };
         let mut frame = |width: f32, events: Vec<egui::Event>| {
-            log_tick(&ctx, &mut state, &items, None, width, &mut time, events, None)
+            log_tick(
+                &ctx,
+                &mut state,
+                &items,
+                None,
+                &mut time,
+                LogFrameSpec { width, offset: None },
+                events,
+            )
         };
         let _ = frame(500.0, vec![log_pointer(), log_wheel(9000.0)]);
         for _ in 0..200 {
@@ -8446,10 +10223,12 @@ mod tests {
                     &mut state,
                     &items,
                     Some($live),
-                    500.0,
                     &mut time,
+                    LogFrameSpec {
+                        width: 500.0,
+                        offset: None,
+                    },
                     $events,
-                    None,
                 )
             };
         }
@@ -8524,10 +10303,12 @@ mod tests {
                     &mut state,
                     &items,
                     None,
-                    $width,
                     &mut time,
+                    LogFrameSpec {
+                        width: $width,
+                        offset: None,
+                    },
                     vec![log_pointer()],
-                    None,
                 )
             };
         }
@@ -8598,10 +10379,12 @@ mod tests {
                     &mut state,
                     &items,
                     None,
-                    $width,
                     &mut time,
+                    LogFrameSpec {
+                        width: $width,
+                        offset: $override_offset,
+                    },
                     $events,
-                    $override_offset,
                 )
             };
         }
@@ -8735,7 +10518,7 @@ mod tests {
         let mut pass = 0usize;
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             pass += 1;
-            let target = state.settle_viewport_reflow(ui.ctx(), 300.0, 100.0, 0.0, false, false);
+            let target = state.settle_viewport_reflow(ui.ctx(), 300.0, 100.0, 0.0, None, false);
             if pass == 1 {
                 assert_eq!(target, Some(120.0));
                 assert!(ui.ctx().will_discard(), "the reflow pass must be replayed");
@@ -8760,7 +10543,7 @@ mod tests {
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
             assert!(
                 state
-                    .settle_viewport_reflow(ui.ctx(), 500.0, 100.0, 0.0, false, false)
+                    .settle_viewport_reflow(ui.ctx(), 500.0, 100.0, 0.0, None, false)
                     .is_none()
             );
         });
@@ -8771,7 +10554,7 @@ mod tests {
         let mut first_target = None;
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
             pass += 1;
-            let target = state.settle_viewport_reflow(ui.ctx(), 300.0, 100.0, 0.0, false, false);
+            let target = state.settle_viewport_reflow(ui.ctx(), 300.0, 100.0, 0.0, None, false);
             if pass == 1 {
                 first_target = target;
             }
@@ -8786,10 +10569,7 @@ mod tests {
 
     #[test]
     fn a_continuous_width_change_does_not_replay_every_frame() {
-        // The first width change of a run gets the same-frame replay (no half-reflowed frame).
-        // A second change while the window is still being dragged uses the one-frame override
-        // instead; replaying the whole UI on every drag frame doubles work and trips egui's
-        // repeated-discard warning.
+        // A second change coalesces with the next width, never with the previous offset.
         let ctx = egui::Context::default();
         let mut state = ConversationUiState {
             item_tops: vec![Some(-120.0), Some(0.0), Some(60.0)],
@@ -8800,7 +10580,7 @@ mod tests {
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
             assert!(
                 state
-                    .settle_viewport_reflow(ui.ctx(), 500.0, 100.0, 0.0, false, false)
+                    .settle_viewport_reflow(ui.ctx(), 500.0, 100.0, 0.0, None, false)
                     .is_none()
             );
         });
@@ -8810,7 +10590,7 @@ mod tests {
         let mut pass = 0;
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             pass += 1;
-            let target = state.settle_viewport_reflow(ui.ctx(), 300.0, 100.0, 0.0, false, false);
+            let target = state.settle_viewport_reflow(ui.ctx(), 300.0, 100.0, 0.0, None, false);
             if pass == 1 {
                 first = target;
             } else {
@@ -8821,22 +10601,30 @@ mod tests {
         assert_eq!(first, Some(120.0));
         assert_eq!(output.platform_output.num_completed_passes, 2);
 
-        state.item_tops = vec![Some(-80.0), Some(30.0), Some(80.0)];
-        let mut next = None;
-        let mut discarded = false;
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            next = state.settle_viewport_reflow(ui.ctx(), 280.0, 120.0, 0.0, false, false);
-            discarded = ui.ctx().will_discard();
+            let width = state.wrap_width(ui.ctx(), 280.0);
+            assert_eq!(width, 300.0);
+            assert_eq!(
+                state.settle_viewport_reflow(ui.ctx(), width, 120.0, 0.0, None, false),
+                None
+            );
+            assert!(!ui.ctx().will_discard());
         });
         output.textures_delta.clear();
-        // The test keeps the layout fixed across the replay, so the anchor re-bases to item 0;
-        // the point of this test is that the second width change does not discard again.
+        assert_eq!(output.platform_output.num_completed_passes, 1);
+        state.item_tops = vec![Some(-80.0), Some(30.0), Some(80.0)];
+        let mut next = None;
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let width = state.wrap_width(ui.ctx(), 280.0);
+            assert_eq!(width, 280.0);
+            next = next.or(state.settle_viewport_reflow(ui.ctx(), width, 120.0, 0.0, None, false));
+        });
+        assert_eq!(output.platform_output.num_completed_passes, 2);
+        output.drop_without_applying_deltas();
         assert!(
             next.is_some_and(|next| (next - 131.666_66).abs() < 0.01),
             "the continuous reflow keeps the new fractional anchor: {next:?}"
         );
-        assert!(!discarded, "a continuous resize must not replay again");
-        assert_eq!(output.platform_output.num_completed_passes, 1);
     }
 
     #[test]
@@ -8977,10 +10765,12 @@ mod tests {
                     &mut state,
                     $items,
                     None,
-                    500.0,
                     &mut time,
+                    LogFrameSpec {
+                        width: 500.0,
+                        offset: None,
+                    },
                     vec![log_pointer()],
-                    None,
                 )
             };
         }
@@ -9031,13 +10821,10 @@ mod tests {
 
     #[test]
     fn log_column_padding_ramps_across_the_old_narrow_switch() {
-        // The old code switched from 38/32 pads to 52/14 exactly at main width 760, jumping the
-        // column 14 px sideways and changing its wrap width by 4 px during a resize. The ramp
-        // must make both continuous across that point.
+        // Side padding and wrap width must stay continuous across the 760 px boundary.
         let above = log_column(760.01, 760.01);
         let below = log_column(759.99, 759.99);
-        // The only width difference left is the 0.02 px the window itself changed. The old
-        // switch added a 4 px rewrap on top of that.
+        // Only the window's own 0.02 px width difference may change the column here.
         assert!((above.content_width - below.content_width).abs() < 0.05);
         assert!((above.left - below.left).abs() < 0.02);
 
@@ -9103,29 +10890,20 @@ mod tests {
                                         ui.set_width(500.0);
                                         render(
                                             ui,
-                                            items,
-                                            None,
-                                            500.0,
-                                            0.0,
-                                            Palette::light(),
-                                            Language::English,
-                                            FontChoice::System,
-                                            14.0,
-                                            Density::Comfortable,
-                                            &mut icons,
-                                            Id::unique(30001),
+                                            LogView {
+                                                items,
+                                                live: None,
+                                                width: 500.0,
+                                                content_top: 0.0,
+                                                style: test_log_style(),
+                                                base_id: Id::unique(30001),
+                                                images_dir: Path::new(""),
+                                                link_base: None,
+                                                find: None,
+                                            },
                                             state,
+                                            &mut icons,
                                             &mut images,
-                                            &PathBuf::new(),
-                                            &mut None,
-                                            &mut None,
-                                            &mut None,
-                                            &mut None,
-                                            &mut None,
-                                            &mut None,
-                                            None,
-                                            &mut None,
-                                            None,
                                         );
                                     });
                                     ui.add_space(36.0);
@@ -9174,10 +10952,8 @@ mod tests {
             source: egui::MouseWheelSource::Momentum,
             modifiers: egui::Modifiers::default(),
         };
-        // Sanity check pointer rect / hit geometry alignment via interactive label positions:
-        // Track top-most visible row's (item index, screen y): across consecutive frames where content
-        // is unchanged, its screen position must move by EXACTLY -(offset_now - offset_prev), never
-        // a different delta (which was the paint_delta layout/paint split).
+        // Track the top-most visible row's (item index, screen y): across frames with unchanged
+        // content, its screen position must move by exactly -(offset_now - offset_prev).
         let mut t = 0.0;
         // Park at bottom then scroll up into content and at top edge bounce:
         let _ = frame_once(&ctx, &items, &mut state, t, vec![log_pointer()], Some(0.0));
@@ -9246,7 +11022,7 @@ mod tests {
             },
         ];
         let mut state = ConversationUiState::default();
-        state.open_work.insert(folded_turns(&items).remove(0).key);
+        state.open_work.insert(folded_turns(&items).remove(0).turn_key());
         state.open_tools.insert(id);
         let mut height = None;
         for (i, offset) in [0.0, 198_765.0, 397_000.0, 30_000.0, 0.0].into_iter().enumerate() {
@@ -9256,10 +11032,12 @@ mod tests {
                 &mut state,
                 &items,
                 None,
-                500.0,
                 i as f64 * 0.02,
+                LogFrameSpec {
+                    width: 500.0,
+                    offset: Some(offset),
+                },
                 vec![],
-                Some(offset),
             );
             assert!((10..=46).contains(&frame.output_rows), "{frame:?}");
             assert!(frame.content_height > 400_000.0);
@@ -9300,7 +11078,7 @@ mod tests {
         items.push(turn_end("replied"));
         let mut state = ConversationUiState::default();
         for t in folded_turns(&items) {
-            state.open_work.insert(t.key);
+            state.open_work.insert(t.turn_key());
         }
         // Also open every individual tool card to stress expanded cards spanning the viewport:
         for item in &items {
@@ -9312,7 +11090,18 @@ mod tests {
         for _ in 0..6 {
             t += 1.0 / 60.0;
             state.note_items_revision(1);
-            log_frame(&ctx, &mut state, &items, None, 500.0, t, vec![log_pointer()], Some(0.0));
+            log_frame(
+                &ctx,
+                &mut state,
+                &items,
+                None,
+                t,
+                LogFrameSpec {
+                    width: 500.0,
+                    offset: Some(0.0),
+                },
+                vec![log_pointer()],
+            );
         }
         let mut baseline_height = None;
         assert_eq!(state.open_tools.len(), 40);
@@ -9322,7 +11111,18 @@ mod tests {
             t += 1.0 / 60.0;
             let off = 500.0 + step as f32 * 180.0;
             state.note_items_revision(1);
-            let p = log_frame(&ctx, &mut state, &items, None, 500.0, t, vec![log_pointer()], Some(off));
+            let p = log_frame(
+                &ctx,
+                &mut state,
+                &items,
+                None,
+                t,
+                LogFrameSpec {
+                    width: 500.0,
+                    offset: Some(off),
+                },
+                vec![log_pointer()],
+            );
             assert!(
                 (10..=50).contains(&p.output_rows),
                 "{} submitted rows at {off}",
@@ -9378,10 +11178,12 @@ mod tests {
             &mut state,
             &items,
             None,
-            500.0,
             time,
+            LogFrameSpec {
+                width: 500.0,
+                offset: Some(0.0),
+            },
             vec![log_pointer()],
-            Some(0.0),
         );
         time += 1.0 / 60.0;
         log_frame(
@@ -9389,10 +11191,12 @@ mod tests {
             &mut state,
             &items,
             None,
-            500.0,
             time,
+            LogFrameSpec {
+                width: 500.0,
+                offset: None,
+            },
             vec![log_pointer(), log_wheel(200.0)],
-            None,
         );
 
         let mut previous = 0.0_f32;
@@ -9420,7 +11224,18 @@ mod tests {
                     ],
                     _ => vec![log_pointer()],
                 };
-                let probe = log_frame(&ctx, &mut state, &items, None, 500.0, time, evs, None);
+                let probe = log_frame(
+                    &ctx,
+                    &mut state,
+                    &items,
+                    None,
+                    time,
+                    LogFrameSpec {
+                        width: 500.0,
+                        offset: None,
+                    },
+                    evs,
+                );
                 let step_change = (probe.raw_offset - previous).abs();
                 assert!(
                     step_change < 250.0,

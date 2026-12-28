@@ -1,23 +1,13 @@
-//! The compact sidebar's history pages, ported from FreeHand PR #931.
-//!
-//! The compact sidebar keeps pinned rows uncapped and previews at most three loose conversations,
-//! six sessions of each project and four projects. "View all" rows open pages inside the same
-//! sidebar. Pages are a stack so a project opened from All projects returns to that page first.
-//! The data is local, so paging is lazy rendering rather than a request. Search covers the whole
-//! group, a settled query edits the list only, and a pending Back/Escape is applied on the next
-//! frame so the outgoing surface can record the direction of its exit ghost.
+//! Sidebar navigation, debounced search and viewport geometry for local history.
 
 use std::time::Duration;
 
 use barehand_ui::motion;
 use egui::{Id, Vec2};
 
-pub(crate) const RECENT_CONVERSATIONS: usize = 3;
-pub(crate) const RECENT_SESSIONS: usize = 6;
-pub(crate) const RECENT_PROJECTS: usize = 4;
 pub(crate) const HISTORY_PAGE_ROWS: usize = 60;
 pub(crate) const HISTORY_LOAD_MORE_PX: f32 = 160.0;
-pub(crate) const HISTORY_SEARCH_TYPING: f32 = 0.18;
+pub(crate) const PERIOD_HEIGHT: f32 = 30.0;
 /// The scheduled wake can arrive a few nanoseconds before the requested instant, and the debounce
 /// is in text-entry time, not simulation time.
 const SEARCH_EPSILON: f64 = 1e-6;
@@ -32,34 +22,9 @@ pub(crate) enum HistoryPeriod {
     Earlier,
 }
 
-/// Turn a local `YYYY-MM-DD` from the platform into a day count so date buckets do not depend on
-/// a fixed UTC offset (and therefore stay correct across daylight-saving changes).
-pub(crate) fn local_day_number(unix_seconds: f64) -> Option<i64> {
-    let date = barehand_platform::system::local_date(unix_seconds);
-    date_day_number(&date)
-}
-
-fn date_day_number(date: &str) -> Option<i64> {
-    let mut parts = date.split('-');
-    let year: i64 = parts.next()?.parse().ok()?;
-    let month: i64 = parts.next()?.parse().ok()?;
-    let day: i64 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    // Howard Hinnant's days-from-civil conversion, with March as the start of the year so leap
-    // days fall at the end.
-    let year = year - i64::from(month <= 2);
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let year_of_era = year - era * 400;
-    let month_from_march = month + if month > 2 { -3 } else { 9 };
-    let day_of_year = (153 * month_from_march + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    Some(era * 146_097 + day_of_era - 719_468)
-}
-
-pub(crate) fn history_period(updated: f64, now: f64) -> HistoryPeriod {
-    let (Some(updated), Some(now)) = (local_day_number(updated), local_day_number(now)) else {
+/// `today` is a local calendar day, never egui's elapsed animation time.
+pub(crate) fn history_period(updated: f64, today: Option<i64>) -> HistoryPeriod {
+    let (Some(updated), Some(now)) = (barehand_platform::system::local_day_number(updated), today) else {
         return HistoryPeriod::Earlier;
     };
     match now - updated {
@@ -112,7 +77,14 @@ pub(crate) struct Page {
     pub query: String,
     /// Lowercase, trimmed query whose matches are in `matches`.
     pub applied_query: String,
-    pub matches: Vec<String>,
+    /// Indices in the ordered group at `source_generation`, not copies of the session ids.
+    pub matches: Vec<usize>,
+    /// Store the start of each run, not a heading for every row. Activity sorting
+    /// can put the same calendar period in several discontiguous runs.
+    headings: Vec<(usize, HistoryPeriod)>,
+    classified: usize,
+    period_day: Option<i64>,
+    pub focus_after_scroll: Option<Id>,
     pub total: usize,
     pub pages: usize,
     pub scroll: f32,
@@ -137,6 +109,10 @@ impl Page {
             query: String::new(),
             applied_query: String::new(),
             matches: Vec::new(),
+            headings: Vec::new(),
+            classified: 0,
+            period_day: None,
+            focus_after_scroll: None,
             total: 0,
             pages: 1,
             scroll: 0.0,
@@ -160,6 +136,61 @@ impl Page {
         self.visible_rows() < self.matches.len()
     }
 
+    pub(crate) fn prepare_periods(&mut self, now: f64, updated: impl Fn(usize) -> f64) {
+        let day = barehand_platform::system::local_day_number(now);
+        let count = self.visible_rows();
+        if self.period_day != day || self.classified > count {
+            self.classified = 0;
+            self.period_day = day;
+        }
+        if self.classified == 0 {
+            self.headings.clear();
+        }
+        for at in self.classified..count {
+            let period = history_period(updated(self.matches[at]), day);
+            if self.headings.last().is_none_or(|&(_, previous)| previous != period) {
+                self.headings.push((at, period));
+            }
+        }
+        self.classified = count;
+    }
+
+    pub(crate) fn period(&self, at: usize) -> HistoryPeriod {
+        if self.kind == PageKind::Projects {
+            return HistoryPeriod::Today;
+        }
+        self.headings[self.headings.partition_point(|&(start, _)| start <= at) - 1].1
+    }
+
+    /// Content coordinate before the heading (if any) of row `at`. The coordinate
+    /// one past the loaded prefix is the exact extent even when no row was painted.
+    pub(crate) fn top(&self, at: usize, row_height: f32) -> f32 {
+        let headings = if self.kind == PageKind::Projects {
+            usize::from(at > 0)
+        } else {
+            self.headings.partition_point(|&(start, _)| start < at)
+        };
+        at as f32 * row_height + headings as f32 * PERIOD_HEIGHT
+    }
+
+    pub(crate) fn paint_range(&self, row_height: f32, viewport: f32) -> std::ops::Range<usize> {
+        let count = self.visible_rows();
+        let mut lo = 0;
+        let mut hi = count;
+        while lo < hi {
+            let mid = lo.midpoint(hi);
+            if self.top(mid + 1, row_height) <= self.scroll {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        // Headings only add height. One extra row on each side covers a fractional
+        // edge and an entering row's motion, including the last row before a heading.
+        let span = (viewport.max(0.0) / row_height).ceil() as usize;
+        lo.saturating_sub(1)..lo.saturating_add(span).saturating_add(2).min(count)
+    }
+
     pub(crate) fn load_more(&mut self) -> Option<usize> {
         if !self.has_more() {
             return None;
@@ -181,23 +212,25 @@ impl Page {
 
     pub(crate) fn search_due(&self, now: f64) -> bool {
         self.pending_search_at
-            .is_some_and(|since| now + SEARCH_EPSILON >= since + f64::from(HISTORY_SEARCH_TYPING))
+            .is_some_and(|since| now + SEARCH_EPSILON >= since + f64::from(motion::SEARCH_TYPING_SECONDS))
     }
 
     pub(crate) fn search_wait(&self, now: f64) -> Option<Duration> {
         let since = self.pending_search_at?;
-        let left = f64::from(HISTORY_SEARCH_TYPING) - (now - since);
+        let left = f64::from(motion::SEARCH_TYPING_SECONDS) - (now - since);
         (left > SEARCH_EPSILON).then(|| Duration::from_secs_f64(left))
     }
 
     /// Settle an edited query. A different query with the same result set keeps its loaded pages,
     /// scroll and list revision; only a real list replacement restarts the page.
-    pub(crate) fn settle_search(&mut self, matches: Vec<String>) -> bool {
+    pub(crate) fn settle_search(&mut self, matches: Vec<usize>) -> bool {
         let changed = matches != self.matches;
         self.matches = matches;
         self.applied_query = self.normalized_query();
         self.pending_search_at = None;
+        self.classified = 0;
         if changed {
+            self.focus_after_scroll = None;
             self.pages = 1;
             self.scroll = 0.0;
             self.scroll_max = 0.0;
@@ -210,11 +243,12 @@ impl Page {
 
     /// Live metadata changes replace rows in place. Loaded pages and scroll stay where they were
     /// even when the list momentarily shrinks, so a returning row does not lose the reader's place.
-    pub(crate) fn refresh_matches(&mut self, generation: u64, matches: Vec<String>, total: usize) -> bool {
+    pub(crate) fn refresh_matches(&mut self, generation: u64, matches: Vec<usize>, total: usize) -> bool {
         if self.source_generation == generation {
             return false;
         }
         self.source_generation = generation;
+        self.classified = 0;
         let changed = self.matches != matches || self.total != total;
         self.matches = matches;
         self.total = total;
@@ -226,6 +260,26 @@ impl Page {
 
     pub(crate) fn clamp_scroll(&mut self) {
         self.scroll = self.scroll.min(self.scroll_max).max(0.0);
+    }
+
+    /// The final row's painted edge already includes `-scroll`. Recover the content
+    /// edge before clamping, or the scrollbar shrinks as the reader approaches the end.
+    pub(crate) fn measure_scroll(&mut self, painted_bottom: f32, viewport_bottom: f32) {
+        self.scroll_max = (painted_bottom + self.scroll - viewport_bottom).max(0.0);
+        self.clamp_scroll();
+    }
+
+    pub(crate) fn reveal_row(&mut self, viewport: egui::Rect, row: egui::Rect, id: Id) {
+        let delta = if row.top() < viewport.top() {
+            row.top() - viewport.top()
+        } else {
+            (row.bottom() - viewport.bottom()).max(0.0)
+        };
+        if delta != 0.0 {
+            self.scroll += delta;
+            self.clamp_scroll();
+            self.focus_after_scroll = Some(id);
+        }
     }
 }
 
@@ -239,7 +293,6 @@ pub(crate) struct State {
     compact_enter: Option<f32>,
     compact_scroll_restore: Option<f32>,
     focus: Option<FocusToken>,
-    pub ime_composing: bool,
 }
 
 impl State {
@@ -344,22 +397,6 @@ impl State {
         }
     }
 
-    /// A full-page "View all" returned to the parent. Its next painted frame enters from above.
-    pub(crate) fn apply_due_search(&mut self, now: f64, matches: impl FnOnce(&str) -> Vec<String>) -> bool {
-        if self.pending.is_some() {
-            return false;
-        }
-        let Some(page) = self.pages.last_mut() else {
-            return false;
-        };
-        if !page.search_due(now) {
-            return false;
-        }
-        let normalized = page.normalized_query();
-        let matches = matches(&normalized);
-        page.settle_search(matches)
-    }
-
     pub(crate) fn compact_enter_sign(&mut self) -> Option<f32> {
         self.compact_enter.take()
     }
@@ -407,37 +444,32 @@ impl State {
 
 /// The compact preview: the first `limit` rows, with the current row taking the last slot when it
 /// would otherwise fall outside the preview. The list never grows past the limit.
-pub(crate) fn recent_indices<T>(items: &[T], limit: usize, selected: impl Fn(&T) -> bool) -> Vec<usize> {
-    let count = limit.min(items.len());
-    let mut indices: Vec<usize> = (0..count).collect();
-    if count == 0 {
-        return indices;
-    }
-    if let Some(current) = items.iter().position(selected)
-        && current >= count
-    {
-        indices[count - 1] = current;
-    }
-    indices
+pub(crate) fn recent_indices(
+    len: usize,
+    limit: usize,
+    selected: Option<usize>,
+) -> impl ExactSizeIterator<Item = usize> {
+    let count = limit.min(len);
+    let last = selected.filter(|&at| (count..len).contains(&at));
+    (0..count).map(move |at| if at + 1 == count { last.unwrap_or(at) } else { at })
 }
 
 /// Search is over the full in-memory group, before the 60-row render slice. Titles are matched
 /// case-insensitively; archived rows never enter the group because SidebarRows already excludes them.
-pub(crate) fn filter_history_ids_iter<'a>(
-    items: impl IntoIterator<Item = (&'a str, &'a str)>,
-    query: &str,
-) -> Vec<String> {
+pub(crate) fn filter_indices<'a>(items: impl ExactSizeIterator<Item = &'a str>, query: &str) -> Vec<usize> {
     let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return (0..items.len()).collect();
+    }
     items
-        .into_iter()
-        .filter(|(_, title)| needle.is_empty() || title.to_lowercase().contains(&needle))
-        .map(|(id, _)| id.to_owned())
+        .enumerate()
+        .filter_map(|(i, title)| super::search::contains_lower(title, &needle).then_some(i))
         .collect()
 }
 
 #[cfg(test)]
-pub(crate) fn filter_history_ids(items: &[(String, String)], query: &str) -> Vec<String> {
-    filter_history_ids_iter(items.iter().map(|(id, title)| (id.as_str(), title.as_str())), query)
+fn filter_history_ids(items: &[(String, String)], query: &str) -> Vec<usize> {
+    filter_indices(items.iter().map(|(_, title)| title.as_str()), query)
 }
 
 pub(crate) fn history_back_id(serial: u64) -> Id {
@@ -485,16 +517,18 @@ mod tests {
 
     #[test]
     fn compact_previews_replace_the_last_slot_and_never_grow() {
-        assert_eq!(RECENT_CONVERSATIONS, 3);
-        assert_eq!(RECENT_SESSIONS, 6);
-        assert_eq!(RECENT_PROJECTS, 4);
-        let rows: Vec<u32> = (0..10).collect();
-        assert_eq!(recent_indices(&rows, 3, |row| *row == 0), vec![0, 1, 2]);
-        assert_eq!(recent_indices(&rows, 3, |row| *row == 8), vec![0, 1, 8]);
-        assert_eq!(recent_indices(&rows, 4, |row| *row == 9), vec![0, 1, 2, 9]);
-        assert_eq!(recent_indices(&rows[..2], 4, |row| *row == 1), vec![0, 1]);
-        assert!(recent_indices::<u32>(&[], 3, |_| true).is_empty());
-        assert!(recent_indices(&rows, 0, |_| true).is_empty());
+        let defaults = barehand_core::config::SidebarLimits::default();
+        assert_eq!(
+            (defaults.conversations, defaults.sessions, defaults.projects),
+            (3, 6, 4)
+        );
+        assert!(recent_indices(10, 3, Some(0)).eq([0, 1, 2]));
+        assert!(recent_indices(10, 3, Some(8)).eq([0, 1, 8]));
+        assert!(recent_indices(10, 4, Some(9)).eq([0, 1, 2, 9]));
+        assert!(recent_indices(2, 4, Some(1)).eq([0, 1]));
+        assert!(recent_indices(2, 4, Some(3)).eq([0, 1]));
+        assert_eq!(recent_indices(0, 3, None).len(), 0);
+        assert_eq!(recent_indices(10, 0, Some(5)).len(), 0);
     }
 
     #[test]
@@ -502,7 +536,7 @@ mod tests {
         let mut rows = items(140);
         rows[133].1 = "An Older Title".to_owned();
         let found = filter_history_ids(&rows, "  OLDER title ");
-        assert_eq!(found, vec!["id-133"]);
+        assert_eq!(found, vec![133]);
         assert_eq!(filter_history_ids(&rows, "").len(), rows.len());
         assert!(filter_history_ids(&rows, "nothing-matches").is_empty());
     }
@@ -559,7 +593,7 @@ mod tests {
             FocusToken::Project("project-path".to_owned()),
         );
         let page = state.current_mut().unwrap();
-        let matches = items(130).into_iter().map(|(id, _)| id).collect();
+        let matches = (0..130).collect();
         page.refresh_matches(1, matches, 130);
         assert_eq!(page.visible_rows(), 60);
         assert!(page.has_more());
@@ -590,17 +624,16 @@ mod tests {
             },
         );
         let page = state.current_mut().unwrap();
-        page.refresh_matches(1, rows.iter().map(|(id, _)| id.clone()).collect(), rows.len());
+        page.refresh_matches(1, filter_history_ids(&rows, ""), rows.len());
         page.load_more();
         page.scroll = 240.0;
         let revision = page.list_revision;
         rows[0].1 = "Renamed".to_owned();
-        let same_ids: Vec<String> = rows.iter().map(|(id, _)| id.clone()).collect();
-        assert!(!page.refresh_matches(2, same_ids.clone(), rows.len()));
+        assert!(!page.refresh_matches(2, filter_history_ids(&rows, ""), rows.len()));
         assert_eq!(page.list_revision, revision);
         assert_eq!(page.pages, 2);
         assert_eq!(page.scroll, 240.0);
-        let single = vec!["id-9".to_owned()];
+        let single = vec![9];
         assert!(page.refresh_matches(3, single, rows.len()));
         assert_eq!(page.list_revision, revision);
         assert_eq!(page.pages, 2);
@@ -624,7 +657,7 @@ mod tests {
             let page = state.current_mut().unwrap();
             page.query = "work".to_owned();
             page.note_search_edit(1.0);
-            page.settle_search(vec!["work".to_owned()]);
+            page.settle_search(vec![0]);
             page.pages = 2;
             page.scroll = 88.0;
         }
@@ -724,7 +757,7 @@ mod tests {
         let at = |milliseconds: f32| motion::ease(milliseconds / (motion::SLIDE_SECONDS * 1000.0));
         assert_eq!(motion::SLIDE_SECONDS, 0.18);
         assert_eq!(motion::RISE_FROM, 6.0);
-        assert_eq!(HISTORY_SEARCH_TYPING, 0.18);
+        assert_eq!(motion::SEARCH_TYPING_SECONDS, 0.18);
         assert!(at(45.0) > 0.7 && at(45.0) < 0.8, "45 ms is not linear");
         assert!(at(90.0) > 0.9, "the curve is front-loaded");
         assert!(at(135.0) > 0.98);
@@ -734,21 +767,75 @@ mod tests {
 
     #[test]
     fn local_calendar_buckets_respect_day_boundaries() {
-        assert_eq!(date_day_number("2026-12-22"), date_day_number("2026-12-22"));
-        assert_eq!(
-            date_day_number("2026-12-23").unwrap() - date_day_number("2026-12-22").unwrap(),
-            1
+        let timestamp = 1_800_000_000.0;
+        let day = barehand_platform::system::local_day_number(timestamp).unwrap();
+        assert_eq!(history_period(timestamp, Some(day)), HistoryPeriod::Today);
+        assert_eq!(history_period(timestamp, Some(day + 1)), HistoryPeriod::Yesterday);
+        assert_eq!(history_period(timestamp, Some(day + 7)), HistoryPeriod::Previous7Days);
+        assert_eq!(history_period(timestamp, Some(day + 8)), HistoryPeriod::Earlier);
+        assert_eq!(history_period(f64::NAN, Some(day)), HistoryPeriod::Earlier);
+    }
+
+    #[test]
+    fn calendar_conversion_only_visits_new_rows_and_invalidates_on_day_or_revision_change() {
+        let mut page = Page::new(1, PageKind::Conversations, None, FocusToken::Back(0));
+        page.refresh_matches(1, (0..62).collect(), 62);
+        let now = 1_800_000_000.0;
+        page.prepare_periods(now, |_| now);
+        assert_eq!(page.classified, 60);
+        page.prepare_periods(now, |_| panic!("unchanged rows converted twice"));
+        assert_eq!(page.classified, 60);
+        page.load_more();
+        page.prepare_periods(now, |index| {
+            assert!(index >= 60);
+            now
+        });
+        assert_eq!(page.classified, 62);
+        page.prepare_periods(now + 864_000.0, |_| now);
+        assert_eq!(page.headings, [(0, HistoryPeriod::Earlier)]);
+        page.refresh_matches(2, (0..62).collect(), 62);
+        page.prepare_periods(now + 864_000.0, |_| now + 864_000.0);
+        assert_eq!(page.headings, [(0, HistoryPeriod::Today)]);
+    }
+
+    #[test]
+    fn deep_history_only_resolves_the_viewport_and_preserves_repeated_headings() {
+        let mut page = Page::new(1, PageKind::Conversations, None, FocusToken::Back(0));
+        page.refresh_matches(1, (0..20_000).collect(), 20_000);
+        page.pages = 400;
+        let now = 1_800_000_000.0;
+        page.prepare_periods(now, |i| if i % 100 == 0 { now } else { now - 864_000.0 });
+        assert_eq!(page.headings.len(), 400);
+        assert_eq!(page.top(20_000, 28.0), 20_000.0 * 28.0 + 400.0 * PERIOD_HEIGHT);
+        for i in [0, 1, 101, 15_999, 16_000, 19_999] {
+            page.scroll = page.top(i, 28.0) + 0.25;
+            let range = page.paint_range(28.0, 560.0);
+            assert!(range.contains(&i) && range.len() <= 23);
+            assert!(page.top(range.end, 28.0) >= page.scroll + 560.0 || range.end == 20_000);
+            assert_eq!(page.period(i) == HistoryPeriod::Today, i % 100 == 0);
+        }
+        page.kind = PageKind::Projects;
+        assert_eq!(page.top(20_000, 30.0), 600_000.0 + PERIOD_HEIGHT);
+    }
+
+    #[test]
+    fn scrolling_to_the_bottom_does_not_halve_the_history_extent() {
+        let mut page = Page::new(1, PageKind::Conversations, None, FocusToken::Back(0));
+        for offset in [0.0, 150.0, 850.0, 975.0, 1000.0] {
+            page.scroll = offset;
+            page.measure_scroll(1450.0 - offset, 450.0);
+            assert_eq!(page.scroll_max, 1000.0);
+            assert_eq!(page.scroll, offset);
+        }
+        let viewport = egui::Rect::from_min_size(egui::Pos2::new(0.0, 100.0), Vec2::new(200.0, 350.0));
+        let id = Id::unique("revealed-history-row");
+        page.reveal_row(
+            viewport,
+            egui::Rect::from_min_size(egui::Pos2::new(0.0, 70.0), Vec2::new(200.0, 30.0)),
+            id,
         );
-        assert_eq!(
-            date_day_number("2027-01-01").unwrap() - date_day_number("2026-12-31").unwrap(),
-            1
-        );
-        assert_eq!(
-            date_day_number("2026-03-01").unwrap() - date_day_number("2026-02-28").unwrap(),
-            1
-        );
-        assert_eq!(date_day_number("2026-13-01"), None);
-        assert_eq!(date_day_number("not-a-date"), None);
+        assert_eq!(page.scroll, 970.0);
+        assert_eq!(page.focus_after_scroll, Some(id));
     }
 
     #[test]

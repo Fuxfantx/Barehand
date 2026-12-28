@@ -795,7 +795,11 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    #[allow(unsafe_code, reason = "wait on the test child's process handles so PID reuse cannot fake survival")]
     fn cleanup_kills_pipe_holding_descendant_after_root_exit() {
+        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+
         fn alive(pid: u32) -> bool {
             use std::os::windows::process::CommandExt;
             let output = Command::new("tasklist.exe")
@@ -842,23 +846,43 @@ mod tests {
         });
         let (pid, root) = ready_rx.recv_timeout(Duration::from_secs(10)).unwrap();
         let _backup = BackupCleanup(pid);
-        assert!(alive(pid), "fixture descendant must be live before cleanup");
-        let until = Instant::now() + Duration::from_secs(3);
-        while alive(root) && Instant::now() < until {
-            thread::sleep(Duration::from_millis(25));
+        // Keep handles to the two fixture processes. Polling `tasklist` by PID races with PID
+        // reuse when the rest of the test binary is spawning processes in parallel.
+        // SAFETY: only synchronizing with this test's fixture processes, never modifying them.
+        let child = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.expect("descendant handle");
+        // The root may finish between reporting its PID and this point; a missing handle means it
+        // already exited.
+        // SAFETY: as above.
+        let root_handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, root) }.ok();
+        // SAFETY: both handles came from OpenProcess and are only waited on or closed here.
+        assert_eq!(
+            unsafe { WaitForSingleObject(child, 0) },
+            WAIT_TIMEOUT,
+            "fixture descendant must be live before cleanup"
+        );
+        if let Some(root_handle) = root_handle {
+            // SAFETY: the root handle is owned by this test.
+            let state = unsafe { WaitForSingleObject(root_handle, 10_000) };
+            // SAFETY: the root handle is owned by this test and not used again.
+            let _ = unsafe { CloseHandle(root_handle) };
+            assert_eq!(state, WAIT_OBJECT_0, "fixture root must exit before cleanup");
         }
-        assert!(!alive(root), "fixture root must exit before cleanup");
-        assert!(alive(pid), "descendant must still hold pipes after root exit");
+        // SAFETY: the child handle is owned by this test.
+        assert_eq!(
+            unsafe { WaitForSingleObject(child, 0) },
+            WAIT_TIMEOUT,
+            "descendant must still hold pipes after root exit"
+        );
         cancel.cancel();
         assert!(owner.join().unwrap().unwrap_err().contains("cancelled"));
         done_rx
             .recv_timeout(Duration::from_secs(1))
             .expect("descendant pipe held worker alive");
-        let until = Instant::now() + Duration::from_secs(3);
-        while alive(pid) && Instant::now() < until {
-            thread::sleep(Duration::from_millis(25));
-        }
-        assert!(!alive(pid), "descendant survived Job cleanup");
+        // SAFETY: the handle remains valid for the original process even if its PID is reused.
+        let state = unsafe { WaitForSingleObject(child, 10_000) };
+        // SAFETY: the child handle is owned by this test and not used again.
+        let _ = unsafe { CloseHandle(child) };
+        assert_eq!(state, WAIT_OBJECT_0, "descendant must be terminated with its Job");
     }
 
     #[cfg(windows)]

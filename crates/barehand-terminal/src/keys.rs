@@ -10,7 +10,7 @@
 //! # Why the answers have the shapes they have
 //!
 //! * **Enter is `\r`, not `\n`.** A terminal line ends with a carriage return; `LNM` (`ANSI 20`) is the
-//!   mode that would add the line feed, which this model does not track as a send-side getter. Sending
+//!   mode that adds a line feed. Sending
 //!   `\n` to a shell echoes `^J`.
 //! * **Backspace is `0x7f`.** `^H` is Ctrl+H and every modern shell binds completion to it; a backspace
 //!   that arrives as `0x08` deletes nothing and eats a keystroke.
@@ -48,24 +48,20 @@ impl Modes {
         Modes {
             app_cursor: screen.app_cursor_keys(),
             bracketed_paste: screen.bracketed_paste(),
-            // `LNM` is an ANSI mode, so the screen keeps it but does not publish a getter; `DECRQM`
-            // reports it, which is the accessor that exists: reading the
-            // mode back through a query costs a round trip, so the view asks for nothing and sends
-            // plain `\r`, the answer that is right for every shell that does not set `LNM`.
-            line_feed_newline: false,
+            line_feed_newline: screen.line_feed_newline(),
         }
     }
 }
 
 /// The modifier field xterm puts in `CSI 1 ; <n> ` for a modified key: `1 + shift + 2·alt + 4·ctrl`.
 #[must_use]
-fn mod_field(m: &Modifiers) -> u8 {
+fn mod_field(m: Modifiers) -> u8 {
     1 + u8::from(m.shift) + 2 * u8::from(m.alt) + 4 * u8::from(m.ctrl)
 }
 
 /// Whether a modifier set is bare enough that the key sends its plain sequence.
 #[must_use]
-fn plain(m: &Modifiers) -> bool {
+fn plain(m: Modifiers) -> bool {
     !m.ctrl && !m.alt && !m.shift
 }
 
@@ -75,89 +71,101 @@ fn plain(m: &Modifiers) -> bool {
 /// unmodified one sends the short form every terminal has always understood.
 #[must_use]
 pub fn key_bytes(key: Key, m: &Modifiers, modes: Modes) -> Option<Vec<u8>> {
+    let mut buf = [0; 7];
+    encode_key(key, *m, modes, &mut buf).map(<[u8]>::to_vec)
+}
+
+/// The longest supported sequence is CSI nn ; m ~. The dock copies it straight into
+/// its bounded input queue, without allocating a temporary vector for each keypress.
+pub(crate) fn encode_key(key: Key, m: Modifiers, modes: Modes, buf: &mut [u8; 7]) -> Option<&[u8]> {
     // Ctrl on a letter is a control code, not a sequence: `Ctrl+C` is `0x03` because that is what the
     // kernel reads as an interrupt, and no escape spelling will do instead. With Alt in front, the meta
     // prefix goes first, which is xterm's `ESC` + code pair.
     if m.ctrl
         && let Some(b) = ctrl_byte(key)
     {
-        let mut out = Vec::with_capacity(2);
-        if m.alt {
-            out.push(ESC);
-        }
-        out.push(b);
-        return Some(out);
+        buf[..2].copy_from_slice(&[ESC, b]);
+        return Some(&buf[usize::from(!m.alt)..2]);
     }
-    let mut out = Vec::with_capacity(6);
-    if m.alt {
-        out.push(ESC);
-    }
-    let modified = !plain(m);
-    match key {
-        Key::Enter => out.push(CR),
-        Key::Backspace => out.push(DEL),
-        Key::Tab => out.push(b'\t'),
-        Key::Space => out.push(b' '),
-        Key::Escape => out.push(ESC),
-        Key::ArrowUp | Key::ArrowDown | Key::ArrowRight | Key::ArrowLeft => {
-            let f = match key {
-                Key::ArrowUp => b'A',
-                Key::ArrowDown => b'B',
-                Key::ArrowRight => b'C',
-                _ => b'D',
-            };
-            if modified {
-                push_csi(&mut out, &format!("1;{}", mod_field(m)));
-                out.push(f);
-            } else if modes.app_cursor {
-                // SS3: the mode's entire purpose is that these three bytes differ.
-                out.extend_from_slice(&[ESC, b'O', f]);
-            } else {
-                out.extend_from_slice(&[ESC, b'[', f]);
-            }
+    // Alt is either a Meta prefix for a literal byte or part of a CSI modifier, never both.
+    let literal = |out: &mut [u8; 7], bytes: &[u8]| {
+        let start = usize::from(m.alt);
+        out[0] = ESC;
+        out[start..start + bytes.len()].copy_from_slice(bytes);
+        start + bytes.len()
+    };
+    let final_key = |out: &mut [u8; 7], final_, ss3| {
+        if plain(m) {
+            out[..3].copy_from_slice(&[ESC, if ss3 { b'O' } else { b'[' }, final_]);
+            3
+        } else {
+            out[..6].copy_from_slice(&[ESC, b'[', b'1', b';', b'0' + mod_field(m), final_]);
+            6
         }
-        // Named keys with a `CSI … ~` tail, and the two with their own final byte.
-        Key::Home | Key::End => {
-            // One owned vector: the two arms both allocate, and borrowing a temporary inside
-            // `extend_from_slice` is the lifetime error that made this a `let` rather than an inline `if`.
-            let (final_, bare) = match key {
-                Key::Home => (b'H', csi("H")),
-                _ => (b'F', csi("F")),
-            };
-            let body = if modified {
-                csi(&format!("1;{}{}", mod_field(m), char::from(final_)))
-            } else {
-                bare
-            };
-            out.extend_from_slice(&body);
+    };
+    let numbered = |out: &mut [u8; 7], number: &[u8]| {
+        let end = number.len() + 2;
+        out[..2].copy_from_slice(b"\x1b[");
+        out[2..end].copy_from_slice(number);
+        if plain(m) {
+            out[end] = b'~';
+            end + 1
+        } else {
+            out[end..end + 3].copy_from_slice(&[b';', b'0' + mod_field(m), b'~']);
+            end + 3
         }
-        Key::Insert => out.extend_from_slice(&csi("2~")),
-        Key::Delete => out.extend_from_slice(&csi("3~")),
-        Key::PageUp => out.extend_from_slice(&csi("5~")),
-        Key::PageDown => out.extend_from_slice(&csi("6~")),
-        Key::F1 => out.extend_from_slice(&ss3_or_csi(m, 'P')),
-        Key::F2 => out.extend_from_slice(&ss3_or_csi(m, 'Q')),
-        Key::F3 => out.extend_from_slice(&ss3_or_csi(m, 'R')),
-        Key::F4 => out.extend_from_slice(&ss3_or_csi(m, 'S')),
-        Key::F5 => out.extend_from_slice(&csi("15~")),
-        Key::F6 => out.extend_from_slice(&csi("17~")),
-        Key::F7 => out.extend_from_slice(&csi("18~")),
-        Key::F8 => out.extend_from_slice(&csi("19~")),
-        Key::F9 => out.extend_from_slice(&csi("20~")),
-        Key::F10 => out.extend_from_slice(&csi("21~")),
-        Key::F11 => out.extend_from_slice(&csi("23~")),
-        Key::F12 => out.extend_from_slice(&csi("24~")),
-        // Anything else is text, and arrives through `Event::Text` rather than as a key.
+    };
+    let len = match key {
+        Key::Enter if modes.line_feed_newline => literal(buf, b"\r\n"),
+        Key::Enter => literal(buf, &[CR]),
+        Key::Backspace => literal(buf, &[DEL]),
+        Key::Tab if m.shift => literal(buf, b"\x1b[Z"),
+        Key::Tab => literal(buf, b"\t"),
+        Key::Space => literal(buf, b" "),
+        Key::Escape => literal(buf, &[ESC]),
+        Key::ArrowUp => final_key(buf, b'A', modes.app_cursor),
+        Key::ArrowDown => final_key(buf, b'B', modes.app_cursor),
+        Key::ArrowRight => final_key(buf, b'C', modes.app_cursor),
+        Key::ArrowLeft => final_key(buf, b'D', modes.app_cursor),
+        Key::Home => final_key(buf, b'H', modes.app_cursor),
+        Key::End => final_key(buf, b'F', modes.app_cursor),
+        Key::Insert => numbered(buf, b"2"),
+        Key::Delete => numbered(buf, b"3"),
+        Key::PageUp => numbered(buf, b"5"),
+        Key::PageDown => numbered(buf, b"6"),
+        Key::F1 => final_key(buf, b'P', true),
+        Key::F2 => final_key(buf, b'Q', true),
+        Key::F3 => final_key(buf, b'R', true),
+        Key::F4 => final_key(buf, b'S', true),
+        Key::F5 => numbered(buf, b"15"),
+        Key::F6 => numbered(buf, b"17"),
+        Key::F7 => numbered(buf, b"18"),
+        Key::F8 => numbered(buf, b"19"),
+        Key::F9 => numbered(buf, b"20"),
+        Key::F10 => numbered(buf, b"21"),
+        Key::F11 => numbered(buf, b"23"),
+        Key::F12 => numbered(buf, b"24"),
         _ => return None,
-    }
-    Some(out)
+    };
+    Some(&buf[..len])
 }
 
 /// A printable run, as the child wants it. Enter is not included: `egui` sends `Key::Enter` separately.
 #[must_use]
 pub fn text_bytes(text: &str, m: &Modifiers) -> Vec<u8> {
+    if !m.ctrl && !m.alt {
+        return text.as_bytes().to_vec();
+    }
     let mut out = Vec::with_capacity(text.len() + 2);
+    append_text(&mut out, text, *m);
+    out
+}
+
+pub(crate) fn append_text(out: &mut Vec<u8>, text: &str, m: Modifiers) {
     for ch in text.chars() {
+        if m.alt {
+            out.push(ESC);
+        }
         if m.ctrl {
             // Ctrl+letter on a layout where the letter arrives as text rather than as a key event.
             if let Some(b) = ctrl_char(ch) {
@@ -165,13 +173,9 @@ pub fn text_bytes(text: &str, m: &Modifiers) -> Vec<u8> {
                 continue;
             }
         }
-        if m.alt {
-            out.push(ESC);
-        }
         let mut buf = [0u8; 4];
         out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
     }
-    out
 }
 
 /// A paste, bracketed only if the child asked for it (`?2004`).
@@ -180,29 +184,38 @@ pub fn text_bytes(text: &str, m: &Modifiers) -> Vec<u8> {
 /// that the program did not ask for is a line the child has to tolerate rather than a line it reads.
 #[must_use]
 pub fn paste_bytes(text: &str, modes: Modes) -> Vec<u8> {
-    let mut out = Vec::with_capacity(text.len() + 16);
+    let mut out = Vec::with_capacity(text.len() + paste_overhead(modes));
+    append_paste(&mut out, text, modes);
+    out
+}
+
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+
+pub(crate) fn paste_overhead(modes: Modes) -> usize {
     if modes.bracketed_paste {
-        out.extend_from_slice(b"\x1b[200~");
+        PASTE_START.len() + PASTE_END.len()
+    } else {
+        0
     }
-    let mut prev = '\0';
-    for ch in text.chars() {
-        // A CRLF paste would otherwise send both, and the child reads two line ends.
-        if ch == '\n' && prev == '\r' {
-            prev = ch;
-            continue;
-        }
-        if ch == '\n' {
+}
+
+pub(crate) fn append_paste(out: &mut Vec<u8>, text: &str, modes: Modes) {
+    if modes.bracketed_paste {
+        out.extend_from_slice(PASTE_START);
+    }
+    // Copy UTF-8 spans directly. Only a bare LF needs rewriting; CRLF is one line ending.
+    for part in text.split_inclusive('\n') {
+        if let Some(body) = part.strip_suffix('\n') {
+            out.extend_from_slice(body.strip_suffix('\r').unwrap_or(body).as_bytes());
             out.push(CR);
         } else {
-            let mut buf = [0u8; 4];
-            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            out.extend_from_slice(part.as_bytes());
         }
-        prev = ch;
     }
     if modes.bracketed_paste {
-        out.extend_from_slice(b"\x1b[201~");
+        out.extend_from_slice(PASTE_END);
     }
-    out
 }
 
 /// `^C`: the bar's interrupt button and the Ctrl+C chord are the same byte, and 0x03 is what the kernel
@@ -218,7 +231,7 @@ pub fn interrupt() -> Vec<u8> {
 
 /// The bytes for `Ctrl` plus a named key, where one exists.
 #[must_use]
-fn ctrl_byte(key: Key) -> Option<u8> {
+pub(crate) fn ctrl_byte(key: Key) -> Option<u8> {
     let letter = match key {
         Key::A => 'a',
         Key::B => 'b',
@@ -247,6 +260,8 @@ fn ctrl_byte(key: Key) -> Option<u8> {
         Key::Y => 'y',
         Key::Z => 'z',
         Key::OpenBracket => '[',
+        Key::Space => ' ',
+        Key::Slash => '/',
         Key::Backslash => '\\',
         Key::CloseBracket => ']',
         Key::Minus => '_',
@@ -263,45 +278,17 @@ fn ctrl_byte(key: Key) -> Option<u8> {
 fn ctrl_char(c: char) -> Option<u8> {
     let lower = c.to_ascii_lowercase();
     if lower.is_ascii_lowercase() {
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "0x01..=0x1a fits in u8 by construction"
-        )]
-        return Some(lower as u8 - b'a' + 1);
+        return Some(u8::try_from(lower).ok()? - b'a' + 1);
     }
     match lower {
-        '[' | '@' => Some(0x00),
+        ' ' | '@' => Some(0x00),
+        '[' => Some(ESC),
         '\\' => Some(0x1c),
         ']' => Some(0x1d),
         '^' => Some(0x1e),
-        '_' | '-' => Some(0x1f),
-        '/' => Some(0x08),
+        '_' | '-' | '/' => Some(0x1f),
         _ => None,
     }
-}
-
-/// `F1`–`F4`: `ESC O P` unmodified and `CSI 1 ; n P` with a modifier — the *same* final letter either
-/// way, which is xterm's rule. Substituting the `11~` body here produces `ESC [ 1 ; 2 1 1 ~`, a sequence
-/// for no key at all: the first F-key test in this file failed exactly that way, and it is the kind of bug
-/// that reads correctly in a table of escape sequences and does nothing on a real terminal.
-fn ss3_or_csi(m: &Modifiers, final_: char) -> Vec<u8> {
-    if plain(m) {
-        return vec![ESC, b'O', final_ as u8];
-    }
-    csi(&format!("1;{}{}", mod_field(m), final_))
-}
-
-/// A `CSI` body as owned bytes. The prefix is two bytes, so this allocates once per key event.
-fn csi(body: &str) -> Vec<u8> {
-    let mut v = Vec::with_capacity(body.len() + 2);
-    push_csi(&mut v, body);
-    v
-}
-
-fn push_csi(v: &mut Vec<u8>, body: &str) {
-    v.push(ESC);
-    v.push(b'[');
-    v.extend_from_slice(body.as_bytes());
 }
 
 #[cfg(test)]
@@ -325,37 +312,21 @@ mod tests {
     };
 
     fn s(bytes: &[u8]) -> String {
-        bytes
-            .iter()
-            .map(|b| format!("{b:#04x}"))
-            .collect::<Vec<_>>()
-            .join(" ")
+        bytes.iter().map(|b| format!("{b:#04x}")).collect::<Vec<_>>().join(" ")
     }
 
     #[test]
     fn enter_is_a_carriage_return_and_backspace_is_del() {
         let none = Modifiers::NONE;
-        assert_eq!(
-            key_bytes(Key::Enter, &none, NORMAL).unwrap_or_default(),
-            vec![CR]
-        );
+        assert_eq!(key_bytes(Key::Enter, &none, NORMAL).unwrap_or_default(), vec![CR]);
         assert_eq!(
             key_bytes(Key::Backspace, &none, NORMAL).unwrap_or_default(),
             vec![DEL],
             "0x7f, because ^H is Ctrl+H and the shell would complete instead of erasing"
         );
-        assert_eq!(
-            key_bytes(Key::Tab, &none, NORMAL).unwrap_or_default(),
-            vec![b'\t']
-        );
-        assert_eq!(
-            key_bytes(Key::Escape, &none, NORMAL).unwrap_or_default(),
-            vec![ESC]
-        );
-        assert_eq!(
-            key_bytes(Key::Enter, &none, NORMAL).unwrap_or_default(),
-            b"\r".to_vec()
-        );
+        assert_eq!(key_bytes(Key::Tab, &none, NORMAL).unwrap_or_default(), vec![b'\t']);
+        assert_eq!(key_bytes(Key::Escape, &none, NORMAL).unwrap_or_default(), vec![ESC]);
+        assert_eq!(key_bytes(Key::Enter, &none, NORMAL).unwrap_or_default(), b"\r".to_vec());
     }
 
     #[test]
@@ -391,7 +362,7 @@ mod tests {
             ctrl: true,
             ..Modifiers::NONE
         };
-        assert_eq!(mod_field(&ctrl), 5);
+        assert_eq!(mod_field(ctrl), 5);
         assert_eq!(
             key_bytes(Key::Home, &ctrl, NORMAL).unwrap_or_default(),
             b"\x1b[1;5H".to_vec()
@@ -409,22 +380,10 @@ mod tests {
             vec![0x03],
             "Ctrl+C must be ETX or the kernel never sees an interrupt"
         );
-        assert_eq!(
-            key_bytes(Key::D, &ctrl, NORMAL).unwrap_or_default(),
-            vec![0x04]
-        );
-        assert_eq!(
-            key_bytes(Key::L, &ctrl, NORMAL).unwrap_or_default(),
-            vec![0x0c]
-        );
-        assert_eq!(
-            key_bytes(Key::A, &ctrl, NORMAL).unwrap_or_default(),
-            vec![0x01]
-        );
-        assert_eq!(
-            key_bytes(Key::Z, &ctrl, NORMAL).unwrap_or_default(),
-            vec![0x1a]
-        );
+        assert_eq!(key_bytes(Key::D, &ctrl, NORMAL).unwrap_or_default(), vec![0x04]);
+        assert_eq!(key_bytes(Key::L, &ctrl, NORMAL).unwrap_or_default(), vec![0x0c]);
+        assert_eq!(key_bytes(Key::A, &ctrl, NORMAL).unwrap_or_default(), vec![0x01]);
+        assert_eq!(key_bytes(Key::Z, &ctrl, NORMAL).unwrap_or_default(), vec![0x1a]);
         // With Alt in front, the meta prefix goes before the control code.
         let both = Modifiers {
             ctrl: true,
@@ -519,11 +478,7 @@ mod tests {
     #[test]
     fn modes_are_read_off_the_screen() {
         let mut term = bh_shterm::Terminal::new(10, 4);
-        assert_eq!(
-            Modes::of(term.screen()),
-            NORMAL,
-            "a fresh screen is in neither mode"
-        );
+        assert_eq!(Modes::of(term.screen()), NORMAL, "a fresh screen is in neither mode");
         term.feed(b"\x1b[?1h\x1b[?2004h");
         assert_eq!(
             Modes::of(term.screen()),
@@ -535,6 +490,34 @@ mod tests {
         );
         term.feed(b"\x1b[?1l\x1b[?2004l");
         assert_eq!(Modes::of(term.screen()), NORMAL, "and both come back off");
+    }
+
+    #[test]
+    fn modifier_is_encoded_exactly_once_on_every_csi_family() {
+        for (key, modifiers, expected) in [
+            (Key::ArrowLeft, Modifiers::ALT, "\x1b[1;3D"),
+            (Key::Home, Modifiers::ALT, "\x1b[1;3H"),
+            (Key::F1, Modifiers::ALT, "\x1b[1;3P"),
+            (Key::F12, Modifiers::CTRL, "\x1b[24;5~"),
+            (Key::PageDown, Modifiers::SHIFT, "\x1b[6;2~"),
+            (Key::Delete, Modifiers::CTRL, "\x1b[3;5~"),
+            (Key::Tab, Modifiers::SHIFT, "\x1b[Z"),
+            (Key::OpenBracket, Modifiers::CTRL, "\x1b"),
+            (Key::Space, Modifiers::CTRL, "\0"),
+        ] {
+            assert_eq!(key_bytes(key, &modifiers, APP).unwrap(), expected.as_bytes());
+        }
+        assert_eq!(key_bytes(Key::End, &Modifiers::NONE, APP).unwrap(), b"\x1bOF");
+        let mut t = crate::Terminal::default();
+        t.feed(b"\x1b[20h");
+        assert_eq!(
+            key_bytes(Key::Enter, &Modifiers::NONE, Modes::of(t.screen())).unwrap(),
+            b"\r\n"
+        );
+        assert_eq!(
+            paste_bytes("中\r\n\n\rA", BRACKET),
+            "\x1b[200~中\r\r\rA\x1b[201~".as_bytes()
+        );
     }
 
     #[test]

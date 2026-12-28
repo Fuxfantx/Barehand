@@ -32,41 +32,10 @@ use bh_shterm::{TermEvent, Terminal};
 /// counted).
 pub const ROUNDS: usize = 4;
 
-/// How many bytes one frame may hand to the screen model, at most — the cap that makes a chatty child
-/// cost a bounded frame instead of the whole frame.
-///
-/// `ROUNDS` bounds the *number* of reads, and that alone was not enough: the host passes
-/// [`crate::pty::DEFAULT_RING_CAP`] (1 MiB) as the read limit, so one drain could feed **4 MiB** — four
-/// rounds of one mebibyte — into `Terminal::feed` on the UI thread. A child that never stops printing
-/// (`yes`, `Get-Content -Wait`, a verbose build) keeps `Pty::pending()` above zero, so the host asks for
-/// another frame immediately and that 4 MiB becomes a per-frame cost at the panel rate: up to 240 MiB/s
-/// of VT parsing, which is the whole CPU rather than a frame.
-///
-/// **128 KiB is the number**, and it is chosen from a measurement rather than from taste. Feeding a
-/// 120×30 [`Terminal`] plain scrolled text costs, in an **unoptimised** build on an ARM64
-/// device (the shipped build is optimised; a frame must be affordable in the worst one):
-///
-/// | one frame's bytes | `Terminal::feed` |
-/// |---|---|
-/// | 16 KiB | 0.57 ms |
-/// | 64 KiB | 1.36 ms |
-/// | 128 KiB | **2.67 ms** |
-/// | 256 KiB | 6.60 ms (and that is 40 % of a 60 fps frame — still a pinned core) |
-///
-/// * **Cost.** 128 KiB keeps the worst frame's parse at 2.67 ms, 16 % of a 16.6 ms frame. 256 KiB was
-///   the first choice and the measurement rejected it: it leaves the 60 fps loop just as CPU-bound as
-///   the 4 MiB it replaces, only 15× less so.
-/// * **Latency.** At the panel rate it is 7.9 MiB/s sustained — faster than any terminal content a
-///   person reads — and a *full* 1 MiB ring is on screen within eight frames (≈ 133 ms), below the point
-///   where a burst stops looking instant. 64 KiB would take sixteen frames (≈ 266 ms) for the same
-///   burst, which is a visible hitch, so 64 was rejected on that axis.
-/// * **A human-rate child never touches the cap at all**: one read returns short and the loop leaves.
-///
-/// **Nothing is dropped by this cap.** Bytes over it stay in the pipe's ring for the next frame — the
-/// ring is the only thing allowed to discard output, and it counts what it discards ([`Drain::truncated`]
-/// says the cap was reached, so a host that cares can read again immediately). Silent loss of terminal
-/// output would be a worse defect than a slow pane, which is why the bound is on the drain and never on
-/// the ring.
+/// Maximum bytes fed to the screen per frame. `ROUNDS` alone still allowed 4 MiB per frame when the
+/// host passes a 1 MiB ring cap as its read limit. 128 KiB bounds unoptimised VT parsing to ~2.7 ms
+/// while draining a full 1 MiB ring in eight frames; excess bytes stay in the ring for the next frame
+/// (never dropped here, flagged via [`Drain::truncated`]).
 pub const FRAME_BYTES: usize = 128 * 1024;
 
 /// The child end of the pipe.
@@ -99,28 +68,9 @@ where
     }
 }
 
-/// A [`Pty`] built from three closures, for a host that owns a concrete pipe.
-///
-/// [`crate::pty::Pty`] takes `&self` on all three calls, so the closures borrow it immutably and the
-/// adapter needs no locking:
-///
-/// ```ignore
-/// let mut hooks = Hooks::new(
-///     |n| pty.read_bytes(n),
-///     |b| { let _ = pty.write_bytes(b); },
-///     |c, r| { let _ = pty.resize(c, r); },
-/// );
-/// ```
-///
-/// The lifetime is there so the closures may borrow the host's pipe — [`crate::pty::Pty`] takes `&self` on all
-/// three calls, so three shared borrows of one `Pty` is exactly what an adapter wants, and a `'static`
-/// bound would force the host to move an `Rc` in for no reason.
-/// The three pipe operations, boxed. Named because three `Box<dyn FnMut …>` fields in a row are hard to
-/// read, and because they are the whole adapter: a host supplies exactly these.
+/// The three pipe operations, boxed for a host that owns a concrete pipe.
 type Reader<'a> = Box<dyn FnMut(usize) -> Vec<u8> + 'a>;
-/// The write half: bytes to the child.
 type Writer<'a> = Box<dyn FnMut(&[u8]) + 'a>;
-/// The geometry half: what the child's grid is now.
 type Resizer<'a> = Box<dyn FnMut(u16, u16) + 'a>;
 
 /// A [`Pty`] built from three closures, for a host that owns a concrete pipe.
@@ -351,20 +301,14 @@ mod tests {
 
         let d = drain(&mut term, &mut pty, b"", 4096);
 
-        assert_eq!(
-            d.fed, 7,
-            "three characters of text, then the four of ESC [ 6 n"
-        );
+        assert_eq!(d.fed, 7, "three characters of text, then the four of ESC [ 6 n");
         assert_eq!(
             pty.written(),
             b"\x1b[1;4R".to_vec(),
             "row 1, column 4, 1-based — the caret is where `abc` left it"
         );
         assert_eq!(d.answered, 6, "ESC [ 1 ; 4 R is six bytes, and one write");
-        assert_eq!(
-            d.undelivered, 0,
-            "the queue must be empty when the drain returns"
-        );
+        assert_eq!(d.undelivered, 0, "the queue must be empty when the drain returns");
         assert_eq!(pty.writes.len(), 1, "one write, not a byte at a time");
     }
 
@@ -396,15 +340,8 @@ mod tests {
         let d = drain(&mut term, &mut pty, b"ls\r", 4096);
         assert_eq!(d.undelivered, 0, "nothing was left queued");
 
-        assert_eq!(
-            pty.writes.len(),
-            2,
-            "one write for the answer, one for the input"
-        );
-        assert_eq!(
-            pty.writes.first().map(|w| w.as_slice()),
-            Some(&b"\x1b[1;1R"[..])
-        );
+        assert_eq!(pty.writes.len(), 2, "one write for the answer, one for the input");
+        assert_eq!(pty.writes.first().map(|w| w.as_slice()), Some(&b"\x1b[1;1R"[..]));
         assert_eq!(pty.writes.get(1).map(|w| w.as_slice()), Some(&b"ls\r"[..]));
     }
 
@@ -419,10 +356,7 @@ mod tests {
         assert_eq!(d.rounds, 0);
         assert!(!d.truncated);
         assert!(d.events.is_empty());
-        assert!(
-            pty.writes.is_empty(),
-            "a frame that wrote nothing wrote no bytes"
-        );
+        assert!(pty.writes.is_empty(), "a frame that wrote nothing wrote no bytes");
         assert!(!d.mid_sequence);
     }
 
@@ -535,11 +469,7 @@ mod tests {
         pty.give(b"\x1b[6");
         let first = drain(&mut term, &mut pty, b"", 4096);
         assert!(first.mid_sequence, "half an escape is not an idle pane");
-        assert_eq!(
-            pty.written(),
-            Vec::<u8>::new(),
-            "and it must not be answered yet"
-        );
+        assert_eq!(pty.written(), Vec::<u8>::new(), "and it must not be answered yet");
 
         pty.give(b"n");
         let second = drain(&mut term, &mut pty, b"", 4096);
@@ -552,10 +482,7 @@ mod tests {
         let mut term = Terminal::new(10, 4);
         let mut pty = Mock::default();
 
-        assert!(
-            !apply_size(&mut term, &mut pty, 10, 4),
-            "no change, no work"
-        );
+        assert!(!apply_size(&mut term, &mut pty, 10, 4), "no change, no work");
         assert!(pty.sizes.is_empty());
         assert!(apply_size(&mut term, &mut pty, 5, 4));
         assert_eq!(pty.sizes, vec![(5, 4)]);

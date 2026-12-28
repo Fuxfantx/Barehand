@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::error::{Error, Result};
 use crate::models::ApiStyle;
-use crate::paths::{Paths, atomic_write, is_safe_component, read_utf8_no_bom};
+use crate::paths::{Paths, PendingReplace, atomic_write, is_safe_component, read_utf8_no_bom};
 use crate::time::{now_rfc3339, now_unix};
 use crate::transcript;
 
@@ -62,8 +62,10 @@ pub struct SessionMeta {
     /// Optional project label.
     pub project: Option<String>,
     /// Creation time, RFC 3339 UTC.
+    #[serde(default)]
     pub created: String,
     /// Last activity, Unix seconds.
+    #[serde(default)]
     pub updated: f64,
     /// Whether a human opened this session in the GUI (headless transcripts are false).
     pub interactive: bool,
@@ -106,6 +108,15 @@ impl Default for SessionMeta {
 }
 
 impl SessionMeta {
+    /// The on-disk listing and incremental sidebar updates must agree even on tied timestamps.
+    pub fn list_order(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .pinned
+            .cmp(&self.pinned)
+            .then_with(|| other.updated.total_cmp(&self.updated))
+            .then_with(|| self.id.cmp(&other.id))
+    }
+
     /// `provider/model` for this session, when both are known.
     pub fn model_ref(&self) -> Option<crate::models::ModelRef> {
         Some(crate::models::ModelRef {
@@ -149,6 +160,9 @@ pub enum JournalEvent {
         /// True when the provider only supplied a summary rather than raw chain of thought.
         #[serde(default)]
         summary: bool,
+        /// Provider summary part count. Older journals kept only the flattened text.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        phases: Option<usize>,
         /// Unix seconds.
         ts: f64,
     },
@@ -383,9 +397,38 @@ impl SessionStore {
         load_meta(&files.dir)
     }
 
-    /// Persist metadata, touching `updated` when the caller has not done so.
+    /// Persist a complete metadata snapshot.
     pub fn save_meta(&self, meta: &SessionMeta) -> Result<()> {
         save_meta(&self.paths.session_dir(&meta.id)?, meta)
+    }
+
+    /// Apply a field edit to the latest metadata. Another in-process writer can
+    /// publish while the temp file is being flushed; in that case retry the edit,
+    /// not the obsolete snapshot. The callback must tolerate being run again.
+    pub fn update_meta(&self, id: &str, edit: impl Fn(&mut SessionMeta) -> bool) -> Result<bool> {
+        let files = self.files(id)?;
+        let path = files.meta();
+        for _ in 0..8 {
+            let revision = *metadata_revision(id);
+            let mut meta = load_meta(&files.dir)?;
+            if !edit(&mut meta) {
+                return Ok(false);
+            }
+            if meta.id != id {
+                return Err(Error::invalid("Cannot change a conversation id."));
+            }
+            let write = stage_meta(&path, &meta)?;
+            let mut current = metadata_revision(id);
+            if *current != revision {
+                continue;
+            }
+            write.commit().map_err(|e| Error::io(&path, e))?;
+            *current = current.wrapping_add(1);
+            return Ok(true);
+        }
+        Err(Error::invalid(
+            "The conversation changed repeatedly while saving. Please retry.",
+        ))
     }
 
     /// List every session that has a readable `session.json`, newest first.
@@ -399,37 +442,78 @@ impl SessionStore {
     }
 
     fn list_inner(&self, cancel: Option<&crate::CancelToken>) -> Vec<SessionMeta> {
+        let mut metas = Vec::new();
+        self.visit_metadata(cancel, |meta| metas.push(meta));
+        metas.sort_unstable_by(SessionMeta::list_order);
+        metas
+    }
+
+    /// Stream readable sessions in filesystem order without materializing or
+    /// sorting the entire index. Cancellation is checked between entries.
+    pub fn visit_metadata(&self, cancel: Option<&crate::CancelToken>, mut visit: impl FnMut(SessionMeta)) {
         if cancel.is_some_and(crate::CancelToken::is_cancelled) {
-            return Vec::new();
+            return;
         }
         let Ok(entries) = std::fs::read_dir(self.paths.sessions_dir()) else {
-            return Vec::new();
+            return;
         };
-        let mut metas = Vec::new();
         for entry in entries.flatten() {
             if cancel.is_some_and(crate::CancelToken::is_cancelled) {
                 break;
             }
-            let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
+            let file_name = entry.file_name();
+            let Some(id) = file_name.to_str() else {
                 continue;
             };
-            if !is_safe_component(&id) || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            if !is_safe_component(id) || !entry.file_type().is_ok_and(|t| t.is_dir()) {
                 continue;
             }
-            if let Ok(meta) = load_meta(&entry.path()) {
-                metas.push(meta);
+            if let Ok(meta) = read_metadata(&entry.path(), id) {
+                visit(meta);
             }
         }
-        metas.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| b.updated.total_cmp(&a.updated)));
-        metas
     }
 
     /// Create an empty interactive session in `cwd`.
     pub fn create(&self, cwd: &str) -> Result<SessionMeta> {
-        self.create_with(cwd, |files, _| {
-            transcript::save(&files.transcript(), &transcript::TranscriptDocument::new(Vec::new()))?;
-            std::fs::File::create_new(files.journal()).map_err(|e| Error::io(files.journal(), e))?;
-            Ok(())
+        self.create_interactive(cwd, |_| Ok(()))
+    }
+
+    /// Allocate interactive metadata with a fresh id and no filesystem I/O.
+    pub fn new_interactive_meta(&self, cwd: &str) -> SessionMeta {
+        SessionMeta {
+            id: Self::new_id(),
+            cwd: cwd.to_owned(),
+            ..SessionMeta::default()
+        }
+    }
+
+    /// Stage an interactive session under a private `.pending` folder with caller-supplied metadata.
+    ///
+    /// The empty transcript and journal are created before `configure` runs with the pending
+    /// [`SessionFiles`]. Metadata is written last. Nothing is published until
+    /// [`StagedSession::publish`]; dropping the stage cleans up only that exclusive pending folder.
+    pub fn stage_interactive(
+        &self,
+        meta: &SessionMeta,
+        configure: impl FnOnce(&SessionFiles) -> Result<()>,
+    ) -> Result<StagedSession> {
+        let staged = StagedSession::reserve(&self.paths, &meta.id)?;
+        init_interactive(&staged.files)?;
+        configure(&staged.files)?;
+        save_meta(&staged.files.dir, meta)?;
+        Ok(staged)
+    }
+
+    /// Set the title, model and working directory before the first metadata save and publication.
+    pub fn create_interactive(
+        &self,
+        cwd: &str,
+        configure: impl FnOnce(&mut SessionMeta) -> Result<()>,
+    ) -> Result<SessionMeta> {
+        self.create_with(cwd, |files, meta| {
+            init_interactive(files)?;
+            configure(meta)
         })
     }
 
@@ -441,32 +525,14 @@ impl SessionStore {
         cwd: &str,
         populate: impl FnOnce(&SessionFiles, &mut SessionMeta) -> Result<()>,
     ) -> Result<SessionMeta> {
-        self.paths.ensure()?;
-        let id = self.new_id();
-        let destination = self.paths.session_dir(&id)?;
-        let files = SessionFiles::new(self.paths.sessions_dir().join(format!(".{id}.pending")));
-        std::fs::create_dir(&files.dir).map_err(|e| Error::io(&files.dir, e))?;
-        let mut meta = SessionMeta {
-            id,
-            cwd: cwd.to_owned(),
-            ..SessionMeta::default()
-        };
-        let publish = (|| {
-            for dir in [files.state(), files.outputs(), files.images()] {
-                std::fs::create_dir_all(&dir).map_err(|e| Error::io(dir, e))?;
-            }
-            populate(&files, &mut meta)?;
-            if self.paths.session_dir(&meta.id)? != destination {
-                return Err(Error::invalid("The new session id changed during creation."));
-            }
-            save_meta(&files.dir, &meta)?;
-            std::fs::rename(&files.dir, &destination).map_err(|e| Error::io(&destination, e))
-        })();
-        if let Err(error) = publish {
-            // create_dir above acquired this fresh path exclusively.
-            let _ = std::fs::remove_dir_all(&files.dir);
-            return Err(error);
+        let mut meta = self.new_interactive_meta(cwd);
+        let staged = StagedSession::reserve(&self.paths, &meta.id)?;
+        populate(&staged.files, &mut meta)?;
+        if self.paths.session_dir(&meta.id)? != staged.destination {
+            return Err(Error::invalid("The new session id changed during creation."));
         }
+        save_meta(&staged.files.dir, &meta)?;
+        staged.publish()?;
         Ok(meta)
     }
 
@@ -506,7 +572,7 @@ impl SessionStore {
 
     /// A unique, filesystem-safe session id. Time plus pid plus nanoseconds is enough to make
     /// collisions implausible without a random-number dependency.
-    fn new_id(&self) -> String {
+    fn new_id() -> String {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let stamp = std::time::SystemTime::now()
@@ -518,11 +584,64 @@ impl SessionStore {
     }
 }
 
+/// An unpublished session directory owned exclusively by this handle. Dropping it removes only
+/// that `.pending` directory; [`Self::publish`] renames it into place and disarms the cleanup.
+pub struct StagedSession {
+    files: SessionFiles,
+    destination: PathBuf,
+    published: bool,
+}
+
+fn init_interactive(files: &SessionFiles) -> Result<()> {
+    transcript::save(&files.transcript(), &transcript::TranscriptDocument::new(Vec::new()))?;
+    let path = files.journal();
+    crate::paths::create_append_log(&path).map_err(|e| Error::io(path, e))?;
+    Ok(())
+}
+
+impl StagedSession {
+    fn reserve(paths: &Paths, id: &str) -> Result<Self> {
+        let destination = paths.session_dir(id)?;
+        paths.ensure()?;
+        for _ in 0..16 {
+            let dir = crate::paths::temp_sibling(&destination).with_extension("pending");
+            match std::fs::create_dir(&dir) {
+                Ok(()) => {
+                    let stage = Self {
+                        files: SessionFiles::new(dir),
+                        destination,
+                        published: false,
+                    };
+                    for child in [stage.files.state(), stage.files.outputs(), stage.files.images()] {
+                        std::fs::create_dir_all(&child).map_err(|e| Error::io(child, e))?;
+                    }
+                    return Ok(stage);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(Error::io(&dir, error)),
+            }
+        }
+        Err(Error::invalid("Could not allocate a session folder."))
+    }
+
+    /// Publish by a single atomic rename of the pending folder to its session directory.
+    pub fn publish(mut self) -> Result<()> {
+        std::fs::rename(&self.files.dir, &self.destination).map_err(|e| Error::io(&self.destination, e))?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for StagedSession {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = std::fs::remove_dir_all(&self.files.dir);
+        }
+    }
+}
+
 /// Load session metadata from a folder.
 pub fn load_meta(dir: &Path) -> Result<SessionMeta> {
-    let path = dir.join("session.json");
-    let text = read_utf8_no_bom(&path)?;
-    let mut meta: SessionMeta = serde_json::from_str(&text).map_err(|e| Error::json(&path, e))?;
     // The directory is authoritative. A restored or renamed folder must
     // not point a later save, branch or delete at another conversation.
     let id = dir
@@ -530,21 +649,64 @@ pub fn load_meta(dir: &Path) -> Result<SessionMeta> {
         .and_then(|n| n.to_str())
         .filter(|id| is_safe_component(id))
         .ok_or_else(|| Error::invalid("Invalid session folder name."))?;
+    read_metadata(dir, id)
+}
+
+fn read_metadata(dir: &Path, id: &str) -> Result<SessionMeta> {
+    let path = dir.join("session.json");
+    let text = read_utf8_no_bom(&path)?;
+    let mut meta: SessionMeta = serde_json::from_str(&text).map_err(|e| Error::json(&path, e))?;
     if meta.id != id {
-        meta.id = id.to_owned();
+        id.clone_into(&mut meta.id);
     }
     if meta.title.trim().is_empty() {
         meta.title = "New conversation".into();
     }
+    // Older metadata without `updated` or `created` must not borrow wall-clock `now` on every
+    // scan (which would float it to the top of the sidebar and drift between loads).
+    if (meta.updated <= 0.0 || meta.created.trim().is_empty())
+        && let Ok(modified) = std::fs::metadata(&path).and_then(|m| m.modified())
+        && let Ok(age) = modified.duration_since(std::time::UNIX_EPOCH)
+    {
+        let secs = age.as_secs_f64();
+        if meta.updated <= 0.0 {
+            meta.updated = secs;
+        }
+        if meta.created.trim().is_empty() {
+            meta.created = crate::time::rfc3339(age.as_secs());
+        }
+    }
     Ok(meta)
+}
+
+// Stripe by id, retaining no session names. Only the final rename is serialized;
+// never hold a lock during a read, a flush, or a user-supplied callback.
+fn metadata_revision(id: &str) -> std::sync::MutexGuard<'static, u64> {
+    use std::sync::Mutex;
+    static REVISIONS: [Mutex<u64>; 64] = [const { Mutex::new(0) }; 64];
+    let bucket = id.bytes().fold(0usize, |hash, byte| {
+        hash.wrapping_mul(31)
+            .wrapping_add(usize::from(byte.to_ascii_lowercase()))
+    });
+    REVISIONS[bucket % REVISIONS.len()]
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn stage_meta<'a>(path: &'a Path, meta: &SessionMeta) -> Result<PendingReplace<'a>> {
+    let mut bytes = serde_json::to_vec_pretty(meta).map_err(|e| Error::json(path, e))?;
+    bytes.push(b'\n');
+    PendingReplace::stage(path, &bytes).map_err(|e| Error::io(path, e))
 }
 
 /// Save session metadata atomically.
 pub fn save_meta(dir: &Path, meta: &SessionMeta) -> Result<()> {
     let path = dir.join("session.json");
-    let mut text = serde_json::to_string_pretty(meta).map_err(|e| Error::json(&path, e))?;
-    text.push('\n');
-    atomic_write(&path, text.as_bytes()).map_err(|e| Error::io(&path, e))
+    let write = stage_meta(&path, meta)?;
+    let mut revision = metadata_revision(dir.file_name().and_then(|name| name.to_str()).unwrap_or_default());
+    write.commit().map_err(|e| Error::io(&path, e))?;
+    *revision = revision.wrapping_add(1);
+    Ok(())
 }
 
 /// Read the journal. Blank lines and a torn final line are skipped rather than failing the whole
@@ -568,38 +730,109 @@ pub fn append_journal(files: &SessionFiles, event: &JournalEvent) -> Result<()> 
 
 /// Store an image in the session and return its file name.
 pub fn store_image(files: &SessionFiles, bytes: &[u8], extension: &str) -> Result<String> {
-    store_media(&files.images(), bytes, extension)
+    MediaFolder::images(files).store(bytes, extension)
 }
 
 /// Store an audio clip in the session and return its file name.
 pub fn store_audio(files: &SessionFiles, bytes: &[u8], extension: &str) -> Result<String> {
-    store_media(&files.audio(), bytes, extension)
+    MediaFolder::audio(files).store(bytes, extension)
 }
 
-fn store_media(dir: &Path, bytes: &[u8], extension: &str) -> Result<String> {
-    std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
-    let extension = extension.trim_start_matches('.').to_ascii_lowercase();
-    if !extension.chars().all(|c| c.is_ascii_alphanumeric()) || extension.is_empty() {
-        return Err(Error::invalid(format!("invalid media extension {extension:?}")));
-    }
-    let mut next = 1u64;
-    loop {
-        let name = format!("{next:04}.{extension}");
-        let path = dir.join(&name);
-        match std::fs::OpenOptions::new().create_new(true).write(true).open(&path) {
-            Ok(mut file) => {
-                use std::io::Write;
-                if let Err(error) = file.write_all(bytes) {
-                    drop(file);
-                    let _ = std::fs::remove_file(&path);
-                    return Err(Error::io(path, error));
-                }
-                return Ok(name);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => next += 1,
-            Err(error) => return Err(Error::io(&path, error)),
+/// Per-batch media names. A directory scan is shared by all files of one format; exclusive
+/// creation, not a process-wide counter, arbitrates concurrent writers.
+pub struct MediaFolder {
+    dir: PathBuf,
+    cursor: Option<(String, u64)>,
+}
+
+impl MediaFolder {
+    /// Image destination for one existing session.
+    pub fn images(files: &SessionFiles) -> Self {
+        Self {
+            dir: files.images(),
+            cursor: None,
         }
     }
+
+    /// Audio destination for one existing session.
+    pub fn audio(files: &SessionFiles) -> Self {
+        Self {
+            dir: files.audio(),
+            cursor: None,
+        }
+    }
+
+    /// Store a file without overwriting existing media or recreating a trashed session.
+    pub fn store(&mut self, bytes: &[u8], extension: &str) -> Result<String> {
+        let dir = &self.dir;
+        let extension = extension.trim_start_matches('.');
+        if self
+            .cursor
+            .as_ref()
+            .is_none_or(|(previous, _)| !extension.eq_ignore_ascii_case(previous))
+        {
+            self.cursor = Some((extension.to_ascii_lowercase(), next_media_index(dir, extension)?));
+        }
+        let (extension, next) = self.cursor.as_mut().expect("cursor initialized above");
+        loop {
+            let name = format!("{next:04}.{extension}");
+            let path = dir.join(&name);
+            match std::fs::File::create_new(&path) {
+                Ok(mut file) => {
+                    use std::io::Write;
+                    if let Err(error) = file.write_all(bytes) {
+                        drop(file);
+                        let _ = std::fs::remove_file(&path);
+                        return Err(Error::io(path, error));
+                    }
+                    *next = next.saturating_add(1);
+                    return Ok(name);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    *next = next
+                        .checked_add(1)
+                        .ok_or_else(|| Error::invalid("media name space exhausted"))?;
+                }
+                Err(error) => return Err(Error::io(&path, error)),
+            }
+        }
+    }
+}
+
+fn next_media_index(dir: &Path, extension: &str) -> Result<u64> {
+    if extension.is_empty() || !extension.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(Error::invalid(format!("invalid media extension {extension:?}")));
+    }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Only create the leaf. Another writer may have won the race.
+            match std::fs::create_dir(dir) {
+                Ok(()) => return Ok(1),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(1),
+                Err(error) => return Err(Error::io(dir, error)),
+            }
+        }
+        Err(error) => return Err(Error::io(dir, error)),
+    };
+    let mut next = 1u64;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        if let Some(name) = file_name.to_str()
+            && let Some(index) = media_index(name, extension)
+        {
+            next = next.max(index.saturating_add(1));
+        }
+    }
+    Ok(next)
+}
+
+fn media_index(name: &str, extension: &str) -> Option<u64> {
+    let (stem, ext) = name.split_once('.')?;
+    if !ext.eq_ignore_ascii_case(extension) || stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    stem.parse().ok()
 }
 
 /// Load an image file name from a session, refusing traversal.
@@ -655,6 +888,9 @@ pub fn title_from_message(text: &str) -> String {
 /// Totals kept in `.state/meta.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct RunState {
+    /// Only sessions that started with a developer prefix keep using it on resume or branch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub responses_developer_prefix: bool,
     /// Model calls completed in this session.
     #[serde(default)]
     pub turns: u32,
@@ -722,34 +958,56 @@ pub struct RecoveredRunState {
 
 /// Rebuild the counters that can be proved from the session's own durable records.
 pub fn recover_run_state(files: &SessionFiles) -> RecoveredRunState {
+    // A flat projection lets serde skip unknown values, including large tool arguments,
+    // without buffering all the fields as an internally tagged enum would.
+    #[derive(Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Kind {
+        Step,
+        TurnEnd,
+        #[serde(other)]
+        Other,
+    }
+    #[derive(Deserialize)]
+    struct MeterRecord {
+        kind: Kind,
+        input_tokens: Option<u64>,
+        cached_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        ts: Option<f64>,
+    }
+
     let mut recovered = RecoveredRunState::default();
-    visit_journal(files, |event| match event {
-        JournalEvent::Step {
-            input_tokens,
-            cached_tokens,
-            output_tokens,
-            ..
-        } => {
-            recovered.model_calls = recovered.model_calls.saturating_add(1);
-            recovered.input_tokens = recovered.input_tokens.saturating_add(input_tokens.unwrap_or_default());
-            recovered.cached_tokens = recovered
-                .cached_tokens
-                .saturating_add(cached_tokens.unwrap_or_default());
-            recovered.output_tokens = recovered
-                .output_tokens
-                .saturating_add(output_tokens.unwrap_or_default());
-        }
-        JournalEvent::TurnEnd { .. } => {
-            recovered.turns = recovered.turns.saturating_add(1);
-        }
-        _ => {}
-    });
+    if let Ok(file) = std::fs::File::open(files.journal()) {
+        let _ = crate::journal::scan(&file, &mut Vec::new(), |record: MeterRecord| {
+            match record.kind {
+                Kind::Step => {
+                    recovered.model_calls = recovered.model_calls.saturating_add(1);
+                    recovered.input_tokens = recovered
+                        .input_tokens
+                        .saturating_add(record.input_tokens.unwrap_or_default());
+                    recovered.cached_tokens = recovered
+                        .cached_tokens
+                        .saturating_add(record.cached_tokens.unwrap_or_default());
+                    recovered.output_tokens = recovered
+                        .output_tokens
+                        .saturating_add(record.output_tokens.unwrap_or_default());
+                }
+                Kind::TurnEnd if record.ts.is_some() => recovered.turns = recovered.turns.saturating_add(1),
+                _ => {}
+            }
+            true
+        });
+    }
     if let Ok(entries) = std::fs::read_dir(files.outputs()) {
         for entry in entries.flatten() {
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            if !entry.file_type().is_ok_and(|t| t.is_file()) {
                 continue;
-            };
-            if let Some(index) = output_model_call(&name) {
+            }
+            let file_name = entry.file_name();
+            if let Some(name) = file_name.to_str()
+                && let Some(index) = output_model_call(name)
+            {
                 recovered.model_calls = recovered.model_calls.max(index);
             }
         }
@@ -774,9 +1032,15 @@ fn output_model_call(name: &str) -> Option<u32> {
 
 /// Keep a recoverable copy of the current transcript in `.state/`.
 pub fn checkpoint_transcript(files: &SessionFiles) -> Result<()> {
+    // Hard-linking what is already on disk needs no read of the transcript at all. Only when
+    // linking is unavailable fall back to copying the current bytes.
+    if checkpoint_saved_transcript(files) {
+        return Ok(());
+    }
     let from = files.transcript();
     let bytes = std::fs::read(&from).map_err(|e| Error::io(&from, e))?;
-    checkpoint_transcript_bytes(files, &bytes)
+    let to = files.last_good_transcript();
+    atomic_write(&to, &bytes).map_err(|e| Error::io(&to, e))
 }
 
 /// Keep the exact bytes just saved, without rereading the transcript (which an external editor
@@ -803,14 +1067,24 @@ pub fn checkpoint_transcript_bytes(files: &SessionFiles, bytes: &[u8]) -> Result
 /// in place (`Set-Content`, `>>`, some editors) reaches the checkpoint through it; a write that replaces
 /// the file (the agent's and the GUI's `atomic_write`) does not. Files a person edits by hand with either
 /// tool are files this harness is documented to handle by checking what a save actually put on disk.
+/// The link is staged under a temporary name and renamed over the old checkpoint, so a failed
+/// link never removes the previous restore point and readers never see a gap with no link.
 pub fn checkpoint_saved_transcript(files: &SessionFiles) -> bool {
     let to = files.last_good_transcript();
     let from = files.transcript();
-    let cleared = match std::fs::remove_file(&to) {
-        Ok(()) => true,
-        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-    };
-    cleared && std::fs::hard_link(&from, &to).is_ok()
+    let temp = crate::paths::temp_sibling(&to);
+    if let Err(error) = std::fs::hard_link(&from, &temp)
+        && (error.kind() != std::io::ErrorKind::NotFound
+            || std::fs::create_dir_all(files.state()).is_err()
+            || std::fs::hard_link(&from, &temp).is_err())
+    {
+        return false;
+    }
+    if std::fs::rename(&temp, &to).is_err() {
+        let _ = std::fs::remove_file(&temp);
+        return false;
+    }
+    true
 }
 
 /// Grouping helper for the sidebar: project cwd -> sessions.
@@ -996,7 +1270,10 @@ mod tests {
         let meta = load_meta(&old).unwrap();
         save_meta(&old, &meta).unwrap();
         let raw = std::fs::read_to_string(old.join("session.json")).unwrap();
-        assert!(!raw.contains("suggestions"), "retired flag must not be written back: {raw}");
+        assert!(
+            !raw.contains("suggestions"),
+            "retired flag must not be written back: {raw}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1063,6 +1340,48 @@ mod tests {
         assert_eq!(store.list().len(), 1);
         assert!(store.trashed().is_empty());
         assert_eq!(std::fs::read_dir(store.paths.sessions_dir()).unwrap().count(), 1);
+
+        let interactive_failed = store.stage_interactive(&store.new_interactive_meta("work"), |pending| {
+            assert!(pending.dir.to_string_lossy().contains(".pending"));
+            store_image(pending, b"first-turn image", "png")?;
+            Err(Error::invalid("send failed before publish"))
+        });
+        assert!(interactive_failed.is_err());
+        assert_eq!(store.list().len(), 1);
+        assert_eq!(std::fs::read_dir(store.paths.sessions_dir()).unwrap().count(), 1);
+
+        let mut gui_meta = store.new_interactive_meta("work");
+        gui_meta.title = "With media".into();
+        let staged = store
+            .stage_interactive(&gui_meta, |pending| {
+                assert!(pending.dir.to_string_lossy().contains(".pending"));
+                assert!(!store.paths().session_dir(&gui_meta.id)?.exists());
+                assert!(!pending.dir.join("session.json").exists());
+                store_image(pending, b"kept", "png")?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(staged.files.meta().is_file());
+        let pending_dir = staged.files.dir.clone();
+        staged.publish().unwrap();
+        assert!(!pending_dir.exists());
+        let published = store.files(&gui_meta.id).unwrap();
+        assert_eq!(load_image(&published, "0001.png").unwrap(), b"kept");
+        assert_eq!(store.load(&gui_meta.id).unwrap().title, "With media");
+        assert_eq!(store.list().len(), 2);
+        assert_eq!(std::fs::read_dir(store.paths.sessions_dir()).unwrap().count(), 2);
+
+        // A drop without publish removes only its own pending folder; an existing target is never replaced.
+        let duplicate = store.stage_interactive(&gui_meta, |_| Ok(()));
+        assert!(duplicate.is_ok());
+        assert!(duplicate.unwrap().publish().is_err());
+        assert_eq!(store.list().len(), 2);
+        let unstaged = store
+            .stage_interactive(&store.new_interactive_meta("work"), |_| Ok(()))
+            .unwrap();
+        let unstaged_dir = unstaged.files.dir.clone();
+        drop(unstaged);
+        assert!(!unstaged_dir.exists());
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1118,5 +1437,159 @@ mod tests {
         assert_eq!(recovered.cached_tokens, 30);
         assert_eq!(recovered.output_tokens, 8);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("barehand-{tag}-{}-{nonce}", std::process::id()))
+    }
+
+    #[test]
+    fn media_storage_starts_after_existing_names_and_rejects_bad_extensions_early() {
+        let root = temp_root("media-names");
+        let files = SessionFiles::new(&root);
+        assert!(store_image(&files, b"x", "../png").is_err());
+        assert!(store_image(&files, b"x", "").is_err());
+        assert!(!files.images().exists(), "invalid extensions create no folder");
+
+        std::fs::create_dir_all(files.images()).unwrap();
+        std::fs::write(files.images().join("0007.png"), b"old").unwrap();
+        std::fs::write(files.images().join("0099.jpg"), b"other ext").unwrap();
+        assert_eq!(store_image(&files, b"new", ".PNG").unwrap(), "0008.png");
+        assert_eq!(store_image(&files, b"next", "png").unwrap(), "0009.png");
+        let mut batch = MediaFolder::images(&files);
+        assert_eq!(batch.store(b"a", "png").unwrap(), "0010.png");
+        assert_eq!(store_image(&files, b"other", "png").unwrap(), "0011.png");
+        assert_eq!(batch.store(b"b", ".PNG").unwrap(), "0012.png");
+        assert_eq!(batch.store(b"c", "JPG").unwrap(), "0100.jpg");
+        assert_eq!(load_image(&files, "0011.png").unwrap(), b"other");
+        assert_eq!(load_image(&files, "0007.png").unwrap(), b"old");
+        assert_eq!(store_audio(&files, b"a", "WAV").unwrap(), "0001.wav");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_field_edit_retries_after_a_concurrent_title_write_without_losing_the_title() {
+        let root = temp_root("metadata-retry");
+        let store = SessionStore::new(Paths::rooted(&root));
+        let initial = store
+            .create_interactive("work", |meta| {
+                meta.project = Some("old".into());
+                Ok(())
+            })
+            .unwrap();
+        let once = std::sync::Once::new();
+        let changed = store
+            .update_meta(&initial.id, |meta| {
+                once.call_once(|| {
+                    let mut renamed = initial.clone();
+                    renamed.title = "renamed while detaching".into();
+                    renamed.pinned = true;
+                    store.save_meta(&renamed).unwrap();
+                });
+                meta.project.take().is_some()
+            })
+            .unwrap();
+        assert!(changed);
+        let final_meta = store.load(&initial.id).unwrap();
+        assert_eq!(final_meta.title, "renamed while detaching");
+        assert!(final_meta.pinned && final_meta.project.is_none());
+        assert!(
+            !store
+                .update_meta(&initial.id, |meta| meta.project.take().is_some())
+                .unwrap()
+        );
+        assert!(
+            store
+                .update_meta(&initial.id, |meta| {
+                    meta.id.clear();
+                    true
+                })
+                .is_err()
+        );
+        assert_eq!(store.load(&initial.id).unwrap(), final_meta);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn late_metadata_saves_cannot_resurrect_a_trashed_session() {
+        let root = temp_root("save-meta-no-resurrect");
+        let store = SessionStore::new(Paths::rooted(&root));
+        let meta = store.create("work").unwrap();
+        let files = store.files(&meta.id).unwrap();
+        store.trash(&meta.id).unwrap();
+        assert!(store.save_meta(&meta).is_err());
+        assert!(store_image(&files, b"late", "png").is_err());
+        assert!(store_audio(&files, b"late", "wav").is_err());
+        assert!(!store.paths().sessions_dir().join(&meta.id).exists());
+        assert!(store.list().is_empty());
+        assert_eq!(store.trashed(), vec![meta.id.clone()]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn legacy_metadata_without_updated_uses_file_mtime_stably() {
+        let root = temp_root("legacy-updated");
+        let dir = root.join("legacy");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("session.json"), br#"{"id":"legacy","title":"Old"}"#).unwrap();
+        let first = load_meta(&dir).unwrap();
+        let second = load_meta(&dir).unwrap();
+        assert!(first.updated > 0.0);
+        assert_eq!(first.updated, second.updated);
+        assert_eq!(first.created, second.created);
+        assert!(!first.created.is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn failed_checkpoint_link_keeps_previous_restore_point_and_no_temp_files() {
+        let root = temp_root("checkpoint-link-fail");
+        let files = SessionFiles::new(&root);
+        std::fs::create_dir_all(files.state()).unwrap();
+        std::fs::write(files.transcript(), b"first good").unwrap();
+        checkpoint_transcript(&files).unwrap();
+        assert_eq!(std::fs::read(files.last_good_transcript()).unwrap(), b"first good");
+
+        // Remove the source so hard-linking must fail; the old link stays in place.
+        std::fs::remove_file(files.transcript()).unwrap();
+        assert!(!checkpoint_saved_transcript(&files));
+        assert_eq!(std::fs::read(files.last_good_transcript()).unwrap(), b"first good");
+        assert_eq!(std::fs::read_dir(files.state()).unwrap().count(), 1);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn recover_run_state_reads_batches_and_skips_heavy_and_malformed_records() {
+        let root = temp_root("recover-batches");
+        let files = SessionFiles::new(&root);
+        std::fs::create_dir_all(files.outputs()).unwrap();
+        let batch = serde_json::json!([
+            {"kind":"assistant","text":"long reply ".repeat(200),"ts":1.0},
+            {"kind":"tool_call","id":"c1","tool":"shell","args":{"command":"echo hi"},"ts":1.5},
+            {"kind":"step","input_tokens":40,"cached_tokens":7,"output_tokens":6,"model":"m"},
+            {"kind":"turn_end","status":"replied","summary":"done","ts":2.0}
+        ]);
+        let mut journal = Vec::new();
+        journal.extend_from_slice(serde_json::to_string(&batch).unwrap().as_bytes());
+        journal.push(b'\n');
+        journal.extend_from_slice(b"not json\n\xff\xfe\n{\"kind\":\"future_event\",\"data\":1}\n");
+        journal.extend_from_slice(b"{\"kind\":\"step\",\"input_tokens\":9,\"output_tokens\":2}\n");
+        journal.extend_from_slice(b"[{\"kind\":\"step\",\"input_tokens\":999,\"output_tokens\":1},{\"kind\":\"broken");
+        std::fs::write(files.journal(), journal).unwrap();
+        // A directory that looks like an output file must not inflate model calls.
+        std::fs::create_dir(files.outputs().join("t050_c01.txt")).unwrap();
+        std::fs::write(files.outputs().join("t010_c01.txt"), "x").unwrap();
+
+        let recovered = recover_run_state(&files);
+        assert_eq!(recovered.model_calls, 10);
+        assert_eq!(recovered.turns, 1);
+        assert_eq!(recovered.input_tokens, 49);
+        assert_eq!(recovered.cached_tokens, 7);
+        assert_eq!(recovered.output_tokens, 8);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

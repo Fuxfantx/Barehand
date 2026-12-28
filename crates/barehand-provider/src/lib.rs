@@ -10,11 +10,6 @@
 //! Every call streams Server-Sent Events. A stream that ends without its provider-specific
 //! completion marker is a [`ProviderErrorKind::Truncated`] error, never a successful short answer.
 
-#![allow(
-    clippy::too_many_arguments,
-    reason = "wire requests carry their protocol fields explicitly"
-)]
-
 mod anthropic;
 mod chat;
 mod convert;
@@ -96,6 +91,8 @@ pub struct CompletionRequest {
     pub parallel_tool_calls: bool,
     /// Stable cache key for Responses (`prompt_cache_key`), usually derived from the session id.
     pub prompt_cache_key: Option<String>,
+    /// Send fixed instructions as the first developer input of a Responses conversation.
+    pub responses_developer_prefix: bool,
     /// Per-phase network timeouts.
     pub timeouts: HttpTimeouts,
     /// The model's input tier, used only for wire encoding: image/audio parts the model does not
@@ -122,6 +119,7 @@ impl CompletionRequest {
             include_usage: true,
             parallel_tool_calls: true,
             prompt_cache_key: None,
+            responses_developer_prefix: false,
             timeouts: HttpTimeouts::default(),
             input_type: InputType::TextImages,
         }
@@ -134,8 +132,8 @@ pub trait StreamSink {
     fn on_text(&mut self, delta: &str);
     /// A piece of hidden reasoning. The UI is allowed to ignore it.
     fn on_reasoning(&mut self, _delta: &str) {}
-    /// A piece of a provider-generated reasoning summary, where supported.
-    fn on_reasoning_summary(&mut self, _delta: &str) {}
+    /// A summary delta and the cumulative number of provider summary parts in this call.
+    fn on_reasoning_summary(&mut self, _delta: &str, _phases: usize) {}
     /// The provider identified a tool call. Arguments may still be streaming.
     fn on_tool_call(&mut self, _id: &str, _name: &str) {}
 }
@@ -143,7 +141,7 @@ pub trait StreamSink {
 /// Token counts for one model call.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Usage {
-    /// Non-cached input tokens reported by the provider.
+    /// Total input tokens, including cache reads and writes.
     pub input_tokens: u64,
     /// Input tokens served from the provider's cache.
     pub cached_tokens: u64,
@@ -186,6 +184,32 @@ pub struct ToolCall {
     pub arguments: String,
 }
 
+/// A position within a response is not a unique identifier: multiple tool
+/// rounds can finish in one second and their outputs pair by id across history.
+fn fallback_call_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "call_{}_{}_{}",
+        barehand_core::time::now_secs(),
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Move the streaming buffer into the result, trimming in place only when necessary.
+fn tool_arguments(mut arguments: String) -> String {
+    arguments.truncate(arguments.trim_end().len());
+    let leading = arguments.len() - arguments.trim_start().len();
+    if leading != 0 {
+        arguments.drain(..leading);
+    }
+    if arguments.is_empty() {
+        arguments.push_str("{}");
+    }
+    arguments
+}
+
 /// A finished model response.
 #[derive(Debug, Clone)]
 pub struct Completion {
@@ -195,6 +219,8 @@ pub struct Completion {
     pub reasoning: String,
     /// Provider-authored summary, distinct from raw reasoning even when both are returned.
     pub reasoning_summary: String,
+    /// Summary parts, not paragraphs: one part can contain several Markdown blocks.
+    pub summary_phases: usize,
     /// Tool calls in order.
     pub tool_calls: Vec<ToolCall>,
     /// Token usage.
@@ -229,14 +255,7 @@ impl PreparedCompletion {
         let wire = build_wire(request)?;
         Ok(Self {
             style: request.style,
-            http: HttpRequest {
-                method: "POST".into(),
-                url: wire.url,
-                headers: wire.headers,
-                body: Some(wire.body.into()),
-                timeouts: request.timeouts,
-                follow_redirects: false,
-            },
+            http: wire.post(request.timeouts),
         })
     }
 
@@ -298,12 +317,12 @@ impl StreamSink for OutputTrackingSink<'_> {
         self.sink.on_reasoning(delta);
     }
 
-    fn on_reasoning_summary(&mut self, delta: &str) {
+    fn on_reasoning_summary(&mut self, delta: &str, phases: usize) {
         if self.cancel.is_cancelled() {
             return;
         }
         self.emitted |= !delta.is_empty();
-        self.sink.on_reasoning_summary(delta);
+        self.sink.on_reasoning_summary(delta, phases);
     }
 
     fn on_tool_call(&mut self, id: &str, name: &str) {
@@ -327,7 +346,7 @@ fn complete_http(
         sink,
         cancel,
         status: None,
-        headers: Vec::new(),
+        retry_after: None,
         sniffed: 0,
         received: 0,
         raw: Vec::new(),
@@ -347,29 +366,26 @@ fn complete_http(
     if let Some(status) = state.status
         && !(200..300).contains(&status)
     {
-        return Err(error::from_http_status(status, &state.headers, &state.raw));
+        return Err(error::from_http_status(status, state.retry_after, &state.raw));
     }
-    if let Some(mut error) = state.error.take() {
-        if error.retryable && error.retry_after.is_none() {
-            error.retry_after = state
-                .headers
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
-                .and_then(|(_, value)| barehand_http::parse_retry_after(value, barehand_core::time::now_secs()));
-        }
-        return Err(error);
-    }
-    if let Err(error) = send_result
+    if state.error.is_none()
+        && let Err(error) = send_result
         && !(error.kind == HttpErrorKind::Sink && state.stream.as_ref().is_some_and(StreamState::is_done))
     {
         return Err(ProviderError::from_http(error));
     }
-    state.finish_success()
+    state.finish_success().map_err(|mut error| {
+        if error.retryable && error.retry_after.is_none() {
+            error.retry_after = state.retry_after;
+        }
+        error
+    })
 }
 
+#[derive(Default)]
 struct KeepaliveSink {
     status: Option<u16>,
-    headers: Vec<(String, String)>,
+    retry_after: Option<std::time::Duration>,
     body: Vec<u8>,
 }
 
@@ -389,7 +405,7 @@ impl ResponseSink for KeepaliveSink {
     fn on_head(&mut self, status: u16, headers: &[(String, String)]) -> Result<(), HttpError> {
         require_full_response(status)?;
         self.status = Some(status);
-        self.headers = headers.to_vec();
+        self.retry_after = error::retry_after(headers);
         Ok(())
     }
 
@@ -433,14 +449,7 @@ impl PreparedKeepalive {
             ));
         }
         let wire = build_wire_options(request, true)?;
-        Ok(Self(HttpRequest {
-            method: "POST".into(),
-            url: wire.url,
-            headers: wire.headers,
-            body: Some(wire.body.into()),
-            timeouts: request.timeouts,
-            follow_redirects: false,
-        }))
+        Ok(Self(wire.post(request.timeouts)))
     }
 
     /// Refresh once with fresh response state and the same encoded bytes. No internal retry.
@@ -457,18 +466,22 @@ fn send_keepalive(
     http_request: &HttpRequest,
     cancel: &CancelToken,
 ) -> Result<Usage, ProviderError> {
-    let mut sink = KeepaliveSink {
-        status: None,
-        headers: Vec::new(),
-        body: Vec::new(),
-    };
+    let mut sink = KeepaliveSink::default();
     let sent = transport.send(http_request, cancel, &mut sink);
+    if cancel.is_cancelled() || sent.as_ref().is_err_and(|error| error.kind == HttpErrorKind::Cancelled) {
+        return Err(ProviderError::from_http(HttpError::cancelled()));
+    }
+    // A rejected non-2xx status keeps its classification and Retry-After even when the
+    // body overflowed the keep-alive cap (or the connection dropped mid-error-body).
+    if let Some(status) = sink.status.filter(|status| !(200..300).contains(status)) {
+        return Err(error::from_http_status(status, sink.retry_after, &sink.body));
+    }
     if let Err(error) = sent {
         return Err(ProviderError::from_http(error));
     }
     let status = sink.status.unwrap_or(0);
     if !(200..300).contains(&status) {
-        return Err(error::from_http_status(status, &sink.headers, &sink.body));
+        return Err(error::from_http_status(status, sink.retry_after, &sink.body));
     }
     let value: Value = serde_json::from_slice(&sink.body).map_err(|_| {
         ProviderError::new(
@@ -476,9 +489,21 @@ fn send_keepalive(
             "the keep-alive response was not JSON",
         )
     })?;
-    let mut usage = Usage::default();
-    usage::apply_anthropic(&mut usage, value.get("usage").unwrap_or(&Value::Null));
-    Ok(usage)
+    if value.get("type").and_then(Value::as_str) == Some("error")
+        || value.get("error").is_some_and(|error| !error.is_null())
+    {
+        return Err(stream_error(ApiStyle::Anthropic, None, &value).with_retry_after(sink.retry_after));
+    }
+    value
+        .get("usage")
+        .filter(|usage| usage.is_object())
+        .map(usage::anthropic)
+        .ok_or_else(|| {
+            ProviderError::new(
+                ProviderErrorKind::MalformedResponse,
+                "the keep-alive response had no usage object",
+            )
+        })
 }
 
 /// A non-streaming provider response, normally at most the last SSE event. Kept for the fallback
@@ -507,27 +532,42 @@ struct Wire {
     body: Vec<u8>,
 }
 
+impl Wire {
+    fn post(self, timeouts: HttpTimeouts) -> HttpRequest {
+        HttpRequest {
+            method: "POST".into(),
+            url: self.url,
+            headers: self.headers,
+            body: Some(self.body.into()),
+            timeouts,
+            follow_redirects: false,
+        }
+    }
+}
+
 fn build_wire(request: &CompletionRequest) -> Result<Wire, ProviderError> {
     build_wire_options(request, false)
 }
 
 fn build_wire_options(request: &CompletionRequest, keepalive: bool) -> Result<Wire, ProviderError> {
-    let base = request.base_url.trim().trim_end_matches('/');
-    if base.is_empty() {
-        return Err(ProviderError::new(
-            ProviderErrorKind::InvalidRequest,
-            "this connection has no API base URL",
-        ));
-    }
     let url = match request.url.as_deref().map(str::trim).filter(|url| !url.is_empty()) {
         Some(url) => url.to_owned(),
         None => {
+            let base = request.base_url.trim();
+            let (base, suffix) = base.split_at(base.find(['?', '#']).unwrap_or(base.len()));
+            let base = base.trim_end_matches('/');
+            if base.is_empty() {
+                return Err(ProviderError::new(
+                    ProviderErrorKind::InvalidRequest,
+                    "this connection has no API base URL",
+                ));
+            }
             let endpoint = match request.style {
                 ApiStyle::Chat => "chat/completions",
                 ApiStyle::Responses => "responses",
                 ApiStyle::Anthropic => "messages",
             };
-            format!("{base}/{endpoint}")
+            format!("{base}/{endpoint}{suffix}")
         }
     };
     let mut headers = vec![
@@ -557,7 +597,7 @@ fn build_wire_options(request: &CompletionRequest, keepalive: bool) -> Result<Wi
         }
     }
     if request.style == ApiStyle::Responses
-        && lower_host(&url).contains("chatgpt.com")
+        && matches_domain(host_name(&url), "chatgpt.com")
         && let Some(key) = request
             .prompt_cache_key
             .as_deref()
@@ -570,22 +610,20 @@ fn build_wire_options(request: &CompletionRequest, keepalive: bool) -> Result<Wi
         let uuid = if key.len() == 32 && key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             format!(
                 "{}-{}-{}-{}-{}",
-                &key[0..4],
-                &key[4..8],
+                &key[..8],
                 &key[8..12],
                 &key[12..16],
-                &key[16..32]
+                &key[16..20],
+                &key[20..]
             )
         } else {
             key.to_owned()
         };
         headers.push(("session_id".into(), uuid));
     }
-    for (name, value) in &request.extra_headers {
-        headers.push((name.clone(), value.clone()));
-    }
+    headers.extend_from_slice(&request.extra_headers);
     let body = match request.style {
-        ApiStyle::Chat => build_chat_body(request),
+        ApiStyle::Chat => build_chat_body(request, &url),
         ApiStyle::Responses => build_responses_body(request),
         ApiStyle::Anthropic => build_anthropic_body(request),
     };
@@ -604,8 +642,22 @@ fn build_wire_options(request: &CompletionRequest, keepalive: bool) -> Result<Wi
     Ok(Wire { url, headers, body })
 }
 
-fn lower_host(base: &str) -> String {
-    base.to_ascii_lowercase()
+// Select wire dialects from the effective host only. Paths, query parameters
+// and unrelated domains that happen to mention a provider are not its host.
+fn host_name(url: &str) -> &str {
+    let Some((_, rest)) = url.split_once("://") else {
+        return "";
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains(['@', '[', ']']) {
+        return "";
+    }
+    authority.split(':').next().unwrap_or_default().trim_end_matches('.')
+}
+
+fn matches_domain(host: &str, domain: &str) -> bool {
+    let (prefix, suffix) = host.as_bytes().split_at(host.len().saturating_sub(domain.len()));
+    (prefix.is_empty() || prefix.ends_with(b".")) && suffix.eq_ignore_ascii_case(domain.as_bytes())
 }
 
 /// Merge a connection's extra request fields over the body this dialect built. Nested objects
@@ -636,13 +688,12 @@ fn merge_extra_body(mut body: Value, extra: &[(String, Value)]) -> Value {
     body
 }
 
-fn effort_text(request: &CompletionRequest) -> Option<String> {
+fn effort_text(request: &CompletionRequest) -> Option<&str> {
     request
         .effort
         .as_deref()
         .map(str::trim)
         .filter(|effort| !effort.is_empty())
-        .map(str::to_owned)
 }
 
 /// The local `persistent` level (displayed as `∞`) is a Codex-compatible setting on the Responses
@@ -666,14 +717,10 @@ fn responses_wire_effort(effort: &str) -> &str {
     }
 }
 
-fn build_chat_body(request: &CompletionRequest) -> Value {
+fn build_chat_body(request: &CompletionRequest, url: &str) -> Value {
     let mut body = serde_json::Map::new();
     body.insert("model".into(), json!(request.model));
-    let mut messages = Vec::new();
-    if let Some(system) = transcript::all_system_text(&request.items) {
-        messages.push(json!({"role": "system", "content": system}));
-    }
-    messages.extend(convert::chat_messages_with(&request.items, request.input_type));
+    let messages = convert::chat_messages_with(&request.items, request.input_type);
     body.insert("messages".into(), Value::Array(messages));
     body.insert("stream".into(), json!(true));
     if request.include_usage {
@@ -681,9 +728,14 @@ fn build_chat_body(request: &CompletionRequest) -> Value {
     }
     if !request.tools.is_empty() {
         body.insert("tools".into(), Value::Array(convert::chat_tools(&request.tools)));
+        if !request.parallel_tool_calls {
+            body.insert("parallel_tool_calls".into(), Value::Bool(false));
+        }
     }
     if let Some(limit) = request.max_output_tokens {
+        // Vendor-prefixed ids such as `openai/gpt-5` still name a reasoning model.
         let slug = request.model.to_ascii_lowercase();
+        let slug = slug.rsplit('/').next().unwrap_or(&slug).split('@').next().unwrap_or("");
         let reasoning_model = slug.starts_with("o1")
             || slug.starts_with("o3")
             || slug.starts_with("o4")
@@ -697,14 +749,14 @@ fn build_chat_body(request: &CompletionRequest) -> Value {
         body.insert(field.into(), json!(limit));
     }
     if let Some(effort) = effort_text(request) {
-        let host = lower_host(&request.base_url);
-        let off = matches!(effort.as_str(), "none" | "off" | "disabled");
-        if host.contains("openrouter.ai") {
+        let host = host_name(url).to_ascii_lowercase();
+        let off = matches!(effort, "none" | "off" | "disabled");
+        if matches_domain(&host, "openrouter.ai") {
             body.insert("reasoning".into(), json!({"effort": effort}));
-        } else if host.contains("api.deepseek.com")
+        } else if matches_domain(&host, "api.deepseek.com")
             || host.contains("moonshot")
-            || host.contains("api.z.ai")
-            || host.contains("bigmodel.cn")
+            || matches_domain(&host, "api.z.ai")
+            || matches_domain(&host, "bigmodel.cn")
             || host.contains("minimax")
         {
             body.insert(
@@ -723,13 +775,14 @@ fn build_chat_body(request: &CompletionRequest) -> Value {
 fn build_responses_body(request: &CompletionRequest) -> Value {
     let mut body = serde_json::Map::new();
     body.insert("model".into(), json!(request.model));
-    if let Some(system) = transcript::all_system_text(&request.items) {
+    let mut prefix = transcript::all_system_text(&request.items);
+    if !request.responses_developer_prefix
+        && let Some(system) = prefix.take()
+    {
         body.insert("instructions".into(), Value::String(system));
     }
-    body.insert(
-        "input".into(),
-        Value::Array(convert::responses_input_with(&request.items, request.input_type)),
-    );
+    let input = convert::responses_input_with(&request.items, request.input_type, prefix);
+    body.insert("input".into(), Value::Array(input));
     if !request.tools.is_empty() {
         body.insert("tools".into(), Value::Array(convert::responses_tools(&request.tools)));
     }
@@ -738,7 +791,7 @@ fn build_responses_body(request: &CompletionRequest) -> Value {
         // `persistent` keeps its local meaning in the config and transcript; the Responses wire
         // value is `disabled` (the official Codex mapping), never an `experimental.persistent`
         // field. The summary request stays on so reasoning summaries still stream.
-        let normalized = responses_wire_effort(&effort);
+        let normalized = responses_wire_effort(effort);
         body.insert("reasoning".into(), json!({"effort": normalized, "summary": "auto"}));
     }
     body.insert("store".into(), json!(false));
@@ -789,9 +842,15 @@ fn build_anthropic_body(request: &CompletionRequest) -> Value {
     if !request.tools.is_empty() {
         body.insert("tools".into(), Value::Array(convert::anthropic_tools(&request.tools)));
         body.insert("cache_control".into(), json!({"type": "ephemeral"}));
+        if !request.parallel_tool_calls {
+            body.insert(
+                "tool_choice".into(),
+                json!({"type": "auto", "disable_parallel_tool_use": true}),
+            );
+        }
     }
-    let effort = effort_text(request).unwrap_or_else(|| "medium".into());
-    let off = matches!(effort.as_str(), "none" | "off" | "disabled");
+    let effort = effort_text(request).unwrap_or("medium");
+    let off = matches!(effort, "none" | "off" | "disabled");
     if !old {
         if off {
             body.insert("thinking".into(), json!({"type": "disabled"}));
@@ -809,7 +868,7 @@ struct CallState<'a> {
     sink: &'a mut dyn StreamSink,
     cancel: &'a CancelToken,
     status: Option<u16>,
-    headers: Vec<(String, String)>,
+    retry_after: Option<std::time::Duration>,
     sniffed: usize,
     received: usize,
     raw: Vec<u8>,
@@ -883,12 +942,19 @@ impl ResponseSink for CallState<'_> {
     fn on_head(&mut self, status: u16, headers: &[(String, String)]) -> Result<(), HttpError> {
         require_full_response(status)?;
         self.status = Some(status);
-        self.headers = headers.to_vec();
+        self.retry_after = error::retry_after(headers);
         if (200..300).contains(&status) {
             let is_sse = headers
                 .iter()
                 .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-                .is_some_and(|(_, value)| value.to_ascii_lowercase().contains("text/event-stream"));
+                .is_some_and(|(_, value)| {
+                    value
+                        .split(';')
+                        .next()
+                        .unwrap_or_default()
+                        .trim()
+                        .eq_ignore_ascii_case("text/event-stream")
+                });
             if is_sse {
                 self.stream = Some(StreamState::new(self.style));
             }
@@ -1014,6 +1080,32 @@ fn extend_limited(buffer: &mut Vec<u8>, data: &[u8], limit: usize) -> bool {
     }
 }
 
+/// Gateways can report failure in the SSE event name, the JSON discriminator
+/// or the envelope. Never mistake one of these for an ignorable extension.
+fn event_json(style: ApiStyle, event: &SseEvent, data: &str) -> Result<Value, ProviderError> {
+    let value: Value = serde_json::from_str(data).map_err(|_| {
+        let protocol = match style {
+            ApiStyle::Chat => "Chat Completions",
+            ApiStyle::Responses => "Responses",
+            ApiStyle::Anthropic => "Anthropic",
+        };
+        ProviderError::new(
+            ProviderErrorKind::MalformedResponse,
+            format!(
+                "the {protocol} stream carried invalid JSON: {}",
+                error::sanitize(data, 200)
+            ),
+        )
+    })?;
+    if event.event.as_deref() == Some("error")
+        || value.get("type").and_then(Value::as_str) == Some("error")
+        || value.get("error").is_some_and(|v| !v.is_null())
+    {
+        return Err(stream_error(style, Some("error"), &value));
+    }
+    Ok(value)
+}
+
 /// Classify an error carried by a provider's own error object inside a successful response stream.
 pub(crate) fn stream_error(style: ApiStyle, event: Option<&str>, payload: &Value) -> ProviderError {
     error::from_stream_error(style, event, payload)
@@ -1030,6 +1122,18 @@ mod tests {
         ));
         assert!(body_starts_sse(b"\n data: {\"type\":\"response.created\"}\n\n"));
         assert!(!body_starts_sse(br#"{"id":"response_1"}"#));
+    }
+
+    #[test]
+    fn tool_arguments_keep_their_buffer_and_generated_ids_distinguish_rounds() {
+        let text = format!(" \r\n{{\"value\":\"{}\"}} \t", "x".repeat(1_000_000));
+        let ptr = text.as_ptr();
+        let arguments = tool_arguments(text);
+        assert_eq!(arguments.as_ptr(), ptr);
+        assert_eq!(arguments.len(), 1_000_012);
+        assert_eq!(tool_arguments(" \n".into()), "{}");
+        let ids: std::collections::HashSet<_> = (0..1_000).map(|_| fallback_call_id()).collect();
+        assert_eq!(ids.len(), 1_000);
     }
 
     #[test]
@@ -1368,16 +1472,77 @@ mod tests {
     }
 
     #[test]
-    fn system_prompt_becomes_instructions_for_responses() {
+    fn responses_moves_only_the_fixed_prompt_and_never_mutates_history() {
         let items = vec![
             transcript::system_message("be exact"),
             transcript::user_message("hi", &[]),
+            transcript::developer_note("status"),
         ];
-        let request = CompletionRequest::new(ApiStyle::Responses, "https://api.openai.com/v1", "m", items);
+        let mut request = CompletionRequest::new(ApiStyle::Responses, "https://api.openai.com/v1", "m", items.clone());
+        let mut expected = build_responses_body(&request);
+        assert_eq!(expected["instructions"], "be exact");
+        assert_eq!(expected["input"].as_array().unwrap().len(), 2);
+        assert_eq!(expected["store"], false);
+        expected.as_object_mut().unwrap().remove("instructions");
+        expected["input"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, transcript::developer_note("be exact"));
+        request.responses_developer_prefix = true;
+        for _ in 0..2 {
+            let body: Value = serde_json::from_slice(&build_wire(&request).unwrap().body).unwrap();
+            assert_eq!(body, expected);
+            assert_eq!(request.items, items);
+        }
+    }
+
+    #[test]
+    fn wire_options_follow_the_effective_host_not_the_path_or_query() {
+        let mut request = chat_request();
+        request.base_url = "https://example.test/openrouter.ai/v1/?target=api.deepseek.com".into();
+        request.effort = Some("high".into());
+        request.tools.push(ToolSpec::shell("run".into()));
+        request.parallel_tool_calls = false;
+        let wire = build_wire(&request).unwrap();
+        assert_eq!(
+            wire.url,
+            "https://example.test/openrouter.ai/v1/chat/completions?target=api.deepseek.com"
+        );
+        let body: Value = serde_json::from_slice(&wire.body).unwrap();
+        assert_eq!(body["reasoning_effort"], "high");
+        assert_eq!(body["parallel_tool_calls"], false);
+        request.base_url.clear();
+        request.url = Some("https://API.DeepSeek.com:443/path".into());
         let body: Value = serde_json::from_slice(&build_wire(&request).unwrap().body).unwrap();
-        assert_eq!(body["instructions"], "be exact");
-        assert_eq!(body["input"].as_array().unwrap().len(), 1);
-        assert_eq!(body["store"], false);
+        assert_eq!(body["thinking"]["type"], "enabled");
+    }
+
+    #[test]
+    fn responses_cache_bucket_is_a_uuid_only_on_matching_domains() {
+        let mut request = chat_request();
+        request.style = ApiStyle::Responses;
+        request.prompt_cache_key = Some("0123456789abcdef0123456789abcdef".into());
+        for url in [
+            "https://chatgpt.com.example/v1",
+            "https://notchatgpt.com",
+            "https://example.test/chatgpt.com",
+        ] {
+            request.base_url = url.into();
+            assert!(
+                !build_wire(&request)
+                    .unwrap()
+                    .headers
+                    .iter()
+                    .any(|(name, _)| name == "session_id")
+            );
+        }
+        request.base_url = "https://www.ChatGPT.com:443/backend-api/codex".into();
+        let wire = build_wire(&request).unwrap();
+        assert!(
+            wire.headers
+                .iter()
+                .any(|(name, value)| { name == "session_id" && value == "01234567-89ab-cdef-0123-456789abcdef" })
+        );
     }
 
     #[test]
@@ -1419,7 +1584,7 @@ mod tests {
         fn on_reasoning(&mut self, text: &str) {
             self.reasoning.push_str(text);
         }
-        fn on_reasoning_summary(&mut self, text: &str) {
+        fn on_reasoning_summary(&mut self, text: &str, _: usize) {
             self.summary.push_str(text);
         }
         fn on_tool_call(&mut self, _: &str, _: &str) {
@@ -1429,6 +1594,86 @@ mod tests {
 
     fn chat_request() -> CompletionRequest {
         CompletionRequest::new(ApiStyle::Chat, "https://provider.test/v1", "model", vec![])
+    }
+
+    #[test]
+    fn keepalive_rejects_error_envelopes_and_missing_usage_on_http_success() {
+        let mut request = chat_request();
+        request.style = ApiStyle::Anthropic;
+        for (body, kind) in [
+            (
+                r#"{"error":{"type":"overloaded_error","message":"overloaded"}}"#,
+                ProviderErrorKind::Overloaded,
+            ),
+            (r#"{"usage":null}"#, ProviderErrorKind::MalformedResponse),
+        ] {
+            let transport = ChunkTransport {
+                content_type: "application/json",
+                chunks: vec![body.as_bytes()],
+                failure: None,
+            };
+            assert_eq!(
+                keepalive(&transport, &request, &CancelToken::new()).unwrap_err().kind,
+                kind
+            );
+        }
+    }
+
+    #[test]
+    fn reasoning_token_limit_uses_the_model_slug_after_a_vendor_prefix() {
+        for (model, field) in [
+            ("gpt-5.2", "max_completion_tokens"),
+            ("openai/gpt-5.2", "max_completion_tokens"),
+            ("vendor/o3@preview", "max_completion_tokens"),
+            ("openai/gpt-4.1", "max_tokens"),
+        ] {
+            let mut request = CompletionRequest::new(ApiStyle::Chat, "https://relay.test/v1", model, vec![]);
+            request.max_output_tokens = Some(1024);
+            let body: Value = serde_json::from_slice(&build_wire(&request).unwrap().body).unwrap();
+            assert_eq!(body[field], 1024, "{model}");
+        }
+    }
+
+    #[test]
+    fn anthropic_maps_parallel_tool_call_policy_to_tool_choice() {
+        let mut request = CompletionRequest::new(
+            ApiStyle::Anthropic,
+            "https://api.anthropic.test/v1",
+            "claude-opus-5-5",
+            vec![],
+        );
+        request.tools = vec![ToolSpec::shell("run".into())];
+        request.parallel_tool_calls = false;
+        let body: Value = serde_json::from_slice(&build_wire(&request).unwrap().body).unwrap();
+        assert_eq!(
+            body["tool_choice"],
+            json!({"type": "auto", "disable_parallel_tool_use": true})
+        );
+
+        request.parallel_tool_calls = true;
+        let body: Value = serde_json::from_slice(&build_wire(&request).unwrap().body).unwrap();
+        assert!(body.get("tool_choice").is_none());
+    }
+
+    #[test]
+    fn keepalive_keeps_http_error_status_and_retry_after_when_body_exceeds_cap() {
+        struct OversizedError;
+        impl Transport for OversizedError {
+            fn send(&self, _: &HttpRequest, _: &CancelToken, sink: &mut dyn ResponseSink) -> Result<(), HttpError> {
+                sink.on_head(503, &[("Retry-After".into(), "17".into())])?;
+                let chunk = vec![b'x'; 600 * 1024];
+                sink.on_data(&chunk)?;
+                sink.on_data(&chunk)?;
+                sink.on_end()
+            }
+        }
+        let mut request = chat_request();
+        request.style = ApiStyle::Anthropic;
+        let error = keepalive(&OversizedError, &request, &CancelToken::new()).unwrap_err();
+        assert_eq!(error.status, Some(503));
+        assert_eq!(error.kind, ProviderErrorKind::Server);
+        assert!(error.is_retryable());
+        assert_eq!(error.retry_after, Some(std::time::Duration::from_secs(17)));
     }
 
     #[test]
@@ -1564,11 +1809,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind, ProviderErrorKind::MalformedResponse);
         assert!(error.message.contains("invalid JSON"));
-        let mut keepalive = KeepaliveSink {
-            status: None,
-            headers: vec![],
-            body: vec![],
-        };
+        let mut keepalive = KeepaliveSink::default();
         assert!(keepalive.on_data(&vec![b'x'; 1024 * 1024 + 1]).is_err());
         assert_eq!(keepalive.body.len(), 1024 * 1024);
     }
@@ -1776,7 +2017,7 @@ mod tests {
             sink: &mut sink,
             cancel: &CancelToken::new(),
             status: Some(200),
-            headers: vec![],
+            retry_after: None,
             sniffed: 0,
             received: 0,
             raw: vec![],
@@ -1841,29 +2082,40 @@ mod tests {
 
     #[test]
     fn retryable_stream_errors_keep_the_http_congestion_hint() {
-        struct BusyTransport;
+        struct BusyTransport(&'static [u8]);
         impl Transport for BusyTransport {
             fn send(&self, _: &HttpRequest, _: &CancelToken, sink: &mut dyn ResponseSink) -> Result<(), HttpError> {
                 sink.on_head(
                     200,
                     &[
-                        ("Content-Type".into(), "text/event-stream".into()),
+                        ("Content-Type".into(), "text/plain".into()),
                         ("Retry-After".into(), "23".into()),
                     ],
                 )?;
-                sink.on_data(b"data: {\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n")
+                sink.on_data(self.0)?;
+                sink.on_end()
             }
         }
-        let error = complete(
-            &BusyTransport,
-            &chat_request(),
-            &CancelToken::new(),
-            &mut RecordingSink::default(),
-        )
-        .unwrap_err();
-        assert_eq!(error.kind, ProviderErrorKind::Overloaded);
-        assert!(error.retryable);
-        assert_eq!(error.retry_after, Some(std::time::Duration::from_secs(23)));
+        for style in [ApiStyle::Chat, ApiStyle::Anthropic, ApiStyle::Responses] {
+            let mut request = chat_request();
+            request.style = style;
+            for bytes in [
+                b"data: {\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n".as_slice(),
+                b"event: error\ndata: {\"type\":\"overloaded_error\",\"message\":\"busy\"}\n\ndata: [DONE]\n\n",
+                br#"{"error":{"type":"overloaded_error","message":"busy"}}"#,
+            ] {
+                let error = complete(
+                    &BusyTransport(bytes),
+                    &request,
+                    &CancelToken::new(),
+                    &mut RecordingSink::default(),
+                )
+                .unwrap_err();
+                assert_eq!(error.kind, ProviderErrorKind::Overloaded);
+                assert!(error.retryable);
+                assert_eq!(error.retry_after, Some(std::time::Duration::from_secs(23)));
+            }
+        }
     }
     #[test]
     fn prepared_attempts_reuse_wire_bytes_with_fresh_response_state() {
@@ -2007,7 +2259,7 @@ mod tests {
             fn on_reasoning(&mut self, _: &str) {
                 self.on_text("");
             }
-            fn on_reasoning_summary(&mut self, _: &str) {
+            fn on_reasoning_summary(&mut self, _: &str, _: usize) {
                 self.on_text("");
             }
             fn on_tool_call(&mut self, _: &str, _: &str) {

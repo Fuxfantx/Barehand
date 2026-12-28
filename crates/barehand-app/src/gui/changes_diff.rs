@@ -1,4 +1,4 @@
-//! Per-file parsing and inline highlighting for the Changes tab's unified diff.
+//! Per-file parsing and inline highlighting for Changes, and layout shared by both diff panels.
 //!
 //! Git emits one `diff --git` section per changed file, in the same order as the `--numstat`
 //! listing that becomes [`barehand_snapshot::Patch::files`]. This module turns that text into
@@ -7,13 +7,136 @@
 //! two lines still share stays neutral. The parser is deliberately independent of egui so the
 //! worker can run it before publishing a readout to the UI.
 
+use std::sync::{Arc, Mutex};
+
 use barehand_ui::fonts;
-use barehand_ui::theme::Palette;
+use barehand_ui::icons::IconCache;
+use barehand_ui::theme::{self, Palette};
+use barehand_ui::widgets::{layout_text, paint_galley};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId, Pos2, Rect, Ui, Vec2};
 
 use crate::gui::i18n::t;
 use crate::gui::selectable;
+
+/// The workbench already scrolls both panels. Reserve a fixed-pitch list once, then build only
+/// the rows in that viewport. Each row uses its own persistent interaction ids; keep the auto ids
+/// of subsequent fields stable too, including when the entire list scrolls out of view.
+pub(super) fn visible_rows(ui: &mut Ui, count: usize, height: f32) -> impl Iterator<Item = (usize, Rect)> + use<> {
+    let gap = ui.spacing().item_spacing.y;
+    let pitch = height + gap;
+    let mut list = Rect::NOTHING;
+    let mut visible = 0..0;
+    if count > 0 {
+        list = ui
+            .allocate_space(Vec2::new(ui.available_width(), count as f32 * pitch - gap))
+            .1;
+        ui.skip_ahead_auto_ids(count - 1);
+        let clip = ui.clip_rect().intersect(list);
+        if clip.is_positive() {
+            let first = ((clip.top() - list.top()) / pitch).floor() as usize;
+            let end = ((clip.bottom() - list.top()) / pitch).ceil() as usize;
+            visible = first..end.min(count);
+        }
+    }
+    visible.map(move |index| {
+        let top = list.min + Vec2::new(0.0, index as f32 * pitch);
+        (index, Rect::from_min_size(top, Vec2::new(list.width(), height)))
+    })
+}
+
+/// A fold's child can have unbounded height. Centre against the original viewport, never infinity,
+/// and reserve the actual wrapped text height when a narrow panel needs more than the usual card.
+pub(super) fn empty_panel(
+    ui: &mut Ui,
+    icons: &mut IconCache,
+    palette: Palette,
+    icon: &str,
+    title: &str,
+    body: &str,
+    available: Vec2,
+) {
+    let width = (available.x - 36.0).max(1.0);
+    let title = layout_text(
+        ui.ctx(),
+        title,
+        FontId::new(14.0, fonts::named(fonts::SEMIBOLD)),
+        palette.ink,
+        width,
+        Some(20.0),
+    );
+    let body = layout_text(
+        ui.ctx(),
+        body,
+        FontId::new(12.5, fonts::regular()),
+        palette.muted,
+        (width - 30.0).max(100.0).min(width),
+        Some(18.0),
+    );
+    let body_y = 46.0 + title.size().y + 6.0;
+    let height = (body_y + body.size().y).max(130.0);
+    let available_y = if available.y.is_finite() {
+        available.y
+    } else {
+        ui.clip_rect().bottom() - ui.cursor().top()
+    };
+    ui.add_space(((available_y - height) * 0.5).max(24.0));
+    let (_, rect) = ui.allocate_space(Vec2::new(available.x, height));
+    let center = rect.center().x;
+    icons.paint(
+        ui.ctx(),
+        ui.painter(),
+        icon,
+        Rect::from_center_size(Pos2::new(center, rect.top() + 20.0), Vec2::splat(28.0)),
+        palette.muted,
+    );
+    for (galley, y) in [(title, 46.0), (body, body_y)] {
+        paint_galley(
+            ui.painter(),
+            Pos2::new(center - galley.size().x * 0.5, rect.top() + y),
+            galley,
+        );
+    }
+}
+
+/// Geometry belongs to the immutable parsed payload, not the egui context. It disappears with the
+/// panel payload and is shared by the short-lived closing animation. Never retain offscreen meshes.
+#[derive(Clone, Default)]
+pub(super) struct RowCache(Arc<Mutex<Option<Arc<MeasuredRows>>>>);
+
+pub(super) struct MeasuredRows {
+    key: [u32; 3],
+    pub rows: Vec<selectable::WrappedLine>,
+}
+
+impl RowCache {
+    pub(super) fn get(
+        &self,
+        ui: &Ui,
+        width: f32,
+        font: &FontId,
+        build: impl FnOnce() -> Vec<selectable::WrappedLine>,
+    ) -> Arc<MeasuredRows> {
+        let key = [
+            width.to_bits(),
+            ui.ctx().pixels_per_point().to_bits(),
+            ui.fonts_mut(|fonts| fonts.glyph_width(font, 'M')).to_bits(),
+        ];
+        let mut cached = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(layout) = cached.as_ref().filter(|layout| layout.key == key) {
+            return Arc::clone(layout);
+        }
+        let layout = Arc::new(MeasuredRows { key, rows: build() });
+        *cached = Some(Arc::clone(&layout));
+        layout
+    }
+}
+
+impl std::fmt::Debug for RowCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RowCache")
+    }
+}
 
 /// The DP table is `(old_middle + 1) * (new_middle + 1)` cells. A paired line whose *differing*
 /// middle is larger than this is highlighted conservatively: the whole differing middle is marked
@@ -24,17 +147,28 @@ const MAX_INLINE_LCS_CELLS: usize = 250_000;
 /// The grey hunk band's text inset and the gap between the band and the first diff row. The
 /// padding belongs to the band, so the text and the band edge never touch.
 const HUNK_BAND_PAD_X: f32 = 8.0;
-const HUNK_BAND_PAD_Y: f32 = 5.0;
-const HUNK_BAND_GAP: f32 = 5.0;
+const HUNK_BAND_PAD_Y: f32 = 6.0;
+/// One 6 px gap, the same between hunks as between a hunk band and its first diff row.
+const HUNK_BAND_GAP: f32 = 6.0;
 
 /// One file's section of the unified diff.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) struct FileDiff {
     /// Repo-relative path, decoded from git's optional C-style quoting. The UI aligns sections with
     /// `FileStatus` rows by position, because both listings come from the same ordered git walk.
     pub(crate) path: String,
     pub(crate) body: DiffBody,
+    digits: usize,
+    layout: RowCache,
 }
+
+impl PartialEq for FileDiff {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path && self.body == other.body
+    }
+}
+
+impl Eq for FileDiff {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DiffBody {
@@ -50,6 +184,8 @@ pub(crate) struct Hunk {
     /// The `@@ -a,b +c,d @@ …` line, kept verbatim so the reader sees the ranges and function.
     pub(crate) header: String,
     pub(crate) lines: Vec<DiffLine>,
+    /// Position of the header in the flat list of logical rows, including earlier headers.
+    first_row: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,6 +287,8 @@ impl RawSection<'_> {
             return FileDiff {
                 path,
                 body: DiffBody::Binary,
+                digits: 0,
+                layout: RowCache::default(),
             };
         }
 
@@ -182,6 +320,8 @@ impl RawSection<'_> {
 
         FileDiff {
             path,
+            digits: hunk_digits(&hunks).max(2),
+            layout: RowCache::default(),
             body: DiffBody::Hunks(hunks),
         }
     }
@@ -199,14 +339,7 @@ fn flush_hunk<'a>(hunks: &mut Vec<Hunk>, header: Option<&'a str>, raw: &mut Vec<
         if kind == LineKind::Context {
             lines.push(DiffLine {
                 kind,
-                spans: if text.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![DiffSpan {
-                        kind: SpanKind::Same,
-                        text: text.to_owned(),
-                    }]
-                },
+                spans: whole_span(text, SpanKind::Same),
                 old_line: None,
                 new_line: None,
             });
@@ -244,20 +377,21 @@ fn flush_hunk<'a>(hunks: &mut Vec<Hunk>, header: Option<&'a str>, raw: &mut Vec<
             LineKind::Context => {
                 line.old_line = Some(old_line);
                 line.new_line = Some(new_line);
-                old_line += 1;
-                new_line += 1;
+                old_line = old_line.saturating_add(1);
+                new_line = new_line.saturating_add(1);
             }
             LineKind::Removed => {
                 line.old_line = Some(old_line);
-                old_line += 1;
+                old_line = old_line.saturating_add(1);
             }
             LineKind::Added => {
                 line.new_line = Some(new_line);
-                new_line += 1;
+                new_line = new_line.saturating_add(1);
             }
         }
     }
     hunks.push(Hunk {
+        first_row: hunks.last().map_or(0, |h| h.first_row + h.lines.len() + 1),
         header: header.to_owned(),
         lines,
     });
@@ -338,12 +472,10 @@ pub(crate) fn inline_spans(old: &str, new: &str) -> (Vec<DiffSpan>, Vec<DiffSpan
         .zip(&new_chars)
         .take_while(|(left, right)| left == right)
         .count();
-    let max_suffix = old_chars.len().min(new_chars.len()) - prefix;
     let suffix = old_chars[prefix..]
         .iter()
         .rev()
         .zip(new_chars[prefix..].iter().rev())
-        .take(max_suffix)
         .take_while(|(left, right)| left == right)
         .count();
     let old_end = old_chars.len() - suffix;
@@ -355,9 +487,11 @@ pub(crate) fn inline_spans(old: &str, new: &str) -> (Vec<DiffSpan>, Vec<DiffSpan
     let mut new_spans = Vec::new();
     push_chars(&mut old_spans, SpanKind::Same, &old_chars[..prefix]);
     push_chars(&mut new_spans, SpanKind::Same, &new_chars[..prefix]);
-    if old_middle.is_empty() && new_middle.is_empty() {
-        // Identical lines. The prefix is the whole line for both.
-    } else if old_middle.len().saturating_mul(new_middle.len()) <= MAX_INLINE_LCS_CELLS {
+    // Plain insertions and deletions need no DP table, even for very long lines.
+    if !old_middle.is_empty()
+        && !new_middle.is_empty()
+        && old_middle.len().saturating_mul(new_middle.len()) <= MAX_INLINE_LCS_CELLS
+    {
         push_lcs(&mut old_spans, &mut new_spans, old_middle, new_middle);
     } else {
         push_chars(&mut old_spans, SpanKind::Removed, old_middle);
@@ -396,47 +530,28 @@ fn push_lcs(old_spans: &mut Vec<DiffSpan>, new_spans: &mut Vec<DiffSpan>, old: &
             j += 1;
         }
     }
-    while i < old.len() {
-        push_char(old_spans, SpanKind::Removed, old[i]);
-        i += 1;
-    }
-    while j < new.len() {
-        push_char(new_spans, SpanKind::Added, new[j]);
-        j += 1;
-    }
+    push_chars(old_spans, SpanKind::Removed, &old[i..]);
+    push_chars(new_spans, SpanKind::Added, &new[j..]);
 }
 
 fn push_chars(spans: &mut Vec<DiffSpan>, kind: SpanKind, chars: &[char]) {
     if chars.is_empty() {
         return;
     }
-    let text: String = chars.iter().collect();
-    push_span(spans, kind, &text);
-}
-
-fn push_char(spans: &mut Vec<DiffSpan>, kind: SpanKind, character: char) {
     if let Some(last) = spans.last_mut()
         && last.kind == kind
     {
-        last.text.push(character);
-    } else {
-        let mut text = String::new();
-        text.push(character);
-        spans.push(DiffSpan { kind, text });
-    }
-}
-
-fn push_span(spans: &mut Vec<DiffSpan>, kind: SpanKind, text: &str) {
-    if let Some(last) = spans.last_mut()
-        && last.kind == kind
-    {
-        last.text.push_str(text);
+        last.text.extend(chars);
     } else {
         spans.push(DiffSpan {
             kind,
-            text: text.to_owned(),
+            text: chars.iter().collect(),
         });
     }
+}
+
+fn push_char(spans: &mut Vec<DiffSpan>, kind: SpanKind, character: char) {
+    push_chars(spans, kind, &[character]);
 }
 
 /// A `---`/`+++` field: an optional C-quoted path, or a path optionally followed by a tab and a
@@ -588,7 +703,7 @@ pub(crate) fn draw(
         DiffBody::Hunks(hunks) if hunks.is_empty() => {
             note(ui, t(language, "No textual changes.", "没有文本改动。"), width, palette)
         }
-        DiffBody::Hunks(hunks) => draw_hunks(ui, hunks, width, palette),
+        DiffBody::Hunks(hunks) => draw_hunks(ui, file, hunks, width, palette),
     }
 }
 
@@ -597,7 +712,7 @@ fn note(ui: &mut Ui, text: &str, width: f32, palette: Palette) {
         text.to_owned(),
         FontId::new(12.0, fonts::regular()),
         palette.muted,
-        width.max(40.0),
+        width.max(1.0),
     );
     let galley = ui.ctx().fonts_mut(|fonts| fonts.layout_job(job));
     let rect = Rect::from_min_size(ui.cursor().min, Vec2::new(width, galley.size().y));
@@ -605,8 +720,8 @@ fn note(ui: &mut Ui, text: &str, width: f32, palette: Palette) {
 }
 
 /// Local diff colours derived from the theme's existing `add`/`del` diff washes. The row wash is
-/// the theme's subtle overlay; the differing characters get the same hue at a higher alpha. No
-/// new palette fields are needed, and both the light and dark themes keep their own red/green.
+/// the theme's subtle overlay; the differing characters get the same hue at a higher alpha, so
+/// both light and dark themes keep their own red/green without extra palette fields.
 struct DiffColors {
     row_added: Color32,
     row_removed: Color32,
@@ -652,17 +767,11 @@ fn hunk_digits(hunks: &[Hunk]) -> usize {
     for hunk in hunks {
         for line in &hunk.lines {
             for number in [line.old_line, line.new_line].into_iter().flatten() {
-                widest = widest.max(number.to_string().len());
+                widest = widest.max(number.max(1).ilog10() as usize + 1);
             }
         }
     }
     widest
-}
-
-/// Collapse every whitespace run to one space; hunk headers carry alignment spaces from git's
-/// format string, and the two rendered lines should not.
-fn prune_hunk_spaces(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Split a unified-diff hunk header at its second `@@`. Line one is the range only
@@ -672,20 +781,20 @@ fn prune_hunk_spaces(text: &str) -> String {
 /// on one line, since there is no second marker to move.
 fn hunk_header_parts(header: &str) -> (String, Option<String>) {
     let Some(first) = header.find("@@") else {
-        return (prune_hunk_spaces(header), None);
+        return (crate::compact_text(header), None);
     };
     let rest = &header[first + 2..];
     let Some(second) = rest.find("@@") else {
-        return (prune_hunk_spaces(header), None);
+        return (crate::compact_text(header), None);
     };
     let second_at = first + 2 + second;
     (
-        prune_hunk_spaces(&header[..second_at]),
-        Some(prune_hunk_spaces(&header[second_at..])),
+        crate::compact_text(&header[..second_at]),
+        Some(crate::compact_text(&header[second_at..])),
     )
 }
 
-fn draw_hunks(ui: &mut Ui, hunks: &[Hunk], width: f32, palette: Palette) {
+fn draw_hunks(ui: &mut Ui, file: &FileDiff, hunks: &[Hunk], width: f32, palette: Palette) {
     let colors = DiffColors::for_palette(palette);
     let font = FontId::new(12.0, fonts::named(fonts::MONO));
     let line_height = Some(18.0);
@@ -706,120 +815,132 @@ fn draw_hunks(ui: &mut Ui, hunks: &[Hunk], width: f32, palette: Palette) {
     let added_format = format(colors.added, colors.mark_added);
     let gutter_format = format(colors.gutter, Color32::TRANSPARENT);
 
-    let digits = hunk_digits(hunks).max(2);
-    let widest = format!("{:>digits$}", "9".repeat(digits));
+    let width = width.max(1.0);
+    let painter = ui.painter().clone();
     let mut measure = LayoutJob::default();
-    measure.append(&widest, 0.0, gutter_format.clone());
-    let gutter_width = ui.painter().layout_job(measure).size().x + 16.0;
-    let code_width = (width - gutter_width).max(40.0);
-
-    // The caller draws inside a horizontal frame row, so give the diff its own top-down child;
-    // inheriting the parent's layout would place each logical line side by side.
+    measure.append(&"9".repeat(file.digits), 0.0, gutter_format.clone());
+    let gutter = painter.layout_job(measure).size().x + 16.0;
+    let gutter_width = if width >= gutter + 24.0 { gutter } else { 0.0 };
+    let code_width = width - gutter_width;
+    let pad_x = HUNK_BAND_PAD_X.min((width - 1.0) * 0.5);
+    let inner_width = width - pad_x * 2.0;
+    let header = |hunk: &Hunk| {
+        let mut job = LayoutJob::default();
+        job.wrap.max_width = inner_width;
+        job.wrap.break_anywhere = true;
+        let (mut text, marker) = hunk_header_parts(&hunk.header);
+        if let Some(marker) = marker {
+            text.push('\n');
+            text.push_str(&marker);
+        }
+        job.append(&text, 0.0, header_format.clone());
+        painter.layout_job(job)
+    };
+    let code = |line: &DiffLine| {
+        let mut job = LayoutJob::default();
+        job.wrap.max_width = code_width;
+        job.wrap.break_anywhere = true;
+        let marker = match line.kind {
+            LineKind::Context => " ",
+            LineKind::Removed => "-",
+            LineKind::Added => "+",
+        };
+        job.append(marker, 0.0, marker_format.clone());
+        for span in &line.spans {
+            let style = match span.kind {
+                SpanKind::Removed => &removed_format,
+                SpanKind::Added => &added_format,
+                SpanKind::Same if line.kind == LineKind::Context => &context_format,
+                SpanKind::Same => &same_format,
+            };
+            job.append(&span.text, 0.0, style.clone());
+        }
+        painter.layout_job(job)
+    };
+    // Measure actual wrapped heights once per width and font scale, not once per frame. `start`
+    // identifies the hunk; the difference from `first_row` identifies the line within that hunk.
+    let layout = file.layout.get(ui, width, &font, || {
+        let mut rows = Vec::with_capacity(hunks.last().map_or(0, |h| h.first_row + h.lines.len() + 1));
+        let mut bottom = 0.0;
+        for (start, hunk) in hunks.iter().enumerate() {
+            if start > 0 {
+                bottom += HUNK_BAND_GAP;
+            }
+            bottom += header(hunk).size().y + HUNK_BAND_PAD_Y * 2.0 + HUNK_BAND_GAP;
+            rows.push(selectable::WrappedLine { start, bottom });
+            for line in &hunk.lines {
+                bottom += code(line).size().y.max(18.0);
+                rows.push(selectable::WrappedLine { start, bottom });
+            }
+        }
+        rows
+    });
+    let rows = &layout.rows;
+    let height = rows.last().map_or(0.0, |row| row.bottom);
+    // One allocation fixes the scroll extent even if all rows are offscreen. Reserve one child
+    // id per logical row so scrolling doesn't retarget an existing cross-widget selection.
     ui.scope_builder(
         egui::UiBuilder::new().layout(egui::Layout::top_down(egui::Align::Min)),
         |ui| {
-            // Each logical line is its own galley so its full-width wash can be painted exactly behind
-            // it. No item spacing: wrapped rows and lines butt together like a text editor.
             ui.spacing_mut().item_spacing.y = 0.0;
-            for (hunk_index, hunk) in hunks.iter().enumerate() {
-                if hunk_index > 0 {
-                    ui.add_space(6.0);
-                }
-
-                // A grey hunk band spanning the whole code column. Its text is inset on all sides
-                // and the first diff row starts after a clear gap below the band.
-                let mut job = LayoutJob::default();
-                let inner_width = (width - HUNK_BAND_PAD_X * 2.0).max(40.0);
-                job.wrap.max_width = inner_width;
-                job.wrap.break_anywhere = true;
-                let (ranges, marker) = hunk_header_parts(&hunk.header);
-                let mut text = ranges;
-                if let Some(marker) = marker {
-                    text.push('\n');
-                    text.push_str(&marker);
-                }
-                job.append(&text, 0.0, header_format.clone());
-                let galley = ui.painter().layout_job(job);
-                let band_top = ui.cursor().min;
-                let band = Rect::from_min_size(
-                    band_top,
-                    Vec2::new(width, galley.size().y + HUNK_BAND_PAD_Y * 2.0),
-                );
-                // Reserve the band explicitly. The selectable label must live in a child UI so a
-                // multiline galley's own item spacing cannot push the first diff row further down.
-                ui.allocate_space(band.size());
-                ui.painter().rect_filled(band, 3.0, colors.hunk);
-                let text_rect = Rect::from_min_size(
-                    Pos2::new(band.left() + HUNK_BAND_PAD_X, band.top() + HUNK_BAND_PAD_Y),
-                    Vec2::new(inner_width, galley.size().y),
-                );
-                let mut text_ui = ui.new_child(egui::UiBuilder::new().max_rect(text_rect));
-                selectable::galley(&mut text_ui, text_rect, galley);
-                ui.add_space(HUNK_BAND_GAP);
-
-                for line in &hunk.lines {
-                    let top = ui.cursor().min;
-                    let left = top.x;
-
-                    // One line-number column: removed rows carry the old-file number, while
-                    // added and context rows carry the new-file number.
-                    let number = match line.kind {
-                        LineKind::Removed => line.old_line.or(line.new_line),
-                        LineKind::Added | LineKind::Context => line.new_line.or(line.old_line),
-                    }
-                    .map(|number| number.to_string())
-                    .unwrap_or_default();
-                    let mut gutter_job = LayoutJob::default();
-                    gutter_job.append(&format!("{number:>digits$}"), 0.0, gutter_format.clone());
-                    let gutter_galley = ui.painter().layout_job(gutter_job);
-
-                    let mut job = LayoutJob::default();
-                    job.wrap.max_width = code_width;
-                    job.wrap.break_anywhere = true;
-                    let marker = match line.kind {
-                        LineKind::Context => " ",
-                        LineKind::Removed => "-",
-                        LineKind::Added => "+",
-                    };
-                    job.append(marker, 0.0, marker_format.clone());
-                    for span in &line.spans {
-                        let style = match (line.kind, span.kind) {
-                            (LineKind::Removed, SpanKind::Removed) => &removed_format,
-                            (LineKind::Removed, SpanKind::Same) => &same_format,
-                            (LineKind::Added, SpanKind::Added) => &added_format,
-                            (LineKind::Added, SpanKind::Same) => &same_format,
-                            (LineKind::Context, SpanKind::Same) => &context_format,
-                            (_, SpanKind::Removed) => &removed_format,
-                            (_, SpanKind::Added) => &added_format,
-                        };
-                        job.append(&span.text, 0.0, style.clone());
-                    }
-                    let code_galley = ui.painter().layout_job(job);
-                    let row =
-                        Rect::from_min_size(Pos2::new(left, top.y), Vec2::new(width, code_galley.size().y.max(18.0)));
-                    // Subtle full-line background for removed/added rows. Context rows stay clear.
+            let (_, rect) = ui.allocate_space(Vec2::new(width, height));
+            let clip = ui.clip_rect().intersect(rect);
+            let painter = ui.painter().with_clip_rect(clip);
+            let mut next = 0;
+            for index in selectable::LayoutBands::new(ui).lines(rows, rect.top()) {
+                ui.skip_ahead_auto_ids(index - next);
+                next = index + 1;
+                let row = &rows[index];
+                let hunk = &hunks[row.start];
+                let top = selectable::line_top(rows, index);
+                let y = rect.top() + top;
+                let (text_rect, galley) = if index == hunk.first_row {
+                    let y = if row.start > 0 { y + HUNK_BAND_GAP } else { y };
+                    let galley = header(hunk);
+                    let band = Rect::from_min_size(
+                        Pos2::new(rect.left(), y),
+                        Vec2::new(width, galley.size().y + HUNK_BAND_PAD_Y * 2.0),
+                    );
+                    painter.rect_filled(band, theme::ROW_RADIUS * 0.5, colors.hunk);
+                    (band.shrink2(Vec2::new(pad_x, HUNK_BAND_PAD_Y)), galley)
+                } else {
+                    let line = &hunk.lines[index - hunk.first_row - 1];
+                    let band = Rect::from_min_size(Pos2::new(rect.left(), y), Vec2::new(width, row.bottom - top));
                     let wash = match line.kind {
                         LineKind::Removed => Some(colors.row_removed),
                         LineKind::Added => Some(colors.row_added),
                         LineKind::Context => None,
                     };
                     if let Some(wash) = wash {
-                        ui.painter().rect_filled(row, 0.0, wash);
+                        painter.rect_filled(band, 0.0, wash);
                     }
-                    // Right-align the single line-number column inside the gutter. The +/- marker
-                    // lives at the start of the code galley and stays neutral.
-                    ui.painter().galley(
-                        Pos2::new(left + gutter_width - 8.0 - gutter_galley.size().x, top.y),
-                        gutter_galley,
-                        Color32::PLACEHOLDER,
-                    );
-                    let code_rect = Rect::from_min_size(
-                        Pos2::new(left + gutter_width, top.y),
-                        Vec2::new(code_width, code_galley.size().y),
-                    );
-                    selectable::galley(ui, code_rect, code_galley);
-                }
+                    let number = match line.kind {
+                        LineKind::Removed => line.old_line.or(line.new_line),
+                        LineKind::Added | LineKind::Context => line.new_line.or(line.old_line),
+                    };
+                    if gutter_width > 0.0
+                        && let Some(number) = number
+                    {
+                        let mut job = LayoutJob::default();
+                        job.append(&number.to_string(), 0.0, gutter_format.clone());
+                        let galley = painter.layout_job(job);
+                        painter.galley(
+                            Pos2::new(rect.left() + gutter_width - 8.0 - galley.size().x, y),
+                            galley,
+                            Color32::PLACEHOLDER,
+                        );
+                    }
+                    let pos = Pos2::new(rect.left() + gutter_width, y);
+                    (
+                        Rect::from_min_size(pos, Vec2::new(code_width, band.height())),
+                        code(line),
+                    )
+                };
+                let mut text_ui = ui.new_child(egui::UiBuilder::new().max_rect(text_rect));
+                text_ui.set_clip_rect(clip);
+                selectable::galley(&mut text_ui, text_rect, galley);
             }
+            ui.skip_ahead_auto_ids(rows.len() - next);
         },
     );
 }
@@ -827,6 +948,87 @@ fn draw_hunks(ui: &mut Ui, hunks: &[Hunk], width: f32, palette: Palette) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn virtual_lists_keep_the_full_scroll_extent_and_following_ids_at_any_offset() {
+        let ctx = egui::Context::default();
+        let mut after = None;
+        for offset in [0, 12_345, 19_999, 20_001] {
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(240.0);
+                ui.spacing_mut().item_spacing.y = 4.0;
+                let origin = ui.cursor().min;
+                let clip = Rect::from_min_size(
+                    origin + Vec2::new(0.0, offset as f32 * 32.0 + 7.0),
+                    Vec2::new(240.0, 64.0),
+                );
+                ui.set_clip_rect(clip);
+                let rows: Vec<_> = visible_rows(ui, 20_000, 28.0).collect();
+                assert_eq!(rows.len(), 20_000usize.saturating_sub(offset).min(3));
+                for (i, (index, rect)) in rows.iter().enumerate() {
+                    assert_eq!(*index, offset + i);
+                    assert!(rect.intersects(clip));
+                }
+                assert_eq!(ui.cursor().top() - origin.y, 20_000.0 * 32.0);
+                let next = ui.next_auto_id();
+                assert_eq!(*after.get_or_insert(next), next);
+                assert_eq!(visible_rows(ui, 0, 28.0).count(), 0);
+                assert_eq!(ui.next_auto_id(), next);
+            });
+            output.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn large_wrapped_diffs_cache_geometry_but_visit_both_view_and_selection() {
+        let mut patch = "diff --git a/f b/f\n@@ -0,0 +1,2048 @@\n".to_owned();
+        for i in 0..2048 {
+            patch.push_str(&format!("+row {i} with enough 漢字 text to wrap\n"));
+        }
+        let files = parse(&patch);
+        let file = &files[0];
+        assert_eq!(file.digits, 4);
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        let frame = |width: f32| {
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(width);
+                ui.set_clip_rect(Rect::from_min_size(ui.cursor().min, Vec2::new(width, 100.0)));
+                draw(
+                    ui,
+                    Some(file),
+                    false,
+                    width,
+                    Palette::dark(),
+                    barehand_core::config::Language::English,
+                );
+                assert!(ui.min_rect().width() <= width + 1.0);
+            });
+            assert!(output.shapes.len() < 100, "offscreen rows must not become shapes");
+            output.drop_without_applying_deltas();
+            file.layout.0.lock().unwrap().as_ref().unwrap().clone()
+        };
+        let wide = frame(480.0);
+        assert!(Arc::ptr_eq(&wide, &frame(480.0)));
+        assert_eq!(wide.rows.len(), 2049);
+        let narrow = frame(78.0);
+        assert!(narrow.rows.last().unwrap().bottom > wide.rows.last().unwrap().bottom);
+        let band = |y| Rect::from_min_size(Pos2::new(0.0, y), Vec2::new(78.0, 20.0));
+        let bands = selectable::LayoutBands(band(0.0), band(narrow.rows[1800].bottom - 1.0));
+        let hits: Vec<_> = bands.lines(&narrow.rows, 0.0).collect();
+        assert!(hits.contains(&0) && hits.contains(&1800));
+        assert!(hits.len() < 10);
+    }
+
+    #[test]
+    fn hunk_numbers_saturate_instead_of_wrapping_on_a_large_range() {
+        let files = parse("diff --git a/f b/f\n@@ -4294967295 +4294967295 @@\n a\n b\n");
+        let DiffBody::Hunks(hunks) = &files[0].body else {
+            panic!("text diff")
+        };
+        assert_eq!(hunks[0].lines[1].new_line, Some(u32::MAX));
+        assert_eq!(files[0].digits, 10);
+    }
 
     fn spans(spans: &[DiffSpan]) -> Vec<(SpanKind, &str)> {
         spans.iter().map(|span| (span.kind, span.text.as_str())).collect()
@@ -992,10 +1194,7 @@ mod tests {
             )
         );
         // A header without a second marker has nothing to move to a second line.
-        assert_eq!(
-            hunk_header_parts("@@ -10,3 +20,4"),
-            ("@@ -10,3 +20,4".to_owned(), None)
-        );
+        assert_eq!(hunk_header_parts("@@ -10,3 +20,4"), ("@@ -10,3 +20,4".to_owned(), None));
 
         let patch = concat!(
             "diff --git a/a.rs b/a.rs\n",
@@ -1338,11 +1537,7 @@ mod tests {
                                 "{sections:?}"
                             );
                             assert!(sections.contains(&("2", palette.ok, colors.mark_added)), "{sections:?}");
-                        } else if job
-                            .text
-                            .trim()
-                            .chars()
-                            .all(|character| character.is_ascii_digit())
+                        } else if job.text.trim().chars().all(|character| character.is_ascii_digit())
                             && !job.text.trim().is_empty()
                             && sections.iter().all(|(_, color, background)| {
                                 *color == palette.faint && *background == Color32::TRANSPARENT
@@ -1429,9 +1624,7 @@ mod tests {
             ("@@ -1 +1 @@", "@@ -1 +1\n@@"),
         ];
         for (header, expected) in cases {
-            let patch = format!(
-                "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n{header}\n keep\n-old\n+new\n"
-            );
+            let patch = format!("diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n{header}\n keep\n-old\n+new\n");
             let files = parse(&patch);
             let DiffBody::Hunks(hunks) = &files[0].body else {
                 panic!("hunks");
@@ -1457,9 +1650,7 @@ mod tests {
                 .shapes
                 .iter()
                 .find_map(|shape| match &shape.shape {
-                    Shape::Text(text) if text.galley.job.text.contains("@@") => {
-                        Some(text.galley.job.text.clone())
-                    }
+                    Shape::Text(text) if text.galley.job.text.contains("@@") => Some(text.galley.job.text.clone()),
                     _ => None,
                 })
                 .expect("hunk header was not painted");
@@ -1499,9 +1690,7 @@ mod tests {
             .shapes
             .iter()
             .find_map(|shape| match &shape.shape {
-                Shape::Rect(rect)
-                    if rect.fill == colors.hunk && (rect.rect.width() - 380.0).abs() < 0.75 =>
-                {
+                Shape::Rect(rect) if rect.fill == colors.hunk && (rect.rect.width() - 380.0).abs() < 0.75 => {
                     Some(rect.rect)
                 }
                 _ => None,
@@ -1522,10 +1711,7 @@ mod tests {
             .shapes
             .iter()
             .find_map(|shape| match &shape.shape {
-                Shape::Rect(rect)
-                    if rect.fill == colors.row_removed
-                        && (rect.rect.width() - 380.0).abs() < 0.75 =>
-                {
+                Shape::Rect(rect) if rect.fill == colors.row_removed && (rect.rect.width() - 380.0).abs() < 0.75 => {
                     Some(rect.rect)
                 }
                 _ => None,

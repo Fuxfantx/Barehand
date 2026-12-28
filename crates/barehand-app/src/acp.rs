@@ -6,6 +6,7 @@
 //! answers the prompt with a stop reason. Stdout carries protocol messages only; diagnostics go to
 //! stderr.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -17,9 +18,9 @@ use std::time::Duration;
 use barehand_agent::{AgentEvent, Start, TurnConfig, TurnStatus, UserImage, prompt_cache_key, run_turn, shell_tool};
 use barehand_core::CancelToken;
 use barehand_core::config::{Config, McpServerConfig};
-use barehand_core::models::ModelRef;
+use barehand_core::models::{ApiStyle, ModelRef, efforts_for_model, fit_effort_choice};
 use barehand_core::paths::Paths;
-use barehand_core::session::{SessionMeta, SessionStore, store_image, title_from_message};
+use barehand_core::session::{MediaFolder, SessionMeta, SessionStore, title_from_message};
 use barehand_core::transcript;
 use barehand_http::{RetryPolicy, Transport, WinHttpTransport};
 use barehand_mcp::{Client, result_text};
@@ -51,13 +52,23 @@ const PERMISSION_TIMEOUT: Duration = Duration::from_secs(3600);
 /// Sessions returned by one `session/list` page.
 const SESSION_PAGE_SIZE: usize = 50;
 
+const NEW_SESSION_TITLE: &str = "ACP session";
+
 type Writer = Arc<Mutex<Box<dyn Write + Send>>>;
+
+/// Outbound writer, response inbox and request-id counter for calls the agent makes to the client.
+#[derive(Clone)]
+struct ClientLink {
+    writer: Writer,
+    responses: Arc<Mutex<Receiver<Value>>>,
+    next_id: Arc<AtomicU64>,
+}
 
 /// A tool served by a session's MCP servers, or by the client's own filesystem and terminals.
 type McpHandler = Arc<dyn Fn(&str, &Value) -> String + Send + Sync>;
 
 /// One live ACP session: its working folder and transcript.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Session {
     id: String,
     cwd: PathBuf,
@@ -74,23 +85,14 @@ struct Session {
 
 /// The MCP servers a session asked for and the tools they offer. Like the settings page, each
 /// call opens its own connection, so nothing needs to be kept alive between turns.
+#[derive(Default)]
 struct SessionMcp {
     /// The tool specs appended to the shell tool for every turn of this session.
     tools: Vec<ToolSpec>,
     /// Exposed tool name → (index into `servers`, the server's own tool name).
     lookup: BTreeMap<String, (usize, String)>,
     /// The server name and configuration to reopen for a call.
-    servers: Arc<Vec<(String, McpServerConfig)>>,
-}
-
-impl Default for SessionMcp {
-    fn default() -> Self {
-        Self {
-            tools: Vec::new(),
-            lookup: BTreeMap::new(),
-            servers: Arc::new(Vec::new()),
-        }
-    }
+    servers: Vec<(String, McpServerConfig)>,
 }
 
 impl std::fmt::Debug for SessionMcp {
@@ -137,7 +139,13 @@ impl ClientCapabilities {
 struct Permissions {
     allow_all: bool,
     deny_all: bool,
-    denied_commands: HashSet<String>,
+    /// Whether the latest `ToolCall` was refused. Tools run sequentially after their `ToolCall`
+    /// event on the turn thread, so hooks and the custom-tool wrapper read this before running.
+    current_denied: bool,
+}
+
+fn call_denied(permissions: &Mutex<Permissions>) -> bool {
+    permissions.lock().map_or(true, |state| state.current_denied)
 }
 
 /// Everything the agent loop needs besides the transcript.
@@ -151,13 +159,9 @@ struct Runtime {
     transport: Arc<dyn Transport>,
     /// The one session store this process writes to.
     store: SessionStore,
-    writer: Writer,
+    link: ClientLink,
     sessions: BTreeMap<String, Session>,
-    /// The MCP worker thread each session owns, keyed like `sessions`.
-    mcp: BTreeMap<String, Arc<SessionMcp>>,
     cancels: Arc<Mutex<BTreeMap<String, CancelToken>>>,
-    responses: Arc<Mutex<Receiver<Value>>>,
-    next_request_id: Arc<AtomicU64>,
 }
 
 /// Run the agent until stdin closes. Returns the process exit code.
@@ -188,15 +192,15 @@ fn run_reporting(
     report: &mut dyn FnMut(&str),
 ) -> i32 {
     let connections = resolve_connections(config);
+    let choice = resolve_choice(config, &connections, model.as_deref());
     if let Some(text) = model.as_deref()
-        && resolve_choice(config, &connections, Some(text)).is_none()
+        && choice.is_none()
     {
         report(&format!(
             "barehand: `{text}` is not a usable model; run `barehand -h` for the local model list\n"
         ));
         return crate::delegate::EXIT_CONFIG;
     }
-    let choice = resolve_choice(config, &connections, model.as_deref());
     let engine = shells::default_engine();
     if engine.is_none() {
         report("barehand: PowerShell 7 or Windows PowerShell 5.1 was not found\n");
@@ -221,12 +225,13 @@ fn run_reporting(
         engine,
         transport: Arc::new(WinHttpTransport::default()),
         store: SessionStore::new(paths.clone()),
-        writer,
+        link: ClientLink {
+            writer,
+            responses: Arc::new(Mutex::new(response_rx)),
+            next_id: Arc::new(AtomicU64::new(0)),
+        },
         sessions: BTreeMap::new(),
-        mcp: BTreeMap::new(),
         cancels,
-        responses: Arc::new(Mutex::new(response_rx)),
-        next_request_id: Arc::new(AtomicU64::new(0)),
     };
     let code = runtime.serve(&request_rx);
     if code != crate::delegate::EXIT_OK {
@@ -238,14 +243,36 @@ fn run_reporting(
 /// Choose the model a session runs: `-m`, else the configured default, else the first usable one.
 fn resolve_choice(config: &Config, connections: &[ResolvedConnection], model: Option<&str>) -> Option<ModelChoice> {
     match model {
-        Some(text) => ModelRef::parse(text.trim()).and_then(|reference| resolve_model(connections, &reference).ok()),
+        Some(text) => ModelRef::parse(text).and_then(|reference| resolve_model(connections, &reference).ok()),
         None => default_model(connections, config),
     }
 }
 
 enum Incoming {
-    Request(Value),
+    Request(Value, Option<CancelToken>),
     Eof,
+}
+
+/// Bind a prompt to the cancellation generation that was active when stdin received
+/// it, not when the serial request loop eventually gets to it. A late cancel must not
+/// poison the next prompt; a cancel while waiting in the channel must still be seen.
+fn route_input(message: Value, cancels: &Mutex<BTreeMap<String, CancelToken>>) -> Option<Incoming> {
+    let method = message.get("method").and_then(Value::as_str)?;
+    let session = || message.get("params")?.get("sessionId")?.as_str();
+    if matches!(method, "session/cancel" | "session/close")
+        && let Some(id) = session()
+        && let Ok(mut map) = cancels.lock()
+        && let Some(token) = map.get_mut(id)
+    {
+        std::mem::take(token).cancel();
+    }
+    message.get("id")?;
+    let token = if method == "session/prompt" {
+        session().and_then(|id| cancels.lock().ok()?.get(id).cloned())
+    } else {
+        None
+    };
+    Some(Incoming::Request(message, token))
 }
 
 /// Read stdin: route requests to the agent loop, responses to the awaiting turn, and apply
@@ -277,27 +304,16 @@ fn read_stdin(
                 continue;
             }
         };
-        let Some(method) = message.get("method").and_then(Value::as_str) else {
+        if message.get("method").and_then(Value::as_str).is_none() {
             // A response to a request this agent made (a permission answer).
             if message.get("id").is_some() && responses.send(message).is_err() {
                 break;
             }
             continue;
-        };
-        if message.get("id").is_none() {
-            if method == "session/cancel"
-                && let Some(session_id) = message
-                    .get("params")
-                    .and_then(|params| params.get("sessionId"))
-                    .and_then(Value::as_str)
-                && let Ok(map) = cancels.lock()
-                && let Some(token) = map.get(session_id)
-            {
-                token.cancel();
-            }
-            continue;
         }
-        if requests.send(Incoming::Request(message)).is_err() {
+        if let Some(incoming) = route_input(message, cancels)
+            && requests.send(incoming).is_err()
+        {
             break;
         }
     }
@@ -315,100 +331,78 @@ fn send(writer: &Writer, message: &Value) {
 impl Runtime {
     fn serve(&mut self, requests: &Receiver<Incoming>) -> i32 {
         loop {
-            let message = match requests.recv() {
-                Ok(Incoming::Request(message)) => message,
+            match requests.recv() {
+                Ok(Incoming::Request(message, cancel)) => self.handle_request(message, cancel),
                 Ok(Incoming::Eof) | Err(_) => return crate::delegate::EXIT_OK,
-            };
-            self.handle_request(message);
+            }
         }
     }
 
-    fn handle_request(&mut self, message: Value) {
+    fn handle_request(&mut self, message: Value, cancel: Option<CancelToken>) {
         let id = message.get("id").cloned().unwrap_or(Value::Null);
-        let Some(method) = message.get("method").and_then(Value::as_str).map(str::to_owned) else {
+        let Some(method) = message.get("method").and_then(Value::as_str) else {
             self.error(id, INVALID_REQUEST, "the message has no method");
             return;
         };
-        let params = message.get("params").cloned().unwrap_or(Value::Null);
-        match method.as_str() {
+        let params = &message["params"];
+        match method {
             "initialize" => {
-                self.client_caps = ClientCapabilities::parse(&params);
+                self.client_caps = ClientCapabilities::parse(params);
                 self.ok(id, initialize_result());
             }
             "authenticate" => self.ok(id, json!({})),
-            "session/new" => match self.new_session(&params) {
-                Ok(session_id) => {
-                    let state = self.session_state(&session_id);
-                    self.ok(id, state)
-                }
-                Err((code, message)) => self.error(id, code, &message),
-            },
-            "session/set_mode" => match self.set_mode(&params) {
+            "session/prompt" => self.handle_prompt(id, params, cancel),
+            _ => match self.session_request(method, params) {
                 Ok(result) => self.ok(id, result),
                 Err((code, message)) => self.error(id, code, &message),
             },
-            "session/set_config_option" => match self.set_config_option(&params) {
-                Ok(result) => self.ok(id, result),
-                Err((code, message)) => self.error(id, code, &message),
-            },
-            "session/list" => match list_sessions(self.store(), &params) {
-                Ok((sessions, next)) => {
-                    let mut result = json!({"sessions": sessions});
-                    if let Some(next) = next {
-                        result["nextCursor"] = json!(next);
-                    }
-                    self.ok(id, result);
+        }
+    }
+
+    fn session_request(&mut self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
+        match method {
+            "session/new" => {
+                let session_id = self.new_session(params)?;
+                Ok(self.session_state(&session_id))
+            }
+            "session/set_mode" => self.set_mode(params),
+            "session/set_config_option" => self.set_config_option(params),
+            "session/list" => {
+                let (sessions, next) = list_sessions(&self.store, params)?;
+                let mut result = json!({});
+                result["sessions"] = Value::Array(sessions);
+                if let Some(next) = next {
+                    result["nextCursor"] = Value::String(next);
                 }
-                Err((code, message)) => self.error(id, code, &message),
-            },
-            "session/resume" => match self.load_session(&params, false) {
-                Ok((session_id, _)) => {
-                    let state = self.session_state(&session_id);
-                    self.ok(id, state)
+                Ok(result)
+            }
+            "session/resume" | "session/load" => {
+                let (session_id, replayed) = self.load_session(params, method == "session/load")?;
+                for payload in replayed {
+                    update(&self.link.writer, &session_id, payload);
                 }
-                Err((code, message)) => self.error(id, code, &message),
-            },
-            "session/load" => match self.load_session(&params, true) {
-                Ok((session_id, replayed)) => {
-                    for payload in replayed {
-                        update(&self.writer, &session_id, payload);
-                    }
-                    let state = self.session_state(&session_id);
-                    self.ok(id, state);
-                }
-                Err((code, message)) => self.error(id, code, &message),
-            },
+                Ok(self.session_state(&session_id))
+            }
             "session/close" => {
                 let Some(session_id) = params.get("sessionId").and_then(Value::as_str) else {
-                    self.error(id, INVALID_PARAMS, "session/close needs a `sessionId`");
-                    return;
+                    return Err((INVALID_PARAMS, "session/close needs a `sessionId`".into()));
                 };
                 self.close_session(session_id);
-                self.ok(id, json!({}));
+                Ok(json!({}))
             }
-            "session/set_title" => match self.rename_session(&params) {
-                Ok((title, active)) => {
-                    if let Some(session_id) = active {
-                        update(
-                            &self.writer,
-                            &session_id,
-                            json!({"sessionUpdate": "session_info_update", "title": title}),
-                        );
-                    }
-                    self.ok(id, json!({"title": title}));
+            "session/set_title" => {
+                let (title, active) = self.rename_session(params)?;
+                if let Some(session_id) = active {
+                    update(
+                        &self.link.writer,
+                        &session_id,
+                        json!({"sessionUpdate": "session_info_update", "title": title}),
+                    );
                 }
-                Err((code, message)) => self.error(id, code, &message),
-            },
-            "session/delete" => match self.delete_session(&params) {
-                Ok(()) => self.ok(id, json!({})),
-                Err((code, message)) => self.error(id, code, &message),
-            },
-            "session/prompt" => self.handle_prompt(id, &params),
-            other => self.error(
-                id,
-                METHOD_NOT_FOUND,
-                &format!("`{other}` is not supported by this agent"),
-            ),
+                Ok(json!({"title": title}))
+            }
+            "session/delete" => self.delete_session(params).map(|()| json!({})),
+            other => Err((METHOD_NOT_FOUND, format!("`{other}` is not supported by this agent"))),
         }
     }
 
@@ -416,27 +410,21 @@ impl Runtime {
         let Some(cwd) = params.get("cwd").and_then(Value::as_str) else {
             return Err((INVALID_PARAMS, "session/new needs a working directory `cwd`".into()));
         };
-        let cwd = PathBuf::from(cwd);
-        if !cwd.is_absolute() {
+        if !Path::new(cwd).is_absolute() {
             return Err((INVALID_PARAMS, "`cwd` must be an absolute path".into()));
         }
-        if !cwd.is_dir() {
-            return Err((INVALID_PARAMS, format!("`cwd` does not exist: {}", cwd.display())));
+        if !Path::new(cwd).is_dir() {
+            return Err((INVALID_PARAMS, format!("`cwd` does not exist: {cwd}")));
         }
         // The model a new session runs: the request's `model`, else the process default.
-        let choice = match params
+        let requested_choice = params
             .get("model")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|text| !text.is_empty())
-        {
-            Some(text) => match resolve_request_choice(&self.connections, text) {
-                Ok(choice) => Some(choice),
-                Err((code, message)) => return Err((code, message)),
-            },
-            None => self.choice.clone(),
-        };
-        let Some(choice) = choice else {
+            .map(|text| resolve_request_choice(&self.connections, text))
+            .transpose()?;
+        let Some(choice) = requested_choice.as_ref().or(self.choice.as_ref()) else {
             return Err((
                 INTERNAL_ERROR,
                 "no model is connected; save a connection and a model in Barehand's Settings, or pass `-m`".into(),
@@ -452,98 +440,77 @@ impl Runtime {
         let connection = self
             .connections
             .get(choice.connection_index)
-            .ok_or((INTERNAL_ERROR, "the selected model is no longer available".to_owned()))?;
-        let offered = self.efforts_for(&choice);
-        if let Some(effort) = requested_effort
-            && !offered.iter().any(|option| option == effort)
-        {
-            return Err((
-                INVALID_PARAMS,
-                format!("unknown effort `{effort}`; choose one of the model's levels"),
-            ));
-        }
-        let effort = requested_effort
-            .map(str::to_owned)
-            .or_else(|| connection_default_effort(connection, &choice.reference.model))
-            .or_else(|| self.effort.clone())
-            .or_else(|| self.config.default_effort.clone())
-            .and_then(|value| fit_effort_local(Some(&value), &offered));
-        let store = self.store.clone();
-        let mut meta = store
-            .create(&cwd.to_string_lossy())
+            .ok_or_else(|| (INTERNAL_ERROR, "the selected model is no longer available".to_owned()))?;
+        let offered = efforts_for_model(connection.style, &choice.model.efforts);
+        let effort = if let Some(effort) = requested_effort {
+            if !offered.iter().any(|option| option == effort) {
+                return Err((
+                    INVALID_PARAMS,
+                    format!("unknown effort `{effort}`; choose one of the model's levels"),
+                ));
+            }
+            Some(effort.to_owned())
+        } else {
+            let default = connection_default_effort(connection, &choice.reference.model);
+            fit_effort_choice(
+                default
+                    .as_deref()
+                    .or(self.effort.as_deref())
+                    .or(self.config.default_effort.as_deref()),
+                &offered,
+            )
+        };
+        let meta = self
+            .store
+            .create_interactive(cwd, |meta| {
+                meta.title = NEW_SESSION_TITLE.into();
+                meta.title_auto = true;
+                set_session_model(meta, choice, connection, effort);
+                Ok(())
+            })
             .map_err(|error| (INTERNAL_ERROR, format!("the session could not be created: {error}")))?;
-        meta.title = "ACP session".into();
-        meta.title_auto = true;
-        meta.provider = Some(choice.reference.provider.clone());
-        meta.model = Some(choice.reference.model.clone());
-        meta.effort = effort.clone();
-        capture_connection(&mut meta, connection);
-        store
-            .save_meta(&meta)
-            .map_err(|error| (INTERNAL_ERROR, format!("the session could not be saved: {error}")))?;
-        let files = store
+        let files = self
+            .store
             .files(&meta.id)
             .map_err(|error| (INTERNAL_ERROR, format!("the session folder is missing: {error}")))?;
-        let session_id = meta.id.clone();
+        let session_id = meta.id;
         let mcp = start_mcp(params);
         if !mcp.tools.is_empty() {
             eprintln!("barehand: session {session_id} offers {} MCP tool(s)", mcp.tools.len());
         }
         self.open_session(Session {
             id: session_id.clone(),
-            cwd,
+            cwd: PathBuf::from(cwd),
             transcript: files.transcript(),
-            choice: Some(choice),
-            effort,
+            choice: requested_choice,
+            effort: meta.effort,
             mcp,
         });
         Ok(session_id)
     }
 
     /// The model a session runs: its own config-option choice, else the process default.
-    fn session_choice(&self, session_id: &str) -> Option<ModelChoice> {
+    fn session_choice(&self, session_id: &str) -> Option<&ModelChoice> {
         self.sessions
             .get(session_id)
-            .and_then(|session| session.choice.clone())
-            .or_else(|| self.choice.clone())
-    }
-
-    /// Every connected model as `(reference, label)`, for the `model` config option.
-    fn available_models(&self) -> Vec<(String, String)> {
-        available_models(&self.connections)
+            .and_then(|session| session.choice.as_ref())
+            .or(self.choice.as_ref())
     }
 
     /// The session's `model` and `effort` select options.
     fn config_options_for(&self, session_id: &str) -> Value {
-        let models = self.available_models();
+        let models = available_models(&self.connections);
         let choice = self.session_choice(session_id);
-        let current_model = choice
-            .as_ref()
-            .map(|choice| format!("{}/{}", choice.reference.provider, choice.reference.model))
-            .unwrap_or_default();
+        let current_model = choice.map(|choice| choice.reference.to_string()).unwrap_or_default();
         let efforts = choice
-            .as_ref()
-            .map(|choice| self.efforts_for(choice))
+            .map(|choice| efforts_for(&self.connections, choice))
             .unwrap_or_default();
         // The editor's current value is the level actually in effect, but only when the model
         // offers it as a choice; an effort a model with no picker carries over shows `default`.
         let current_effort = self
-            .effective_effort(session_id, choice.as_ref())
+            .effective_effort(session_id, choice)
             .filter(|effort| efforts.iter().any(|option| option == effort));
         config_options(&models, &current_model, &efforts, current_effort.as_deref())
-    }
-
-    /// The effort levels a model offers on its connection, exactly as the GUI picker lists them:
-    /// the catalogue's list with `persistent` appended when the connection offers it. An empty
-    /// list means the model has no effort picker.
-    fn efforts_for(&self, choice: &ModelChoice) -> Vec<String> {
-        let connection = self.connections.get(choice.connection_index);
-        barehand_core::models::efforts_for_model(
-            connection.map_or(barehand_core::models::ApiStyle::Responses, |connection| {
-                connection.style
-            }),
-            &choice.model.efforts,
-        )
     }
 
     /// The effort a turn of this session runs with, the same chain the GUI's `current_effort`
@@ -556,35 +523,36 @@ impl Runtime {
         }
         let choice = choice?;
         let connection = self.connections.get(choice.connection_index)?;
-        connection_default_effort(connection, &choice.reference.model)
-            .or_else(|| self.effort.clone())
-            .or_else(|| self.config.default_effort.clone())
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
+        let default = connection_default_effort(connection, &choice.reference.model);
+        let requested = default
+            .as_deref()
+            .or(self.effort.as_deref())
+            .or(self.config.default_effort.as_deref())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())?;
+        fit_effort_choice(Some(requested), &efforts_for(&self.connections, choice))
     }
 
     /// The `session/new`, `session/resume` and `session/load` result: id, modes and config options.
     fn session_state(&self, session_id: &str) -> Value {
-        json!({
-            "sessionId": session_id,
-            "modes": modes_json(),
-            "configOptions": self.config_options_for(session_id),
-        })
+        let mut result = json!({"sessionId": session_id, "modes": modes_json()});
+        result["configOptions"] = self.config_options_for(session_id);
+        result
     }
 
     /// `session/set_mode`: Barehand has one mode, `agent`.
-    fn set_mode(&mut self, params: &Value) -> Result<Value, (i64, String)> {
+    fn set_mode(&self, params: &Value) -> Result<Value, (i64, String)> {
         let session_id = params
             .get("sessionId")
             .and_then(Value::as_str)
-            .ok_or((INVALID_PARAMS, "session/set_mode needs a `sessionId`".to_owned()))?;
+            .ok_or_else(|| (INVALID_PARAMS, "session/set_mode needs a `sessionId`".to_owned()))?;
         if !self.sessions.contains_key(session_id) {
             return Err((INVALID_PARAMS, format!("unknown session `{session_id}`")));
         }
         let mode = params
             .get("modeId")
             .and_then(Value::as_str)
-            .ok_or((INVALID_PARAMS, "session/set_mode needs a `modeId`".to_owned()))?;
+            .ok_or_else(|| (INVALID_PARAMS, "session/set_mode needs a `modeId`".to_owned()))?;
         if mode != "agent" {
             return Err((
                 INVALID_PARAMS,
@@ -599,108 +567,88 @@ impl Runtime {
     /// `session.json` so a later `session/load` or `session/resume` runs the same model and effort
     /// the picker showed, like the GUI's conversation metadata.
     fn set_config_option(&mut self, params: &Value) -> Result<Value, (i64, String)> {
-        let session_id = params
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .ok_or((
-                INVALID_PARAMS,
-                "session/set_config_option needs a `sessionId`".to_owned(),
-            ))?
-            .to_owned();
-        let config_id = params.get("configId").and_then(Value::as_str).ok_or((
-            INVALID_PARAMS,
-            "session/set_config_option needs a `configId`".to_owned(),
-        ))?;
+        let Some(session_id) = params.get("sessionId").and_then(Value::as_str) else {
+            return Err((INVALID_PARAMS, "session/set_config_option needs a `sessionId`".into()));
+        };
+        let Some(config_id) = params.get("configId").and_then(Value::as_str) else {
+            return Err((INVALID_PARAMS, "session/set_config_option needs a `configId`".into()));
+        };
         if !matches!(config_id, "model" | "effort") {
             return Err((
                 INVALID_PARAMS,
                 format!("unknown config option `{config_id}`; the options are `model` and `effort`"),
             ));
         }
-        let value = params
-            .get("value")
-            .and_then(Value::as_str)
-            .ok_or((
+        let Some(value) = params.get("value").and_then(Value::as_str) else {
+            return Err((
                 INVALID_PARAMS,
-                "session/set_config_option needs a string `value`".to_owned(),
-            ))?
-            .to_owned();
+                "session/set_config_option needs a string `value`".into(),
+            ));
+        };
         let session = self
             .sessions
-            .get(&session_id)
-            .cloned()
-            .ok_or((INVALID_PARAMS, format!("unknown session `{session_id}`")))?;
-        let previous = self.session_choice(&session_id);
+            .get_mut(session_id)
+            .ok_or_else(|| (INVALID_PARAMS, format!("unknown session `{session_id}`")))?;
         let mut meta = self
-            .store()
-            .load(&session_id)
+            .store
+            .load(session_id)
             .map_err(|_| (RESOURCE_NOT_FOUND, format!("unknown session `{session_id}`")))?;
-        if config_id == "model" {
-            let choice = resolve_request_choice(&self.connections, &value)?;
+        let new_choice = if config_id == "model" {
+            let choice = resolve_request_choice(&self.connections, value)?;
             let connection = self
                 .connections
                 .get(choice.connection_index)
-                .ok_or((INVALID_PARAMS, "the selected model is no longer available".to_owned()))?;
+                .ok_or_else(|| (INVALID_PARAMS, "the selected model is no longer available".to_owned()))?;
             // The effort the session had is fitted to the new model's levels; a session with no
             // explicit effort keeps following its connection/config defaults.
-            let offered = self.efforts_for(&choice);
-            meta.provider = Some(choice.reference.provider.clone());
-            meta.model = Some(choice.reference.model.clone());
-            meta.effort = match session.effort.as_deref() {
-                Some(effort) => fit_effort_local(Some(effort), &offered),
-                None => None,
-            };
+            let offered = efforts_for_model(connection.style, &choice.model.efforts);
+            let effort = fit_effort_choice(session.effort.as_deref(), &offered);
             // Picking a model again takes a fresh snapshot of the connection's settings.
             meta.connection = None;
-            capture_connection(&mut meta, connection);
-            self.store()
-                .save_meta(&meta)
-                .map_err(|error| (INTERNAL_ERROR, format!("the model could not be saved: {error}")))?;
-            if let Some(slot) = self.sessions.get_mut(&session_id) {
-                slot.choice = Some(choice);
-                slot.effort = meta.effort.clone();
+            set_session_model(&mut meta, &choice, connection, effort);
+            Some(choice)
+        } else {
+            let choice = session.choice.as_ref().or(self.choice.as_ref());
+            if value != "default"
+                && !choice.is_some_and(|choice| {
+                    efforts_for(&self.connections, choice)
+                        .iter()
+                        .any(|effort| effort == value)
+                })
+            {
+                return Err((
+                    INVALID_PARAMS,
+                    format!("unknown effort `{value}`; choose default or one of the model's levels"),
+                ));
             }
-            self.emit_config_update(&session_id);
-            return Ok(json!({"configOptions": self.config_options_for(&session_id)}));
-        }
-        let offered = previous
-            .as_ref()
-            .map(|choice| self.efforts_for(choice))
-            .unwrap_or_default();
-        if value != "default" && !offered.iter().any(|effort| effort == &value) {
-            return Err((
-                INVALID_PARAMS,
-                format!("unknown effort `{value}`; choose default or one of the model's levels"),
-            ));
-        }
-        let effort = (value != "default").then_some(value);
-        meta.effort = effort.clone();
-        self.store()
+            meta.effort = (value != "default").then(|| value.to_owned());
+            None
+        };
+        // Publish the live choice and notify the client only after the metadata is durable.
+        self.store
             .save_meta(&meta)
-            .map_err(|error| (INTERNAL_ERROR, format!("the effort could not be saved: {error}")))?;
-        if let Some(slot) = self.sessions.get_mut(&session_id) {
-            slot.effort = effort;
+            .map_err(|error| (INTERNAL_ERROR, format!("the {config_id} could not be saved: {error}")))?;
+        if let Some(choice) = new_choice {
+            session.choice = Some(choice);
         }
-        self.emit_config_update(&session_id);
-        Ok(json!({"configOptions": self.config_options_for(&session_id)}))
-    }
-
-    /// Tell the client its select values changed, so an editor that opened the session before the
-    /// change keeps showing the model and effort actually in effect.
-    fn emit_config_update(&self, session_id: &str) {
+        session.effort = meta.effort;
+        let options = self.config_options_for(session_id);
         update(
-            &self.writer,
+            &self.link.writer,
             session_id,
-            json!({"sessionUpdate": "config_option_update", "configOptions": self.config_options_for(session_id)}),
+            json!({"sessionUpdate": "config_option_update", "configOptions": options}),
         );
+        let mut result = json!({});
+        result["configOptions"] = options;
+        Ok(result)
     }
 
-    fn handle_prompt(&mut self, id: Value, params: &Value) {
-        let Some(session_id) = params.get("sessionId").and_then(Value::as_str).map(str::to_owned) else {
+    fn handle_prompt(&self, id: Value, params: &Value, cancel: Option<CancelToken>) {
+        let Some(session_id) = params.get("sessionId").and_then(Value::as_str) else {
             self.error(id, INVALID_PARAMS, "session/prompt needs a `sessionId`");
             return;
         };
-        let Some(session) = self.sessions.get(&session_id).cloned() else {
+        let Some(session) = self.sessions.get(session_id) else {
             self.error(id, INVALID_PARAMS, &format!("unknown session `{session_id}`"));
             return;
         };
@@ -713,14 +661,14 @@ impl Runtime {
             self.error(id, INVALID_PARAMS, "the prompt is empty");
             return;
         }
-        let user_images = self.store_prompt_images(&session, &images);
-        let cancel = self
-            .cancels
-            .lock()
-            .ok()
-            .and_then(|cancels| cancels.get(&session_id).cloned())
+        let cancel = cancel
+            .or_else(|| self.cancels.lock().ok()?.get(session_id).cloned())
             .unwrap_or_default();
-        let Some(choice) = self.session_choice(&session_id) else {
+        if cancel.is_cancelled() {
+            self.ok(id, json!({"stopReason": "cancelled"}));
+            return;
+        }
+        let Some(choice) = self.session_choice(session_id) else {
             self.error(id, INTERNAL_ERROR, "no model is connected");
             return;
         };
@@ -736,21 +684,9 @@ impl Runtime {
             self.error(id, INTERNAL_ERROR, "the selected model is no longer available");
             return;
         };
-        let effort = self.effective_effort(&session_id, Some(&choice));
-        // As the GUI does when a message is sent, record the model and effort this turn runs and
-        // pin the connection snapshot when the conversation has none, so a later connection edit
-        // only affects conversations started afterwards.
-        let meta_connection = match self.store().load(&session_id) {
-            Ok(mut meta) => {
-                meta.provider = Some(choice.reference.provider.clone());
-                meta.model = Some(choice.reference.model.clone());
-                meta.effort = effort.clone();
-                capture_connection(&mut meta, connection);
-                if let Err(error) = self.store().save_meta(&meta) {
-                    eprintln!("barehand: the session metadata could not be saved: {error}");
-                }
-                meta.connection
-            }
+        let effort = self.effective_effort(session_id, Some(choice));
+        let meta = match self.store.load(session_id) {
+            Ok(meta) => Some(meta),
             Err(error) => {
                 eprintln!("barehand: the session metadata could not be read: {error}");
                 None
@@ -759,7 +695,15 @@ impl Runtime {
         // A conversation keeps the connection settings it started with, as the GUI does: the
         // snapshot in `session.json` pins address, wire API and extra request fields until the
         // model is picked again.
-        let (style, base_url, extra_body) = turn_wire(meta_connection.as_ref(), connection);
+        let snapshot = meta.as_ref().and_then(|meta| meta.connection.as_ref());
+        let (style, base_url, extra_body) = turn_wire(snapshot, connection);
+        let update_model = meta.as_ref().is_some_and(|meta| {
+            meta.provider.as_ref() != Some(&choice.reference.provider)
+                || meta.model.as_ref() != Some(&choice.reference.model)
+                || meta.effort != effort
+                || snapshot.is_none_or(|snapshot| !snapshot.matches(&connection.id, connection.service.id))
+        });
+        let update_title = meta.is_some_and(|meta| meta.title == NEW_SESSION_TITLE);
         let (cache_keepalive_s, cache_keepalive_max) = connection.cache_keepalive(&self.config);
         let mut turn = TurnConfig::base(
             session.transcript.clone(),
@@ -779,17 +723,21 @@ impl Runtime {
         turn.max_output_tokens = choice.model.max_output;
         turn.prompt_cache_key = Some(prompt_cache_key(&session.id));
         if let Err(error) = connection.authenticate(&mut turn, &cancel) {
-            self.error(
-                id.clone(),
-                INTERNAL_ERROR,
-                &format!("{} sign-in: {error}", connection.sign_in_name()),
-            );
+            if cancel.is_cancelled() {
+                self.ok(id, json!({"stopReason": "cancelled"}));
+            } else {
+                self.error(
+                    id,
+                    INTERNAL_ERROR,
+                    &format!("{} sign-in: {error}", connection.sign_in_name()),
+                );
+            }
             return;
         }
         turn.tools = vec![shell_tool(&session.cwd)];
         let mut mcp_handler: Option<McpHandler> = None;
         if !session.mcp.tools.is_empty() {
-            turn.tools.extend(session.mcp.tools.clone());
+            turn.tools.extend_from_slice(&session.mcp.tools);
             let mcp = session.mcp.clone();
             mcp_handler = Some(Arc::new(move |name: &str, args: &Value| {
                 let Some((index, original)) = mcp.lookup.get(name) else {
@@ -815,34 +763,37 @@ impl Runtime {
             }));
         }
         let caps = self.client_caps;
-        if caps.any() {
-            if caps.read_text_file {
-                turn.tools.push(fs_read_tool());
-            }
-            if caps.write_text_file {
-                turn.tools.push(fs_write_tool());
-            }
-            if caps.terminal {
-                turn.tools.push(client_terminal_tool());
-            }
-            let writer = self.writer.clone();
-            let responses = self.responses.clone();
-            let next_id = self.next_request_id.clone();
+        if caps.read_text_file {
+            turn.tools.push(fs_read_tool());
+        }
+        if caps.write_text_file {
+            turn.tools.push(fs_write_tool());
+        }
+        if caps.terminal {
+            turn.tools.push(client_terminal_tool());
+        }
+        let permissions = Arc::new(Mutex::new(Permissions::default()));
+        if caps.any() || mcp_handler.is_some() {
+            let link = self.link.clone();
             let cancel_for_tools = cancel.clone();
+            let tool_permissions = permissions.clone();
             let session_id = session.id.clone();
-            turn.custom_tool = Some(Arc::new(move |name: &str, args: &Value| match name {
-                "read_file" => client_read_file(&writer, &responses, &next_id, &cancel_for_tools, &session_id, args),
-                "write_file" => client_write_file(&writer, &responses, &next_id, &cancel_for_tools, &session_id, args),
-                "terminal" if caps.terminal => {
-                    client_terminal(&writer, &responses, &next_id, &cancel_for_tools, &session_id, args)
+            turn.custom_tool = Some(Arc::new(move |name: &str, args: &Value| {
+                if call_denied(&tool_permissions) {
+                    return "Permission denied by the client.".to_owned();
                 }
-                _ => match &mcp_handler {
-                    Some(handler) => handler(name, args),
-                    None => format!("unknown tool `{name}`"),
-                },
+                match name {
+                    "read_file" if caps.read_text_file => client_read_file(&link, &cancel_for_tools, &session_id, args),
+                    "write_file" if caps.write_text_file => {
+                        client_write_file(&link, &cancel_for_tools, &session_id, args)
+                    }
+                    "terminal" if caps.terminal => client_terminal(&link, &cancel_for_tools, &session_id, args),
+                    _ => match &mcp_handler {
+                        Some(handler) => handler(name, args),
+                        None => format!("unknown tool `{name}`"),
+                    },
+                }
             }));
-        } else if mcp_handler.is_some() {
-            turn.custom_tool = mcp_handler;
         }
         turn.engine = Some(engine);
         turn.retry = RetryPolicy::default();
@@ -857,46 +808,37 @@ impl Runtime {
         turn.cache_keepalive_max = cache_keepalive_max;
         turn.shell_env_policy = self.config.shell_environment_policy.clone();
 
-        let permissions = Arc::new(Mutex::new(Permissions::default()));
         let hook_permissions = permissions.clone();
-        turn.pre_bash_hook = Some(Arc::new(move |command: &str| {
-            let permissions = match hook_permissions.lock() {
-                Ok(permissions) => permissions,
-                Err(_) => return None,
-            };
-            if permissions.deny_all || permissions.denied_commands.contains(command) {
-                Some("Permission denied by the ACP client.".to_owned())
-            } else {
-                None
-            }
+        turn.pre_bash_hook = Some(Arc::new(move |_: &str| {
+            call_denied(&hook_permissions).then(|| "Permission denied by the ACP client.".to_owned())
         }));
 
-        let writer = self.writer.clone();
-        let title_text = if text.trim().is_empty() {
-            "Image".to_owned()
-        } else {
-            text.clone()
-        };
-        if let Err(error) = title_session(self.store(), &session, &title_text) {
-            eprintln!("barehand: {error}");
+        // Setup can take time. Only re-read before a write, so a rename or pin in the window
+        // during setup is not overwritten by the old metadata used to select the wire settings.
+        let user_images = self.store_prompt_images(session, &images);
+        if update_model || update_title {
+            let saved = self.store.load(session_id).and_then(|mut meta| {
+                if update_model {
+                    set_session_model(&mut meta, choice, connection, turn.effort.clone());
+                }
+                if update_title && meta.title == NEW_SESSION_TITLE {
+                    meta.title = title_from_message(if text.trim().is_empty() { "Image" } else { &text });
+                    meta.title_auto = false;
+                } else if !update_model {
+                    return Ok(());
+                }
+                self.store.save_meta(&meta)
+            });
+            if let Err(error) = saved {
+                eprintln!("barehand: the session metadata could not be saved: {error}");
+            }
         }
-        let responses = self.responses.clone();
-        let next_id = self.next_request_id.clone();
         let context_window = choice.model.context_window;
         let sink = &mut |event: AgentEvent| {
-            emit_event(
-                &writer,
-                &session.id,
-                context_window,
-                event,
-                &responses,
-                &cancel,
-                &permissions,
-                &next_id,
-            );
+            emit_event(&self.link, &session.id, context_window, event, &cancel, &permissions);
         };
         let outcome = run_turn(
-            &turn,
+            turn,
             Start::NewUser {
                 text,
                 images: user_images,
@@ -911,11 +853,6 @@ impl Runtime {
         }
     }
 
-    /// The session store under the current data folder.
-    fn store(&self) -> &SessionStore {
-        &self.store
-    }
-
     /// Store a client-chosen title, replacing the automatic one. Returns the stored title and the
     /// session id when that session is active on this connection.
     fn rename_session(&self, params: &Value) -> Result<(String, Option<String>), (i64, String)> {
@@ -928,27 +865,27 @@ impl Runtime {
         let Some(title) = normalize_title(title) else {
             return Err((INVALID_PARAMS, "the title is empty after trimming".into()));
         };
-        let store = self.store();
-        let mut meta = store
+        let mut meta = self
+            .store
             .load(session_id)
             .map_err(|_| (RESOURCE_NOT_FOUND, format!("unknown session `{session_id}`")))?;
-        meta.title = title.clone();
+        meta.title = title;
         meta.title_auto = false;
-        store
+        self.store
             .save_meta(&meta)
             .map_err(|error| (INTERNAL_ERROR, format!("the title could not be stored: {error}")))?;
-        let active = self.sessions.contains_key(session_id).then(|| session_id.to_owned());
-        Ok((title, active))
+        let active = self.sessions.contains_key(session_id).then_some(meta.id);
+        Ok((meta.title, active))
     }
 
     /// Remove a session from future listings by moving it to the Trash, as the window's delete
-    /// does. Unknown sessions succeed silently, and an active session is closed first.
+    /// does. Unknown sessions succeed silently. A failed move leaves the live session open.
     fn delete_session(&mut self, params: &Value) -> Result<(), (i64, String)> {
         let Some(session_id) = params.get("sessionId").and_then(Value::as_str) else {
             return Err((INVALID_PARAMS, "session/delete needs a `sessionId`".into()));
         };
-        if self.store().load(session_id).is_ok() {
-            self.store()
+        if self.store.load(session_id).is_ok() {
+            self.store
                 .trash(session_id)
                 .map_err(|error| (INTERNAL_ERROR, format!("the session could not be deleted: {error}")))?;
         }
@@ -958,42 +895,41 @@ impl Runtime {
 
     /// Register a session and give it its own cancel token.
     fn open_session(&mut self, session: Session) {
-        let session_id = session.id.clone();
-        self.mcp.insert(session_id.clone(), Arc::clone(&session.mcp));
-        self.sessions.insert(session_id.clone(), session);
         if let Ok(mut cancels) = self.cancels.lock() {
-            cancels.insert(session_id, CancelToken::new());
+            cancels.entry(session.id.clone()).or_default();
         }
+        self.sessions.insert(session.id.clone(), session);
     }
+
     /// Forget an active session and cancel its running work; its messages can no longer be answered.
     fn close_session(&mut self, session_id: &str) {
-        if let Ok(cancels) = self.cancels.lock()
-            && let Some(token) = cancels.get(session_id)
+        if let Ok(mut cancels) = self.cancels.lock()
+            && let Some(token) = cancels.remove(session_id)
         {
             token.cancel();
         }
         self.sessions.remove(session_id);
-        self.mcp.remove(session_id);
     }
 
     /// Write the prompt's images into the session's `images/` folder and keep their `data:` URIs.
     /// Images the client encoded badly are skipped with a note on stderr.
-    fn store_prompt_images(&self, session: &Session, images: &[(String, String)]) -> Vec<UserImage> {
+    fn store_prompt_images(&self, session: &Session, images: &[(&str, &str)]) -> Vec<UserImage> {
         if images.is_empty() {
             return Vec::new();
         }
-        let Ok(files) = self.store().files(&session.id) else {
+        let Ok(files) = self.store.files(&session.id) else {
             eprintln!("barehand: the session's images folder is unavailable");
             return Vec::new();
         };
         let mut out = Vec::with_capacity(images.len());
-        for (mime, data) in images {
+        let mut folder = MediaFolder::images(&files);
+        for &(mime, data) in images {
             let Some(bytes) = base64_decode(data) else {
                 eprintln!("barehand: skipping an image whose base64 data could not be decoded");
                 continue;
             };
             let extension = image_extension(mime);
-            match store_image(&files, &bytes, extension) {
+            match folder.store(&bytes, extension) {
                 Ok(file_name) => out.push(UserImage {
                     file_name,
                     data_uri: format!("data:{mime};base64,{data}"),
@@ -1017,8 +953,8 @@ impl Runtime {
         if !Path::new(cwd).is_absolute() {
             return Err((INVALID_PARAMS, "`cwd` must be an absolute path".into()));
         }
-        let store = self.store();
-        let meta = store
+        let meta = self
+            .store
             .load(session_id)
             .map_err(|_| (INVALID_PARAMS, format!("unknown session `{session_id}`")))?;
         if !paths_match(&meta.cwd, cwd) {
@@ -1027,17 +963,13 @@ impl Runtime {
                 "the session's working directory does not match `cwd`".into(),
             ));
         }
-        if self.choice.is_none() {
-            return Err((
-                INTERNAL_ERROR,
-                "no model is connected; save a connection and a model in Barehand's Settings, or pass `-m`".into(),
-            ));
-        }
-        let files = store
+        let files = self
+            .store
             .files(&meta.id)
             .map_err(|error| (INTERNAL_ERROR, format!("the session folder is missing: {error}")))?;
+        let transcript_path = files.transcript();
         let updates = if replay {
-            let document = transcript::load(&files.transcript())
+            let document = transcript::load(&transcript_path)
                 .map_err(|error| (INTERNAL_ERROR, format!("the transcript could not be read: {error}")))?;
             replay_updates(&document.items)
         } else {
@@ -1052,15 +984,17 @@ impl Runtime {
             .effort
             .as_deref()
             .map(str::trim)
-            .filter(|effort| !effort.is_empty())
-            .map(str::to_owned);
+            .filter(|effort| !effort.is_empty());
         // A stored level the model no longer offers is fitted to the model this session runs, as a
         // model switch is: the picker hides a level the model does not offer, so a turn must not
         // run one either.
-        let effort = match (choice.as_ref().or(self.choice.as_ref()), effort) {
-            (Some(running), Some(effort)) => fit_effort_local(Some(&effort), &self.efforts_for(running)),
-            (_, effort) => effort,
+        let Some(running) = choice.as_ref().or(self.choice.as_ref()) else {
+            return Err((
+                INTERNAL_ERROR,
+                "no model is connected; save a connection and a model in Barehand's Settings, or pass `-m`".into(),
+            ));
         };
+        let effort = effort.and_then(|level| fit_effort_choice(Some(level), &efforts_for(&self.connections, running)));
         // MCP servers the load request names are tried first; without them the session keeps the
         // tools of the session's earlier `session/new` for this process.
         let mcp = if params
@@ -1070,15 +1004,15 @@ impl Runtime {
         {
             start_mcp(params)
         } else {
-            self.mcp
+            self.sessions
                 .get(&meta.id)
-                .cloned()
-                .unwrap_or_else(|| Arc::new(SessionMcp::default()))
+                .map(|session| Arc::clone(&session.mcp))
+                .unwrap_or_default()
         };
         self.open_session(Session {
             id: meta.id.clone(),
-            cwd: PathBuf::from(&meta.cwd),
-            transcript: files.transcript(),
+            cwd: PathBuf::from(meta.cwd),
+            transcript: transcript_path,
             choice,
             effort,
             mcp,
@@ -1087,12 +1021,14 @@ impl Runtime {
     }
 
     fn ok(&self, id: Value, result: Value) {
-        send(&self.writer, &json!({"jsonrpc": "2.0", "id": id, "result": result}));
+        let mut message = json!({"jsonrpc": "2.0", "id": id});
+        message["result"] = result;
+        send(&self.link.writer, &message);
     }
 
     fn error(&self, id: Value, code: i64, message: &str) {
         send(
-            &self.writer,
+            &self.link.writer,
             &json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -1130,17 +1066,12 @@ fn page_sessions(
             .parse::<usize>()
             .map_err(|_| (INVALID_PARAMS, "the pagination cursor is not valid".to_owned()))?,
     };
-    let filtered: Vec<&SessionMeta> = metas
+    let mut filtered = metas
         .iter()
         .filter(|meta| cwd.is_none_or(|cwd| paths_match(&meta.cwd, cwd)))
-        .collect();
-    let sessions: Vec<Value> = filtered
-        .iter()
-        .skip(start)
-        .take(SESSION_PAGE_SIZE)
-        .map(|meta| session_info(meta))
-        .collect();
-    let next = (start + sessions.len() < filtered.len()).then(|| (start + sessions.len()).to_string());
+        .skip(start);
+    let sessions: Vec<Value> = filtered.by_ref().take(SESSION_PAGE_SIZE).map(session_info).collect();
+    let next = filtered.next().map(|_| (start + sessions.len()).to_string());
     Ok((sessions, next))
 }
 
@@ -1157,8 +1088,10 @@ fn session_info(meta: &SessionMeta) -> Value {
 /// Two spellings of the same working folder: case- and trailing-separator-insensitive, as Windows
 /// paths are.
 fn paths_match(left: &str, right: &str) -> bool {
-    let normal = |path: &str| path.trim().trim_end_matches(['\\', '/']).to_ascii_lowercase();
-    normal(left) == normal(right)
+    fn normal(path: &str) -> &str {
+        path.trim().trim_end_matches(['\\', '/'])
+    }
+    normal(left).eq_ignore_ascii_case(normal(right))
 }
 
 /// The transcript's user and assistant messages as `session/update` payloads, in order. A user
@@ -1175,7 +1108,7 @@ fn replay_updates(items: &[Value]) -> Vec<Value> {
         } else {
             continue;
         };
-        let text = transcript::text_of(item);
+        let text = transcript::message_text(item);
         if !text.trim().is_empty() {
             updates.push(json!({
                 "sessionUpdate": kind,
@@ -1185,8 +1118,8 @@ fn replay_updates(items: &[Value]) -> Vec<Value> {
         if !user {
             continue;
         }
-        for (url, _detail) in transcript::images_of(item) {
-            let Some((mime, data)) = data_uri_parts(&url) else {
+        for (url, _) in transcript::image_parts(item) {
+            let Some((mime, data)) = data_uri_parts(url) else {
                 continue;
             };
             updates.push(json!({
@@ -1200,14 +1133,14 @@ fn replay_updates(items: &[Value]) -> Vec<Value> {
 
 /// Split a `data:<mime>;base64,<data>` URI into its MIME type and base64 payload. None for any
 /// other URI (a local path or an `https:` URL), which ACP image content cannot carry.
-fn data_uri_parts(url: &str) -> Option<(String, String)> {
+fn data_uri_parts(url: &str) -> Option<(&str, &str)> {
     let rest = url.strip_prefix("data:")?;
     let (meta, data) = rest.split_once(',')?;
     let mime = meta.strip_suffix(";base64")?;
     if mime.trim().is_empty() || data.is_empty() {
         return None;
     }
-    Some((mime.to_owned(), data.to_owned()))
+    Some((mime, data))
 }
 
 /// Start the MCP servers a `session/new` request asked for and collect the tools they offer. A
@@ -1266,11 +1199,7 @@ fn start_mcp(params: &Value) -> Arc<SessionMcp> {
     if tools.is_empty() {
         return Arc::new(SessionMcp::default());
     }
-    Arc::new(SessionMcp {
-        tools,
-        lookup,
-        servers: Arc::new(servers),
-    })
+    Arc::new(SessionMcp { tools, lookup, servers })
 }
 
 /// The ACP `mcpServers` entry as the store's server config, with its name.
@@ -1394,31 +1323,51 @@ fn fs_write_tool() -> ToolSpec {
 }
 
 /// Send one JSON-RPC request to the client and wait for its response with the same id.
-fn client_request(
-    writer: &Writer,
-    responses: &Arc<Mutex<Receiver<Value>>>,
-    next_id: &Arc<AtomicU64>,
+fn client_request(link: &ClientLink, cancel: &CancelToken, method: &str, params: Value) -> Result<Value, String> {
+    client_request_with_budget(link, cancel, method, params, Duration::from_secs(60))
+}
+
+fn client_request_with_budget(
+    link: &ClientLink,
     cancel: &CancelToken,
     method: &str,
     params: Value,
+    budget: Duration,
 ) -> Result<Value, String> {
-    let id = next_id.fetch_add(1, Ordering::Relaxed) + 1;
-    send(
-        writer,
-        &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
-    );
+    if cancel.is_cancelled() {
+        return Err("the turn was cancelled".into());
+    }
+    let id = link.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut request = json!({"jsonrpc": "2.0", "id": id, "method": method});
+    request["params"] = params;
+    send(&link.writer, &request);
+    drop(request);
     let started = std::time::Instant::now();
+    let receiver = link
+        .responses
+        .lock()
+        .map_err(|_| "the ACP channel is closed".to_owned())?;
+    let mut cancelled_at = None;
     loop {
-        if cancel.is_cancelled() {
-            return Err("the turn was cancelled".to_owned());
+        let remaining = budget.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(format!("the client did not answer within {} s", budget.as_secs()));
         }
-        if started.elapsed() > Duration::from_secs(60) {
-            return Err("the client did not answer within 60 s".to_owned());
-        }
-        let receiver = responses.lock().map_err(|_| "the ACP channel is closed".to_owned())?;
-        match receiver.recv_timeout(Duration::from_millis(200)) {
-            Ok(response) => {
-                if response.get("id") != Some(&Value::from(id)) {
+        let wait = if cancel.is_cancelled() {
+            // A terminal may already exist. Allow a late id to reach kill/release, never
+            // resend the command or wait for its exit with a cancelled turn.
+            let elapsed = cancelled_at.get_or_insert_with(std::time::Instant::now).elapsed();
+            let grace = Duration::from_millis(250).saturating_sub(elapsed);
+            if method != "terminal/create" || grace.is_zero() {
+                return Err("the turn was cancelled".to_owned());
+            }
+            remaining.min(grace)
+        } else {
+            cancel.limit_wait(remaining.min(Duration::from_millis(100)))
+        };
+        match receiver.recv_timeout(wait) {
+            Ok(mut response) => {
+                if response.get("id").and_then(Value::as_u64) != Some(id) {
                     continue;
                 }
                 if let Some(error) = response.get("error") {
@@ -1428,10 +1377,10 @@ fn client_request(
                         .unwrap_or("unknown client error");
                     return Err(message.to_owned());
                 }
-                return Ok(response.get("result").cloned().unwrap_or(Value::Null));
+                return Ok(response.get_mut("result").map(Value::take).unwrap_or_default());
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
                 return Err("the ACP connection closed".to_owned());
             }
         }
@@ -1439,14 +1388,7 @@ fn client_request(
 }
 
 /// `read_file`: ask the client for the text and return it as the tool result.
-fn client_read_file(
-    writer: &Writer,
-    responses: &Arc<Mutex<Receiver<Value>>>,
-    next_id: &Arc<AtomicU64>,
-    cancel: &CancelToken,
-    session_id: &str,
-    args: &Value,
-) -> String {
+fn client_read_file(link: &ClientLink, cancel: &CancelToken, session_id: &str, args: &Value) -> String {
     let Some(path) = args.get("path").and_then(Value::as_str).filter(|path| !path.is_empty()) else {
         return "read_file: `path` must be a non-empty string; nothing was read.".to_owned();
     };
@@ -1456,26 +1398,17 @@ fn client_read_file(
             params[key] = json!(number);
         }
     }
-    match client_request(writer, responses, next_id, cancel, "fs/read_text_file", params) {
-        Ok(result) => result
-            .get("content")
-            .and_then(Value::as_str)
-            .filter(|content| !content.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("read_file: {path} is empty.")),
+    match client_request(link, cancel, "fs/read_text_file", params) {
+        Ok(mut result) => match result.get_mut("content").map(Value::take) {
+            Some(Value::String(content)) if !content.is_empty() => content,
+            _ => format!("read_file: {path} is empty."),
+        },
         Err(error) => format!("read_file: {error}"),
     }
 }
 
 /// `write_file`: hand the text to the client and report what happened.
-fn client_write_file(
-    writer: &Writer,
-    responses: &Arc<Mutex<Receiver<Value>>>,
-    next_id: &Arc<AtomicU64>,
-    cancel: &CancelToken,
-    session_id: &str,
-    args: &Value,
-) -> String {
+fn client_write_file(link: &ClientLink, cancel: &CancelToken, session_id: &str, args: &Value) -> String {
     let Some(path) = args.get("path").and_then(Value::as_str).filter(|path| !path.is_empty()) else {
         return "write_file: `path` must be a non-empty string; nothing was written.".to_owned();
     };
@@ -1483,7 +1416,7 @@ fn client_write_file(
         return "write_file: `content` must be a string; nothing was written.".to_owned();
     };
     let params = json!({"sessionId": session_id, "path": path, "content": content});
-    match client_request(writer, responses, next_id, cancel, "fs/write_text_file", params) {
+    match client_request(link, cancel, "fs/write_text_file", params) {
         Ok(_) => format!("write_file: wrote {path}."),
         Err(error) => format!("write_file: {error}"),
     }
@@ -1516,14 +1449,7 @@ fn client_terminal_tool() -> ToolSpec {
 
 /// Run one command through the client's terminal: create, wait for its exit, collect the output,
 /// then release it. A cancelled or timed-out wait kills the terminal before releasing it.
-fn client_terminal(
-    writer: &Writer,
-    responses: &Arc<Mutex<Receiver<Value>>>,
-    next_id: &Arc<AtomicU64>,
-    cancel: &CancelToken,
-    session_id: &str,
-    args: &Value,
-) -> String {
+fn client_terminal(link: &ClientLink, cancel: &CancelToken, session_id: &str, args: &Value) -> String {
     let Some(command) = args
         .get("command")
         .and_then(Value::as_str)
@@ -1534,89 +1460,56 @@ fn client_terminal(
     let mut params = json!({
         "sessionId": session_id,
         "command": command,
-        "args": args.get("args").and_then(Value::as_array).cloned().unwrap_or_default(),
+        "args": args.get("args").and_then(Value::as_array).map_or(&[][..], Vec::as_slice),
     });
     if let Some(cwd) = args.get("cwd").and_then(Value::as_str) {
         params["cwd"] = json!(cwd);
     }
     let env = mcp_pairs(args.get("env"));
     if !env.is_empty() {
-        params["env"] = json!(
+        params["env"] = Value::Array(
             env.into_iter()
                 .map(|(name, value)| json!({"name": name, "value": value}))
-                .collect::<Vec<_>>()
+                .collect(),
         );
     }
-    let created = match client_request(writer, responses, next_id, cancel, "terminal/create", params) {
+    let created = match client_request(link, cancel, "terminal/create", params) {
         Ok(result) => result,
         Err(error) => return format!("terminal: {error}"),
     };
     let Some(terminal_id) = created.get("terminalId").and_then(Value::as_str) else {
         return "terminal: the client returned no terminal id.".to_owned();
     };
-    let terminal_id = terminal_id.to_owned();
-    let exit = client_request(
-        writer,
-        responses,
-        next_id,
-        cancel,
-        "terminal/wait_for_exit",
-        json!({"sessionId": session_id, "terminalId": terminal_id}),
-    );
-    if let Err(error) = &exit {
-        let _ = client_request(
-            writer,
-            responses,
-            next_id,
-            cancel,
-            "terminal/kill",
-            json!({"sessionId": session_id, "terminalId": terminal_id}),
-        );
-        let _ = client_request(
-            writer,
-            responses,
-            next_id,
-            cancel,
-            "terminal/release",
-            json!({"sessionId": session_id, "terminalId": terminal_id}),
-        );
-        return format!("terminal: {error}");
-    }
-    let output = client_request(
-        writer,
-        responses,
-        next_id,
-        cancel,
-        "terminal/output",
-        json!({"sessionId": session_id, "terminalId": terminal_id}),
-    )
-    .ok()
-    .and_then(|value| {
-        value.get("output").and_then(Value::as_str).map(|output| {
-            (
-                output.to_owned(),
-                value.get("truncated").and_then(Value::as_bool).unwrap_or(false),
-            )
-        })
-    })
-    .unwrap_or_default();
+    let params = || json!({"sessionId": session_id, "terminalId": terminal_id});
+    // Never reuse the cancelled turn for cleanup. A client that stops answering
+    // must not stall the entire request loop for two more 60-second timeouts.
+    let cleanup = |method| {
+        let _ = client_request_with_budget(link, &CancelToken::new(), method, params(), Duration::from_secs(1));
+    };
+    let exit = match client_request(link, cancel, "terminal/wait_for_exit", params()) {
+        Ok(exit) => exit,
+        Err(error) => {
+            cleanup("terminal/kill");
+            cleanup("terminal/release");
+            return format!("terminal: {error}");
+        }
+    };
+    let output = client_request(link, cancel, "terminal/output", params());
+    cleanup("terminal/release");
+    let mut output = match output {
+        Ok(output) => output,
+        Err(error) => return format!("terminal: {error}"),
+    };
+    let mut result = match output.get_mut("output").map(Value::take) {
+        Some(Value::String(text)) => text,
+        _ => String::new(),
+    };
     let status = exit
-        .as_ref()
-        .ok()
-        .and_then(|value| value.get("exitCode").and_then(Value::as_i64))
+        .get("exitCode")
+        .and_then(Value::as_i64)
         .map(|code| format!("[exit {code}]"))
         .unwrap_or_else(|| "[exit status unknown]".to_owned());
-    let _ = client_request(
-        writer,
-        responses,
-        next_id,
-        cancel,
-        "terminal/release",
-        json!({"sessionId": session_id, "terminalId": terminal_id}),
-    );
-    let (text, truncated) = output;
-    let mut result = text;
-    if truncated {
+    if output.get("truncated").and_then(Value::as_bool).unwrap_or(false) {
         result.push_str("\n[output truncated by the client]");
     }
     if !result.is_empty() && !result.ends_with('\n') {
@@ -1646,7 +1539,7 @@ fn available_models(connections: &[ResolvedConnection]) -> Vec<(String, String)>
 /// gone is `INVALID_PARAMS`, while a model that cannot be turned on (no context window, missing
 /// key, no base URL) names the setting to fix, as the GUI's `validate_turnable` does.
 fn resolve_request_choice(connections: &[ResolvedConnection], value: &str) -> Result<ModelChoice, (i64, String)> {
-    let Some(reference) = ModelRef::parse(value.trim()) else {
+    let Some(reference) = ModelRef::parse(value) else {
         return Err((
             INVALID_PARAMS,
             format!("invalid model reference `{value}`; use <connection>/<model>"),
@@ -1666,13 +1559,25 @@ fn resolve_request_choice(connections: &[ResolvedConnection], value: &str) -> Re
     Ok(choice)
 }
 
-/// Fit the effort a session already chose to the levels the new model offers, using the shared
-/// rule the GUI's picker uses: an offered level stays; `persistent` stays when the model offers it
-/// and otherwise falls back to the closest fixed level; `none` is avoided while another level
-/// exists; an empty choice list means the model has no effort picker. A session with no explicit
-/// effort (`None`) keeps following its connection and config defaults.
-fn fit_effort_local(current: Option<&str>, offered: &[String]) -> Option<String> {
-    barehand_core::models::fit_effort_choice(current, offered)
+/// Keep the same picker levels as the window, including `persistent` when supported.
+fn efforts_for(connections: &[ResolvedConnection], choice: &ModelChoice) -> Vec<String> {
+    let style = connections
+        .get(choice.connection_index)
+        .map_or(ApiStyle::Responses, |connection| connection.style);
+    efforts_for_model(style, &choice.model.efforts)
+}
+
+/// Pin a connection on first use, keeping its snapshot until the model is picked again.
+fn set_session_model(
+    meta: &mut SessionMeta,
+    choice: &ModelChoice,
+    connection: &ResolvedConnection,
+    effort: Option<String>,
+) {
+    meta.provider = Some(choice.reference.provider.clone());
+    meta.model = Some(choice.reference.model.clone());
+    meta.effort = effort;
+    capture_connection(meta, connection);
 }
 
 /// The single mode Barehand offers to ACP clients.
@@ -1724,21 +1629,6 @@ fn config_options(
     ])
 }
 
-/// Give the session the short title of its first prompt, once.
-fn title_session(store: &SessionStore, session: &Session, text: &str) -> Result<(), String> {
-    let mut meta = store
-        .load(&session.id)
-        .map_err(|error| format!("the session metadata could not be read: {error}"))?;
-    if meta.title != "ACP session" {
-        return Ok(());
-    }
-    meta.title = title_from_message(text);
-    meta.title_auto = false;
-    store
-        .save_meta(&meta)
-        .map_err(|error| format!("the session title could not be saved: {error}"))
-}
-
 /// The `initialize` result: ACP v1 with the capabilities this agent really supports.
 fn initialize_result() -> Value {
     json!({
@@ -1756,14 +1646,14 @@ fn initialize_result() -> Value {
 /// Flatten ACP prompt blocks into the transcript text and image parts. Text blocks and embedded
 /// text resources become text; image blocks become `data:` URLs; audio is not offered and is
 /// ignored.
-fn prompt_content(blocks: &[Value]) -> (String, Vec<(String, String)>) {
-    let mut parts = Vec::new();
+fn prompt_content(blocks: &[Value]) -> (String, Vec<(&str, &str)>) {
+    let mut parts: Vec<Cow<'_, str>> = Vec::new();
     let mut images = Vec::new();
     for block in blocks {
         match block.get("type").and_then(Value::as_str) {
             Some("text") => {
                 if let Some(text) = block.get("text").and_then(Value::as_str) {
-                    parts.push(text.to_owned());
+                    parts.push(Cow::Borrowed(text));
                 }
             }
             Some("resource") => {
@@ -1776,19 +1666,19 @@ fn prompt_content(blocks: &[Value]) -> (String, Vec<(String, String)>) {
                     .and_then(|resource| resource.get("text"))
                     .and_then(Value::as_str)
                 {
-                    parts.push(format!("{uri}:\n{text}"));
+                    parts.push(Cow::Owned(format!("{uri}:\n{text}")));
                 }
             }
             Some("resource_link") => {
                 let name = block.get("name").and_then(Value::as_str).unwrap_or("");
                 let uri = block.get("uri").and_then(Value::as_str).unwrap_or("");
-                parts.push(format!("{name} ({uri})"));
+                parts.push(Cow::Owned(format!("{name} ({uri})")));
             }
             Some("image") => {
                 let data = block.get("data").and_then(Value::as_str).unwrap_or("");
                 if !data.is_empty() {
                     let mime = block.get("mimeType").and_then(Value::as_str).unwrap_or("image/png");
-                    images.push((mime.to_owned(), data.to_owned()));
+                    images.push((mime, data));
                 }
             }
             _ => {}
@@ -1799,11 +1689,9 @@ fn prompt_content(blocks: &[Value]) -> (String, Vec<(String, String)>) {
 
 /// Collapse whitespace, reject empty titles and cap the stored title at 120 characters.
 fn normalize_title(raw: &str) -> Option<String> {
-    let title = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if title.is_empty() {
-        return None;
-    }
-    Some(title.chars().take(120).collect::<String>().trim_end().to_owned())
+    let mut title: String = crate::compact_chars(raw).take(120).collect();
+    title.truncate(title.trim_end().len());
+    (!title.is_empty()).then_some(title)
 }
 
 /// The file extension for an image's MIME type; unknown types are stored as PNG.
@@ -1832,12 +1720,18 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
             _ => None,
         }
     };
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
     let mut chunk = [0u8; 4];
     let mut count = 0;
     let mut padding = 0;
     for byte in text.bytes().filter(|byte| !byte.is_ascii_whitespace()) {
+        if count == 0 && padding != 0 {
+            return None;
+        }
         if byte == b'=' {
+            if count < 2 || padding >= 2 {
+                return None;
+            }
             padding += 1;
             chunk[count] = 0;
             count += 1;
@@ -1857,7 +1751,6 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
                 out.push((chunk[2] << 6) | chunk[3]);
             }
             count = 0;
-            padding = 0;
         }
     }
     (count == 0).then_some(out)
@@ -1870,23 +1763,21 @@ fn prompt_result(outcome: &barehand_agent::TurnOutcome) -> (Option<i64>, Value) 
         TurnStatus::Interrupted => (None, json!({"stopReason": "cancelled"})),
         TurnStatus::Refused => (None, json!({"stopReason": "refusal"})),
         TurnStatus::ContextFull => (None, json!({"stopReason": "max_tokens"})),
-        TurnStatus::Error => (Some(INTERNAL_ERROR), json!(outcome.summary.clone())),
+        TurnStatus::Error => (Some(INTERNAL_ERROR), json!(outcome.summary)),
     }
 }
 
 /// Turn one agent event into the matching `session/update` notification, asking for tool
 /// permission first when the client has not already allowed everything.
-#[allow(clippy::too_many_arguments)]
 fn emit_event(
-    writer: &Writer,
+    link: &ClientLink,
     session_id: &str,
     context_window: Option<u32>,
     event: AgentEvent,
-    responses: &Arc<Mutex<Receiver<Value>>>,
     cancel: &CancelToken,
     permissions: &Arc<Mutex<Permissions>>,
-    next_id: &Arc<AtomicU64>,
 ) {
+    let writer = &link.writer;
     match event {
         AgentEvent::TextDelta { text } => {
             update(
@@ -1895,7 +1786,7 @@ fn emit_event(
                 json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}),
             );
         }
-        AgentEvent::ReasoningDelta { text } | AgentEvent::ReasoningSummaryDelta { text } => {
+        AgentEvent::ReasoningDelta { text } | AgentEvent::ReasoningSummaryDelta { text, .. } => {
             update(
                 writer,
                 session_id,
@@ -1925,16 +1816,10 @@ fn emit_event(
                     "status": "pending",
                 }),
             );
-            let allowed = request_permission(
-                writer,
-                session_id,
-                &title,
-                &command,
-                responses,
-                cancel,
-                permissions,
-                next_id,
-            );
+            let allowed = request_permission(link, session_id, &id, &title, &command, cancel, permissions);
+            if let Ok(mut state) = permissions.lock() {
+                state.current_denied = !allowed;
+            }
             let status = if allowed { "in_progress" } else { "failed" };
             let mut payload = json!({
                 "sessionUpdate": "tool_call_update",
@@ -1950,6 +1835,9 @@ fn emit_event(
             update(writer, session_id, payload);
         }
         AgentEvent::ToolOutput { id, text } => {
+            if call_denied(permissions) {
+                return;
+            }
             update(
                 writer,
                 session_id,
@@ -1969,6 +1857,9 @@ fn emit_event(
             result,
             ..
         } => {
+            if call_denied(permissions) {
+                return;
+            }
             let failed = cancelled || killed || exit_code.is_some_and(|code| code != 0);
             let status = if failed { "failed" } else { "completed" };
             update(
@@ -2009,128 +1900,89 @@ fn emit_event(
 }
 
 /// Ask the client for permission for one tool call. Returns whether the call may run.
-#[allow(clippy::too_many_arguments)]
 fn request_permission(
-    writer: &Writer,
+    link: &ClientLink,
     session_id: &str,
+    tool_call_id: &str,
     title: &str,
     command: &str,
-    responses: &Arc<Mutex<Receiver<Value>>>,
     cancel: &CancelToken,
     permissions: &Arc<Mutex<Permissions>>,
-    next_id: &Arc<AtomicU64>,
 ) -> bool {
+    if cancel.is_cancelled() {
+        return false;
+    }
     {
         let permissions = match permissions.lock() {
             Ok(permissions) => permissions,
             Err(_) => return false,
         };
-        if permissions.deny_all || permissions.denied_commands.contains(command) {
+        if permissions.deny_all {
             return false;
         }
         if permissions.allow_all {
             return true;
         }
     }
-    if cancel.is_cancelled() {
+    let mut params = json!({
+        "sessionId": session_id,
+        "toolCall": {
+            "toolCallId": tool_call_id,
+            "title": title,
+            "kind": "execute",
+            "status": "pending",
+            "content": [{"type": "content", "content": {"type": "text", "text": command}}],
+        },
+    });
+    params["options"] = Value::Array(
+        [
+            ("allow_once", "Allow once"),
+            ("allow_always", "Always allow"),
+            ("reject_once", "Reject"),
+            ("reject_always", "Always reject"),
+        ]
+        .into_iter()
+        .map(|(kind, name)| json!({"optionId": kind, "name": name, "kind": kind}))
+        .collect(),
+    );
+    let Ok(result) = client_request_with_budget(link, cancel, "session/request_permission", params, PERMISSION_TIMEOUT)
+    else {
+        return false;
+    };
+    let outcome = &result["outcome"];
+    if cancel.is_cancelled() || outcome["outcome"] != "selected" {
         return false;
     }
-    let id = next_id.fetch_add(1, Ordering::Relaxed) + 1;
-    let options: Vec<Value> = [
-        ("allow_once", "Allow once", "allow_once"),
-        ("allow_always", "Always allow", "allow_always"),
-        ("reject_once", "Reject", "reject_once"),
-        ("reject_always", "Always reject", "reject_always"),
-    ]
-    .iter()
-    .map(|(option_id, name, kind)| json!({"optionId": option_id, "name": name, "kind": kind}))
-    .collect();
-    send(
-        writer,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "session/request_permission",
-            "params": {
-                "sessionId": session_id,
-                "toolCall": {
-                    "toolCallId": format!("perm-{id}"),
-                    "title": title,
-                    "kind": "execute",
-                    "status": "pending",
-                    "content": [{"type": "content", "content": {"type": "text", "text": command}}],
-                },
-                "options": options,
-            },
-        }),
-    );
-    let started = std::time::Instant::now();
-    loop {
-        if cancel.is_cancelled() || started.elapsed() > PERMISSION_TIMEOUT {
-            return false;
+    match outcome["optionId"].as_str() {
+        Some("allow_once") => true,
+        Some(option @ ("allow_always" | "reject_always")) => {
+            let Ok(mut state) = permissions.lock() else {
+                return false;
+            };
+            let allow = option == "allow_always";
+            state.allow_all = allow;
+            state.deny_all = !allow;
+            allow
         }
-        let Ok(receiver) = responses.lock() else {
-            return false;
-        };
-        match receiver.recv_timeout(Duration::from_millis(200)) {
-            Ok(response) => {
-                if response.get("id") != Some(&Value::from(id)) {
-                    continue;
-                }
-                let outcome = response.get("result").and_then(|result| result.get("outcome"));
-                let selected = outcome
-                    .and_then(|outcome| outcome.get("outcome"))
-                    .and_then(Value::as_str)
-                    == Some("selected");
-                let option = outcome
-                    .and_then(|outcome| outcome.get("optionId"))
-                    .and_then(Value::as_str);
-                if !selected {
-                    return false;
-                }
-                match option {
-                    Some("allow_always") => {
-                        if let Ok(mut permissions) = permissions.lock() {
-                            permissions.allow_all = true;
-                        }
-                        return true;
-                    }
-                    Some("allow_once") => return true,
-                    Some("reject_always") => {
-                        if let Ok(mut permissions) = permissions.lock() {
-                            permissions.deny_all = true;
-                        }
-                        return false;
-                    }
-                    Some("reject_once") | None => {
-                        if let Ok(mut permissions) = permissions.lock() {
-                            permissions.denied_commands.insert(command.to_owned());
-                        }
-                        return false;
-                    }
-                    _ => return false,
-                }
-            }
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => return false,
-        }
+        _ => false,
     }
 }
 
 fn update(writer: &Writer, session_id: &str, update: Value) {
-    send(
-        writer,
-        &json!({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {"sessionId": session_id, "update": update},
-        }),
-    );
+    let mut message = json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": session_id},
+    });
+    // Move the payload directly: a replayed update may contain an entire base64 image.
+    message["params"]["update"] = update;
+    send(writer, &message);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::temp_dir as test_root;
 
     struct SharedWriter(Arc<Mutex<Vec<u8>>>);
 
@@ -2200,11 +2052,15 @@ mod tests {
 
     #[test]
     fn a_client_request_round_trips_through_the_acp_channel() {
-        let (writer, buffer) = buffer_writer();
+        let (writer, seen) = buffer_writer();
         let (reply, responses) = mpsc::channel();
         let responses = Arc::new(Mutex::new(responses));
         let next_id = Arc::new(AtomicU64::new(0));
-        let seen = buffer.clone();
+        let link = ClientLink {
+            writer,
+            responses,
+            next_id,
+        };
         let responder = std::thread::spawn(move || {
             let started = std::time::Instant::now();
             loop {
@@ -2229,9 +2085,7 @@ mod tests {
         });
         let cancel = CancelToken::new();
         let result = client_request(
-            &writer,
-            &responses,
-            &next_id,
+            &link,
             &cancel,
             "fs/read_text_file",
             json!({"sessionId": "s1", "path": "C:/work/a.txt"}),
@@ -2240,17 +2094,21 @@ mod tests {
         assert_eq!(result["content"], "line one\nline two");
         responder.join().unwrap();
 
-        let empty = client_read_file(&writer, &responses, &next_id, &cancel, "s1", &json!({}));
+        let empty = client_read_file(&link, &cancel, "s1", &json!({}));
         assert!(empty.contains("`path` must be a non-empty string"), "{empty}");
     }
 
     #[test]
     fn a_terminal_runs_to_exit_and_returns_its_output() {
-        let (writer, buffer) = buffer_writer();
+        let (writer, seen) = buffer_writer();
         let (reply, responses) = mpsc::channel();
         let responses = Arc::new(Mutex::new(responses));
         let next_id = Arc::new(AtomicU64::new(0));
-        let seen = buffer.clone();
+        let link = ClientLink {
+            writer,
+            responses,
+            next_id,
+        };
         let responder = std::thread::spawn(move || {
             let started = std::time::Instant::now();
             let mut processed = 0usize;
@@ -2289,20 +2147,13 @@ mod tests {
             }
         });
         let cancel = CancelToken::new();
-        let result = client_terminal(
-            &writer,
-            &responses,
-            &next_id,
-            &cancel,
-            "s1",
-            &json!({"command": "echo", "args": ["hi"]}),
-        );
+        let result = client_terminal(&link, &cancel, "s1", &json!({"command": "echo", "args": ["hi"]}));
         assert!(result.contains("hello"), "{result}");
         assert!(result.contains("[exit 3]"), "{result}");
         assert!(result.contains("[output truncated by the client]"), "{result}");
         responder.join().unwrap();
 
-        let missing = client_terminal(&writer, &responses, &next_id, &cancel, "s1", &json!({}));
+        let missing = client_terminal(&link, &cancel, "s1", &json!({}));
         assert!(missing.contains("`command` must be a non-empty string"), "{missing}");
     }
 
@@ -2482,7 +2333,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         let (text, images) = prompt_content(blocks.as_array().unwrap());
         assert_eq!(text, "hello\n\nfile:///a.txt:\nbody\n\nnotes (file:///b.txt)");
         assert_eq!(images.len(), 1);
-        assert_eq!(images[0], ("image/png".to_owned(), "AAAA".to_owned()));
+        assert_eq!(images[0], ("image/png", "AAAA"));
         let (text, images) = prompt_content(&[]);
         assert!(text.is_empty());
         assert!(images.is_empty());
@@ -2506,6 +2357,11 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         assert_eq!(base64_decode("Zm9v!"), None);
         assert_eq!(base64_decode("Zg"), None);
         assert_eq!(base64_decode("="), None);
+        assert_eq!(base64_decode("===="), None);
+        assert_eq!(base64_decode("A==="), None);
+        assert_eq!(base64_decode("AA="), None);
+        assert_eq!(base64_decode("Zg==Zg=="), None);
+        assert_eq!(base64_decode("Zm8=  \n"), Some(b"fo".to_vec()));
     }
 
     #[test]
@@ -2582,7 +2438,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             json!({"type": "message", "role": "system", "content": [{"type": "input_text", "text": "system"}]}),
             transcript::user_message("hello", &[]),
             transcript::assistant_message("hi there"),
-            transcript::developer_note("[harness] turn 1"),
+            transcript::developer_note("[BH] turn 1"),
         ];
         let updates = replay_updates(&items);
         assert_eq!(updates.len(), 2);
@@ -2701,26 +2557,14 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             engine: None,
             transport: Arc::new(WinHttpTransport::default()),
             store: SessionStore::new(Paths::rooted(root)),
-            writer,
+            link: ClientLink {
+                writer,
+                responses: Arc::new(Mutex::new(response_rx)),
+                next_id: Arc::new(AtomicU64::new(0)),
+            },
             sessions: BTreeMap::new(),
-            mcp: BTreeMap::new(),
             cancels: Arc::new(Mutex::new(BTreeMap::new())),
-            responses: Arc::new(Mutex::new(response_rx)),
-            next_request_id: Arc::new(AtomicU64::new(0)),
         }
-    }
-
-    fn test_root(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "barehand-acp-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|time| time.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&root).expect("create the test root");
-        root
     }
 
     fn test_choice(
@@ -2753,28 +2597,28 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             .map(|s| (*s).to_owned())
             .collect();
         // A level the model still offers is kept.
-        assert_eq!(fit_effort_local(Some("high"), &full), Some("high".into()));
+        assert_eq!(fit_effort_choice(Some("high"), &full), Some("high".into()));
         // A level it does not offer moves to the closest level, preferring the higher on a tie.
         assert_eq!(
-            fit_effort_local(Some("medium"), &["low".into(), "high".into()]),
+            fit_effort_choice(Some("medium"), &["low".into(), "high".into()]),
             Some("high".into())
         );
-        assert_eq!(fit_effort_local(Some("xhigh"), &basic), Some("max".into()));
-        assert_eq!(fit_effort_local(Some("xhigh"), &full), Some("xhigh".into()));
+        assert_eq!(fit_effort_choice(Some("xhigh"), &basic), Some("max".into()));
+        assert_eq!(fit_effort_choice(Some("xhigh"), &full), Some("xhigh".into()));
         // `none`/`minimal` are not fitting targets while another level exists.
         assert_eq!(
-            fit_effort_local(Some("medium"), &["none".into(), "low".into()]),
+            fit_effort_choice(Some("medium"), &["none".into(), "low".into()]),
             Some("low".into())
         );
         // `persistent` stays while offered and falls back to a fixed level when not.
         assert_eq!(
-            fit_effort_local(Some("persistent"), &with_persistent),
+            fit_effort_choice(Some("persistent"), &with_persistent),
             Some("persistent".into())
         );
-        assert_eq!(fit_effort_local(Some("persistent"), &full), Some("max".into()));
+        assert_eq!(fit_effort_choice(Some("persistent"), &full), Some("max".into()));
         // No current effort has nothing to fit; an empty list keeps the choice as typed.
-        assert_eq!(fit_effort_local(None, &full), None);
-        assert_eq!(fit_effort_local(Some("xhigh"), &[]), Some("xhigh".into()));
+        assert_eq!(fit_effort_choice(None, &full), None);
+        assert_eq!(fit_effort_choice(Some("xhigh"), &[]), Some("xhigh".into()));
     }
 
     #[test]
@@ -2787,15 +2631,25 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         )];
         let choice = test_choice(0, "ollama", "m1", 128_000, &["low", "high", "max"]);
         let mut runtime = test_runtime(&root, connections, Some(choice));
-        let session_id = runtime
-            .new_session(&json!({"cwd": work.to_string_lossy(), "effort": "max"}))
-            .expect("a session starts");
-        let meta = runtime.store().load(&session_id).unwrap();
+        let (writer, buffer) = buffer_writer();
+        runtime.link.writer = writer;
+        runtime.handle_request(
+            json!({
+                "id": "new", "method": "session/new", "params": {"cwd": work, "effort": "max"}
+            }),
+            None,
+        );
+        let response: Value = serde_json::from_slice(&buffer.lock().unwrap()).unwrap();
+        assert_eq!(response["id"], "new");
+        let state = &response["result"];
+        let session_id = state["sessionId"].as_str().expect("a session starts");
+        let meta = runtime.store.load(session_id).unwrap();
+        assert_eq!(meta.title, "ACP session");
+        assert!(meta.title_auto);
         assert_eq!(meta.provider.as_deref(), Some("ollama"));
         assert_eq!(meta.model.as_deref(), Some("m1"));
         assert_eq!(meta.effort.as_deref(), Some("max"), "the requested effort is stored");
         assert!(meta.connection.is_some(), "the connection snapshot is captured");
-        let state = runtime.session_state(&session_id);
         assert_eq!(state["configOptions"][0]["currentValue"], json!("ollama/m1"));
         assert_eq!(state["configOptions"][1]["currentValue"], json!("max"));
         let _ = std::fs::remove_dir_all(root);
@@ -2824,8 +2678,73 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             .unwrap_err();
         assert_eq!(code, INVALID_PARAMS);
         assert!(message.contains("nowhere"), "{message}");
+        assert!(runtime.store.list().is_empty());
+        assert!(runtime.sessions.is_empty());
+        assert!(runtime.cancels.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_dir_all(work);
+    }
+
+    #[test]
+    fn cancellation_reaches_queued_prompts_without_poisoning_later_requests() {
+        let tokens = Mutex::new(BTreeMap::from([("s".to_owned(), CancelToken::new())]));
+        let enqueue = || {
+            let request = json!({"id":1, "method":"session/prompt", "params":{"sessionId":"s"}});
+            let Some(Incoming::Request(_, Some(cancel))) = route_input(request, &tokens) else {
+                panic!("missing prompt token")
+            };
+            cancel
+        };
+        let first = enqueue();
+        let cancel = json!({"method":"session/cancel", "params":{"sessionId":"s"}});
+        assert!(route_input(cancel.clone(), &tokens).is_none());
+        assert!(first.is_cancelled());
+        let second = enqueue();
+        assert!(!second.is_cancelled());
+        assert!(route_input(cancel, &tokens).is_none());
+        assert!(second.is_cancelled());
+        assert!(!enqueue().is_cancelled());
+    }
+
+    #[test]
+    fn rejected_prompt_does_not_store_images_or_replace_the_title() {
+        let root = test_root("rejected-prompt");
+        let connections = vec![test_connection("ollama", vec![test_model("m1", Some(128_000), &[])])];
+        let choice = test_choice(0, "ollama", "m1", 128_000, &[]);
+        let mut runtime = test_runtime(&root, connections, Some(choice));
+        let id = runtime.new_session(&json!({"cwd": root})).unwrap();
+        let files = runtime.store.files(&id).unwrap();
+        let before = runtime.store.load(&id).unwrap();
+        // The test runtime has no shell, so setup fails before any turn can start.
+        let (writer, buffer) = buffer_writer();
+        runtime.link.writer = writer;
+        runtime.handle_request(
+            json!({
+                "id": 1,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": id,
+                    "prompt": [{"type": "image", "mimeType": "image/png", "data": "AAAA"}],
+                },
+            }),
+            None,
+        );
+        let response: Value = serde_json::from_slice(&buffer.lock().unwrap()).unwrap();
+        assert_eq!(response["error"]["code"], INTERNAL_ERROR);
+        assert!(std::fs::read_dir(files.images()).unwrap().next().is_none());
+        assert_eq!(runtime.store.load(&id).unwrap(), before);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn stored_session(root: &Path, cwd: &Path, provider: &str, model: &str, effort: &str) -> SessionMeta {
+        SessionStore::new(Paths::rooted(root))
+            .create_interactive(&cwd.to_string_lossy(), |meta| {
+                meta.provider = Some(provider.into());
+                meta.model = Some(model.into());
+                meta.effort = Some(effort.into());
+                Ok(())
+            })
+            .unwrap()
     }
 
     #[test]
@@ -2841,12 +2760,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         )];
         let default_choice = test_choice(0, "ollama", "m1", 128_000, &["low", "high", "max"]);
         // Write a stored session whose metadata names m2 at `medium`, as the picker would.
-        let store = SessionStore::new(Paths::rooted(&root));
-        let mut meta = store.create(&work.to_string_lossy()).unwrap();
-        meta.provider = Some("ollama".into());
-        meta.model = Some("m2".into());
-        meta.effort = Some("medium".into());
-        store.save_meta(&meta).unwrap();
+        let meta = stored_session(&root, &work, "ollama", "m2", "medium");
 
         let mut runtime = test_runtime(&root, connections, Some(default_choice));
         let params = json!({"sessionId": meta.id, "cwd": work.to_string_lossy()});
@@ -2876,12 +2790,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             vec![test_model("m1", Some(128_000), &["low", "high"])],
         )];
         let default_choice = test_choice(0, "ollama", "m1", 128_000, &["low", "high"]);
-        let store = SessionStore::new(Paths::rooted(&root));
-        let mut meta = store.create(&work.to_string_lossy()).unwrap();
-        meta.provider = Some("removed-connection".into());
-        meta.model = Some("gone-model".into());
-        meta.effort = Some("high".into());
-        store.save_meta(&meta).unwrap();
+        let meta = stored_session(&root, &work, "removed-connection", "gone-model", "high");
         let mut runtime = test_runtime(&root, connections, Some(default_choice));
         let params = json!({"sessionId": meta.id, "cwd": work.to_string_lossy()});
         let (session_id, _) = runtime.load_session(&params, false).expect("the session loads");
@@ -2903,12 +2812,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         let default_choice = test_choice(0, "ollama", "m1", 128_000, &["low", "high"]);
         // A session stored with a level the model no longer offers, as an earlier catalogue or
         // another client could have left it.
-        let store = SessionStore::new(Paths::rooted(&root));
-        let mut meta = store.create(&work.to_string_lossy()).unwrap();
-        meta.provider = Some("ollama".into());
-        meta.model = Some("m1".into());
-        meta.effort = Some("xhigh".into());
-        store.save_meta(&meta).unwrap();
+        let meta = stored_session(&root, &work, "ollama", "m1", "xhigh");
 
         let mut runtime = test_runtime(&root, connections, Some(default_choice));
         let params = json!({"sessionId": meta.id, "cwd": work.to_string_lossy()});
@@ -2950,7 +2854,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         runtime
             .set_config_option(&json!({"sessionId": session_id, "configId": "model", "value": "ollama/m2"}))
             .expect("the model switches");
-        let meta = runtime.store().load(&session_id).unwrap();
+        let meta = runtime.store.load(&session_id).unwrap();
         assert_eq!(meta.provider.as_deref(), Some("ollama"));
         assert_eq!(meta.model.as_deref(), Some("m2"));
         assert_eq!(meta.effort.as_deref(), Some("medium"), "the effort was fitted on disk");
@@ -2963,7 +2867,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         runtime
             .set_config_option(&json!({"sessionId": session_id, "configId": "model", "value": "ollama/m1"}))
             .expect("the model switches back");
-        let meta = runtime.store().load(&session_id).unwrap();
+        let meta = runtime.store.load(&session_id).unwrap();
         assert_eq!(meta.model.as_deref(), Some("m1"));
         assert_eq!(meta.effort.as_deref(), Some("medium"));
 
@@ -2974,13 +2878,13 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             .set_config_option(&json!({"sessionId": session_id, "configId": "effort", "value": "xhigh"}))
             .expect("the effort is chosen");
         assert_eq!(
-            runtime.store().load(&session_id).unwrap().effort.as_deref(),
+            runtime.store.load(&session_id).unwrap().effort.as_deref(),
             Some("xhigh")
         );
         runtime
             .set_config_option(&json!({"sessionId": session_id, "configId": "model", "value": "ollama/m3"}))
             .expect("the model switches to one without effort levels");
-        let meta = runtime.store().load(&session_id).unwrap();
+        let meta = runtime.store.load(&session_id).unwrap();
         assert_eq!(
             meta.effort.as_deref(),
             Some("xhigh"),
@@ -2992,15 +2896,15 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         );
 
         // A model without a context window is refused and the session stays unchanged.
-        let mut connections = runtime.connections.clone();
-        connections[0].models.push(test_model("no-window", None, &["low"]));
-        runtime.connections = connections;
+        runtime.connections[0]
+            .models
+            .push(test_model("no-window", None, &["low"]));
         let error = runtime
             .set_config_option(&json!({"sessionId": session_id, "configId": "model", "value": "ollama/no-window"}))
             .unwrap_err();
         assert_eq!(error.0, INVALID_PARAMS);
         assert!(error.1.contains("context window"), "{}", error.1);
-        assert_eq!(runtime.store().load(&session_id).unwrap().model.as_deref(), Some("m3"));
+        assert_eq!(runtime.store.load(&session_id).unwrap().model.as_deref(), Some("m3"));
 
         let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_dir_all(work);
@@ -3024,16 +2928,62 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         runtime
             .set_config_option(&json!({"sessionId": session_id, "configId": "effort", "value": "high"}))
             .unwrap();
-        assert_eq!(
-            runtime.store().load(&session_id).unwrap().effort.as_deref(),
-            Some("high")
-        );
+        assert_eq!(runtime.store.load(&session_id).unwrap().effort.as_deref(), Some("high"));
         runtime
             .set_config_option(&json!({"sessionId": session_id, "configId": "effort", "value": "default"}))
             .unwrap();
-        assert_eq!(runtime.store().load(&session_id).unwrap().effort, None);
+        assert_eq!(runtime.store.load(&session_id).unwrap().effort, None);
         let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_dir_all(work);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_config_save_keeps_the_live_choice_and_sends_no_update() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = test_root("config-save-failed");
+        let connections = vec![test_connection(
+            "ollama",
+            vec![
+                test_model("m1", Some(128_000), &["low", "high"]),
+                test_model("m2", Some(128_000), &["low"]),
+            ],
+        )];
+        let choice = test_choice(0, "ollama", "m1", 128_000, &["low", "high"]);
+        let mut runtime = test_runtime(&root, connections, Some(choice));
+        let id = runtime.new_session(&json!({"cwd": root, "effort": "high"})).unwrap();
+        let before = runtime.session_state(&id);
+        let (writer, buffer) = buffer_writer();
+        runtime.link.writer = writer;
+        // Permit loading session.json but deny replacement by the atomic save.
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(runtime.store.files(&id).unwrap().meta())
+            .unwrap();
+        for (option, value) in [("model", "ollama/m2"), ("effort", "low")] {
+            let error = runtime
+                .set_config_option(&json!({"sessionId": id, "configId": option, "value": value}))
+                .unwrap_err();
+            assert_eq!(error.0, INTERNAL_ERROR);
+            assert_eq!(runtime.session_state(&id), before);
+            assert!(buffer.lock().unwrap().is_empty());
+        }
+        drop(lock);
+        let result = runtime
+            .set_config_option(&json!({"sessionId": id, "configId": "model", "value": "ollama/m2"}))
+            .unwrap();
+        let notification: Value = serde_json::from_slice(&buffer.lock().unwrap()).unwrap();
+        assert_eq!(
+            notification["params"]["update"]["sessionUpdate"],
+            "config_option_update"
+        );
+        assert_eq!(
+            notification["params"]["update"]["configOptions"],
+            result["configOptions"]
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -3060,13 +3010,12 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         assert_eq!(updates[2]["content"]["mimeType"], json!("image/jpeg"));
         assert_eq!(updates[2]["content"]["data"], json!("BBBB"));
         assert_eq!(updates[3]["sessionUpdate"], json!("agent_message_chunk"));
-        let text_chunks: Vec<&Value> = updates
+        let text_chunks = updates
             .iter()
             .filter(|update| update["content"]["type"] == json!("text"))
-            .collect();
+            .count();
         assert_eq!(
-            text_chunks.len(),
-            2,
+            text_chunks, 2,
             "no empty text chunk was sent for the image-only message"
         );
         // A non-data URI (a local path) is skipped rather than sent as broken base64.
@@ -3108,25 +3057,249 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             vec![test_model("m1", Some(128_000), &["low", "high"])],
         )];
         let default_choice = test_choice(0, "ollama", "m1", 128_000, &["low", "high"]);
-        let store = SessionStore::new(Paths::rooted(&root));
-        let meta = store.create(&work.to_string_lossy()).unwrap();
         let mut runtime = test_runtime(&root, connections, Some(default_choice));
         // A session already open in this process with MCP tools cached by its `session/new`.
-        let cached = Arc::new(SessionMcp {
+        let id = runtime.new_session(&json!({"cwd": work})).unwrap();
+        runtime.sessions.get_mut(&id).unwrap().mcp = Arc::new(SessionMcp {
             tools: vec![ToolSpec {
                 name: "mcp_mock_echo".into(),
                 description: "Echo".into(),
                 parameters: json!({"type": "object"}),
             }],
             lookup: BTreeMap::from([("mcp_mock_echo".to_owned(), (0usize, "echo".to_owned()))]),
-            servers: Arc::new(Vec::new()),
+            servers: Vec::new(),
         });
-        runtime.mcp.insert(meta.id.clone(), cached.clone());
-        let params = json!({"sessionId": meta.id, "cwd": work.to_string_lossy(), "mcpServers": []});
+        let params = json!({"sessionId": id, "cwd": work, "mcpServers": []});
         let (session_id, _) = runtime.load_session(&params, false).expect("the session loads");
         let loaded = runtime.sessions.get(&session_id).unwrap();
         assert_eq!(loaded.mcp.tools.len(), 1, "the cached MCP tools are restored");
         assert_eq!(loaded.mcp.tools[0].name, "mcp_mock_echo");
+        let token = runtime.cancels.lock().unwrap()[&session_id].clone();
+        runtime.close_session(&session_id);
+        assert!(token.is_cancelled());
+        assert!(runtime.cancels.lock().unwrap().is_empty());
+        runtime.load_session(&params, false).unwrap();
+        assert!(runtime.sessions[&session_id].mcp.tools.is_empty());
+        assert!(!runtime.cancels.lock().unwrap()[&session_id].is_cancelled());
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(work);
+    }
+
+    #[test]
+    fn a_terminal_cleans_up_when_the_turn_is_cancelled() {
+        cancelled_terminal(false);
+        cancelled_terminal(true);
+    }
+
+    fn cancelled_terminal(late_id: bool) {
+        let (writer, seen) = buffer_writer();
+        let (reply, responses) = mpsc::channel();
+        let link = ClientLink {
+            writer,
+            responses: Arc::new(Mutex::new(responses)),
+            next_id: Arc::new(AtomicU64::new(0)),
+        };
+        let cancel = CancelToken::new();
+        let cancel_in_thread = cancel.clone();
+        let responder = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let mut processed = 0usize;
+            let mut methods = Vec::new();
+            loop {
+                let text = String::from_utf8_lossy(&seen.lock().unwrap()).to_string();
+                let lines: Vec<String> = text.lines().map(str::to_owned).collect();
+                for line in lines.iter().skip(processed) {
+                    let Ok(request) = serde_json::from_str::<Value>(line) else {
+                        continue;
+                    };
+                    let method = request["method"].as_str().unwrap_or_default().to_owned();
+                    methods.push(method.clone());
+                    match method.as_str() {
+                        "terminal/create" => {
+                            if late_id {
+                                cancel_in_thread.cancel();
+                                std::thread::sleep(Duration::from_millis(125));
+                            }
+                            reply
+                                .send(json!({"jsonrpc": "2.0", "id": request["id"], "result": {"terminalId": "t1"}}))
+                                .unwrap();
+                            cancel_in_thread.cancel();
+                        }
+                        "terminal/wait_for_exit" => {}
+                        "terminal/kill" | "terminal/release" => {
+                            reply
+                                .send(json!({"jsonrpc": "2.0", "id": request["id"], "result": {}}))
+                                .unwrap();
+                        }
+                        _ => {}
+                    }
+                    if method == "terminal/release" {
+                        return methods;
+                    }
+                }
+                processed = lines.len();
+                if started.elapsed() > std::time::Duration::from_secs(2) {
+                    return methods;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        let result = client_terminal(&link, &cancel, "s1", &json!({"command": "echo", "args": ["hi"]}));
+        let methods = responder.join().unwrap();
+        assert!(result.contains("the turn was cancelled"), "{result}");
+        if late_id {
+            assert_eq!(methods, ["terminal/create", "terminal/kill", "terminal/release"]);
+        }
+        assert!(methods.iter().any(|m| m == "terminal/kill"), "{methods:?}");
+        assert!(methods.iter().any(|m| m == "terminal/release"), "{methods:?}");
+    }
+
+    #[test]
+    fn permission_refusal_blocks_this_call_only_and_keeps_failed_status() {
+        let (writer, buffer) = buffer_writer();
+        let (reply, responses) = mpsc::channel();
+        let link = ClientLink {
+            writer,
+            responses: Arc::new(Mutex::new(responses)),
+            next_id: Arc::new(AtomicU64::new(0)),
+        };
+        let permissions = Arc::new(Mutex::new(Permissions::default()));
+        let cancel = CancelToken::new();
+        let answer = |option: &str| json!({"jsonrpc": "2.0", "id": 0, "result": {"outcome": {"outcome": "selected", "optionId": option}}});
+        let mut reject_once = answer("reject_once");
+        reject_once["id"] = json!(1);
+        reply.send(reject_once).unwrap();
+
+        emit_event(
+            &link,
+            "s1",
+            None,
+            AgentEvent::ToolCall {
+                id: "call-1".into(),
+                name: "write_file".into(),
+                arguments: "{}".into(),
+                args: json!({"command": "same"}),
+            },
+            &cancel,
+            &permissions,
+        );
+        assert!(permissions.lock().unwrap().current_denied);
+        emit_event(
+            &link,
+            "s1",
+            None,
+            AgentEvent::ToolOutput {
+                id: "call-1".into(),
+                text: "must not appear".into(),
+            },
+            &cancel,
+            &permissions,
+        );
+        emit_event(
+            &link,
+            "s1",
+            None,
+            AgentEvent::ToolEnd {
+                id: "call-1".into(),
+                name: "write_file".into(),
+                exit_code: None,
+                killed: false,
+                cancelled: false,
+                duration_s: 0.0,
+                chars: 0,
+                output_path: None,
+                result: "must not overwrite failed".into(),
+            },
+            &cancel,
+            &permissions,
+        );
+
+        let mut allow_once = answer("allow_once");
+        allow_once["id"] = json!(2);
+        reply.send(allow_once).unwrap();
+        emit_event(
+            &link,
+            "s1",
+            None,
+            AgentEvent::ToolCall {
+                id: "call-2".into(),
+                name: "shell".into(),
+                arguments: "{}".into(),
+                args: json!({"command": "same"}),
+            },
+            &cancel,
+            &permissions,
+        );
+        assert!(
+            !permissions.lock().unwrap().current_denied,
+            "reject_once must not deny a later identical call"
+        );
+
+        let raw = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+        let messages: Vec<Value> = raw.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(
+            messages.len(),
+            6,
+            "no tool output/end updates after refusal: {messages:?}"
+        );
+        assert_eq!(messages[1]["method"], "session/request_permission");
+        assert_eq!(messages[1]["params"]["toolCall"]["toolCallId"], "call-1");
+        assert_eq!(messages[2]["params"]["update"]["status"], "failed");
+        assert_eq!(messages[4]["params"]["toolCall"]["toolCallId"], "call-2");
+        assert_eq!(messages[5]["params"]["update"]["status"], "in_progress");
+    }
+
+    #[test]
+    fn closing_a_session_request_cancels_its_running_turn() {
+        let root = test_root("close-cancels");
+        let work = test_root("close-cancels-cwd");
+        let connections = vec![test_connection("ollama", vec![test_model("m1", Some(128_000), &[])])];
+        let choice = test_choice(0, "ollama", "m1", 128_000, &[]);
+        let mut runtime = test_runtime(&root, connections, Some(choice));
+        let id = runtime.new_session(&json!({"cwd": work})).unwrap();
+        let running = runtime.cancels.lock().unwrap()[&id].clone();
+        assert!(!running.is_cancelled());
+
+        let close = json!({"jsonrpc": "2.0", "id": "c1", "method": "session/close", "params": {"sessionId": id}});
+        let incoming = route_input(close, &runtime.cancels).expect("close request is queued");
+        assert!(matches!(incoming, Incoming::Request(ref m, _) if m["id"] == "c1"));
+        assert!(running.is_cancelled(), "close cancels the running prompt on arrival");
+
+        runtime.handle_request(
+            json!({"jsonrpc": "2.0", "id": "c1", "method": "session/close", "params": {"sessionId": id}}),
+            None,
+        );
+        assert!(runtime.sessions.is_empty());
+        assert!(runtime.cancels.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(work);
+    }
+
+    #[test]
+    fn load_session_uses_stored_model_without_a_process_default() {
+        let root = test_root("load-no-default");
+        let work = test_root("load-no-default-cwd");
+        let connections = vec![test_connection(
+            "ollama",
+            vec![test_model("m1", Some(128_000), &["low", "high"])],
+        )];
+        let meta = stored_session(&root, &work, "ollama", "m1", "high");
+        let params = json!({"sessionId": meta.id, "cwd": work.to_string_lossy()});
+
+        let mut runtime = test_runtime(&root, connections, None);
+        let (session_id, _) = runtime.load_session(&params, false).expect("stored model is usable");
+        assert_eq!(
+            runtime.session_state(&session_id)["configOptions"][0]["currentValue"],
+            "ollama/m1"
+        );
+        assert_eq!(
+            runtime.session_state(&session_id)["configOptions"][1]["currentValue"],
+            "high"
+        );
+
+        let mut no_model = test_runtime(&root, Vec::new(), None);
+        let (code, _) = no_model.load_session(&params, false).unwrap_err();
+        assert_eq!(code, INTERNAL_ERROR);
         let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_dir_all(work);
     }

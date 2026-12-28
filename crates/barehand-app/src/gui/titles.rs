@@ -1,41 +1,42 @@
 //! One small model call after the first reply to give a conversation a short name.
 
-use super::conversation::ConvItem;
+use barehand_core::journal::JournalReader;
+use barehand_core::session::JournalEvent;
 
 pub(crate) const PROMPT: &str = "You name conversations. Given the start of one, reply with a title for it and nothing else: at most six words, in the language the person writes in, without quotes, Markdown or a full stop. Do not call a tool.";
 const MAX_TITLE_CHARS: usize = 80;
 const ASKED_CHARS: usize = 2_000;
 const SAID_CHARS: usize = 1_000;
 
-/// The first non-queued user message and the first non-empty assistant text.
-pub(crate) fn first_exchange(items: &[ConvItem]) -> Option<(String, String)> {
-    let asked = items.iter().find_map(|item| match item {
-        ConvItem::User {
-            text, queued: false, ..
-        } if !text.trim().is_empty() => Some(text.trim().to_owned()),
-        _ => None,
-    })?;
-    let said = items
-        .iter()
-        .find_map(|item| match item {
-            ConvItem::Assistant { text, .. } if !text.trim().is_empty() => Some(text.trim().to_owned()),
-            _ => None,
-        })
-        .unwrap_or_default();
-    Some((asked, said))
-}
-
-/// The single user message for the title request. It never includes tools, reasoning or project
-/// instructions and clips both sides to the same small windows the reference uses.
-pub(crate) fn request_text(asked: &str, said: &str) -> String {
-    let asked: String = asked.trim().chars().take(ASKED_CHARS).collect();
-    let mut text = format!("The person wrote:\n{asked}");
-    if !said.trim().is_empty() {
-        let said: String = said.trim().chars().take(SAID_CHARS).collect();
-        text.push_str("\n\nThe reply began:\n");
-        text.push_str(&said);
+/// Read only through the first public exchange. Never construct UI rows for the rest of the log.
+pub(crate) fn request_text(path: &std::path::Path) -> Option<String> {
+    let mut asked = String::new();
+    let mut said = String::new();
+    JournalReader::open(path).visit(|event| {
+        match event {
+            JournalEvent::User {
+                text, queued: false, ..
+            } if asked.is_empty() => {
+                asked.extend(text.trim().chars().take(ASKED_CHARS));
+            }
+            JournalEvent::Assistant { text, .. } if said.is_empty() => {
+                said.extend(text.trim().chars().take(SAID_CHARS));
+            }
+            _ => {}
+        }
+        asked.is_empty() || said.is_empty()
+    });
+    if asked.is_empty() {
+        return None;
     }
-    text
+    let mut request = String::with_capacity(asked.len() + said.len() + 40);
+    request.push_str("The person wrote:\n");
+    request.push_str(&asked);
+    if !said.is_empty() {
+        request.push_str("\n\nThe reply began:\n");
+        request.push_str(&said);
+    }
+    Some(request)
 }
 
 /// Replace a still-derived title, but never a title the person changed, and never a title from a
@@ -44,18 +45,14 @@ pub(crate) fn apply(meta: &mut barehand_core::session::SessionMeta, expected_tit
     if !meta.title_auto || meta.title != expected_title || title.trim().is_empty() {
         return false;
     }
-    meta.title = title.to_owned();
+    title.clone_into(&mut meta.title);
     meta.title_auto = false;
     true
 }
 
 /// Keep one clean line, unwrap bold/heading/quotes and drop a leading "Title:" label.
 pub(crate) fn clean(reply: &str) -> String {
-    let Some(mut line) = reply
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .map(|line| line.trim().to_owned())
-    else {
+    let Some(mut line) = reply.lines().map(str::trim).find(|line| !line.is_empty()) else {
         return String::new();
     };
     for _ in 0..2 {
@@ -63,6 +60,8 @@ pub(crate) fn clean(reply: &str) -> String {
             .trim()
             .trim_start_matches('#')
             .trim()
+            .trim_end_matches(['.', '。', '!', '！'])
+            .trim_end()
             .trim_matches(|ch| {
                 matches!(
                     ch,
@@ -80,9 +79,8 @@ pub(crate) fn clean(reply: &str) -> String {
                         | '\u{300f}'
                 )
             })
-            .trim()
-            .to_owned();
-        line = strip_title_label(&line).map(str::to_owned).unwrap_or(line);
+            .trim();
+        line = strip_title_label(line).unwrap_or(line);
     }
     let line = line.trim_end_matches(['.', '\u{3002}', '!', '\u{ff01}']).trim();
     line.chars().take(MAX_TITLE_CHARS).collect()
@@ -105,22 +103,20 @@ fn strip_title_label(line: &str) -> Option<&str> {
 mod tests {
     use super::*;
 
-    fn user(text: &str, queued: bool) -> ConvItem {
-        ConvItem::User {
+    fn user(text: &str, queued: bool) -> JournalEvent {
+        JournalEvent::User {
             text: text.to_owned(),
             images: Vec::new(),
             audio: Vec::new(),
             queued,
             ts: 0.0,
-            user_index: 0,
         }
     }
 
-    fn assistant(text: &str) -> ConvItem {
-        ConvItem::Assistant {
+    fn assistant(text: &str) -> JournalEvent {
+        JournalEvent::Assistant {
             text: text.to_owned(),
             ts: 0.0,
-            final_reply: false,
         }
     }
 
@@ -128,7 +124,8 @@ mod tests {
     fn titles_are_cleaned_to_one_short_line() {
         assert_eq!(clean("**Title: \"Fix login\"**"), "Fix login");
         assert_eq!(clean("# Fix login."), "Fix login");
-        assert_eq!(clean("Title: **Fix login**."), "Fix login**");
+        assert_eq!(clean("Title: **Fix login**."), "Fix login");
+        assert_eq!(clean("标题：“工作区恢复”。"), "工作区恢复");
         assert_eq!(
             clean("\u{6807}\u{9898}\u{ff1a}\u{4fee}\u{590d}\u{767b}\u{5f55}\u{3002}"),
             "\u{4fee}\u{590d}\u{767b}\u{5f55}"
@@ -144,25 +141,36 @@ mod tests {
 
     #[test]
     fn title_context_uses_the_first_public_exchange() {
+        let fixture = crate::test_support::TempSession::new();
+        let path = fixture.files.journal();
+        let read = |items: &[JournalEvent]| {
+            std::fs::write(&path, serde_json::to_vec(items).unwrap()).unwrap();
+            request_text(&path)
+        };
         let items = vec![
             user("queued context", true),
+            JournalEvent::Note {
+                text: "not part of the exchange".into(),
+                ts: 0.0,
+            },
+            assistant("  "),
             user("first question", false),
             assistant("first answer"),
             user("second question", false),
             assistant("second answer"),
         ];
-        let (asked, said) = first_exchange(&items).unwrap();
-        assert_eq!(asked, "first question");
-        assert_eq!(said, "first answer");
-        let text = request_text(&asked, &said);
-        assert!(text.starts_with("The person wrote:\nfirst question"));
-        assert!(text.ends_with("The reply began:\nfirst answer"));
+        let text = read(&items).unwrap();
+        assert_eq!(
+            text,
+            "The person wrote:\nfirst question\n\nThe reply began:\nfirst answer"
+        );
         let long_asked = "q".repeat(2_500);
         let long_said = "z".repeat(1_500);
-        let text = request_text(&long_asked, &long_said);
+        let text = read(&[user(&long_asked, false), assistant(&long_said)]).unwrap();
         assert_eq!(text.matches('q').count(), 2_000);
         assert_eq!(text.matches('z').count(), 1_000);
-        assert!(first_exchange(&[user("", false)]).is_none());
+        assert!(read(&[user("", false)]).is_none());
+        assert_eq!(read(&[user(" hello ", false)]).unwrap(), "The person wrote:\nhello");
     }
 
     #[test]

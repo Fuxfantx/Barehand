@@ -42,7 +42,7 @@ use crate::keys;
 use crate::pipe::{self, Drain, Pty};
 
 /// The bar's marks, named. Each string also appears as a **literal inside a `paint_ink(` call** in
-/// [`paint_mark`], which is the shape `crates/barehand-terminal/src/dock.rs` extracts, because the
+/// `paint_mark`, which is the shape `crates/barehand-terminal/src/dock.rs` extracts, because the
 /// allow-list gate is blind to an id passed as a variable: these five consts make the call sites readable
 /// and `paint_mark` makes them bound. `barehand-ui/src/icons.rs` asserts both, and a fabricated id fails
 /// `cargo test -p barehand-ui` as well as it.
@@ -201,10 +201,6 @@ struct BarFrame {
 /// "the paste was too large" instead of the pane looking dead.
 pub const MAX_TYPED_BYTES: usize = 1 << 20;
 
-/// The bracketed-paste wrapper's own cost (`ESC [ 2 0 0 ~` … `ESC [ 2 0 1 ~`): the ceiling
-/// [`paste_fits`] uses, so a paste's *encoded* length can be checked before it is allocated.
-const PASTE_WRAPPER: usize = 16;
-
 /// Whether `add` more bytes fit in a buffer holding `used`, with no arithmetic that can wrap.
 #[must_use]
 fn input_fits(used: usize, add: usize) -> bool {
@@ -259,6 +255,8 @@ pub struct Dock {
     /// Whether the person is at the live prompt. Sticky: a user who scrolls up stays put while the child
     /// prints; a user at the bottom is followed.
     follow: bool,
+    /// Remainder of trackpad gestures smaller than a terminal row.
+    wheel_rest: f32,
     /// Bytes the person produced that the child has not been sent yet.
     typed: Vec<u8>,
     /// Input events refused because they did not fit [`MAX_TYPED_BYTES`]. Cumulative, so one paste a
@@ -348,6 +346,7 @@ impl Dock {
             selection: None,
             anchor: None,
             follow: true,
+            wheel_rest: 0.0,
             typed: Vec::new(),
             refused: 0,
             cell: Vec2::new(render::DEFAULT_CELL.0, render::DEFAULT_CELL.1),
@@ -428,12 +427,11 @@ impl Dock {
     /// command — and counted in [`Self::refused_input`]. Returns how many bytes were queued
     /// (`bytes.len()`, or `0` for a refusal), which is the caller-visible half of that answer.
     pub fn send(&mut self, bytes: &[u8]) -> usize {
-        let mut refused = 0;
-        if !queue_input(&mut self.typed, bytes, &mut refused) {
-            self.refused += refused;
-            return 0;
+        if queue_input(&mut self.typed, bytes, &mut self.refused) {
+            bytes.len()
+        } else {
+            0
         }
-        bytes.len()
     }
 
     /// What is still queued. Never more than [`MAX_TYPED_BYTES`].
@@ -470,6 +468,7 @@ impl Dock {
 
     /// Scroll to a row of history by hand. `0` is the live prompt; the model clamps to its own cap.
     pub fn scroll_to(&mut self, term: &mut Terminal, rows: usize) {
+        self.wheel_rest = 0.0;
         term.screen_mut().set_scroll_top(rows);
         self.follow = term.screen().scroll_top() == 0;
     }
@@ -546,8 +545,27 @@ impl Dock {
     /// hands the shell back that bug one tab bar away: switch away from a shell that queried, and the shell
     /// inside it stops producing output.
     pub fn pump(&mut self, term: &mut Terminal, pty: &mut dyn Pty, budget: usize) -> Drain {
-        let typed = std::mem::take(&mut self.typed);
-        let d = pipe::drain(term, pty, &typed, budget);
+        let dropped = term.screen().dropped_lines();
+        let alt = term.screen().alt_screen();
+        let d = pipe::drain(term, pty, &self.typed, budget);
+        self.typed.clear();
+        if alt != term.screen().alt_screen() {
+            self.clear_selection();
+            self.wheel_rest = 0.0;
+        } else if let Some(mut sel) = self.selection {
+            // Selections are in flat coordinates. History eviction shifts every surviving row.
+            let shift = usize::try_from(term.screen().dropped_lines() - dropped).unwrap_or(usize::MAX);
+            if sel.anchor.row.min(sel.head.row) < shift {
+                self.clear_selection();
+            } else {
+                sel.anchor.row -= shift;
+                sel.head.row -= shift;
+                self.selection = Some(sel);
+                if let Some(anchor) = &mut self.anchor {
+                    anchor.row = anchor.row.saturating_sub(shift);
+                }
+            }
+        }
         if d.fed > 0 && self.follow {
             term.screen_mut().set_scroll_top(0);
         }
@@ -603,6 +621,9 @@ impl Dock {
         out.cols = cols;
         out.rows = rows;
         out.resized = pipe::apply_size(term, io.pty, cols, rows);
+        if out.resized {
+            self.clear_selection();
+        }
 
         // 3. the entry, restarted the frame the pane becomes visible and collapsed by reduced motion.
         if !self.visible {
@@ -613,7 +634,14 @@ impl Dock {
         let alpha = self.fade(io.reduced);
 
         // 4. the screen. The model's pass builds one `LayoutJob` per row; nothing here lays out a glyph.
-        let rendered = render::render_in(ui, term.screen(), &self.style, screen_rect);
+        let blink_on = caret_blink_on(
+            term.screen().cursor().shape,
+            true,
+            io.caret_blink,
+            io.reduced,
+            self.blink,
+        );
+        let rendered = render::render_measured(ui, term.screen(), &self.style, screen_rect, cell, blink_on);
         self.pane = Some(rendered.rect);
         self.painted = rendered.generation;
         out.bands.screen = rendered.rect;
@@ -625,7 +653,8 @@ impl Dock {
 
         // 6. the wash, the caret phase, the ring, then the floating bottom control dock.
         self.paint_selection(ui, term.screen(), &self.style, &rendered);
-        let blinking = self.tick_blink(io, dt, focused);
+        let animate = focused && term.screen().cursor().shape.blinks() && render::caret_visible(term.screen());
+        let blinking = self.tick_blink(io, dt, animate);
         out.cursor_rect = rendered.cursor_rect;
         out.focused = focused;
         self.focus_ring(ui, &rendered, &look, focused, alpha);
@@ -880,7 +909,12 @@ impl Dock {
         if delta == 0.0 {
             return;
         }
-        let step = geom::Scroll::new(term.screen().scroll_top()).tick(delta, self.cell.y, max);
+        let step = geom::Scroll {
+            top: term.screen().scroll_top(),
+            rest: self.wheel_rest,
+        }
+        .tick(delta, self.cell.y, max);
+        self.wheel_rest = step.rest;
         term.screen_mut().set_scroll_top(step.top);
         self.follow = step.top == 0 || !step.rest.is_finite();
         self.drop_selection_outside_view(term);
@@ -906,25 +940,24 @@ impl Dock {
             return;
         }
         let modes = keys::Modes::of(term.screen());
-        // Taken, not peeked: while the terminal holds focus the composer must not also read the same
-        // keystroke, and `InputState::events` is the only place they exist.
-        let events = ui.input_mut(|i| std::mem::take(&mut i.events));
+        // Retain unrelated pointer, wheel and window events for widgets painted after the dock.
+        let (mut events, m) = ui.input_mut(|i| (std::mem::take(&mut i.events), i.modifiers));
+        let has_space_text = events.iter().any(|e| matches!(e, egui::Event::Text(t) if t == " "));
+        let alt_gr_text = m.ctrl && m.alt && events.iter().any(|e| matches!(e, egui::Event::Text(_)));
         let mut typed = std::mem::take(&mut self.typed);
-        // Counted locally because `typed` is a detached buffer for the length of this loop; folded into
-        // `self.refused` once, below.
         let mut refused = 0u64;
-        for ev in &events {
+        events.retain(|ev| {
             match ev {
+                egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
+                    queue_input(&mut typed, text.as_bytes(), &mut refused);
+                }
                 egui::Event::Text(t) => {
-                    let m = ui.input(|i| i.modifiers);
-                    if !m.ctrl {
-                        // Ctrl+letter arrives as a Key event and as text on some layouts; the key form is
-                        // the one that produces a control code, so the text form is the duplicate.
-                        // Pre-checked on the source length: an IME commit larger than the queue must not
-                        // allocate its encoded copy first.
-                        if input_fits(typed.len(), t.len()) {
-                            let bytes = keys::text_bytes(t, &m);
-                            queue_input(&mut typed, &bytes, &mut refused);
+                    if m.alt == m.ctrl {
+                        // AltGr is reported as Ctrl+Alt on Windows. Its committed text is literal.
+                        queue_input(&mut typed, t.as_bytes(), &mut refused);
+                    } else if m.alt {
+                        if input_fits(typed.len(), t.len()) && input_fits(typed.len() + t.len(), t.chars().count()) {
+                            keys::append_text(&mut typed, t, m);
                         } else {
                             refused += 1;
                         }
@@ -933,37 +966,40 @@ impl Dock {
                 egui::Event::Key {
                     key,
                     pressed,
-                    repeat,
                     modifiers,
                     ..
                 } => {
-                    if !*pressed || *repeat {
-                        continue;
+                    if !*pressed
+                        || (*key == egui::Key::Space && has_space_text && !modifiers.ctrl)
+                        || (alt_gr_text && modifiers.ctrl && modifiers.alt && keys::ctrl_byte(*key).is_some())
+                    {
+                        return false;
                     }
-                    if *key == egui::Key::C
+                    if matches!(key, egui::Key::C | egui::Key::X)
                         && modifiers.ctrl
-                        && modifiers.shift
+                        && !modifiers.alt
                         && let Some(text) = self.selected_text(term)
                     {
                         self.copied = Dur::COPIED_HOLD.as_secs();
                         out.push(Action::Copy { text });
-                        continue;
+                        return false;
                     }
-                    if let Some(b) = keys::key_bytes(*key, modifiers, modes) {
-                        queue_input(&mut typed, &b, &mut refused);
+                    if *key == egui::Key::C && modifiers.ctrl && modifiers.shift && !modifiers.alt {
+                        return false;
+                    }
+                    if let Some(bytes) = keys::encode_key(*key, *modifiers, modes, &mut [0; 7]) {
+                        queue_input(&mut typed, bytes, &mut refused);
                     }
                 }
                 egui::Event::Paste(text) => {
-                    // The bound applies to the source text *before* `paste_bytes` allocates its encoded
-                    // copy: a 5 MB paste must cost the frame neither the buffer nor the copy. The
+                    // Check the source length before writing into the queue. The
                     // wrapper is `ESC [ 2 0 0 ~` … `ESC [ 2 0 1 ~` when the child asked for one.
-                    let ceiling = text.len().saturating_add(PASTE_WRAPPER);
+                    let ceiling = text.len().saturating_add(keys::paste_overhead(modes));
                     if !input_fits(typed.len(), ceiling) {
                         refused += 1;
-                        continue;
+                        return false;
                     }
-                    let bytes = keys::paste_bytes(text, modes);
-                    queue_input(&mut typed, &bytes, &mut refused);
+                    keys::append_paste(&mut typed, text, modes);
                 }
                 egui::Event::Copy | egui::Event::Cut => {
                     if let Some(text) = self.selected_text(term) {
@@ -971,15 +1007,18 @@ impl Dock {
                         out.push(Action::Copy { text });
                     }
                 }
-                _ => {}
+                _ => return true,
             }
-        }
+            false
+        });
+        ui.input_mut(|i| i.events = events);
         self.refused = self.refused.saturating_add(refused);
         self.typed = typed;
         if !self.typed.is_empty() {
             // Any keystroke returns the pane to the prompt: the caret would otherwise be drawn in history
             // while the character lands at the live row.
             self.follow = true;
+            self.wheel_rest = 0.0;
             term.screen_mut().set_scroll_top(0);
         }
     }
@@ -1087,9 +1126,7 @@ fn logical_start(screen: &Screen, row: usize) -> usize {
 /// The marks are drawn directly from primitives so the terminal crate stays self-contained; the
 /// bar's ink is the dock's own fixed pair (`#a1a1aa` → `#fff`, the same in both themes).
 fn paint_mark(p: &egui::Painter, rect: Rect, id: &str, ink: Color32) {
-    // All four controls share one 12-unit optical box. The old primitives each used a different
-    // fraction of the button (copy 83%, stop 50%, clear 60%, bottom 50%), which read as four
-    // different icon sizes. Keep the same weight and an 8.2-unit ink extent for every mark.
+    // All controls share one 12-unit optical box, stroke weight and 8.2-unit ink extent.
     let unit = rect.width() / 12.0;
     let stroke = Stroke::new(1.25 * unit.max(0.85), ink);
     let line = |a: Pos2, b: Pos2| p.line_segment([a, b], stroke);
@@ -1132,7 +1169,6 @@ fn paint_mark(p: &egui::Painter, rect: Rect, id: &str, ink: Color32) {
             );
         }
         marks::NEW => {
-            let c = rect.center();
             let half = rect.width() * 0.3;
             line(Pos2::new(c.x - half, c.y), Pos2::new(c.x + half, c.y));
             line(Pos2::new(c.x, c.y - half), Pos2::new(c.x, c.y + half));
@@ -1142,8 +1178,6 @@ fn paint_mark(p: &egui::Painter, rect: Rect, id: &str, ink: Color32) {
     }
 }
 
-/// Multiply a colour's alpha, which is what CSS opacity does to a painted element: the hue is untouched,
-///
 /// The box a bar mark sits in: `button` points square, centred on `(x, cy)`.
 #[must_use]
 fn button_rect(x: f32, cy: f32, button: f32) -> Rect {
@@ -1166,11 +1200,6 @@ fn fade(c: Color32, alpha: f32) -> Color32 {
     // (`ecolor/src/color.rs`), and scaling those is the defect this call would otherwise ship — a
     // half-faded `#112233` came out as `(9, 17, 26)`, a visibly greyer ink, until a test caught it.
     let [r, g, b, o] = c.to_srgba_unmultiplied();
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "a u8 channel scaled into 0..=255 and rounded"
-    )]
     let out = (f32::from(o) * a).round() as u8;
     Color32::from_rgba_unmultiplied(r, g, b, out)
 }
@@ -1290,6 +1319,93 @@ impl Look {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ime_space_repeats_and_altgr_reach_the_pty_once_without_consuming_pointer_events() {
+        use egui::{Event, ImeEvent, Key, Modifiers};
+        let ctx = egui::Context::default();
+        let mut term = Terminal::default();
+        let mut dock = Dock::new();
+        let key = |key, repeat, modifiers| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers,
+        };
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.input_mut(|i| {
+                i.events = vec![
+                    Event::Ime(ImeEvent::Commit("中".into())),
+                    key(Key::Space, false, Modifiers::NONE),
+                    Event::Text(" ".into()),
+                    key(Key::Backspace, true, Modifiers::NONE),
+                    Event::PointerGone,
+                ];
+            });
+            dock.type_into(ui, &mut term, true, &mut Vec::new());
+            assert!(ui.input(|i| matches!(i.events.as_slice(), [Event::PointerGone])));
+            let altgr = Modifiers {
+                ctrl: true,
+                alt: true,
+                ..Modifiers::NONE
+            };
+            ui.input_mut(|i| {
+                i.modifiers = altgr;
+                i.events = vec![key(Key::Q, false, altgr), Event::Text("@".into())];
+            });
+            dock.type_into(ui, &mut term, true, &mut Vec::new());
+        });
+        output.drop_without_applying_deltas();
+        assert_eq!(dock.pending_input(), "中 \x7f@".as_bytes());
+    }
+
+    #[test]
+    fn clipboard_actions_with_no_selection_are_not_interrupts() {
+        use egui::{Event, Key, Modifiers};
+        let ctx = egui::Context::default();
+        let mut dock = Dock::new();
+        let mut term = Terminal::default();
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.input_mut(|input| {
+                input.modifiers = Modifiers::CTRL;
+                input.events = vec![Event::Copy, Event::Cut];
+            });
+            dock.type_into(ui, &mut term, true, &mut Vec::new());
+            assert!(dock.pending_input().is_empty());
+            ui.input_mut(|input| {
+                input.events.push(Event::Key {
+                    key: Key::C,
+                    physical_key: Some(Key::C),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::CTRL,
+                })
+            });
+            dock.type_into(ui, &mut term, true, &mut Vec::new());
+            assert_eq!(dock.pending_input(), &[3]);
+        });
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn bracketed_paste_accepts_the_exact_budget_but_never_a_partial_wrapper() {
+        let ctx = egui::Context::default();
+        let mut term = Terminal::default();
+        term.feed(b"\x1b[?2004h");
+        let mut dock = Dock::new();
+        dock.send(&vec![b'a'; MAX_TYPED_BYTES - 13]);
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.input_mut(|i| {
+                i.events = vec![egui::Event::Paste("xx".into()), egui::Event::Paste("x".into())];
+            });
+            dock.type_into(ui, &mut term, true, &mut Vec::new());
+        });
+        output.drop_without_applying_deltas();
+        assert_eq!(dock.refused_input(), 1);
+        assert_eq!(dock.pending_input().len(), MAX_TYPED_BYTES);
+        assert!(dock.pending_input().ends_with(b"\x1b[200~x\x1b[201~"));
+    }
 
     #[test]
     fn one_shot_text_schedules_its_flush_but_settled_partial_escape_does_not_spin() {

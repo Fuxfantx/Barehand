@@ -12,6 +12,22 @@ use crate::{
     theme::{self, Palette},
 };
 
+/// The event filter for a text field that keeps its focus on a bare Escape, so the screen can
+/// read the key and decide what it means (close the filter, dismiss a completion, restore the
+/// address) instead of egui blurring the field before any code runs.
+///
+/// `TextEdit::event_filter` replaces the field's filter wholesale, and `EventFilter::default()`
+/// has every key `false`. Starting from it would also take the arrow keys away from the caret and
+/// hand them to egui's focus navigation, so this keeps the editor's own defaults and adds Escape.
+pub fn escape_owning_filter() -> egui::EventFilter {
+    egui::EventFilter {
+        escape: true,
+        horizontal_arrows: true,
+        vertical_arrows: true,
+        ..Default::default()
+    }
+}
+
 /// Lay out text with an explicit line box. Passing `line_height: None` uses the font's own metrics.
 pub fn layout_text(
     ctx: &Context,
@@ -93,7 +109,10 @@ pub fn text_band_centered_top(galley: &Galley, x: f32, center_y: f32) -> Pos2 {
     }
     let band = text_band(galley).unwrap_or_else(|| {
         let ink = ink_bounds(galley);
-        TextBand { top: ink.top(), bottom: ink.bottom() }
+        TextBand {
+            top: ink.top(),
+            bottom: ink.bottom(),
+        }
     });
     Pos2::new(x, center_y - band.center())
 }
@@ -101,7 +120,11 @@ pub fn text_band_centered_top(galley: &Galley, x: f32, center_y: f32) -> Pos2 {
 /// Paint a one-line label by its line-box band, the shared vertical axis of labels, chips and
 /// segmented controls.
 pub fn paint_galley_text_band_centered(painter: &Painter, x: f32, center_y: f32, galley: Arc<Galley>) {
-    painter.galley(text_band_centered_top(&galley, x, center_y), galley, Color32::PLACEHOLDER);
+    painter.galley(
+        text_band_centered_top(&galley, x, center_y),
+        galley,
+        Color32::PLACEHOLDER,
+    );
 }
 
 /// A convenience for one-line chrome labels: lay out at the font's own metrics, paint, return the
@@ -127,6 +150,47 @@ pub fn truncated_line(ctx: &Context, text: &str, font_id: FontId, color: Color32
     job.wrap.break_anywhere = true;
     job.wrap.overflow_character = Some('\u{2026}');
     ctx.fonts_mut(|fonts| fonts.layout_job(job))
+}
+
+/// A bounded chrome label whose regular and semibold faces share a baseline band. Keep the
+/// animated tint and opacity out of the layout cache, and lay out only the visible weights.
+pub fn paint_weighted_label(
+    painter: &Painter,
+    slot: Rect,
+    label: &str,
+    size: f32,
+    align: egui::Align,
+    ink: Color32,
+    weight: f32,
+) {
+    if !slot.is_positive() || !painter.clip_rect().intersects(slot) {
+        return;
+    }
+    let painter = painter.with_clip_rect(slot);
+    for (bold, opacity) in [(false, 1.0 - weight), (true, weight)] {
+        if opacity <= 0.001 {
+            continue;
+        }
+        let family = if bold {
+            crate::fonts::named(crate::fonts::SEMIBOLD)
+        } else {
+            crate::fonts::regular()
+        };
+        let galley = truncated_line(
+            painter.ctx(),
+            label,
+            FontId::new(size, family),
+            Color32::WHITE,
+            slot.width(),
+        );
+        let x = slot.left() + align.to_factor() * (slot.width() - galley.size().x);
+        let pos = text_band_centered_top(&galley, x, slot.center().y);
+        painter.add(egui::Shape::Text(
+            egui::epaint::TextShape::new(pos, galley, Color32::PLACEHOLDER)
+                .with_override_text_color(ink)
+                .with_opacity_factor(opacity),
+        ));
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,6 +280,14 @@ pub struct SegOption<'a> {
     pub glyph: Option<&'a str>,
 }
 
+/// Immutable contents and stable identity of a segmented control.
+pub struct SegControl<'a> {
+    pub options: &'a [SegOption<'a>],
+    pub selected: usize,
+    pub metrics: SegMetrics,
+    pub id: &'static str,
+}
+
 /// How a segmented pill uses the rect it is given.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SegFit {
@@ -224,6 +296,9 @@ pub enum SegFit {
     /// Stretch the segments across the whole rect, so the pill reads as one full-width control
     /// (the model picker's reasoning-effort bar).
     Fill,
+    /// Reserve half of one equal share for a trailing symbol. Give the text labels
+    /// the rest, with even spacing around their measured widths.
+    FillHalfLast,
 }
 
 pub fn segment_width(ui: &Ui, option: &SegOption, metrics: SegMetrics) -> f32 {
@@ -262,30 +337,61 @@ pub fn seg_thumb_color(palette: Palette) -> Color32 {
 /// Paint the segmented pill and return a newly clicked option's index. With [`SegFit::Natural`] a
 /// pill narrower than `rect` hugs the caller's right edge, matching Settings rows; with
 /// [`SegFit::Fill`] it spans the rect and every segment takes an equal share.
-#[allow(clippy::too_many_arguments)]
 pub fn paint_segmented(
     ui: &Ui,
     rect: Rect,
-    options: &[SegOption],
-    selected: usize,
-    metrics: SegMetrics,
+    control: SegControl<'_>,
     palette: Palette,
-    id: Id,
     mut icons: Option<&mut IconCache>,
     fit: SegFit,
 ) -> Option<usize> {
-    if options.is_empty() {
+    let SegControl {
+        options,
+        selected,
+        metrics,
+        id,
+    } = control;
+    let id = Id::unique(id);
+    if options.is_empty() || !rect.is_positive() {
         return None;
     }
-    let painter = ui.painter().clone();
-    let natural = seg_width(ui, options, metrics);
-    let rect = if fit == SegFit::Natural && natural < rect.width() {
-        Rect::from_min_size(
-            Pos2::new(rect.right() - natural.max(0.0), rect.top()),
-            Vec2::new(natural.max(0.0), rect.height()),
-        )
-    } else {
-        rect
+    let painter = ui.painter();
+    let inset = metrics.outer_padding + metrics.border;
+    let mut rect = rect;
+    let columns = match fit {
+        SegFit::Natural => {
+            let widths: Vec<_> = options
+                .iter()
+                .map(|option| segment_width(ui, option, metrics))
+                .collect();
+            let natural = widths.iter().sum::<f32>() + metrics.gap * (options.len() - 1) as f32 + 2.0 * inset;
+            rect.min.x = rect.left().max(rect.right() - natural);
+            natural_columns(rect.shrink(inset), &widths, metrics.gap)
+        }
+        SegFit::FillHalfLast if options.len() > 1 => {
+            let inner = rect.shrink(inset);
+            let count = options.len() - 1;
+            let room = (inner.width() - metrics.gap * count as f32).max(0.0);
+            let symbol = room * 0.5 / options.len() as f32;
+            let mut widths = Vec::with_capacity(options.len());
+            let text = SegMetrics {
+                padding_x: 0.0,
+                ..metrics
+            };
+            widths.extend(options[..count].iter().map(|o| segment_width(ui, o, text)));
+            let total = widths.iter().sum::<f32>();
+            let extra = (room - symbol - total) / count as f32;
+            for width in &mut widths {
+                *width = if extra >= 0.0 {
+                    *width + extra
+                } else {
+                    *width * (room - symbol) / total
+                };
+            }
+            widths.push(symbol);
+            fitted_columns(inner, &widths, metrics.gap)
+        }
+        SegFit::Fill | SegFit::FillHalfLast => filled_columns(rect.shrink(inset), metrics.gap, options.len()),
     };
     let radius = rect.height() * 0.5;
     painter.rect_filled(rect, radius, palette.fill);
@@ -295,65 +401,61 @@ pub fn paint_segmented(
         Stroke::new(metrics.border, palette.hair),
         StrokeKind::Inside,
     );
-    let inner = rect.shrink(metrics.outer_padding + metrics.border);
-    let widths: Vec<f32> = options
-        .iter()
-        .map(|option| segment_width(ui, option, metrics))
-        .collect();
-    let columns = match fit {
-        SegFit::Natural => natural_columns(inner, &widths, metrics.gap),
-        SegFit::Fill => filled_columns(inner, metrics.gap, options.len()),
-    };
+    let inner = rect.shrink(inset);
+    if !inner.is_positive() {
+        return None;
+    }
     if let Some(target) = columns.get(selected) {
-        let plate = motion::selection_rect(ui.ctx(), id.with("seg-plate"), *target);
-        painter.rect_filled(plate.intersect(inner), inner.height() * 0.5, seg_thumb_color(palette));
+        // Animate inside the track. Moving a parent (e.g. an expanding picker) must not
+        // make the plate chase its own control or clip it out of sight.
+        let origin = inner.min.to_vec2();
+        let plate = motion::selection_rect(ui.ctx(), id.with("seg-plate"), target.translate(-origin))
+            .translate(origin)
+            .intersect(inner);
+        if plate.is_positive() {
+            painter.rect_filled(plate, inner.height() * 0.5, seg_thumb_color(palette));
+        }
     }
     let mut clicked = None;
     for (index, (option, button)) in options.iter().zip(columns).enumerate() {
+        if !button.is_positive() {
+            continue;
+        }
         let response = ui
             .interact(button, id.with(("seg", index)), egui::Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
-        if response.has_focus() {
-            painter.rect_stroke(
-                button,
-                button.height() * 0.5,
-                Stroke::new(1.0, palette.accent),
-                StrokeKind::Inside,
-            );
-        }
-        let color = if index == selected || response.hovered() {
-            palette.ink
-        } else {
-            palette.muted
-        };
+        focus_ring(
+            ui,
+            response.id.with("focus"),
+            button,
+            button.height() * 0.5,
+            response.has_focus(),
+            palette,
+        );
+        // The label's colour and weight cross-fade on the control clock with the sliding plate;
+        // otherwise only the plate moves and its label snaps.
+        let selected_t = motion::toggle(ui.ctx(), response.id.with("label-selected"), index == selected);
+        let hover = motion::hover(ui.ctx(), response.id.with("label-hover"), response.hovered());
+        let color = palette.muted.lerp_to_gamma(palette.ink, selected_t.max(hover));
         if let Some(glyph) = option.glyph {
             if let Some(icons) = icons.as_deref_mut() {
                 icons.paint(
                     ui.ctx(),
-                    &painter,
+                    &painter.with_clip_rect(button),
                     glyph,
                     Rect::from_center_size(button.center(), Vec2::new(17.0, 17.0)),
                     color,
                 );
             }
         } else {
-            let family = if index == selected {
-                crate::fonts::named(crate::fonts::SEMIBOLD)
-            } else {
-                crate::fonts::regular()
-            };
-            let text = truncated_line(
-                ui.ctx(),
+            paint_weighted_label(
+                painter,
+                button.shrink2(Vec2::new(4.0, 0.0)),
                 option.label,
-                FontId::new(metrics.font_size, family),
+                metrics.font_size,
+                egui::Align::Center,
                 color,
-                (button.width() - 8.0).max(0.0),
-            );
-            paint_galley_text_band_centered(
-                &painter.with_clip_rect(button.intersect(ui.clip_rect())),
-                button.center().x - text.size().x * 0.5,
-                button.center().y,
-                text,
+                selected_t,
             );
         }
         if response.clicked() {
@@ -361,6 +463,22 @@ pub fn paint_segmented(
         }
     }
     clicked
+}
+
+/// Sidebar and picker rows share a fixed trailing hit target. Only the ink travels;
+/// neither the hit box nor the neighbouring label changes width on hover.
+pub fn trailing_action(ui: &Ui, row: &Response, id: Id) -> Response {
+    use egui::emath::GuiRounding as _;
+    let axis = row.rect.center().y.round_to_pixels(ui.ctx().pixels_per_point());
+    let rect = Rect::from_center_size(Pos2::new(row.rect.right() - 15.0, axis), Vec2::splat(24.0));
+    ui.interact(rect, id, egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Slide the resting mark out as the action slides in, including keyboard focus.
+pub fn trailing_reveal(row: &Response, button: &Response, keep_open: bool) -> f32 {
+    let show = row.hovered() || row.has_focus() || button.hovered() || button.has_focus() || keep_open;
+    motion::slide_hover(&row.ctx, button.id.with("reveal"), show)
 }
 
 /// Paint the surface and return its text/icon colour. Focus, hover, press, disabled and radius
@@ -415,6 +533,44 @@ pub fn paint_button_label(
     painter.galley_with_override_text_color(text_band_centered_top(&galley, x, rect.center().y), galley, color);
 }
 
+/// The shared focus outline for the Workbench's filled fields: a one-pixel accent stroke that
+/// fades on the control clock. Callers keep their resting fill and hairline; this only adds the
+/// focus state, so every field focuses the same way.
+pub fn focus_ring(ui: &Ui, id: Id, rect: Rect, radius: f32, focused: bool, palette: Palette) {
+    let focus = motion::toggle(ui.ctx(), id.with("focus-ring"), focused);
+    if focus > 0.01 {
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0, palette.accent.gamma_multiply(focus)),
+            StrokeKind::Inside,
+        );
+    }
+}
+
+/// Reveal a keyboard-selected row immediately. Keyboard stepping is not travel; egui's
+/// distance-based default scroll clock belongs to no Barehand surface. Real travel is driven by
+/// `motion::travel`.
+pub fn scroll_to_me_now(response: &Response, align: egui::Align) {
+    response.scroll_to_me_animation(Some(align), egui::style::ScrollAnimation::none());
+}
+
+/// [`scroll_to_me_now`] for a rectangle rather than a widget response.
+pub fn scroll_to_rect_now(ui: &Ui, rect: Rect, align: egui::Align) {
+    ui.scroll_to_rect_animation(rect, Some(align), egui::style::ScrollAnimation::none());
+}
+
+/// Reveal a fixed-height option even when `ScrollArea::show_rows` has not built its widget.
+/// Call at the start of the row callback, before the first visible item advances the cursor.
+pub fn reveal_virtual_row(ui: &Ui, first: usize, target: usize, height: f32) {
+    let dy = (target as f32 - first as f32) * (height + ui.spacing().item_spacing.y);
+    let row = Rect::from_min_size(
+        ui.cursor().min + Vec2::new(0.0, dy),
+        Vec2::new(ui.available_width(), height),
+    );
+    ui.scroll_to_rect_animation(row, None, egui::style::ScrollAnimation::none());
+}
+
 /// A quiet navigation/list row. Selection and hover share the same restrained surface;
 /// tinting at paint time keeps text layouts reusable throughout the animation.
 pub fn paint_row(ui: &Ui, rect: Rect, response: &Response, selected: bool, palette: Palette) -> Color32 {
@@ -455,6 +611,8 @@ pub fn paint_selection_row(
 }
 
 /// A quick-clock (120 ms) disclosure rotation. The hit row stays fixed while only the mark moves.
+/// The mark leads the fold body deliberately: a control answers on the quick clock, while the
+/// body it opens is a travelling surface and eases on [`motion::SLIDE_SECONDS`].
 pub fn disclosure(ui: &Ui, painter: &Painter, id: egui::Id, center: Pos2, open: bool, color: Color32) {
     let angle = motion::toggle(ui.ctx(), id.with("open"), open) * std::f32::consts::FRAC_PI_2;
     let (sin, cos) = angle.sin_cos();
@@ -463,6 +621,82 @@ pub fn disclosure(ui: &Ui, painter: &Painter, id: egui::Id, center: Pos2, open: 
         vec![rotate(-2.0, -4.0), rotate(2.0, 0.0), rotate(-2.0, 4.0)],
         Stroke::new(1.2, color),
     ));
+}
+
+/// Draw a disclosure body in a real layout region whose height eases between collapsed and its
+/// measured content height. Expansion and collapse are the same clip/fade of the same measured
+/// body, so the rows below move with it instead of jumping when the fold state flips. `lift`
+/// raises the painted body while it closes (and lets it settle from that offset when it opens)
+/// without leaving a second, independently positioned copy of the body around.
+///
+/// Call it every frame, open or closed: a closed disclosure keeps a zero target registered so its
+/// first open starts at zero instead of jumping straight to the fully open layout.
+pub fn fold_body<R>(
+    ui: &mut Ui,
+    id: Id,
+    open: bool,
+    width: f32,
+    lift: f32,
+    trim_trailing: bool,
+    draw: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    let ctx = ui.ctx().clone();
+    let progress = motion::fraction(&ctx, id.with("progress"), if open { 1.0 } else { 0.0 });
+    if !open && progress <= 0.0 {
+        return None;
+    }
+    let height_id = id.with("height");
+    let stored = ctx.data(|data| data.get_temp::<f32>(height_id)).unwrap_or(0.0);
+    let start = ui.cursor().min;
+    // While open, use the height measured in this frame. A body that grows (streaming text, a
+    // late tool result) must push the rows below immediately instead of being clipped for one
+    // frame by last frame's measurement. During the eased transition the stored height is the
+    // full extent that the clip interpolates.
+    let fully_open = progress >= 1.0;
+    // Fully open bodies can be taller than 100k points. Clip to the viewport, not a synthetic
+    // maximum document height.
+    let visible = if fully_open { f32::INFINITY } else { stored * progress };
+    // Give decorations that overhang the body's left/right edge room for their overhang while
+    // keeping the vertical clip (the unfold height).
+    let clip = Rect::from_min_max(
+        Pos2::new(start.x - 8.0, start.y),
+        Pos2::new(start.x + width + 8.0, start.y + visible),
+    )
+    .intersect(ui.clip_rect());
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .scope_id(id.with("body"))
+            .max_rect(Rect::from_min_size(start, Vec2::new(width, f32::INFINITY)))
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    child.set_clip_rect(clip);
+    child.multiply_opacity(progress);
+    let layer = child.layer_id();
+    let mark = motion::mark(&ctx, layer);
+    let result = draw(&mut child);
+    if lift != 0.0 && progress < 1.0 {
+        motion::transform_since(
+            &ctx,
+            layer,
+            mark,
+            egui::emath::TSTransform::from_translation(Vec2::new(0.0, -lift * (1.0 - progress))),
+        );
+    }
+    let measured = child.min_rect().height().max(0.0);
+    if measured > 0.0 {
+        ctx.data_mut(|data| data.insert_temp(height_id, measured));
+    }
+    let allocated = if fully_open { measured } else { visible };
+    if allocated > 0.0 {
+        ui.allocate_space(Vec2::new(width, allocated));
+        if trim_trailing {
+            // An allocation advances the cursor by the item spacing after it. Bodies that include
+            // their trailing spacing in `measured` trim that duplicate so the allocated height is
+            // exactly `allocated` all the way down to zero, with no last-frame spacing snap.
+            ui.add_space(-ui.spacing().item_spacing.y);
+        }
+    }
+    Some(result)
 }
 
 /// Shared blurred elevation for sheets and menus.
@@ -499,7 +733,7 @@ pub fn fitted_columns(rect: Rect, preferred: &[f32], gap: f32) -> Vec<Rect> {
                 (x + width).min(rect.right())
             };
             let column = Rect::from_min_max(Pos2::new(x, rect.top()), Pos2::new(right, rect.bottom()));
-            x = right + gap;
+            x = (right + gap).min(rect.right());
             column
         })
         .collect()
@@ -517,8 +751,8 @@ pub fn natural_columns(rect: Rect, preferred: &[f32], gap: f32) -> Vec<Rect> {
         return Vec::new();
     }
     let gap = gap.max(0.0);
-    let wanted: f32 = preferred.iter().map(|width| width.max(0.0)).sum::<f32>()
-        + gap * preferred.len().saturating_sub(1) as f32;
+    let wanted: f32 =
+        preferred.iter().map(|width| width.max(0.0)).sum::<f32>() + gap * preferred.len().saturating_sub(1) as f32;
     if wanted > rect.width() {
         return fitted_columns(rect, preferred, gap);
     }
@@ -527,10 +761,7 @@ pub fn natural_columns(rect: Rect, preferred: &[f32], gap: f32) -> Vec<Rect> {
         .iter()
         .map(|width| {
             let width = width.max(0.0);
-            let column = Rect::from_min_max(
-                Pos2::new(x, rect.top()),
-                Pos2::new(x + width, rect.bottom()),
-            );
+            let column = Rect::from_min_max(Pos2::new(x, rect.top()), Pos2::new(x + width, rect.bottom()));
             x += width + gap;
             column
         })
@@ -566,7 +797,7 @@ pub fn filled_columns(rect: Rect, gap: f32, count: usize) -> Vec<Rect> {
                 (x + width).min(rect.right())
             };
             let column = Rect::from_min_max(Pos2::new(x, rect.top()), Pos2::new(right, rect.bottom()));
-            x = right + gap;
+            x = (right + gap).min(rect.right());
             column
         })
         .collect()
@@ -663,11 +894,15 @@ pub fn first_row_ink_center(galley: &Galley) -> Option<f32> {
 /// Keep line numbers on the first code baseline, even if the line is just
 /// punctuation or starts with a fallback glyph. Do not centre on its ink.
 pub fn gutter_number_top(code: Option<&Galley>, number: &Galley, y: f32, line_height: f32) -> f32 {
-    let baseline = code.filter(|g| g.rows.first().is_some_and(|r| !r.glyphs.is_empty()))
-        .map_or_else(|| {
-            let size = number.job.sections.first().map_or(0.0, |s| s.format.font_id.size);
-            line_height * 0.5 + crate::fonts::code_baseline(size)
-        }, galley_baseline);
+    let baseline = code
+        .filter(|g| g.rows.first().is_some_and(|r| !r.glyphs.is_empty()))
+        .map_or_else(
+            || {
+                let size = number.job.sections.first().map_or(0.0, |s| s.format.font_id.size);
+                line_height * 0.5 + crate::fonts::code_baseline(size)
+            },
+            galley_baseline,
+        );
     y + baseline - galley_baseline(number)
 }
 
@@ -693,13 +928,38 @@ pub fn ink_bounds(galley: &Galley) -> Rect {
     }
 }
 
+/// Optical axis for a single label next to a different font or a chip. Latin tails hang
+/// below the baseline, but the lower strokes of a CJK fallback face are part of the body.
+pub fn label_body_center(galley: &Galley) -> f32 {
+    let ink = ink_bounds(galley);
+    let Some(row) = galley.rows.first() else {
+        return ink.center().y;
+    };
+    let mut bottom = galley_baseline(galley);
+    if bottom <= ink.top() || bottom >= ink.bottom() {
+        return ink.center().y;
+    }
+    for glyph in &row.glyphs {
+        if !glyph.chr.is_ascii() && !glyph.uv_rect.is_nothing() {
+            let y = row.pos.y + glyph.pos.y + glyph.uv_rect.offset.y + glyph.uv_rect.size.y;
+            bottom = bottom.max(y);
+            if bottom >= ink.bottom() {
+                return ink.center().y;
+            }
+        }
+    }
+    (ink.top() + bottom) * 0.5
+}
+
+/// Place the visible text body on the shared axis, independent of the font's leading.
+pub fn label_body_top(galley: &Galley, x: f32, axis: f32) -> Pos2 {
+    Pos2::new(x, axis - label_body_center(galley))
+}
+
 /// Paint a one-line galley by its literal glyph ink box, centred on `center_y`.
 ///
-/// Use this ONLY for code/inline-chip runs that must align with a drawn chip's ink box (such as
-/// composer hint segments mixing text with inline code chips). For interface row labels, buttons,
-/// chips and headings, use [`paint_galley_midline_centered`] / [`text_band_centered_top`]: the
-/// cap-top-to-baseline band is identical across strings regardless of descenders (`g`, `y`) or
-/// which letters happen to be tall, whereas literal ink bounds shift between strings on one row.
+/// For fixed labels where every visible stroke matters. For mixed labels next to keycaps use
+/// [`label_body_top`]; ordinary controls keep the stable line box of [`midline_centered_top`].
 pub fn paint_galley_ink_centered(painter: &Painter, x: f32, center_y: f32, galley: Arc<Galley>) {
     painter.galley(ink_centered_top(&galley, x, center_y), galley, Color32::PLACEHOLDER);
 }
@@ -714,8 +974,7 @@ pub fn ink_centered_top(galley: &Galley, x: f32, center_y: f32) -> Pos2 {
 /// Vertical center of a row's logical line box. Descenders (`g`, `p`, `y`, commas) hang below the
 /// baseline and must not lift the whole label away from the icon or control it shares a row with.
 pub fn midline_center(galley: &Galley) -> f32 {
-    text_band(galley)
-        .map_or_else(|| galley.size().y * 0.5, |band| band.center())
+    text_band(galley).map_or_else(|| galley.size().y * 0.5, |band| band.center())
 }
 
 /// Top-left that puts a label's main body on `center_y`. Use this for interface rows that pair a
@@ -740,29 +999,31 @@ pub fn inline_code_rect(baseline: f32, ascent: f32, descent: f32, left: f32, rig
     )
 }
 
-/// Paint a complete inline-code chip centred on the surrounding line's vertical centre.
-/// Returns the chip width.
+/// Keep the plate on the row axis and the text on the baseline shared by its sibling chips.
 pub fn paint_inline_code(
     painter: &Painter,
     x: f32,
     center_y: f32,
-    text: &str,
-    font: FontId,
-    color: Color32,
+    baseline: f32,
+    galley: Arc<Galley>,
     fill: Color32,
 ) -> f32 {
-    let font_size = font.size;
-    let galley = painter.layout_no_wrap(text.to_owned(), font, color);
-    let first = galley.rows.first().and_then(|row| row.glyphs.first());
-    let ascent = first.map(|glyph| glyph.font_ascent).unwrap_or(galley.size().y);
-    let descent = first.map(|glyph| glyph.font_height - glyph.font_ascent).unwrap_or(0.0);
+    let font_size = galley.job.sections.first().map_or(0.0, |s| s.format.font_id.size);
+    let font_height = galley
+        .rows
+        .first()
+        .and_then(|row| row.glyphs.first())
+        .map_or(galley.size().y, |g| g.font_height);
     let (pad_x, radius) = inline_code_metrics(font_size);
-    let width = inline_code_width(galley.size().x, font_size);
-    let height = ascent + descent + (font_size * INLINE_CODE_PAD_Y_RATIO).max(1.0) * 2.0;
+    let width = galley.size().x + 2.0 * pad_x;
+    let height = font_height + (font_size * INLINE_CODE_PAD_Y_RATIO).max(1.0) * 2.0;
     let rect = Rect::from_center_size(Pos2::new(x + width * 0.5, center_y), Vec2::new(width, height));
     painter.rect_filled(rect, radius, fill);
-    let top = center_y + crate::fonts::code_baseline(font_size) - galley_baseline(&galley);
-    painter.galley(Pos2::new(x + pad_x, top), galley, Color32::PLACEHOLDER);
+    painter.galley(
+        Pos2::new(x + pad_x, baseline - galley_baseline(&galley)),
+        galley,
+        Color32::PLACEHOLDER,
+    );
     width
 }
 
@@ -803,7 +1064,11 @@ mod tests {
             (fill, delay)
         };
         frame(0.0, false);
-        assert_eq!(frame(0.06, true).0, Palette::dark().press, "selection lights up at once");
+        assert_eq!(
+            frame(0.06, true).0,
+            Palette::dark().press,
+            "selection lights up at once"
+        );
         let releasing = frame(0.08, false);
         assert!(releasing.0.a() > 0 && releasing.0.a() < Palette::dark().press.a());
         for step in 1..=30 {
@@ -919,7 +1184,10 @@ mod tests {
         let left = columns[0].left() - parent.left();
         let right = parent.right() - columns.last().unwrap().right();
         assert!((left - right).abs() < 0.001, "{left} vs {right}");
-        assert!(columns[0].left() > parent.left(), "the group does not stretch to the row");
+        assert!(
+            columns[0].left() > parent.left(),
+            "the group does not stretch to the row"
+        );
 
         // A row that is too narrow falls back to proportional shrinking, still inside the row.
         let narrow = Rect::from_min_size(Pos2::new(40.0, 10.0), Vec2::new(120.0, 28.0));
@@ -963,8 +1231,18 @@ mod tests {
         crate::fonts::install(&ctx);
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let axis = 40.0;
-            let a = line(ui.ctx(), "Typing", FontId::new(13.0, crate::fonts::regular()), Color32::WHITE);
-            let b = line(ui.ctx(), "Full modality", FontId::new(14.0, crate::fonts::named(crate::fonts::SEMIBOLD)), Color32::WHITE);
+            let a = line(
+                ui.ctx(),
+                "Typing",
+                FontId::new(13.0, crate::fonts::regular()),
+                Color32::WHITE,
+            );
+            let b = line(
+                ui.ctx(),
+                "Full modality",
+                FontId::new(14.0, crate::fonts::named(crate::fonts::SEMIBOLD)),
+                Color32::WHITE,
+            );
             paint_galley_text_band_centered(ui.painter(), 10.0, axis, a);
             paint_galley_midline_centered(ui.painter(), 80.0, axis, b);
         });
@@ -1064,7 +1342,10 @@ mod tests {
         assert_eq!(settled, rect);
         assert!(delay > std::time::Duration::from_millis(100));
         motion::set_enabled(&ctx, false);
-        assert_eq!(frame(1.02, vec![down(true)]).0, Rect::from_center_size(rect.center(), rect.size() * 0.96));
+        assert_eq!(
+            frame(1.02, vec![down(true)]).0,
+            Rect::from_center_size(rect.center(), rect.size() * 0.96)
+        );
         assert_eq!(frame(1.04, vec![down(false)]).0, rect);
     }
 
@@ -1134,13 +1415,18 @@ mod tests {
                     let galley = line(ui.ctx(), text, FontId::new(size, family), Color32::WHITE);
                     paint_galley_ink_centered(ui.painter(), 10.0, axis, galley);
                 }
+                let code = line(
+                    &ctx,
+                    "get_value()",
+                    crate::fonts::font_named(12.5, crate::fonts::INLINE_MONO),
+                    Color32::WHITE,
+                );
                 paint_inline_code(
                     ui.painter(),
                     150.0,
                     axis,
-                    "get_value()",
-                    FontId::new(12.5, crate::fonts::named(crate::fonts::INLINE_MONO)),
-                    Color32::WHITE,
+                    axis + crate::fonts::code_baseline(12.5),
+                    code,
                     Color32::GRAY,
                 );
             });
@@ -1257,5 +1543,174 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fold_body_eases_height_and_lift_without_a_last_frame_spacing_snap() {
+        let ctx = Context::default();
+        motion::set_enabled(&ctx, true);
+        let id = Id::unique("test-fold-body");
+        let frame = |time: f64, open: bool| -> (f32, Option<f32>, u8) {
+            let mut height = 0.0;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    let top = ui.cursor().top();
+                    fold_body(ui, id, open, 200.0, 4.0, true, |ui| {
+                        ui.add_space(5.0);
+                        let (rect, _) = ui.allocate_exact_size(Vec2::new(200.0, 60.0), egui::Sense::hover());
+                        ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(1, 2, 3));
+                    });
+                    height = ui.cursor().top() - top;
+                },
+            );
+            let mut painted = None;
+            for clipped in &output.shapes {
+                if let egui::Shape::Rect(rect) = &clipped.shape
+                    && (rect.rect.width() - 200.0).abs() < 0.01
+                    && (rect.rect.height() - 60.0).abs() < 0.01
+                {
+                    painted = Some((clipped.transform_after_tessellation.translation.y, rect.fill.a()));
+                }
+            }
+            output.textures_delta.clear();
+            (
+                height,
+                painted.map(|(top, _)| top),
+                painted.map_or(0, |(_, alpha)| alpha),
+            )
+        };
+        assert_eq!(frame(0.0, false), (0.0, None, 0));
+        assert_eq!(frame(0.01, true).0, 0.0);
+        let (early, early_lift, early_alpha) = frame(0.05, true);
+        let (mid, _, _) = frame(0.10, true);
+        let (open, resting_lift, open_alpha) = frame(0.20, true);
+        assert!(
+            early > 0.0 && early < mid && mid < open,
+            "height eases open: {early}, {mid}, {open}"
+        );
+        assert!(
+            early_alpha > 0 && early_alpha < open_alpha,
+            "the body fades while it moves: {early_alpha} of {open_alpha}"
+        );
+        assert!(
+            early_lift.unwrap() + 0.5 < resting_lift.unwrap(),
+            "the opening body settles down from its lift: {:?} vs {:?}",
+            early_lift,
+            resting_lift
+        );
+        assert_eq!(frame(0.21, false).0, open);
+        let closing = frame(0.30, false).0;
+        assert!(closing > 0.0 && closing < open);
+        let near = frame(0.385, false).0;
+        let closed = frame(0.40, false);
+        assert!(near < 3.0, "closing does not hold on to the 3 pt item spacing: {near}");
+        assert_eq!(closed, (0.0, None, 0));
+        motion::set_enabled(&ctx, false);
+        assert_eq!(frame(0.50, false).0, 0.0);
+        assert_eq!(frame(0.51, true).0, open);
+        assert_eq!(frame(0.52, false).0, 0.0);
+        motion::set_enabled(&ctx, true);
+    }
+
+    #[test]
+    fn weighted_labels_clip_to_their_slot_and_reuse_layouts_across_tints() {
+        let ctx = Context::default();
+        crate::fonts::install(&ctx);
+        ctx.set_pixels_per_point(1.25);
+        let slot = Rect::from_min_size(Pos2::new(22.5, 15.0), Vec2::new(82.5, 28.0));
+        let paint = |ink| {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                paint_weighted_label(
+                    ui.painter(),
+                    slot,
+                    "A很长\nname with descenders",
+                    13.0,
+                    egui::Align::Min,
+                    ink,
+                    0.4,
+                );
+                paint_weighted_label(ui.painter(), Rect::NOTHING, "hidden", 13.0, egui::Align::Min, ink, 1.0);
+            });
+            output.textures_delta.clear();
+            let mut faces = Vec::new();
+            for shape in output.shapes {
+                if let egui::Shape::Text(text) = shape.shape {
+                    assert_eq!(shape.clip_rect, slot);
+                    assert_eq!(text.override_text_color, Some(ink));
+                    assert!(text.galley.elided);
+                    assert_eq!(text.galley.rows.len(), 1);
+                    assert!((text.pos.y + midline_center(&text.galley) - slot.center().y).abs() < 0.01);
+                    faces.push(text.galley);
+                }
+            }
+            assert_eq!(faces.len(), 2);
+            faces
+        };
+        let before = paint(Color32::RED);
+        let after = paint(Color32::BLUE);
+        for (a, b) in before.iter().zip(&after) {
+            assert!(Arc::ptr_eq(a, b), "the tint must not generate a new text layout");
+        }
+    }
+
+    #[test]
+    fn segmented_label_weight_crossfades_with_the_plate() {
+        let ctx = Context::default();
+        crate::fonts::install(&ctx);
+        motion::set_enabled(&ctx, true);
+        let options = [
+            SegOption {
+                label: "One",
+                glyph: None,
+            },
+            SegOption {
+                label: "Two",
+                glyph: None,
+            },
+        ];
+        let frame = |selected: usize, time: f64| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(240.0, 80.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    let rect = Rect::from_min_size(Pos2::new(20.0, 20.0), Vec2::new(200.0, 28.0));
+                    let _ = paint_segmented(
+                        ui,
+                        rect,
+                        SegControl {
+                            options: &options,
+                            selected,
+                            metrics: SegMetrics::settings(),
+                            id: "segmented-label-crossfade-test",
+                        },
+                        Palette::dark(),
+                        None,
+                        SegFit::Fill,
+                    );
+                },
+            );
+            let mut galleys = 0;
+            for shape in &output.shapes {
+                if let egui::Shape::Text(text) = &shape.shape
+                    && text.galley.job.text == "One"
+                {
+                    galleys += 1;
+                }
+            }
+            output.textures_delta.clear();
+            galleys
+        };
+        assert_eq!(frame(1, 0.0), 1, "a settled label paints one weight");
+        frame(0, 0.06);
+        assert_eq!(frame(0, 0.09), 2, "both weights cross-fade mid-transition");
+        assert_eq!(frame(0, 0.4), 1, "the new weight settles alone");
     }
 }

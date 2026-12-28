@@ -1,8 +1,6 @@
-//! The window's immediate-mode application: FreeHand's page layout drawn with the measured theme,
-//! backed by the same turn engine the delegate CLI uses.
+//! Window state, input routing and the main conversation surface.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
@@ -11,18 +9,18 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use barehand_agent::{
-    AgentEvent, ModelUpdate, Start, SteerMessage, TurnConfig, TurnOutcome, TurnStatus, UserAudio, UserImage,
-    prompt_cache_key, run_turn, run_turn_with_steer, shell_tool,
+    AgentEvent, ModelUpdate, Start, SteerMessage, TurnConfig, TurnOutcome, TurnStatus, prompt_cache_key, run_turn,
+    run_turn_with_steer, shell_tool,
 };
 use barehand_core::CancelToken;
 use barehand_core::config::{Config, Density, FontChoice, Language, LeaveMode, Project, ThemeMode};
 use barehand_core::models::{ConnectionConfig, ModelEntry, ModelRef, ServiceAuth};
 use barehand_core::paths::Paths;
 use barehand_core::script::ShellInstance;
-use barehand_core::session::{SessionMeta, SessionStore, store_audio, store_image, title_from_message};
+use barehand_core::session::{SessionMeta, SessionStore, title_from_message};
 use barehand_core::time::now_unix;
 use barehand_core::transcript;
-use barehand_http::{HttpTimeouts, RetryPolicy, Transport, WinHttpTransport};
+use barehand_http::{HttpTimeouts, WinHttpTransport};
 use barehand_platform::instance_cap::{self, ActiveDelegate};
 use barehand_platform::power::PowerGuard;
 use barehand_provider::{CompletionRequest, FinishReason, StreamSink, complete};
@@ -31,14 +29,14 @@ use barehand_ui::fonts;
 use barehand_ui::icons::{GlyphStyle, IconCache};
 use barehand_ui::motion;
 use barehand_ui::theme::Palette;
-use barehand_ui::widgets::{self, card, layout_text, line, paint_galley, wash};
+use barehand_ui::widgets::{self, card, layout_text, line, paint_galley};
 use egui::{Color32, Context, CursorIcon, FontId, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2};
 use winit::event_loop::EventLoopProxy;
 
 use super::char_to_byte;
 use super::context_menu::{ContextAction, ContextMenu};
 use super::find;
-use super::search::{ContentHit, HistorySearch};
+use super::search::{ContentHit, HistorySearch, SearchCorpus};
 use super::sidebar_history::{self, FocusToken, PageKind, State as SidebarHistory};
 use crate::connections::{
     ModelChoice, ModelResolveError, ResolvedConnection, capture_connection, connection_default_effort, default_model,
@@ -46,7 +44,7 @@ use crate::connections::{
 };
 use crate::gui::UserEvent;
 use crate::gui::attachments;
-use crate::gui::conversation::{self, BranchRequest, ConvItem, ConversationUiState, LiveTurn, RetryRequest};
+use crate::gui::conversation::{self, BranchRequest, ConvItem, ConversationUiState, LiveTurn, RewindRequest};
 use crate::gui::i18n::t;
 use crate::gui::timeline;
 use crate::model_discovery;
@@ -54,6 +52,8 @@ use crate::shells;
 
 #[path = "branch_chip.rs"]
 mod branch_chip;
+#[path = "dispatch.rs"]
+mod dispatch;
 #[path = "image_viewer.rs"]
 mod image_viewer;
 #[path = "mentions.rs"]
@@ -64,14 +64,27 @@ pub(super) mod model_picker;
 mod outbox;
 #[path = "overlays.rs"]
 mod overlays;
+#[path = "profile.rs"]
+mod profile;
+#[path = "projects.rs"]
+mod projects;
+use projects::{ProjectAction, ProjectCheck};
 #[path = "rewind_dialog.rs"]
 mod rewind_dialog;
+#[path = "send_media.rs"]
+mod send_media;
+use send_media::{MediaBatch, MediaMode, SendImage, SendPrepared};
+#[path = "session_index.rs"]
+mod session_index;
+use session_index::{InitialIndex, update_session_index};
 #[path = "settings.rs"]
 mod settings;
 #[path = "shortcuts.rs"]
 mod shortcuts;
 #[path = "side_chat.rs"]
 mod side_chat;
+#[path = "sidebar.rs"]
+mod sidebar;
 #[path = "slash.rs"]
 mod slash;
 #[path = "splash.rs"]
@@ -86,6 +99,8 @@ mod welcome_picker;
 mod workbench;
 
 const HEADER_HEIGHT: f32 = 64.0;
+/// The air between the queued-message list and the composer card when the list is open.
+const OUTBOX_GAP: f32 = 8.0;
 const CAPTION_WIDTH: f32 = 12.0 + 3.0 * 34.0;
 const PANEL_TOGGLE_SPACE: f32 = 30.0 + 8.0;
 /// Depth of the soft transition from the header into the conversation.
@@ -95,11 +110,108 @@ const HEADER_TITLE_SIZE: f32 = 14.0;
 const HEADER_TITLE_LINE: f32 = 21.0;
 const BODY_LINE: f32 = 1.55;
 const COMPOSER_SCROLL_GUTTER: f32 = 10.0;
+/// The Composer is the page's one raised card; it takes the panel radius like every other raised
+/// surface, not a radius of its own.
+const COMPOSER_RADIUS: f32 = barehand_ui::theme::PANEL_RADIUS as f32;
 /// A sign-in provider's live model list is refreshed at startup and when the picker opens
 /// after this interval. Earlier failed attempts retry no faster than `AUTH_MODELS_RETRY`.
 const AUTH_MODELS_FRESH: Duration = Duration::from_secs(600);
 const AUTH_MODELS_RETRY: Duration = Duration::from_secs(60);
 const CLOSE_ARM_WINDOW: Duration = Duration::from_secs(5);
+
+/// A result can already be in the window's FIFO when Settings changes a profile. Its
+/// cancellation token travels with the result, independent of any later reuse of the id.
+enum AuthRefresh {
+    Loading(CancelToken),
+    RetryAt(Instant),
+}
+
+impl Drop for AuthRefresh {
+    fn drop(&mut self) {
+        if let Self::Loading(cancel) = self {
+            cancel.cancel();
+        }
+    }
+}
+
+#[derive(Default)]
+struct AuthCatalogues(HashMap<String, AuthRefresh>);
+
+impl AuthCatalogues {
+    fn pause_for_edit(&mut self, id: &str) {
+        // Cancel on the form keeps the automatic catalogue and its existing timer. If a
+        // request was interrupted, the next picker open can retry it without a cooldown.
+        if let Some(state @ AuthRefresh::Loading(_)) = self.0.get_mut(id) {
+            *state = AuthRefresh::RetryAt(Instant::now());
+        }
+    }
+
+    fn invalidate(&mut self, id: &str) {
+        self.0.remove(id);
+    }
+
+    fn begin(&mut self, id: &str, saved: Option<&ConnectionConfig>, now: Instant) -> Option<CancelToken> {
+        match self.0.get(id) {
+            // A nonempty list loaded from Settings is authoritative. Only a catalogue that
+            // this window started from an empty list may keep refreshing on the picker timer.
+            None if saved.is_some_and(|config| !config.models.is_empty()) => return None,
+            Some(AuthRefresh::Loading(_)) => return None,
+            Some(AuthRefresh::RetryAt(at)) if now < *at => return None,
+            _ => {}
+        }
+        let cancel = CancelToken::new();
+        self.0.insert(id.to_owned(), AuthRefresh::Loading(cancel.clone()));
+        Some(cancel)
+    }
+
+    fn finish(&mut self, id: &str, cancel: &CancelToken, success: bool, now: Instant) -> bool {
+        if cancel.is_cancelled() {
+            return false;
+        }
+        let Some(state @ AuthRefresh::Loading(_)) = self.0.get_mut(id) else {
+            return false;
+        };
+        *state = AuthRefresh::RetryAt(now + if success { AUTH_MODELS_FRESH } else { AUTH_MODELS_RETRY });
+        true
+    }
+
+    fn apply(
+        &mut self,
+        cfg: &mut Config,
+        id: String,
+        service: &str,
+        cancel: &CancelToken,
+        result: Result<Vec<ModelEntry>, String>,
+    ) -> bool {
+        let discovered = result.unwrap_or_default();
+        if !self.finish(&id, cancel, !discovered.is_empty(), Instant::now()) || discovered.is_empty() {
+            return false;
+        }
+        let is_base = id == service;
+        let saved = cfg.connections.entry(id).or_insert_with(|| {
+            let mut config = ConnectionConfig::enabled();
+            config.service = (!is_base).then(|| service.to_owned());
+            config
+        });
+        let mut changed = if saved.models.is_empty() {
+            saved.models = discovered;
+            true
+        } else {
+            let changes = model_discovery::merge_models(&mut saved.models, &discovered);
+            changes.added > 0 || changes.updated > 0
+        };
+        if saved
+            .default_model
+            .as_deref()
+            .is_none_or(|model| model.trim().is_empty())
+            && let Some(first) = saved.models.first()
+        {
+            saved.default_model = Some(first.id.clone());
+            changed = true;
+        }
+        changed
+    }
+}
 
 fn header_crumb_galley(ctx: &Context, text: &str, palette: Palette, width: f32) -> Arc<egui::Galley> {
     let font = FontId::new(HEADER_CRUMB_SIZE, fonts::regular());
@@ -122,34 +234,32 @@ fn header_title_positions(title_x: f32, header_height: f32, crumb_height: f32) -
     )
 }
 
-/// Whether a close request must be held back for a second confirmation. All Windows close routes
-/// reach `App::confirm_close` through the native `WM_CLOSE`/`CloseRequested` gate, so this policy
-/// is shared rather than repeated in each title-bar button.
+/// All native close routes share the same confirmation window.
 fn close_should_wait(running: bool, armed_until: Option<Instant>, now: Instant) -> bool {
     running && !armed_until.is_some_and(|until| until > now)
 }
 
-/// The native caption regions of the title strip: everything except the controls the app has
-/// placed there. This is a guillotine subtraction, so the returned rectangles never overlap and
-/// any point in the strip is either in exactly one region or in an exclusion.
-fn titlebar_regions(strip: Rect, exclusions: &[Rect]) -> Vec<Rect> {
-    let mut regions = vec![strip];
+/// Subtract controls from the caption strip, keeping the drag regions disjoint.
+fn titlebar_regions(strip: Rect, exclusions: &[Rect], regions: &mut Vec<Rect>) {
+    regions.clear();
+    regions.push(strip);
     for exclusion in exclusions {
         let exclude = exclusion.intersect(strip);
         if !exclude.is_positive() {
             continue;
         }
-        let mut next = Vec::with_capacity(regions.len() + 3);
-        for region in regions {
-            if !region.intersects(exclude) {
-                next.push(region);
+        // Descending indices visit the previous pieces exactly once. Any piece moved
+        // into a removed slot has already been cut against this control.
+        for i in (0..regions.len()).rev() {
+            if !regions[i].intersect(exclude).is_positive() {
                 continue;
             }
+            let region = regions.swap_remove(i);
             if exclude.top() > region.top() {
-                next.push(Rect::from_min_max(region.min, Pos2::new(region.right(), exclude.top())));
+                regions.push(Rect::from_min_max(region.min, Pos2::new(region.right(), exclude.top())));
             }
             if exclude.bottom() < region.bottom() {
-                next.push(Rect::from_min_max(
+                regions.push(Rect::from_min_max(
                     Pos2::new(region.left(), exclude.bottom()),
                     region.max,
                 ));
@@ -158,25 +268,21 @@ fn titlebar_regions(strip: Rect, exclusions: &[Rect]) -> Vec<Rect> {
             let middle_bottom = exclude.bottom().min(region.bottom());
             if middle_bottom > middle_top {
                 if exclude.left() > region.left() {
-                    next.push(Rect::from_min_max(
+                    regions.push(Rect::from_min_max(
                         Pos2::new(region.left(), middle_top),
                         Pos2::new(exclude.left(), middle_bottom),
                     ));
                 }
                 if exclude.right() < region.right() {
-                    next.push(Rect::from_min_max(
+                    regions.push(Rect::from_min_max(
                         Pos2::new(exclude.right(), middle_top),
                         Pos2::new(region.right(), middle_bottom),
                     ));
                 }
             }
         }
-        regions = next;
     }
-    regions
-        .into_iter()
-        .filter(|region| region.width() > 0.5 && region.height() > 0.5)
-        .collect()
+    regions.retain(|region| region.width() > 0.5 && region.height() > 0.5);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -262,7 +368,10 @@ const SIDEBAR_HISTORY_HEADER_HEIGHT: f32 =
     SIDEBAR_HISTORY_BACK_HEIGHT + SIDEBAR_HISTORY_BACK_GAP + SIDEBAR_HISTORY_SEARCH_HEIGHT + SIDEBAR_HISTORY_SEARCH_GAP;
 /// A View all row and a period heading use the same fixed rhythm as a project row.
 const SIDEBAR_VIEW_ALL_HEIGHT: f32 = 30.0;
-const SIDEBAR_HISTORY_PERIOD_HEIGHT: f32 = 30.0;
+const SIDEBAR_HISTORY_PERIOD_HEIGHT: f32 = sidebar_history::PERIOD_HEIGHT;
+/// The band the session filter takes above the session list while it is open: the 6 px gap
+/// above its 30 px field and the 10 px gap between the field and the list.
+const FILTER_BAND: f32 = 46.0;
 
 /// A localized notice prefix followed by a system detail, joined with the language's punctuation.
 fn detail_text(language: Language, english: &str, chinese: &str, detail: &dyn std::fmt::Display) -> String {
@@ -282,9 +391,45 @@ struct HistoryLoading {
     rows: usize,
     bytes: u64,
     optimistic: Vec<ConvItem>,
+    /// The read in flight, if any. Moving to another session retires it: nobody will read its
+    /// answer, and the loader has a single slot that a superseded read would keep busy.
+    cancel: CancelToken,
+}
+
+/// The composer's stand-in text, kept across frames so a change dissolves instead of popping.
+#[derive(Clone, Default)]
+struct PlaceholderSwap {
+    galley: Option<Arc<egui::Galley>>,
+    previous: Option<Arc<egui::Galley>>,
+    changed: f64,
+}
+
+/// An Activity counter's number, kept across frames so a value change crossfades in place.
+#[derive(Clone, Default)]
+struct CountSwap {
+    count: Option<usize>,
+    previous: Option<usize>,
+    changed: f64,
+}
+
+#[derive(Default)]
+struct ViewPaths {
+    id: String,
+    images: PathBuf,
+    cwd: Option<PathBuf>,
+    terminal: String,
+    worktrees: PathBuf,
 }
 
 impl HistoryLoading {
+    /// Retire whatever is in flight: a new generation for the next read, and a cancellation for
+    /// the one running.
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.cancel.cancel();
+        self.cancel = CancelToken::new();
+    }
+
     fn begin(&mut self) -> Option<(u64, conversation::JournalCursor)> {
         if self.busy || !self.dirty || self.session.is_none() {
             return None;
@@ -328,6 +473,7 @@ struct Rewound {
     index: u32,
     draft: ComposerDraft,
     retry: bool,
+    restored_files: bool,
     warning: Option<String>,
 }
 
@@ -335,7 +481,7 @@ enum WorkerMessage {
     History(Box<HistoryLoaded>),
     Delegates(Vec<ActiveDelegate>),
     Event {
-        session_id: String,
+        session_id: Arc<str>,
         event: AgentEvent,
     },
     Done {
@@ -357,6 +503,7 @@ enum WorkerMessage {
     },
     AuthModels {
         connection_id: String,
+        cancel: CancelToken,
         result: Result<Vec<ModelEntry>, String>,
     },
 }
@@ -398,12 +545,14 @@ impl WorkerSender {
 }
 
 /// A background registry reader only wakes the window when delegate metadata changed.
-fn start_delegate_monitor(paths: Paths, tx: WorkerSender, stop: Arc<AtomicBool>) {
+fn start_delegate_monitor(paths: Paths, tx: WorkerSender) -> Sender<()> {
+    let (stop, stopped) = mpsc::channel();
     let _ = thread::Builder::new()
         .name("barehand-activity-monitor".into())
         .spawn(move || {
+            side_chat::clean_abandoned(&paths.root().join("side-chat"));
             let mut previous = Vec::new();
-            while !stop.load(Ordering::Acquire) {
+            loop {
                 if let Ok(mut delegates) = instance_cap::active_delegates(&paths) {
                     delegates.sort_by(|a, b| a.id.cmp(&b.id));
                     if delegates != previous {
@@ -413,9 +562,15 @@ fn start_delegate_monitor(paths: Paths, tx: WorkerSender, stop: Arc<AtomicBool>)
                         }
                     }
                 }
-                thread::sleep(Duration::from_secs(1));
+                if !matches!(
+                    stopped.recv_timeout(Duration::from_secs(1)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    break;
+                }
             }
         });
+    stop
 }
 
 /// Background helpers only need the final text.
@@ -425,14 +580,8 @@ impl StreamSink for IgnoreStreamText {
     fn on_text(&mut self, _delta: &str) {}
 }
 
-/// One small, tool-less auxiliary call (automatic title) on `model` at `effort`. Its tokens are
-/// intentionally not recorded in the run's token totals.
-///
-/// The one call an automatic conversation title makes: the default provider's default model, at
-/// that model's lowest reasoning effort. The title is a naming task, so it must cost the cheapest
-/// request the default model accepts, and it must not follow the conversation's own model - that
-/// model may be a reasoning heavyweight, may have changed, or may be gone by the time the first
-/// reply lands.
+/// Auto-titles use the default model's lowest effort, independent of the conversation.
+/// The auxiliary call contributes no tokens to the conversation's counters.
 struct AutoTitleTarget {
     connection_index: usize,
     model: String,
@@ -448,7 +597,7 @@ fn auto_title_target(connections: &[ResolvedConnection], config: &Config) -> Opt
     let offered = barehand_core::models::efforts_for_model(connection.style, &choice.model.efforts);
     Some(AutoTitleTarget {
         connection_index: choice.connection_index,
-        model: choice.reference.model.clone(),
+        model: choice.reference.model,
         effort: barehand_core::models::lowest_effort(&offered),
     })
 }
@@ -485,45 +634,33 @@ struct Toast {
     session: Option<String>,
 }
 
-/// Where a toast is drawn relative to its resting place: the reference's arrival is 10 points
-/// low at 96% with a slight overshoot, and its exit 4 points low at 98%.
-fn toast_arrival(toast: &Toast, now: Instant, animate: bool) -> egui::emath::TSTransform {
+/// Return offset, opacity and time to the next repaint. Sleep through the plateau;
+/// during either transition, opacity and position follow the same curve.
+fn toast_pose(toast: &Toast, now: Instant, animate: bool) -> (f32, egui::emath::TSTransform, Duration) {
+    let remaining = toast.until.saturating_duration_since(now);
     if !animate {
-        return egui::emath::TSTransform::IDENTITY;
+        return (1.0, egui::emath::TSTransform::IDENTITY, remaining);
     }
-    let remaining = toast.until.saturating_duration_since(now).as_secs_f32();
-    let leave = barehand_ui::motion::ENTER_SECONDS;
+    let leave = Duration::from_secs_f32(barehand_ui::motion::ENTER_SECONDS);
     if remaining < leave {
-        let out = 1.0 - remaining / leave;
-        return egui::emath::TSTransform {
+        let out = barehand_ui::motion::ease(1.0 - remaining.as_secs_f32() / leave.as_secs_f32());
+        let pose = egui::emath::TSTransform {
             scaling: 1.0 - 0.02 * out,
             translation: Vec2::new(0.0, 4.0 * out),
         };
+        return (1.0 - out, pose, Duration::ZERO);
     }
-    let arrive = barehand_ui::motion::toast_ease(
-        (now.saturating_duration_since(toast.started).as_secs_f32() / barehand_ui::motion::TOAST_SECONDS).min(1.0),
-    );
-    egui::emath::TSTransform {
-        scaling: 0.96 + 0.04 * arrive,
-        translation: Vec2::new(0.0, 10.0 * (1.0 - arrive)),
+    let enter = (now.saturating_duration_since(toast.started).as_secs_f32() / barehand_ui::motion::TOAST_SECONDS)
+        .clamp(0.0, 1.0);
+    if enter < 1.0 {
+        let arrive = barehand_ui::motion::toast_ease(enter);
+        let pose = egui::emath::TSTransform {
+            scaling: 0.96 + 0.04 * arrive,
+            translation: Vec2::new(0.0, 10.0 * (1.0 - arrive)),
+        };
+        return (arrive.clamp(0.0, 1.0), pose, Duration::ZERO);
     }
-}
-
-/// Fade paint only: toast hit boxes remain fixed and the long readable plateau sleeps.
-fn toast_frame(toast: &Toast, now: Instant, animate: bool) -> (f32, Duration) {
-    let remaining = toast.until.saturating_duration_since(now);
-    if !animate {
-        return (1.0, remaining);
-    }
-    let enter = Duration::from_secs_f32(barehand_ui::motion::ENTER_SECONDS);
-    let elapsed = now.saturating_duration_since(toast.started);
-    if elapsed < enter || remaining < enter {
-        let alpha = barehand_ui::motion::ease_out(elapsed.as_secs_f32() / enter.as_secs_f32())
-            * barehand_ui::motion::smoothstep(remaining.as_secs_f32() / enter.as_secs_f32());
-        (alpha, Duration::ZERO)
-    } else {
-        (1.0, remaining - enter)
-    }
+    (1.0, egui::emath::TSTransform::IDENTITY, remaining - leave)
 }
 
 fn dock_sidebar(width: f32, preferred: bool, drawer_open: bool) -> bool {
@@ -536,20 +673,64 @@ fn sidebar_slide_group() -> Id {
     Id::unique("sidebar-slide-group")
 }
 
-/// True when the pointer is over the main page, not a foreground sheet, menu or dialog.
-///
-/// Settings and the other overlays sit in a higher layer and own their pointer input. The log is
-/// drawn underneath them every frame, so it must not treat a click or wheel over an overlay as
-/// taking over the reading position (that could disarm follow or drop a reading anchor).
+/// The narrow overlay sidebar's layer. Its whole surface travels on the persistent layer
+/// transform, so hit testing and painting agree for the length of the slide.
+fn sidebar_overlay_layer() -> egui::LayerId {
+    egui::LayerId::new(egui::Order::Background, Id::unique("sidebar-overlay-layer"))
+}
+
+/// The docked sidebar's layer: the same persistent layer-transform treatment as the overlay, so
+/// its rows answer the pointer where they are painted while the dock slides in or out.
+fn sidebar_docked_layer() -> egui::LayerId {
+    egui::LayerId::new(egui::Order::Background, Id::unique("sidebar-docked-layer"))
+}
+
+/// AreaState otherwise keeps the hidden sidebar interactive for one more pass.
+fn hide_sidebar_layer(ctx: &Context, layer: egui::LayerId, rect: Rect) {
+    ctx.set_transform_layer(layer, egui::emath::TSTransform::IDENTITY);
+    let now_time = ctx.input(|input| input.time);
+    ctx.memory_mut(|memory| {
+        memory.areas_mut().set_state(
+            layer,
+            egui::AreaState {
+                pivot_pos: Some(rect.min),
+                pivot: egui::Align2::LEFT_TOP,
+                size: Some(Vec2::ZERO),
+                interactable: false,
+                last_became_visible_at: Some(now_time),
+            },
+        );
+    });
+}
+
+/// What keyboard focus lands on when the narrow overlay sidebar opens: its first navigation row.
+fn overlay_nav_focus_id() -> Id {
+    Id::unique("sidebar-new")
+}
+
+/// Resolve focus on the translated layer, not at the widget's settled position.
+fn focus_on_layer(ctx: &Context, id: Id, layer: egui::LayerId) -> bool {
+    let Some(response) = ctx.read_response(id) else {
+        return false;
+    };
+    ctx.widget_hits_at(response.rect.center())
+        .close
+        .iter()
+        .any(|widget| widget.id == id && widget.layer_id == layer)
+        || ctx.memory(|memory| {
+            memory
+                .area_rect(layer.id)
+                .is_some_and(|rect| rect.contains(response.rect.center()))
+        })
+}
+
+/// Hits on an overlay must not disarm the reading anchor underneath it.
 fn pointer_owns_main_layer(ctx: &Context, position: Pos2) -> bool {
     ctx.layer_id_at(position)
         .is_some_and(|layer| layer.order == egui::Order::Background)
 }
 
-/// The width an open Workbench drawer settles at for this window and sidebar.
-///
-/// The drawer is sized from the sidebar's settled width, not its animated width, so the drawer
-/// itself does not move while the sidebar slides.
+/// Size the drawer from the settled sidebar, never from an intermediate frame.
 fn drawer_settled_width(window_width: f32, sidebar_settled: f32, drawer_preferred: f32) -> f32 {
     if window_width <= 760.0 {
         window_width.min(640.0)
@@ -573,12 +754,8 @@ fn main_drawer_widths(window_width: f32, drawer_width: f32, sidebar_settled: f32
     (drawer_width, (main_right - sidebar_settled).max(0.0))
 }
 
-/// Reversible slide geometry for the Workbench drawer and the page beside it.
-///
-/// Returns `(main_right, drawer_translate_x)`. The drawer itself is painted at its settled rect
-/// `[window_right - target_width, window_right]` and shifted by `drawer_translate_x`, so its painted
-/// left edge always equals `main_right` on desktop: the Session Log / Composer right edge and the
-/// drawer's left edge travel as one seam with no gap, overlap or mid-frame jump.
+/// Return the main page's right edge and the drawer's translation. They move
+/// as a single seam while the drawer paints at its settled size.
 fn workbench_slide_geometry(window_right: f32, target_width: f32, progress: f32, narrow: bool) -> (f32, f32) {
     let p = progress.clamp(0.0, 1.0);
     if narrow {
@@ -588,13 +765,8 @@ fn workbench_slide_geometry(window_right: f32, target_width: f32, progress: f32,
     }
 }
 
-/// Composer `(x, width)` on a frame whose page rect is `main_rect` while its settled width is
-/// `measure_dock_w`. Width only changes if the settled column itself is narrower than the visible
-/// page (narrow screens); otherwise the box keeps its width and glides with the page centre.
-///
-/// While a slide is in flight the box keeps the width it wrapped at even when the page is already
-/// narrower: the departing drawer covers its right end, which is a slide, while clamping it to the
-/// moving page would rewrap the composer on every frame of the animation.
+/// Keep the composer's wrap width fixed throughout a slide. A closing drawer
+/// may briefly cover its right edge; clamping here would reflow it every frame.
 fn session_slide_dock(main_rect: Rect, measure_dock_w: f32, sliding: bool) -> (f32, f32) {
     let dock_w = if sliding {
         measure_dock_w
@@ -608,10 +780,16 @@ fn session_slide_dock(main_rect: Rect, measure_dock_w: f32, sliding: bool) -> (f
 struct ChipInfo {
     provider: String,
     model: String,
+    mark: Option<&'static str>,
+    context_window: Option<u32>,
     label: String,
     efforts: Vec<String>,
     effort: Option<String>,
+    effort_label: Option<String>,
     initial: String,
+    /// False when the conversation's saved model reference no longer resolves: the chip shows
+    /// the saved model as unavailable instead of presenting the default it also cannot use.
+    available: bool,
 }
 
 struct WorkerHandle {
@@ -626,32 +804,142 @@ enum Submitted {
     Queued(outbox::WaitingMessage),
 }
 
+/// A direct send borrows the editor. A queued send owns its removed head;
+/// a steer leaves its entry in the outbox until acknowledged.
+enum SendPrepKind {
+    Direct(Box<DirectSend>),
+    Queued(Box<QueuedSend>),
+    Steer(SteerSend),
+}
+
+impl SendPrepKind {
+    fn key(&self) -> &str {
+        match self {
+            Self::Direct(send) => send.draft(),
+            Self::Queued(send) => &send.meta.id,
+            Self::Steer(send) => &send.session_id,
+        }
+    }
+}
+
+struct DirectSend {
+    typed: String,
+    was_new: bool,
+    meta: SessionMeta,
+    choice: ModelChoice,
+    audio: Vec<attachments::PendingAudio>,
+    text: String,
+    input: DirectInput,
+}
+
+impl DirectSend {
+    fn draft(&self) -> &str {
+        if self.was_new {
+            self.meta.project.as_ref().map_or("", |_| self.meta.cwd.as_str())
+        } else {
+            &self.meta.id
+        }
+    }
+}
+
+/// A retry sends the rewound message, never the unrelated draft being edited beside it.
+enum DirectInput {
+    Composer,
+    /// The typed text already lives in DirectSend. Keep another copy only for commands or trimmed spaces.
+    Pending {
+        verbatim: Option<String>,
+        ids: Vec<u64>,
+    },
+    Retry(ComposerDraft),
+}
+
+struct QueuedSend {
+    message: outbox::WaitingMessage,
+    meta: SessionMeta,
+    choice: ModelChoice,
+}
+
+/// The outbox owns a FIFO slot immediately. The window keeps the original attachments
+/// until their names can be published together or the entire message returned unsent.
+struct QueueWrite {
+    session: String,
+    id: u64,
+    attachments: Vec<attachments::PendingAttachment>,
+    job: super::background::Worker<Result<SendPrepared, String>>,
+}
+
+struct SteerSend {
+    session_id: String,
+    message_id: u64,
+    supports_audio: bool,
+}
+
+/// Each job owns its receiver. Removing the job retires all of its results,
+/// even if the same draft starts another send before the worker returns.
+struct SendPrep {
+    kind: SendPrepKind,
+    job: super::background::Worker<Result<SendPrepared, String>>,
+}
+
+fn same_target(current: &SessionMeta, sent: &SessionMeta) -> bool {
+    current.id == sent.id
+        && current.interactive == sent.interactive
+        && current.cwd == sent.cwd
+        && current.provider == sent.provider
+        && current.model == sent.model
+        && current.effort == sent.effort
+        && current.connection == sent.connection
+}
+
 /// The running session owns a single live row across model calls. TurnStarted resets
 /// its per-call contents, not its lifetime or elapsed-time origin.
-fn apply_live_event(live: &mut HashMap<String, LiveTurn>, id: &str, event: &AgentEvent) {
+fn apply_live_event(live: &mut HashMap<String, LiveTurn>, id: &str, event: AgentEvent) {
     if let Some(turn) = live.get_mut(id) {
         turn.apply(event);
     }
 }
 
-/// How long a timeline jump keeps re-aiming its target before it trusts the layout.
-const TIMELINE_JUMP_MIN_SECONDS: f32 = 0.35;
-const TIMELINE_JUMP_MAX_SECONDS: f32 = 4.0;
+/// How long a reading jump keeps re-aiming its target before it trusts the layout.
+const READING_JUMP_MIN_SECONDS: f32 = 0.35;
+const READING_JUMP_MAX_SECONDS: f32 = 4.0;
+/// Frames a jump must spend at rest on an unchanged aim before it ends.
+const READING_JUMP_SETTLE_FRAMES: u8 = 3;
+/// Frames a jump waits for a row that has not been laid out yet (a culled page, a fold that is
+/// still opening) before it gives up.
+const READING_JUMP_WAIT_FRAMES: u8 = 30;
 /// How long a finished reply may wait for its persisted row before the old anchor is dropped.
 const FINISH_ANCHOR_MAX_SECONDS: f32 = 4.0;
 
-/// A timeline click that is still aiming at its destination. Images arriving above the target
-/// change its content position, so each frame re-checks where the item actually is.
-struct TimelineJump {
-    session: String,
-    index: usize,
-    started: Instant,
-    settled_frames: u8,
+/// What a reading jump was asked for.
+#[derive(Clone, Copy)]
+enum ReadingJumpKind {
+    /// A timeline tick: bring the item to the middle of the viewport.
+    Timeline { index: usize },
+    /// A find occurrence: centre the matched text, following it while a fold finishes opening.
+    Find { target: usize, ordinal: usize },
 }
 
-/// The reading position of a streaming reply that just finished. The old top is stored in content
-/// coordinates so a finished-history reload can be corrected without relying on the moving live
-/// "Working" line.
+/// Follow the target as image sizes and folds settle during a reading jump.
+struct ReadingJump {
+    session: String,
+    kind: ReadingJumpKind,
+    /// This jump's own motion id: a new jump must start from the reader's offset, never from the
+    /// resting place of the previous one.
+    id: Id,
+    /// The clock, fixed by the distance of the first aim so a refining aim cannot restart it.
+    seconds: f32,
+    /// The frame clock at the click, so a jump settles in frames and not in wall-clock time.
+    started: f64,
+    /// The offset the previous frame aimed at.
+    aim: Option<f32>,
+    settled_frames: u8,
+    /// Frames left to wait for the target row to be laid out.
+    frames_left: u8,
+    /// Whether the exact find text has been laid out at least once.
+    exact_seen: bool,
+}
+
+/// The live reply's last content-space position, independent of the Working row.
 struct FinishAnchor {
     session: String,
     final_text: String,
@@ -666,22 +954,11 @@ struct PendingFinalReply {
     persisted_finals_before: usize,
 }
 
-/// A find result that has scrolled to its item but is waiting a few frames for the target text to
-/// be laid out so it can centre the exact occurrence instead.
-struct FindScroll {
-    session: String,
-    target: usize,
-    ordinal: usize,
-    frames_left: u8,
-    last_y: Option<f32>,
-    stable_frames: u8,
-}
-
 struct TrayFileItem {
     id: u64,
     rect: Rect,
-    name: String,
-    small: String,
+    name: Arc<egui::Galley>,
+    small: Option<Arc<egui::Galley>>,
     card: bool,
     preview: Option<(egui::TextureId, Vec2)>,
 }
@@ -708,13 +985,65 @@ struct ComposerDraft {
     attachments: Vec<attachments::PendingAttachment>,
 }
 
+/// Unopened drafts keep their serialized file descriptions, not decoded images or GPU
+/// textures. The original descriptions survive a save or a shutdown during a read.
+#[derive(Default)]
+struct DraftFiles {
+    pending: HashMap<String, Vec<crate::drafts::StoredFile>>,
+    active: Option<(String, super::background::Worker<DraftRead>)>,
+    failed: Option<String>,
+}
+
+enum DraftRead {
+    Saved(Vec<attachments::PendingAttachment>),
+    Returned(HashMap<u64, Option<attachments::PendingKind>>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttachmentBlock {
+    Loading,
+    Missing,
+    Retry,
+}
+
+impl AttachmentBlock {
+    fn message(self, language: Language) -> &'static str {
+        match self {
+            Self::Loading => t(
+                language,
+                "Wait for attachments to finish loading.",
+                "请等待附件加载完成。",
+            ),
+            Self::Missing => t(
+                language,
+                "Remove the unavailable image before sending.",
+                "请先移除不可用的图片再发送。",
+            ),
+            Self::Retry => t(language, "Click to retry loading attachments.", "点击重新加载附件。"),
+        }
+    }
+}
+
 /// One outstanding durable write per window. Rapid view changes only dirty the latest
 /// state; they never queue entire stale copies of all drafts or race two atomic renames.
 #[derive(Default)]
 struct ProfileWrites {
     ui: bool,
     drafts: bool,
-    pending: Option<super::background::Worker<std::io::Result<()>>>,
+    drafts_on_disk: bool,
+    retry_ui_on_exit: bool,
+    derived: HashMap<String, session_index::DerivedMeta>,
+    config: bool,
+    open: bool,
+    writing_config: bool,
+    pending: Option<super::background::Worker<ProfileResult>>,
+}
+
+struct ProfileResult {
+    version: Option<crate::config_health::Version>,
+    config: Option<barehand_core::Result<()>>,
+    state: std::io::Result<()>,
+    editor: Option<std::io::Result<PathBuf>>,
 }
 
 struct TrayImageItem {
@@ -734,6 +1063,7 @@ struct ComposerLayout {
     tray: TrayLayout,
     tray_height: f32,
     text_height: f32,
+    placeholder: Option<(bool, Arc<egui::Galley>)>,
 }
 
 impl ComposerLayout {
@@ -750,9 +1080,7 @@ impl ComposerLayout {
     }
 }
 
-/// `#thumbs .file` uses `align-self: flex-end`, while file cards and image thumbs stay at the
-/// row's top. The row height is already included in the tray, so this only moves the chips
-/// inside their row.
+/// Bottom-align compact chips; keep image and file cards at the top of each row.
 fn align_tray_file_chips(files: &mut [TrayFileItem], images: &[TrayImageItem]) {
     let mut first = 0;
     let mut image = 0;
@@ -782,7 +1110,8 @@ fn align_tray_file_chips(files: &mut [TrayFileItem], images: &[TrayImageItem]) {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct SidebarSession {
     id: String,
     title: String,
@@ -794,6 +1123,47 @@ struct SidebarSession {
     pinned: bool,
 }
 
+impl SidebarSession {
+    fn update(&mut self, meta: &SessionMeta, status: RowStatus) {
+        self.id.clone_from(&meta.id);
+        if meta.title.trim().is_empty() {
+            "(no title)".clone_into(&mut self.title);
+        } else {
+            self.title.clone_from(&meta.title);
+        }
+        self.updated = meta.updated;
+        self.pinned = meta.pinned;
+        self.set_status(status);
+    }
+
+    fn set_status(&mut self, status: RowStatus) {
+        self.busy = status.busy;
+        self.unread = status.unread;
+        self.failed = status.failed;
+        self.draft = status.draft;
+    }
+
+    fn rank(&self) -> u8 {
+        if self.busy {
+            0
+        } else if self.unread {
+            1
+        } else if self.draft {
+            2
+        } else {
+            3
+        }
+    }
+
+    fn order(&self, other: &Self) -> std::cmp::Ordering {
+        self.rank()
+            .cmp(&other.rank())
+            .then_with(|| other.pinned.cmp(&self.pinned))
+            .then_with(|| other.updated.total_cmp(&self.updated))
+            .then_with(|| self.id.cmp(&other.id))
+    }
+}
+
 /// The live badges one conversation row carries.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct RowStatus {
@@ -803,9 +1173,8 @@ struct RowStatus {
     draft: bool,
 }
 
-/// Grouping/title copies are rebuilt only with the session index or project configuration.
-/// Badges are refreshed only when the set of live conversations changes, so a quiet frame costs
-/// nothing per row however many conversations the sidebar holds; sorting follows a ranking change.
+/// Rebuild groups on index or project changes. Badge updates only sort groups
+/// whose ranking changed; a selection change needs no re-sort.
 #[derive(Default)]
 struct SidebarRows {
     valid: bool,
@@ -816,15 +1185,15 @@ struct SidebarRows {
     pinned: Vec<SidebarSession>,
     loose: Vec<SidebarSession>,
     project_rows: Vec<Vec<SidebarSession>>,
-    /// The badge set the rows were last refreshed from.
-    status_key: Vec<(String, RowStatus)>,
+    loose_activity: (usize, usize),
+    selected: Option<String>,
+    selected_project: Option<usize>,
+    selected_row: Option<usize>,
+    /// Only rows with a live badge. Stable frames compare these entries without rebuilding a map.
+    status: HashMap<String, RowStatus>,
 }
 
-/// The sidebar list's painting surface: its ui, context, clipped painter and content column.
-///
-/// `now` is read once per painted frame rather than once per row: every session row shows a
-/// relative age, and the clock cannot change its answer meaningfully between two rows of the same
-/// frame.
+/// One clip, column and wall-clock sample per sidebar pass.
 struct SidebarCanvas<'a> {
     ui: &'a mut Ui,
     ctx: &'a Context,
@@ -840,12 +1209,25 @@ enum HistoryListRow<'a> {
     Session {
         row: &'a SidebarSession,
         current: bool,
+        period: sidebar_history::HistoryPeriod,
     },
     Project {
         project: &'a Project,
         here: bool,
         count: usize,
     },
+}
+
+/// Only the all-projects view selects a folder. In the compact view the open session owns the plate.
+enum ProjectHead {
+    Compact { open: bool },
+    Browse(usize),
+}
+
+enum Navigation {
+    New,
+    Search,
+    Activity,
 }
 
 /// Actions discovered while painting a history list. They are applied after the surface's marks so
@@ -860,81 +1242,105 @@ struct HistoryRowActions {
 }
 
 impl SidebarRows {
-    fn prepare(&mut self, sessions: &[SessionMeta], projects: &[Project], active: &HashMap<&str, RowStatus>) {
-        let mut rebuilt = false;
-        if !self.valid || self.projects != projects {
-            rebuilt = true;
-            self.projects = projects.to_vec();
+    fn history_sessions(&self, kind: PageKind, project: Option<&str>) -> Option<&[SidebarSession]> {
+        match kind {
+            PageKind::Conversations => Some(&self.loose),
+            PageKind::Projects => None,
+            PageKind::Sessions => {
+                let path = project?;
+                let index = self.projects.iter().position(|candidate| candidate.path == path)?;
+                Some(&self.project_rows[index])
+            }
+        }
+    }
+
+    fn group(&mut self, meta: &SessionMeta) -> &mut Vec<SidebarSession> {
+        if meta.pinned {
+            &mut self.pinned
+        } else if let Some(index) = display_project_index(meta, &self.projects) {
+            &mut self.project_rows[index]
+        } else {
+            &mut self.loose
+        }
+    }
+
+    fn changed(&mut self) {
+        self.selected = None;
+        self.selected_project = None;
+        self.selected_row = None;
+        self.loose_activity = conversations_activity(&self.loose);
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Reuse every unrelated title and group, including when a pin moves the updated row.
+    fn update_one(&mut self, meta: &SessionMeta) {
+        if !self.valid {
+            return;
+        }
+        let previous = std::iter::once(&mut self.pinned)
+            .chain(std::iter::once(&mut self.loose))
+            .chain(&mut self.project_rows)
+            .find_map(|group| group.iter().position(|row| row.id == meta.id).map(|i| group.remove(i)));
+        if !meta.archived {
+            let mut row = previous.unwrap_or_default();
+            row.update(meta, self.status.get(&meta.id).copied().unwrap_or_default());
+            let group = self.group(meta);
+            let index = group.partition_point(|item| item.order(&row).is_lt());
+            group.insert(index, row);
+        }
+        self.changed();
+    }
+
+    fn prepare(&mut self, sessions: &[SessionMeta], projects: &[Project], badges_changed: bool) {
+        let rebuild = !self.valid || self.projects != projects;
+        if rebuild {
+            projects.clone_into(&mut self.projects);
             self.pinned.clear();
             self.loose.clear();
-            self.project_rows = vec![Vec::new(); projects.len()];
-            let mut by_name = HashMap::with_capacity(projects.len());
-            let mut by_path = HashMap::with_capacity(projects.len());
-            for (i, project) in projects.iter().enumerate() {
-                by_name.entry(project.name.as_str()).or_insert(i);
-                by_path.entry(project.path.as_str()).or_insert(i);
+            self.project_rows.resize_with(projects.len(), Vec::new);
+            for group in &mut self.project_rows {
+                group.clear();
             }
             for session in sessions {
-                let row = SidebarSession {
-                    id: session.id.clone(),
-                    title: if session.title.trim().is_empty() {
-                        "(no title)".to_owned()
-                    } else {
-                        session.title.clone()
-                    },
-                    updated: session.updated,
-                    busy: false,
-                    unread: false,
-                    failed: false,
-                    draft: false,
-                    pinned: session.pinned,
-                };
-                if session.pinned {
-                    self.pinned.push(row);
-                    continue;
-                }
-                let group = session
-                    .project
-                    .as_deref()
-                    .and_then(|name| by_name.get(name))
-                    .or_else(|| by_path.get(session.cwd.as_str()));
-                if let Some(&index) = group {
-                    self.project_rows[index].push(row);
-                } else {
-                    self.loose.push(row);
-                }
+                let mut row = SidebarSession::default();
+                row.update(session, self.status.get(&session.id).copied().unwrap_or_default());
+                self.group(session).push(row);
             }
-            self.valid = false; // the rebuilt groups still need their initial sort
+        } else if !badges_changed {
+            return;
         }
-        let mut key: Vec<(String, RowStatus)> = active.iter().map(|(id, status)| ((*id).to_owned(), *status)).collect();
-        key.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let refresh = rebuilt || key != self.status_key;
-        self.status_key = key;
-        let mut changed = rebuilt;
-        if refresh || !self.valid {
-            changed = true;
-            for rows in std::iter::once(&mut self.pinned)
-                .chain(std::iter::once(&mut self.loose))
-                .chain(&mut self.project_rows)
-            {
-                let mut resort = !self.valid;
+        for rows in std::iter::once(&mut self.pinned)
+            .chain(std::iter::once(&mut self.loose))
+            .chain(&mut self.project_rows)
+        {
+            let mut resort = rebuild;
+            if !rebuild {
                 for row in rows.iter_mut() {
-                    let status = active.get(row.id.as_str()).copied().unwrap_or_default();
-                    resort |= (row.busy, row.unread, row.draft) != (status.busy, status.unread, status.draft);
-                    row.busy = status.busy;
-                    row.unread = status.unread;
-                    row.failed = status.failed;
-                    row.draft = status.draft;
-                }
-                if resort {
-                    sort_sidebar_sessions(rows);
+                    let rank = row.rank();
+                    row.set_status(self.status.get(&row.id).copied().unwrap_or_default());
+                    resort |= row.rank() != rank;
                 }
             }
+            if resort {
+                rows.sort_unstable_by(SidebarSession::order);
+            }
         }
-        if changed {
-            self.generation = self.generation.wrapping_add(1);
-        }
+        self.changed();
         self.valid = true;
+    }
+
+    fn select(&mut self, current: Option<&SessionMeta>) {
+        if self.selected.as_deref() == current.map(|meta| meta.id.as_str()) {
+            return;
+        }
+        self.selected = current.map(|meta| meta.id.clone());
+        self.selected_project = current.and_then(|meta| display_project_index(meta, &self.projects));
+        self.selected_row = current.filter(|meta| !meta.pinned).and_then(|meta| {
+            let group = self
+                .selected_project
+                .map_or(&self.loose, |index| &self.project_rows[index]);
+            group.iter().position(|row| row.id == meta.id)
+        });
     }
 }
 
@@ -990,9 +1396,8 @@ impl ConversationCache {
     }
 }
 
-/// A timeline is an overview, not another widget for every historical row. Keep the source indices
-/// once per snapshot and at most one clickable tick per twelve points of rail height. Weak ownership
-/// lets an optimistic user append modify a uniquely-owned snapshot without cloning its history.
+/// Retain at most one tick per twelve points of rail. A weak source lets
+/// optimistic appends mutate the history without copying every row.
 #[derive(Default)]
 struct TimelineCache {
     source: Weak<Vec<ConvItem>>,
@@ -1074,20 +1479,20 @@ pub struct App {
     icons: IconCache,
     brand: BrandCache,
     connections: Vec<ResolvedConnection>,
-    /// Sign-in providers whose live catalogue request is in flight.
-    auth_model_refreshing: HashSet<String>,
-    /// Last catalogue attempt per connection, including failed attempts.
-    auth_model_attempted_at: HashMap<String, Instant>,
-    /// Last successful catalogue refresh per connection.
-    auth_model_refreshed_at: HashMap<String, Instant>,
+    auth_catalogues: AuthCatalogues,
     engine: Option<ShellInstance>,
     sessions: Vec<SessionMeta>,
+    session_revision: u64,
+    initial_index: Option<InitialIndex>,
     delegates: Vec<ActiveDelegate>,
-    delegate_monitor_stop: Arc<AtomicBool>,
-    activity_details: HashMap<String, String>,
+    delegate_monitor_stop: Sender<()>,
+    activity_details: HashMap<String, TurnStatus>,
+    activity_badges: Option<overlays::ActivityIndex>,
+    navigation_keys: Option<[String; 2]>,
     sidebar_rows: SidebarRows,
     project_availability: super::background::Snapshot<HashSet<String>>,
     project_availability_key: Vec<Project>,
+    project_check: Option<ProjectCheck>,
     store: SessionStore,
     focused: bool,
     file_drag_active: bool,
@@ -1096,7 +1501,7 @@ pub struct App {
     slash: slash::State,
     /// Personal Markdown commands, independent of the current project.
     user_commands: super::background::Snapshot<Vec<user_commands::Command>>,
-    /// Side Chat output per composer key: `""` for the new conversation, otherwise the session id.
+    /// Side Chat follows the composer (session id, absolute project path, or blank draft).
     side_chats: HashMap<String, side_chat::Chat>,
     /// The single active Side Chat worker of each composer key.
     side_running: HashMap<String, u64>,
@@ -1109,10 +1514,16 @@ pub struct App {
     history_nav: Option<HistoryNav>,
     sent_history: Vec<String>,
     drafts: HashMap<String, ComposerDraft>,
+    draft_files: DraftFiles,
+    /// Selection and undo belong to the draft, not to the shared editor widget.
+    draft_edit_states: HashMap<String, egui::text_edit::TextEditState>,
+    /// None means the last owner was discarded; the empty key is the new draft.
+    composer_state_owner: Option<String>,
     profile_writes: ProfileWrites,
     ui_state: crate::ui_state::UiState,
     view_new: bool,
     view_session: Option<String>,
+    view_paths: ViewPaths,
     view_items: Arc<Vec<ConvItem>>,
     /// Bumped whenever the visible transcript content changes, so row layout fingerprints are
     /// computed for that revision rather than re-hashed on every idle frame.
@@ -1126,11 +1537,7 @@ pub struct App {
     timeline_cache: TimelineCache,
     conversation_ui: ConversationUiState,
     conversation_scroll_to_bottom: bool,
-    /// Whether the pending scroll to the latest row glides; opening a session jumps instead.
-    conversation_scroll_smooth: bool,
-    /// Whether the log was at its latest row on the previous frame, for the back-to-latest button
-    /// and the reply-finish anchor. Live follow itself is armed by the scroll area's own intent
-    /// state, so a 2 px slack here cannot re-arm a reader's manual scroll.
+    /// The two-pixel bottom tolerance drives the return button, not follow intent.
     conversation_at_bottom: bool,
     /// Last rendered log scroll offset, used to pin the viewport while a node expands.
     conversation_scroll_offset: f32,
@@ -1138,15 +1545,18 @@ pub struct App {
     conversation_scroll_override: Option<f32>,
     /// Screen rectangle of the log viewport in the previous frame.
     conversation_viewport: Option<Rect>,
-    timeline_jump: Option<TimelineJump>,
+    /// Content height of the log in the previous frame, for clamping a jump to what it can scroll.
+    conversation_content_height: f32,
+    reading_jump: Option<ReadingJump>,
     finish_anchor: Option<FinishAnchor>,
     pending_final: Option<PendingFinalReply>,
     find: find::State,
     find_source: Weak<Vec<ConvItem>>,
-    find_scroll: Option<FindScroll>,
     workers: HashMap<String, WorkerHandle>,
+    send_preps: Vec<SendPrep>,
     live: HashMap<String, LiveTurn>,
     waiting: HashMap<String, Vec<outbox::WaitingMessage>>,
+    queue_writes: Vec<QueueWrite>,
     waiting_expanded: HashSet<u64>,
     next_waiting_id: u64,
     worker_tx: WorkerSender,
@@ -1164,16 +1574,22 @@ pub struct App {
     sidebar_filter_last_query: String,
     sidebar_filter_rows: Vec<SidebarFilterSession>,
     sidebar_filter_projects: Vec<Project>,
+    /// The filter result list's own scroll offset and extent, and the query it belongs to.
+    /// A different query restarts the list at the top.
+    sidebar_filter_scroll: f32,
+    sidebar_filter_scroll_max: f32,
     sidebar_filter_project_source: Vec<Project>,
     sidebar_filter_search: HistorySearch,
     sidebar_history: SidebarHistory,
     palette_search: HistorySearch,
     model_picker_open: bool,
-    picker_catalogue: Option<Vec<model_picker::PickerModel>>,
+    picker_catalogue: Option<(Vec<model_picker::PickerModel>, model_picker::Filter)>,
+    model_chip: Option<(u64, ChipInfo)>,
     /// The last maximized state reported by the host; icon and click both use it.
     window_maximized: bool,
     /// Interactive controls inside the top strip; every other square is native title bar.
     titlebar_exclusions: Vec<Rect>,
+    titlebar_regions: Vec<Rect>,
     /// Windows "Always show scroll bars" accessibility preference, mirrored into the UI policy.
     scrollbars_always_visible: bool,
     scrollbars_checked: Option<Instant>,
@@ -1182,13 +1598,17 @@ pub struct App {
     /// The width the Workbench drawer last settled at while open. The exit slide keeps it, because
     /// the closed layout has no drawer width to recompute from.
     drawer_settled_width: f32,
-    /// The page width the Session Log and Composer wrapped at on the last frame no slide was in
-    /// flight. Slides pin it, so a toggle never rewraps the transcript on its first frame.
-    layout_main_width: f32,
+    /// Interpolate the log inset from the previous layout to the settled column.
+    /// Recentering in the moving viewport would overshoot the final position.
+    log_column_now: (f32, f32),
+    log_column_from: (f32, f32),
+    log_was_sliding: bool,
     /// Whether a sidebar or Workbench slide is still travelling this frame.
     slide_in_flight: bool,
     /// Set after a Close click while a task is running; a second click before it expires exits.
     close_armed_until: Option<Instant>,
+    /// Exit was confirmed, but a channel delivery has not yet been acknowledged on disk.
+    pub(super) closing: bool,
     model_search: String,
     model_search_focus: bool,
     next_model: Option<ModelRef>,
@@ -1210,8 +1630,11 @@ pub struct App {
     attention_reset: bool,
     focus_composer: bool,
     nav_open: bool,
+    /// Focus that belonged to the page before the narrow overlay took it, restored on close.
+    nav_focus_before: Option<egui::Id>,
     /// Startup recovery for an unreadable settings file, when that happened.
     config_recovery: Option<crate::config_health::Recovery>,
+    pub(super) config_version: crate::config_health::Version,
     config_error: Option<String>,
     /// A setup tile or settings row asking the window to open a service.
     pending_service: Option<&'static str>,
@@ -1220,11 +1643,13 @@ pub struct App {
     attachment_images: attachments::AttachmentImages,
     file_thumbnails: attachments::FileThumbnails,
     image_viewer: Option<image_viewer::ImageViewer>,
+    image_copy: Option<image_viewer::CopyJob>,
+    image_save: Option<image_viewer::SaveJob>,
     next_attachment_id: u64,
     pick_files_requested: bool,
     pick_project_folder_requested: bool,
     start_picked_project: bool,
-    pending_project: Option<String>,
+    pending_folder: Option<String>,
     welcome_picker: Option<welcome_picker::State>,
     command_palette: Option<overlays::PaletteState>,
     activity_open: bool,
@@ -1232,6 +1657,10 @@ pub struct App {
     archived_open: bool,
     archived_project: Option<(String, String)>,
     archive_rows: super::background::Snapshot<Vec<overlays::ArchiveRow>>,
+    /// Workers detaching a removed project's label from conversation metadata on disk. The scan
+    /// and the writes are theirs; the window only takes their results.
+    project_detach: Vec<super::background::Worker<(bool, Option<String>)>>,
+    link_reveals: Vec<super::background::Worker<Result<(), String>>>,
     menu: Option<overlays::MenuState>,
     context_menu: Option<ContextMenu>,
     context_focus_before: Option<egui::Id>,
@@ -1273,8 +1702,7 @@ impl App {
         config_recovery: Option<crate::config_health::Recovery>,
     ) -> Self {
         let store = SessionStore::new(paths.clone());
-        let mut sessions = store.list();
-        sessions.retain(|session| !session.archived);
+        let (sessions, initial_index) = InitialIndex::start(ctx, &store);
         let connections = resolve_connections(&cfg);
         let engine = shells::default_engine();
         let (tx, worker_rx) = mpsc::sync_channel(WORKER_QUEUE_LIMIT);
@@ -1283,8 +1711,7 @@ impl App {
             wake: Arc::default(),
             proxy,
         };
-        let delegate_monitor_stop = Arc::new(AtomicBool::new(false));
-        start_delegate_monitor(paths.clone(), worker_tx.clone(), Arc::clone(&delegate_monitor_stop));
+        let delegate_monitor_stop = start_delegate_monitor(paths.clone(), worker_tx.clone());
         let terminal_proxy = worker_tx.proxy.clone();
         let terminal_wake = Arc::clone(&worker_tx.wake);
         let workbench = workbench::Workbench::with_waker(Arc::new(move || {
@@ -1292,6 +1719,9 @@ impl App {
                 let _ = terminal_proxy.send_event(UserEvent::Agent);
             }
         }));
+        // The sidebar filter and the command palette search the same conversations: one corpus
+        // means a journal is read once for both, and once for every later query.
+        let search_corpus = Arc::new(SearchCorpus::default());
         let mut app = Self {
             cfg,
             paths,
@@ -1300,17 +1730,20 @@ impl App {
             icons: IconCache::new(),
             brand: BrandCache::new(),
             connections,
-            auth_model_refreshing: HashSet::new(),
-            auth_model_attempted_at: HashMap::new(),
-            auth_model_refreshed_at: HashMap::new(),
+            auth_catalogues: AuthCatalogues::default(),
             engine,
             sessions,
+            session_revision: 0,
+            initial_index,
             delegates: Vec::new(),
             delegate_monitor_stop,
             activity_details: HashMap::new(),
+            activity_badges: None,
+            navigation_keys: None,
             sidebar_rows: SidebarRows::default(),
             project_availability: super::background::Snapshot::default(),
             project_availability_key: Vec::new(),
+            project_check: None,
             store,
             focused: true,
             file_drag_active: false,
@@ -1320,16 +1753,21 @@ impl App {
             user_commands: super::background::Snapshot::default(),
             side_chats: HashMap::new(),
             side_running: HashMap::new(),
-            next_side_worker: 1,
+            // Avoid reusing a crashed worker's directory if Windows has recycled this PID.
+            next_side_worker: (now_unix() * 1_000_000.0) as u64,
             title_attempted: HashSet::new(),
             hooks_started: HashSet::new(),
             history_nav: None,
             sent_history: Vec::new(),
             drafts: HashMap::new(),
+            draft_files: DraftFiles::default(),
+            draft_edit_states: HashMap::new(),
+            composer_state_owner: Some(String::new()),
             profile_writes: ProfileWrites::default(),
             ui_state: crate::ui_state::UiState::default(),
             view_new: true,
             view_session: None,
+            view_paths: ViewPaths::default(),
             view_items: Arc::default(),
             view_items_revision: 0,
             current_index: std::cell::Cell::new(None),
@@ -1340,20 +1778,21 @@ impl App {
             timeline_cache: TimelineCache::default(),
             conversation_ui: ConversationUiState::default(),
             conversation_scroll_to_bottom: false,
-            conversation_scroll_smooth: true,
             conversation_at_bottom: true,
             conversation_scroll_offset: 0.0,
             conversation_scroll_override: None,
             conversation_viewport: None,
-            timeline_jump: None,
+            conversation_content_height: 0.0,
+            reading_jump: None,
             finish_anchor: None,
             pending_final: None,
             find: find::State::default(),
             find_source: Weak::new(),
-            find_scroll: None,
             workers: HashMap::new(),
+            send_preps: Vec::new(),
             live: HashMap::new(),
             waiting: HashMap::new(),
+            queue_writes: Vec::new(),
             waiting_expanded: HashSet::new(),
             next_waiting_id: 0,
             worker_tx,
@@ -1369,21 +1808,28 @@ impl App {
             sidebar_filter_last_query: String::new(),
             sidebar_filter_rows: Vec::new(),
             sidebar_filter_projects: Vec::new(),
+            sidebar_filter_scroll: 0.0,
+            sidebar_filter_scroll_max: 0.0,
             sidebar_filter_project_source: Vec::new(),
-            sidebar_filter_search: HistorySearch::default(),
+            sidebar_filter_search: HistorySearch::with_corpus(Arc::clone(&search_corpus)),
             sidebar_history: SidebarHistory::default(),
-            palette_search: HistorySearch::default(),
+            palette_search: HistorySearch::with_corpus(search_corpus),
             model_picker_open: false,
             picker_catalogue: None,
+            model_chip: None,
             window_maximized: false,
             titlebar_exclusions: Vec::new(),
+            titlebar_regions: Vec::new(),
             scrollbars_always_visible: false,
             scrollbars_checked: None,
             sidebar_overlay_progress: 0.0,
             drawer_settled_width: 0.0,
-            layout_main_width: 0.0,
+            log_column_now: (0.0, 0.0),
+            log_column_from: (0.0, 0.0),
+            log_was_sliding: false,
             slide_in_flight: false,
             close_armed_until: None,
+            closing: false,
             model_search: String::new(),
             model_search_focus: false,
             next_model: None,
@@ -1404,7 +1850,9 @@ impl App {
             attention_reset: false,
             focus_composer: true,
             nav_open: false,
+            nav_focus_before: None,
             config_recovery,
+            config_version: Default::default(),
             config_error: None,
             pending_service: None,
             composer_attachments: Vec::new(),
@@ -1412,11 +1860,13 @@ impl App {
             attachment_images: attachments::AttachmentImages::default(),
             file_thumbnails: attachments::FileThumbnails::default(),
             image_viewer: None,
+            image_copy: None,
+            image_save: None,
             next_attachment_id: 0,
             pick_files_requested: false,
             pick_project_folder_requested: false,
             start_picked_project: false,
-            pending_project: None,
+            pending_folder: None,
             welcome_picker: None,
             command_palette: None,
             activity_open: false,
@@ -1424,6 +1874,8 @@ impl App {
             archived_open: false,
             archived_project: None,
             archive_rows: Default::default(),
+            project_detach: Vec::new(),
+            link_reveals: Vec::new(),
             menu: None,
             context_menu: None,
             context_focus_before: None,
@@ -1444,12 +1896,10 @@ impl App {
             workbench,
             branch_chip: branch_chip::BranchChip::default(),
         };
-        app.load_drafts(ctx);
-        app.restore_draft();
+        app.load_drafts();
         app.load_ui_state();
         app.restore_last_view();
-        // Side chats are temporary by design; nothing from an earlier run is resumed.
-        let _ = std::fs::remove_dir_all(app.paths.root().join("side-chat"));
+        app.poll_draft_files(ctx);
         if let Some(recovery) = app.config_recovery.as_ref() {
             let message = if recovery.restore_error.is_some() {
                 "Settings recovered from the backup, but could not be written back. See Settings → About."
@@ -1469,7 +1919,7 @@ impl App {
         }
         // Sign-in providers do not ship built-in models. Start their catalogue requests while
         // the window is still starting, so the first model picker already has the account's list.
-        app.refresh_auth_models(false);
+        app.refresh_auth_models(None);
         app
     }
 
@@ -1490,6 +1940,7 @@ impl App {
 
     /// Remember the final window geometry and write the profile once.
     pub fn persist_window(&mut self, logical_size: Option<(f32, f32)>, position: Option<(i32, i32)>, maximized: bool) {
+        let previous = self.cfg.window.clone();
         if let Some((width, height)) = logical_size {
             self.cfg.window.width = width.round().max(1.0) as u32;
             self.cfg.window.height = height.round().max(1.0) as u32;
@@ -1500,44 +1951,99 @@ impl App {
         }
         self.cfg.window.maximized = maximized;
         self.cfg.window.clamp();
-        self.save_config();
-    }
-
-    fn save_config(&mut self) {
-        match crate::config_health::save(&self.cfg, &self.paths) {
-            Ok(()) => self.config_error = None,
-            Err(error) => self.config_error = Some(error.to_string()),
+        if self.cfg.window != previous {
+            self.save_config();
         }
     }
 
+    fn save_config(&mut self) {
+        self.model_chip = None;
+        self.navigation_keys = None;
+        if let Some(palette) = &mut self.command_palette {
+            palette.invalidate();
+        }
+        self.profile_writes.config = true;
+    }
+
     fn handle_shortcuts(&mut self, ctx: &Context, width: f32) {
-        let bindings = shortcuts::KeyBindings::from_config(&self.cfg.shortcuts);
-        let pressed = ctx.input_mut(|input| shortcuts::take_pressed(input, &bindings));
-        let ctrl_slash = ctx.input_mut(|input| {
-            input.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Slash))
-        });
-        let f2 = ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F2));
+        let Some((pressed, ctrl_slash, f2)) = ctx.input_mut(|input| {
+            if !input
+                .events
+                .iter()
+                .any(|event| matches!(event, egui::Event::Key { pressed: true, .. }))
+            {
+                return None;
+            }
+            let bindings = shortcuts::KeyBindings::from_config(&self.cfg.shortcuts);
+            Some((
+                shortcuts::take_pressed(input, &bindings),
+                input.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Slash)),
+                input.consume_key(egui::Modifiers::NONE, egui::Key::F2),
+            ))
+        }) else {
+            return;
+        };
         if ctrl_slash || f2 {
-            self.model_picker_open = false;
-            self.model_search_focus = false;
+            // Closing the picker by shortcut commits the staged choice, exactly like clicking
+            // away; only an explicit cancel discards it.
+            self.dismiss_model_picker();
         }
         match pressed {
             Some(action) => self.run_shortcut_action(action, width),
             None => {
                 if ctrl_slash {
                     self.pending_service = Some("shortcuts");
-                } else if f2 && let Some(id) = self.view_session.clone() {
-                    self.open_rename_dialog(&id);
+                } else if f2 {
+                    let focused = ctx.memory(|m| m.focused());
+                    if let Some(project) = self
+                        .cfg
+                        .projects
+                        .iter()
+                        .find(|p| focused == Some(sidebar_project_head_id(&p.path)))
+                    {
+                        if self.project_available(&project.path) {
+                            self.open_project_rename(&project.path.clone());
+                        }
+                    } else if let Some(id) = self.view_session.clone() {
+                        self.open_rename_dialog(&id);
+                    }
                 }
             }
         }
     }
 
+    /// Whether the docked sidebar is on screen at `width`. The preference alone is not the answer
+    /// while the drawer forces the sidebar into an overlay.
+    pub(super) fn sidebar_docked(&self, width: f32) -> bool {
+        dock_sidebar(width, self.cfg.window.sidebar_visible, self.workbench.open)
+    }
+
+    /// At intermediate widths, showing a sidebar requires closing the drawer first.
+    pub(super) fn show_sidebar(&mut self, width: f32) {
+        if self.sidebar_docked(width) {
+            return;
+        }
+        if self.workbench.open && width <= 1320.0 {
+            self.workbench.close();
+        }
+        self.cfg.window.sidebar_visible = true;
+        self.save_config();
+    }
+
+    /// "Toggle the sidebar", by what is on screen rather than by the preference.
+    pub(super) fn toggle_sidebar(&mut self, width: f32) {
+        if self.sidebar_docked(width) {
+            self.cfg.window.sidebar_visible = false;
+            self.save_config();
+        } else {
+            self.show_sidebar(width);
+        }
+    }
+
     fn run_shortcut_action(&mut self, action: shortcuts::ShortcutAction, width: f32) {
-        self.model_picker_open = false;
-        self.model_search_focus = false;
+        self.dismiss_model_picker();
         match action {
-            shortcuts::ShortcutAction::New => self.new_conversation(),
+            shortcuts::ShortcutAction::New => self.new_conversation_like_current(),
             shortcuts::ShortcutAction::Switcher => self.open_command_palette(),
             shortcuts::ShortcutAction::Settings => {
                 self.pending_service = Some("settings");
@@ -1550,9 +2056,12 @@ impl App {
             shortcuts::ShortcutAction::Sidebar => {
                 if width <= 760.0 {
                     self.nav_open = !self.nav_open;
+                    if self.nav_open {
+                        // The overlay takes focus off the composer so Enter cannot submit behind it.
+                        self.focus_composer = false;
+                    }
                 } else {
-                    self.cfg.window.sidebar_visible = !self.cfg.window.sidebar_visible;
-                    self.save_config();
+                    self.toggle_sidebar(width);
                 }
             }
             shortcuts::ShortcutAction::Files => self.workbench.show_files(),
@@ -1566,9 +2075,7 @@ impl App {
         }
     }
 
-    /// The in-conversation find bar: query field, match counter and previous/next/close. It
-    /// floats over the log's top-right corner, as the reference's does, so opening it never
-    /// moves the conversation.
+    /// The floating find bar never changes the log's layout.
     fn draw_find_bar(&mut self, ctx: &Context, top_left: Pos2, width: f32, palette: Palette) {
         let dark = self.dark;
         let arrival = barehand_ui::motion::Entrance::swift(Id::unique("find-bar"));
@@ -1590,7 +2097,13 @@ impl App {
         if let Some(layer) = layer {
             arrival.settle_layer(ctx, layer, Vec2::new(0.0, barehand_ui::motion::RISE_FROM));
         }
-        if close || ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        // A modal (Settings, the command palette, a dialog) owns Escape; the find bar sitting
+        // under it must not close behind it.
+        if close
+            || (!self.any_modal()
+                && self.context_menu.is_none()
+                && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
+        {
             self.find.close();
         }
     }
@@ -1609,12 +2122,8 @@ impl App {
             Id::unique("find-scope-hover"),
             scope_response.hovered() || scope_response.has_focus(),
         );
-        let scope_progress = motion::fraction_with(
-            &ctx,
-            Id::unique("find-scope-progress"),
-            if find.include_work { 1.0 } else { 0.0 },
-            0.26,
-        );
+        // The scope toggle is a control: it answers on the quick clock, like every other switch.
+        let scope_progress = motion::toggle(&ctx, Id::unique("find-scope-progress"), find.include_work);
         let scope_color = palette.muted.lerp_to_gamma(palette.ink, scope_hover);
         paint_find_scope_glyph(
             &ctx,
@@ -1717,106 +2226,74 @@ impl App {
 
     fn refresh_runtime(&mut self) {
         self.picker_catalogue = None;
+        self.model_chip = None;
         self.connections = resolve_connections(&self.cfg);
         self.engine = shells::default_engine();
     }
 
-    /// Keep sign-in providers' catalogues live. The picker calls this when it opens, the app
-    /// calls it once at startup and after an Auth connection changes; a returned list is merged
-    /// into the saved models and saved, so a later run already has the account's models.
-    fn refresh_auth_models(&mut self, force: bool) {
+    /// The picker reads the in-memory configuration, not the asynchronously written file.
+    /// Retire only the changed profile's request; another account can still finish normally.
+    fn refresh_connection(&mut self, id: &str) {
+        self.auth_catalogues.invalidate(id);
+        self.refresh_runtime();
+    }
+
+    fn refresh_auth_models(&mut self, only: Option<&str>) {
         let now = Instant::now();
-        let candidates: Vec<ResolvedConnection> = self
-            .connections
-            .iter()
-            .filter(|connection| {
-                connection.connected
-                    && matches!(connection.service.auth, ServiceAuth::OAuth)
-                    && model_discovery::supports(connection.service)
-            })
-            .cloned()
-            .collect();
-        for connection in candidates {
-            let id = connection.id.clone();
-            if self.auth_model_refreshing.contains(&id) {
+        for connection in self.connections.iter().filter(|connection| {
+            only.is_none_or(|id| id == connection.id)
+                && connection.connected
+                && matches!(connection.service.auth, ServiceAuth::OAuth)
+                && model_discovery::supports(connection.service)
+        }) {
+            let id = &connection.id;
+            let Some(cancel) = self.auth_catalogues.begin(id, self.cfg.connections.get(id), now) else {
                 continue;
-            }
-            if !force
-                && self
-                    .auth_model_attempted_at
-                    .get(&id)
-                    .is_some_and(|at| now.duration_since(*at) < AUTH_MODELS_RETRY)
-            {
-                continue;
-            }
-            let has_models = !connection.models.is_empty();
-            let fresh = self
-                .auth_model_refreshed_at
-                .get(&id)
-                .is_some_and(|at| now.duration_since(*at) < AUTH_MODELS_FRESH);
-            if !force && has_models && fresh {
-                continue;
-            }
-            self.auth_model_refreshing.insert(id.clone());
-            self.auth_model_attempted_at.insert(id.clone(), now);
+            };
             let tx = self.worker_tx.clone();
             let thread_id = id.clone();
+            let service = connection.service.id;
+            let stored = connection.api_key.clone();
             let spawn = thread::Builder::new()
                 .name("barehand-auth-models".into())
                 .spawn(move || {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let cancel = CancelToken::new();
-                        model_discovery::fetch_for_connection(&connection, &cancel)
+                        model_discovery::fetch_for_connection(service, &thread_id, stored.as_deref(), &cancel)
                     }))
                     .unwrap_or_else(|_| Err("the model list refresh stopped unexpectedly".to_owned()));
                     let _ = tx.send(WorkerMessage::AuthModels {
                         connection_id: thread_id,
+                        cancel,
                         result,
                     });
                 });
             if spawn.is_err() {
-                self.auth_model_refreshing.remove(&id);
+                self.auth_catalogues
+                    .0
+                    .insert(id.clone(), AuthRefresh::RetryAt(now + AUTH_MODELS_RETRY));
             }
         }
     }
 
-    fn apply_auth_models(&mut self, connection_id: String, result: Result<Vec<ModelEntry>, String>) {
-        self.auth_model_refreshing.remove(&connection_id);
-        let Ok(discovered) = result else {
-            return;
-        };
-        let Some(connection) = self
-            .connections
-            .iter()
-            .find(|connection| connection.id == connection_id)
-        else {
-            return;
-        };
-        let service = connection.service;
-        if service.auth != ServiceAuth::OAuth || !connection.connected {
+    fn apply_auth_models(
+        &mut self,
+        connection_id: String,
+        cancel: &CancelToken,
+        result: Result<Vec<ModelEntry>, String>,
+    ) {
+        if cancel.is_cancelled() {
             return;
         }
-        let is_base = connection_id == service.id;
-        let mut changed = false;
+        let Some(connection) = self.connections.iter().find(|connection| {
+            connection.id == connection_id && connection.service.auth == ServiceAuth::OAuth && connection.connected
+        }) else {
+            self.auth_catalogues.invalidate(&connection_id);
+            return;
+        };
+        if self
+            .auth_catalogues
+            .apply(&mut self.cfg, connection_id, connection.service.id, cancel, result)
         {
-            let saved = self.cfg.connections.entry(connection_id.clone()).or_insert_with(|| {
-                let mut config = ConnectionConfig::enabled();
-                config.service = (!is_base).then(|| service.id.to_owned());
-                config
-            });
-            changed |= model_discovery::merge_models(&mut saved.models, &discovered) > 0;
-            if saved
-                .default_model
-                .as_deref()
-                .is_none_or(|model| model.trim().is_empty())
-                && let Some(first) = saved.models.first()
-            {
-                saved.default_model = Some(first.id.clone());
-                changed = true;
-            }
-        }
-        self.auth_model_refreshed_at.insert(connection_id, Instant::now());
-        if changed {
             self.save_config();
             self.refresh_runtime();
         }
@@ -1865,9 +2342,7 @@ impl App {
         }
         if focused {
             self.scrollbars_checked = None;
-            // A pending request belongs to the time before this focus event. The window is
-            // already in front, so do not start a flash after returning; if one is still
-            // running (Informational flashes the tray until foreground), stop it.
+            // Discard stale taskbar attention requests when focus returns.
             self.request_attention = false;
             self.nav_open = false;
             if let Some(palette) = self.command_palette.as_mut() {
@@ -1886,6 +2361,7 @@ impl App {
                 && !self.manual_unread.contains(id)
                 && self.unread.remove(id)
             {
+                self.activity_details.remove(id);
                 self.persist_unread();
             }
             // egui drops text focus when the native window is deactivated. The new-conversation
@@ -1905,28 +2381,77 @@ impl App {
     pub fn shutdown(&mut self) {
         self.storage.invalidate();
         self.project_availability.invalidate();
-        self.delegate_monitor_stop.store(true, Ordering::Release);
+        let _ = self.delegate_monitor_stop.send(());
+        self.initial_index = None;
         self.sidebar_filter_search.invalidate();
         self.palette_search.invalidate();
-        for worker in self.workers.values() {
-            worker.cancel.cancel();
+        // A forced shutdown may bypass the normal file-operation close gate. Commit the
+        // reserved queue slots before snapshotting drafts, without dispatching any turns.
+        while !self.queue_writes.is_empty() {
+            let write = self.queue_writes.remove(0);
+            let result = write
+                .job
+                .finish_writer()
+                .unwrap_or_else(|| Err("The image writer stopped.".into()));
+            self.finish_queue_write(&write.session, write.id, write.attachments, result);
         }
+        // Return removed queue heads before snapshotting; direct sends still own their drafts.
+        for prep in std::mem::take(&mut self.send_preps) {
+            prep.job.cancel();
+            match prep.kind {
+                SendPrepKind::Queued(send) => {
+                    self.waiting.entry(send.meta.id).or_default().insert(0, send.message);
+                }
+                // Steering never takes ownership of the outbox entry until it is accepted.
+                SendPrepKind::Steer(_) => {}
+                SendPrepKind::Direct(send) => self.discard_direct_send(&send.meta.id, send.input),
+            }
+        }
+        // Persist queue entries by their stored names, without decoding media on exit.
+        let mut stored = self.stored_drafts();
+        for (session_id, messages) in std::mem::take(&mut self.waiting) {
+            let draft = stored.entry(session_id).or_default();
+            for message in messages {
+                // A steering message already handed to the running turn is on its way to the
+                // model; putting it in the draft as well would send it twice.
+                if message.mode != outbox::WaitingMode::Steer {
+                    append_waiting_stored(draft, message);
+                }
+            }
+        }
+        stored.retain(|_, draft| !draft.text.is_empty() || !draft.files.is_empty());
+        self.cancel_turns();
         self.workers.clear();
         let (_, empty_rx) = mpsc::channel();
         self.worker_rx = empty_rx; // disconnect blocked sends; do not wait for a UI that is exiting
-        for chat in self.side_chats.values() {
-            chat.cancel();
-        }
         self.side_chats.clear();
         self.side_running.clear();
         // An older rename cannot be allowed to overwrite the final profile on exit.
         if let Some(writer) = self.profile_writes.pending.take() {
-            writer.finish_writer();
+            if let Some(result) = writer.finish_writer() {
+                self.profile_writes.retry_ui_on_exit |= result.state.is_err();
+                if let Some(version) = result.version {
+                    self.config_version = version;
+                }
+                if let Some(config) = result.config {
+                    self.config_error = config.err().map(|e| e.to_string());
+                }
+            } else {
+                self.profile_writes.config |= self.profile_writes.writing_config;
+                self.profile_writes.retry_ui_on_exit = true;
+            }
         }
+        if self.profile_writes.config || self.config_error.is_some() {
+            let _ = self.config_version.save(&self.cfg, &self.paths);
+        }
+        let _ = session_index::save_derived(&self.store, std::mem::take(&mut self.profile_writes.derived));
         self.remember_view();
-        let _ = crate::ui_state::save(&self.ui_state_path(), &self.ui_state);
-        let _ = crate::drafts::save(&self.drafts_path(), &self.stored_drafts());
-        let _ = std::fs::remove_dir_all(self.paths.root().join("side-chat"));
+        if self.profile_writes.ui || self.profile_writes.retry_ui_on_exit {
+            let _ = crate::ui_state::save(&self.ui_state_path(), &self.ui_state);
+        }
+        if self.profile_writes.drafts_on_disk || self.profile_writes.retry_ui_on_exit || !stored.is_empty() {
+            let _ = crate::drafts::save(&self.drafts_path(), &stored);
+        }
     }
 
     /// Remove one composer's Side Chat state. An already-running worker keeps its `side_running`
@@ -1934,9 +2459,6 @@ impl App {
     fn clear_side_lane(&mut self, key: &str) {
         if let Some(chat) = self.side_chats.remove(key) {
             chat.cancel();
-            if let Some(dir) = &chat.temp_dir {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
     }
 
@@ -1944,11 +2466,7 @@ impl App {
     /// on screen; release the text of other inactive lanes. A running lane is left alone.
     fn release_inactive_side_chats(&mut self) {
         let current = self.draft_key();
-        for (key, chat) in &mut self.side_chats {
-            if key != &current {
-                chat.release_finished();
-            }
-        }
+        self.side_chats.retain(|key, chat| *key == current || chat.is_running());
     }
 
     /// The new-conversation composer became a real session: its Side Chat lane moves with it.
@@ -1986,82 +2504,65 @@ impl App {
             processed += 1;
             match message {
                 WorkerMessage::History(loaded) => self.finish_history(*loaded),
-                WorkerMessage::Delegates(delegates) => self.delegates = delegates,
+                WorkerMessage::Delegates(delegates) => {
+                    self.activity_badges = None;
+                    self.delegates = delegates;
+                }
                 WorkerMessage::Event { session_id, event } => {
-                    apply_live_event(&mut self.live, &session_id, &event);
-                    match event {
+                    let session_id = session_id.as_ref();
+                    match &event {
                         AgentEvent::InputAccepted => {
-                            if let Some(worker) = self.workers.get_mut(&session_id) {
+                            if let Some(worker) = self.workers.get_mut(session_id) {
                                 worker.unconfirmed = None;
                             }
                         }
                         AgentEvent::TurnStarted { .. } => {
-                            self.failed_sessions.remove(&session_id);
-                            if self.view_session.as_deref() == Some(session_id.as_str()) {
-                                let fresh_items = self.conversation_items(&session_id);
+                            self.failed_sessions.remove(session_id);
+                            if self.view_session.as_deref() == Some(session_id) {
+                                let fresh_items = self.conversation_items(session_id);
                                 self.replace_view_items(fresh_items);
                             }
                         }
                         AgentEvent::Notice { text } => {
-                            self.notice(&text);
+                            self.notice(text);
                         }
                         AgentEvent::UserSteer { id, .. } => {
-                            if let Some(waiting) = self.waiting.get_mut(&session_id) {
-                                waiting.retain(|message| message.id != id);
+                            if let Some(waiting) = self.waiting.get_mut(session_id) {
+                                waiting.retain(|message| message.id != *id);
                                 if waiting.is_empty() {
-                                    self.waiting.remove(&session_id);
+                                    self.waiting.remove(session_id);
                                 }
                             }
-                            self.waiting_expanded.remove(&id);
-                            if self.view_session.as_deref() == Some(session_id.as_str()) {
-                                let fresh_items = self.conversation_items(&session_id);
+                            self.waiting_expanded.remove(id);
+                            if self.view_session.as_deref() == Some(session_id) {
+                                let fresh_items = self.conversation_items(session_id);
                                 self.replace_view_items(fresh_items);
                             }
                         }
                         _ => {}
                     }
+                    apply_live_event(&mut self.live, session_id, event);
                 }
                 WorkerMessage::Done { session_id, outcome } => self.finish_turn(ctx, session_id, outcome),
                 WorkerMessage::SideEvent { side_id, event } => {
-                    let key = self
-                        .side_running
-                        .iter()
-                        .find(|(_, id)| **id == side_id)
-                        .map(|(key, _)| key.clone());
-                    if let Some(key) = key
-                        && let Some(chat) = self.side_chats.get_mut(&key)
-                        && chat.is_running()
+                    if let Some((key, _)) = self.side_running.iter().find(|(_, id)| **id == side_id)
+                        && let Some(chat) = self.side_chats.get_mut(key)
                     {
                         chat.apply_event(event);
                     }
                 }
-                WorkerMessage::SideDone { side_id, outcome } => {
-                    let key = self
-                        .side_running
-                        .iter()
-                        .find(|(_, id)| **id == side_id)
-                        .map(|(key, _)| key.clone());
-                    if let Some(key) = key {
-                        self.side_running.remove(&key);
-                        let current = self.draft_key();
-                        if let Some(chat) = self.side_chats.get_mut(&key) {
-                            chat.finish(outcome);
-                            if let Some(dir) = chat.take_temp_dir() {
-                                let _ = std::fs::remove_dir_all(dir);
-                            }
-                            if key != current {
-                                chat.release_finished();
-                            }
-                        }
-                    }
-                }
+                WorkerMessage::SideDone { side_id, outcome } => self.finish_side_turn(side_id, outcome),
                 WorkerMessage::TitleDone {
                     session_id,
                     expected_title,
                     title,
                 } => self.apply_auto_title(&session_id, &expected_title, title),
-                WorkerMessage::AuthModels { connection_id, result } => {
-                    self.apply_auth_models(connection_id, result);
+                WorkerMessage::AuthModels {
+                    connection_id,
+                    cancel,
+                    result,
+                } => {
+                    self.apply_auth_models(connection_id, &cancel, result);
                 }
             }
         }
@@ -2110,7 +2611,7 @@ impl App {
                 let mut guard = plugin.lock();
                 if !guard.selection_hit(&ctx, egui::PointerButton::Secondary, position) {
                     guard.clear_selection();
-                } else if position.y >= self.header_height() {
+                } else if position.y >= HEADER_HEIGHT {
                     // The labels materialize the text while drawing below.
                     guard.request_copy();
                     selection_click = Some(position);
@@ -2145,7 +2646,9 @@ impl App {
             self.attach_pasted_image(&ctx, image);
         }
         ui.painter().rect_filled(rect, 0.0, palette.bg);
-        if !self.any_modal() && !splash_gate.blocks_input && !self.workbench.terminal_focused() {
+        // The overlay sidebar owns keyboard focus while it is open; global shortcuts stay off
+        // until it is dismissed.
+        if !self.any_modal() && !self.nav_open && !splash_gate.blocks_input && !self.workbench.terminal_focused() {
             self.handle_shortcuts(&ctx, rect.width());
         }
         self.refresh_scrollbar_policy(ui.ctx());
@@ -2173,12 +2676,12 @@ impl App {
             if !self.any_modal() {
                 match barehand_platform::dialog::pick_folder("Add a project: a folder to work in") {
                     Ok(Some(path)) => {
-                        if open_after_pick {
-                            self.open_project_path(path);
+                        let action = if open_after_pick {
+                            ProjectAction::Open
                         } else {
-                            self.add_project_path(path);
-                        }
-                        ctx.request_repaint();
+                            ProjectAction::Add
+                        };
+                        self.check_project(&ctx, path, action);
                     }
                     Ok(None) => {}
                     Err(error) => self.notice(&error),
@@ -2188,8 +2691,7 @@ impl App {
         if !self.overlay_open()
             && let Some(service) = self.pending_service.take()
         {
-            self.model_picker_open = false;
-            self.model_search_focus = false;
+            self.dismiss_model_picker();
             match service {
                 "settings" => settings::open_default(self, &ctx),
                 "shortcuts" => settings::open_shortcuts(self, &ctx),
@@ -2230,26 +2732,49 @@ impl App {
             }
         }
         self.label_drag.after_layout(&ctx);
-        // A drop only inserts where a TextEdit owned the pointer (the composer, a settings
-        // input or a terminal). A drop on the transcript must not silently append to the
-        // composer, so clear any unclaimed payload rather than fall back window-wide.
+        // Consume drops only in the target editor; never forward unclaimed text to the composer.
         ctx.data_mut(|data| {
             data.remove_temp::<egui::text_selection::ExternalTextDrop>(egui::text_selection::external_text_drop_id());
         });
         overlays::draw(self, &ctx, rect);
         rewind_dialog::draw(self, &ctx, rect);
+        if let Some(job) = &self.image_copy
+            && let Some(result) = job.poll()
+        {
+            if let Some(viewer) = self.image_viewer.as_mut().filter(|viewer| job.belongs_to(viewer)) {
+                viewer.finished(result.map(|()| "Copied the image".into()));
+            } else if let Err(error) = result {
+                self.notice(&error);
+            } else {
+                self.notify_l("Copied the image", "图片已复制", 2.0, Some("check"));
+            }
+            self.image_copy = None;
+        }
+        if let Some(job) = &self.image_save
+            && let Some(result) = job.poll()
+        {
+            if let Some(viewer) = self.image_viewer.as_mut().filter(|viewer| job.belongs_to(viewer)) {
+                viewer.finished(result);
+            } else {
+                match result {
+                    Ok(message) => self.notify(message, 4.0, Some("check")),
+                    Err(error) => self.notice(&error),
+                }
+            }
+            self.image_save = None;
+        }
         let close_image_viewer = self
             .image_viewer
             .as_mut()
-            .is_some_and(|viewer| viewer.draw(&ctx, rect, self.palette));
+            .is_some_and(|viewer| viewer.draw(&ctx, rect, &mut self.image_copy, &mut self.image_save));
         if close_image_viewer {
             self.image_viewer = None;
         }
-        // Closed popovers and sheets keep their last painted frame for a short, eased exit. This
-        // runs after every foreground surface has painted, so a surface that closes in this frame
-        // is mirrored without a one-frame flash of the page underneath.
-        barehand_ui::motion::sweep_foreground(&ctx, rect);
+        // The text-drag ghost is a foreground surface and is painted before the sweep, like every
+        // other overlay: it arrives with `motion::appear` and its release is mirrored as an exit.
         self.draw_drag_ghost(&ctx, rect);
+        // Capture exits after every foreground layer has painted.
+        barehand_ui::motion::sweep_foreground(&ctx, rect);
         // Informational maps to the Windows tray flash (FLASHW_TRAY | FLASHW_TIMERNOFG):
         // the taskbar button flashes until the window comes forward, then the reset below stops it.
         if self.request_attention {
@@ -2275,24 +2800,72 @@ impl App {
         };
         self.draw_toasts(&ctx, rect);
         splash::draw(self, &ctx, rect);
-        if self.splash.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(16));
+        // Stop is the last Escape handler. Give completions, menus, IME and text
+        // fields the first chance to consume it, regardless of draw order.
+        if (self.current_running() || self.current_preparing())
+            && !self.any_modal()
+            && !self.model_picker_open
+            && !self.slash.is_active()
+            && !self.mention.is_active()
+            && ctx.input(|input| input.key_pressed(egui::Key::Escape))
+        {
+            self.stop_current();
         }
         self.brand.maintain(&ctx);
         self.flush_profile(&ctx);
     }
 
     fn draw(&mut self, ui: &mut Ui, rect: Rect) {
+        self.poll_initial_index();
         self.poll_storage(ui.ctx());
         self.poll_session_transfer();
         self.poll_rewind(ui.ctx());
-        self.poll_git_write();
+        self.poll_project_check(ui.ctx());
+        self.poll_git_write(ui.ctx());
+        self.poll_project_detach();
+        self.poll_link_reveals();
         match self.workbench.poll_restore() {
             Some(Err(error)) => self.notice(&error),
             Some(Ok(Some(summary))) => self.notify(summary, 5.0, Some("check")),
             _ => {}
         }
+        if let Some(outcome) = self.workbench.poll_save_copy() {
+            match outcome {
+                workbench::CopyOutcome::Saved { destination } => {
+                    let text = match self.cfg.language {
+                        barehand_core::config::Language::Chinese => {
+                            format!("已保存副本到 {}", destination.display())
+                        }
+                        barehand_core::config::Language::English => {
+                            format!("Saved a copy to {}", destination.display())
+                        }
+                    };
+                    self.notify(text, 4.0, Some("check"));
+                }
+                workbench::CopyOutcome::Failed {
+                    source,
+                    destination,
+                    error,
+                } => {
+                    let text = match self.cfg.language {
+                        barehand_core::config::Language::Chinese => {
+                            format!("无法将 {} 保存到 {}：{error}", source.display(), destination.display())
+                        }
+                        barehand_core::config::Language::English => {
+                            format!(
+                                "Could not save {} to {}: {error}",
+                                source.display(),
+                                destination.display()
+                            )
+                        }
+                    };
+                    self.notify(text, 5.0, None);
+                }
+            }
+        }
         self.poll_imports(ui.ctx());
+        self.poll_send_preps(ui.ctx());
+        self.poll_queue_writes(ui.ctx());
         self.refresh_user_commands(ui.ctx());
         self.titlebar_exclusions.clear();
         // Every text field uses one caret: a 2 px FreeHand-violet bar with rounded ends.
@@ -2307,11 +2880,7 @@ impl App {
         let narrow = width <= 760.0;
         let drawer_open = self.workbench.open;
         let sidebar_visible = dock_sidebar(width, self.cfg.window.sidebar_visible, drawer_open);
-        // The sidebar's edge and the page's animated left gutter use the same fraction. The log
-        // column wraps at the width the page settles at, so its rows shift/clip during the slide
-        // instead of reflowing; the title bar, timeline, composer, dock and hint travel with it.
-        // Hiding runs on a slower clock than showing so the page can follow the departing edge
-        // without snapping.
+        // Share one clock between the sidebar edge and the main page's left gutter.
         let sidebar_seconds = if sidebar_visible {
             barehand_ui::motion::CALM_SECONDS
         } else {
@@ -2326,10 +2895,12 @@ impl App {
             barehand_ui::motion::fraction_at_rest(&ctx, Id::unique("sidebar-dock-open"), sidebar_target);
         let sidebar_target_width = self.cfg.window.sidebar_width;
         let sidebar_layout_width = sidebar_target_width * sidebar_progress;
-        // The width the sidebar will settle at. The Workbench drawer is sized from this target
-        // rather than the animated fraction, so its own width does not move while the sidebar
-        // slides; the page below also uses this settled width for its wrapping.
+        // Wrap text at the settled width from the first frame of a slide.
         let sidebar_settled_width = if sidebar_visible { sidebar_target_width } else { 0.0 };
+        // A newly docked sidebar must release overlay focus and caption suppression.
+        if sidebar_visible {
+            self.nav_open = false;
+        }
         let overlay_target = self.nav_open && !sidebar_visible;
         let overlay_progress = barehand_ui::motion::fraction_with(
             &ctx,
@@ -2338,9 +2909,6 @@ impl App {
             barehand_ui::motion::CALM_SECONDS,
         );
         self.sidebar_overlay_progress = overlay_progress;
-        // Workbench open/close is one reversible eased clock on Barehand's CALM_SECONDS curve.
-        // Both the main page edge and the drawer travel on this progress; layout widths for text
-        // wrapping stay at the settled width so the Session Log and Composer never rewrap mid-slide.
         let drawer_target = if drawer_open { 1.0 } else { 0.0 };
         let workbench_progress = barehand_ui::motion::fraction_with(
             &ctx,
@@ -2350,9 +2918,7 @@ impl App {
         );
         let workbench_at_rest =
             barehand_ui::motion::fraction_at_rest(&ctx, Id::unique("workbench-dock-open"), drawer_target);
-        // An exit slide has no open layout to size the drawer from, so it keeps the width the
-        // drawer settled at. Recomputing it from the closed layout would collapse the drawer to
-        // zero on the click frame and the page would jump back with no animation at all.
+        // The closed layout has zero width. Keep the last open width for the exit slide.
         let drawer_target_width = if drawer_open {
             let drawer_width = drawer_settled_width(width, sidebar_settled_width, self.cfg.window.drawer_width);
             self.drawer_settled_width = drawer_width;
@@ -2362,19 +2928,9 @@ impl App {
         } else {
             self.drawer_settled_width
         };
-        let (_, settled_main_width) = main_drawer_widths(width, drawer_target_width, sidebar_settled_width);
-        // The Session Log and Composer wrap at the width the page settles at, but adopting that
-        // width on the first frame of a slide rewraps and recentres the whole transcript before
-        // the slide has moved a pixel. Pin the width the page last rested at while any slide is in
-        // flight and adopt the settled one when they all come to rest.
-        let layout_main_width = if sidebar_at_rest && workbench_at_rest {
-            self.layout_main_width = settled_main_width;
-            settled_main_width
-        } else if self.layout_main_width > 0.0 {
-            self.layout_main_width
-        } else {
-            settled_main_width
-        };
+        let settled_drawer_width = if drawer_open { drawer_target_width } else { 0.0 };
+        let (_, settled_main_width) = main_drawer_widths(width, settled_drawer_width, sidebar_settled_width);
+        let layout_main_width = settled_main_width;
         self.slide_in_flight = !(sidebar_at_rest && workbench_at_rest);
         let (main_right, drawer_translate_x) =
             workbench_slide_geometry(rect.right(), drawer_target_width, workbench_progress, narrow);
@@ -2382,7 +2938,7 @@ impl App {
             Pos2::new(sidebar_layout_width, 0.0),
             Pos2::new(main_right, rect.bottom()),
         );
-        let drawer_left = (!narrow && workbench_progress > 0.001).then_some(main_right);
+        let drawer_left = rect.right() - drawer_target_width * workbench_progress;
         let menu_weight = (1.0 - sidebar_progress).clamp(0.0, 1.0);
         self.draw_header(ui, main_rect, rect.right(), drawer_left, menu_weight);
 
@@ -2390,6 +2946,10 @@ impl App {
             // The drawer covers every pixel below the title bar. Do not register invisible
             // composer and log controls or spend frames laying them out underneath it.
             self.composer_card_top = None;
+            // The composer and its dock are not drawn under the drawer; a toast must not anchor
+            // to a card that is not there.
+            self.toast_dock_rect = None;
+            self.toast_back_latest_top = None;
         } else if self.view_new {
             if self.has_usable_model() {
                 self.draw_ready_welcome(ui, main_rect, layout_main_width);
@@ -2399,41 +2959,22 @@ impl App {
         } else {
             self.draw_session(ui, main_rect, layout_main_width);
         }
-        if sidebar_visible {
-            // The strip follows title-bar semantics; only its hide control is a client button.
-            self.titlebar_exclusions.push(Rect::from_min_size(
-                Pos2::new(sidebar_target_width - SIDEBAR_PAD - 30.0, (HEADER_HEIGHT - 30.0) * 0.5),
-                Vec2::new(30.0, 30.0),
-            ));
-        }
+        self.sidebar_brand_rect = None;
         if sidebar_progress > 0.01 {
-            // Translate the whole sidebar rather than revealing it through a shrinking clip. The
-            // page has already taken its target width; fading/moving the sidebar's own controls is
-            // the calm clock, and no log row re-wraps per frame. The overlay sidebar above uses the
-            // same mark/transform treatment.
-            let layer = ui.layer_id();
-            let mark = barehand_ui::motion::mark(ui.ctx(), layer);
-            self.draw_sidebar(ui, rect, sidebar_target_width);
-            if sidebar_progress < 1.0 {
-                barehand_ui::motion::transform_since(
-                    ui.ctx(),
-                    layer,
-                    mark,
-                    egui::emath::TSTransform::from_translation(egui::Vec2::new(
-                        -sidebar_target_width * (1.0 - sidebar_progress),
-                        0.0,
-                    )),
-                );
-            }
-        } else if !sidebar_visible {
-            self.sidebar_brand_rect = None;
+            self.draw_sidebar_layer(
+                ui,
+                sidebar_docked_layer(),
+                Rect::from_min_size(rect.min, Vec2::new(sidebar_target_width.max(1.0), rect.height())),
+                sidebar_progress,
+                sidebar_visible,
+            );
+        } else {
+            hide_sidebar_layer(&ctx, sidebar_docked_layer(), rect);
         }
         if narrow && workbench_progress > 0.001 && drawer_target_width < width {
-            // The narrow drawer is a fixed overlay: dim and dismiss it by clicking the page.
-            // The title bar stays out of the scrim: its window buttons must keep their native
-            // hover/click behavior and its color must match the drawer's tab bar.
+            // Keep native window controls outside the drawer's dismissal scrim.
             let scrim_rect = Rect::from_min_max(
-                Pos2::new(rect.left(), self.header_height()),
+                Pos2::new(rect.left(), HEADER_HEIGHT),
                 Pos2::new(rect.right() - drawer_target_width * workbench_progress, rect.bottom()),
             );
             ui.painter().rect_filled(
@@ -2444,41 +2985,37 @@ impl App {
             if drawer_open {
                 let scrim = ui.interact(scrim_rect, Id::unique("drawer-scrim"), Sense::click());
                 if scrim.clicked() {
-                    self.workbench.open = false;
+                    self.workbench.close();
                 }
             }
         }
         if drawer_open || workbench_progress > 0.001 {
-            // The drawer lives on its own layer at its settled rect and translates with one layer
-            // transform on the same clock as `main_rect.right()`. Its text never greys out during
-            // exit and `AreaState.interactable` makes the whole layer click-through while closing.
+            // Use separate tab and body scopes: a single hover target over the full drawer
+            // would mask the window controls on the layer below.
             let drawer_layer = egui::LayerId::new(egui::Order::Background, Id::unique("workbench-drawer-layer"));
             let drawer_rect = Rect::from_min_max(Pos2::new(rect.right() - drawer_target_width, 0.0), rect.max);
             let tabs_right = rect.right() - CAPTION_WIDTH - if narrow { PANEL_TOGGLE_SPACE + 4.0 } else { 0.0 };
-            ui.scope_builder(egui::UiBuilder::new().layer_id(drawer_layer), |ui| {
-                ui.set_clip_rect(drawer_rect);
-                workbench::draw(self, ui, drawer_rect, tabs_right);
-            });
-            if drawer_translate_x.abs() > 0.001 {
-                ctx.transform_layer_shapes_after_rounding(
-                    drawer_layer,
-                    egui::emath::TSTransform::from_translation(Vec2::new(drawer_translate_x, 0.0)),
-                );
-            }
+            workbench::draw(self, ui, drawer_rect, tabs_right, drawer_layer, drawer_translate_x);
+            // This transform affects hit testing as well as paint.
+            ctx.set_transform_layer(
+                drawer_layer,
+                egui::emath::TSTransform::from_translation(Vec2::new(drawer_translate_x, 0.0)),
+            );
             if let Some(selector) = self.workbench.selector_rect {
                 self.titlebar_exclusions
                     .push(selector.translate(Vec2::new(drawer_translate_x, 0.0)));
             }
-            let drawn_rect = drawer_rect.translate(Vec2::new(drawer_translate_x, 0.0));
             // Read clock time outside `memory_mut`: `memory_mut` and `input` both lock ContextImpl.
             let now_time = ctx.input(|i| i.time);
             ctx.memory_mut(|memory| {
                 memory.areas_mut().set_state(
                     drawer_layer,
                     egui::AreaState {
-                        pivot_pos: Some(drawn_rect.min),
+                        // AreaState lives in the layer's own coordinates; the layer transform put
+                        // it on screen.
+                        pivot_pos: Some(drawer_rect.min),
                         pivot: egui::Align2::LEFT_TOP,
-                        size: Some(drawn_rect.size()),
+                        size: Some(drawer_rect.size()),
                         interactable: drawer_open,
                         last_became_visible_at: Some(now_time),
                     },
@@ -2493,12 +3030,12 @@ impl App {
         }
         if overlay_progress > 0.001 {
             self.draw_sidebar_overlay(ui, rect, overlay_progress);
+        } else {
+            hide_sidebar_layer(&ctx, sidebar_overlay_layer(), rect);
         }
         self.finish_titlebar(&ctx, rect);
         if !sidebar_visible && !self.nav_open {
-            // The sidebar (or its narrow overlay) is leaving as one surface. Its own slide
-            // transforms already move the content with it; do not let the compact/history content
-            // start a free-standing exit ghost behind that departure.
+            // The whole sidebar is leaving; do not replay its children as separate ghosts.
             barehand_ui::motion::cancel_slides(&ctx, sidebar_slide_group());
         }
     }
@@ -2510,7 +3047,6 @@ impl App {
             || default_model(&self.connections, &self.cfg).is_some()
     }
 
-    // ---------------------------------------------------------------------------------------------
     // Conversations
 
     fn current_meta(&self) -> Option<&SessionMeta> {
@@ -2535,13 +3071,63 @@ impl App {
         {
             return Some(choice);
         }
-        if let Some(meta) = self.current_meta()
-            && let Some(reference) = meta.model_ref()
-            && let Ok(choice) = resolve_model(&self.connections, &reference)
-        {
-            return Some(choice);
+        if self.view_new {
+            // A new conversation has no saved reference: the default (or the person's staged
+            // pick) is the right model for it.
+            return default_model(&self.connections, &self.cfg);
         }
-        default_model(&self.connections, &self.cfg)
+        // An existing conversation dispatches strictly: a saved reference that no longer
+        // resolves is not silently replaced by another connection's default.
+        match self
+            .current_meta()
+            .map(|meta| session_choice(&self.connections, &self.cfg, meta))
+        {
+            Some(Ok(choice)) => Some(choice),
+            Some(Err(_)) | None => None,
+        }
+    }
+
+    /// The conversation's saved model reference when it cannot resolve to a usable model. The
+    /// composer chip shows it as unavailable rather than presenting a fallback as active.
+    fn unavailable_model(&self) -> Option<ModelRef> {
+        if self.view_new {
+            return None;
+        }
+        let meta = self.current_meta()?;
+        let reference = meta.model_ref()?;
+        resolve_model(&self.connections, &reference)
+            .is_err()
+            .then_some(reference)
+    }
+
+    /// A localized notice for a conversation whose saved model cannot be resolved. The
+    /// conversation keeps its own model; nothing is sent with a replacement until one is picked.
+    fn notice_unavailable_model(&mut self, reference: &ModelRef, retry: bool) {
+        let detail = match resolve_model(&self.connections, reference) {
+            Err(error) => error.to_string(),
+            Ok(_) => String::new(),
+        };
+        let reference_text = format!("{}/{}", reference.provider, reference.model);
+        let choose = t(
+            self.cfg.language,
+            " Pick another model in the composer to continue.",
+            "请在输入框中选择其他模型后继续。",
+        );
+        let message = match (self.cfg.language, retry) {
+            (Language::English, false) => {
+                format!("This conversation's model is no longer available ({reference_text}: {detail}).{choose}")
+            }
+            (Language::Chinese, false) => {
+                format!("此对话的模型已不可用（{reference_text}：{detail}）。请在输入框中选择其他模型后继续。")
+            }
+            (Language::English, true) => format!(
+                "This conversation's model is no longer available ({reference_text}: {detail}). Pick another model in the composer to retry."
+            ),
+            (Language::Chinese, true) => {
+                format!("此对话的模型已不可用（{reference_text}：{detail}）。请在输入框中选择其他模型后重试。")
+            }
+        };
+        self.notice(&message);
     }
 
     /// A short human label for a resolved model, used in model-switch notes and toasts.
@@ -2594,10 +3180,8 @@ impl App {
         })
     }
 
-    /// Hand the session's selected model to the running turn. False means no worker was running
-    /// (the saved session metadata is enough for the next message). A selection that cannot run
-    /// right now is not written into the turn: the running turn keeps its current model, and the
-    /// next queued message returns unsent when its turn is prepared.
+    /// Forward a usable selection to the running turn. An invalid target must not
+    /// replace its working model or silently redirect the next queued message.
     fn update_running_model(&self, session_id: &str, notice: Option<String>) -> Result<bool, String> {
         let Some(worker) = self.workers.get(session_id) else {
             return Ok(false);
@@ -2620,9 +3204,7 @@ impl App {
         Ok(true)
     }
 
-    /// After the session metadata changed, hand the session's selection to a running turn. A
-    /// real model switch records a yellow note at the next step; an effort-only change is applied
-    /// silently. The visible toast still answers the picker immediately.
+    /// Model changes get a journal note; effort-only changes are silent.
     fn deliver_running_model_change(&mut self, session_id: &str, previous_ref: Option<ModelRef>) {
         let new_choice = self
             .sessions
@@ -2653,9 +3235,7 @@ impl App {
         }
     }
 
-    /// Pin the connection settings a conversation is about to use. A conversation that already
-    /// runs on this connection keeps its snapshot; one that has none, or switched connections,
-    /// gets a fresh one so later profile edits only affect conversations started afterwards.
+    /// Keep a conversation's connection snapshot until it switches connections.
     fn capture_connection(&self, meta: &mut SessionMeta, choice: &ModelChoice) {
         let Some(connection) = self.connections.get(choice.connection_index) else {
             return;
@@ -2685,32 +3265,89 @@ impl App {
     }
 
     fn current_effort(&self) -> Option<String> {
-        self.effort_for_choice(self.current_model().as_ref())
+        self.effort_options(&self.current_model()?).1
     }
 
-    fn effort_for_choice(&self, choice: Option<&ModelChoice>) -> Option<String> {
-        if self.view_new
-            && let Some(effort) = self.next_effort.clone()
-        {
-            return normalized_effort(effort);
+    fn effort_options(&self, choice: &ModelChoice) -> (Vec<String>, Option<String>) {
+        let saved = if self.view_new {
+            self.next_effort.as_deref()
+        } else {
+            self.current_meta().and_then(|meta| meta.effort.as_deref())
+        };
+        fitted_effort(saved, &self.connections[choice.connection_index], choice, &self.cfg)
+    }
+
+    /// The chip is painted on every streaming frame. Keep only the displayed model;
+    /// the full picker catalogue is still released as soon as the popup closes.
+    fn take_model_chip(&mut self) -> Option<(u64, ChipInfo)> {
+        let key = egui::util::hash((
+            self.draft_id(),
+            self.session_revision,
+            &self.next_model,
+            &self.next_effort,
+        ));
+        if let Some(cached) = self.model_chip.take().filter(|(saved, _)| *saved == key) {
+            return Some(cached);
         }
-        self.current_meta()
-            .and_then(|meta| meta.effort.clone())
-            .or_else(|| {
-                let choice = choice?;
-                let connection = self.connections.get(choice.connection_index)?;
-                connection_default_effort(connection, &choice.reference.model)
-            })
-            .or_else(|| self.cfg.default_effort.clone())
-            .and_then(normalized_effort)
-    }
-
-    fn connection_efforts_for(&self, provider: &str, model: &ModelEntry) -> Vec<String> {
-        self.connections
-            .iter()
-            .find(|connection| connection.id == provider)
-            .map(|connection| barehand_core::models::efforts_for_model(connection.style, &model.efforts))
-            .unwrap_or_else(|| model.efforts.clone())
+        let (reference, label, service, efforts, effort, context_window, available) =
+            if let Some(choice) = self.current_model() {
+                let (efforts, effort) = self.effort_options(&choice);
+                let service = self.connections.get(choice.connection_index).map(|c| c.service);
+                let label = if choice.model.label.trim().is_empty() {
+                    choice.model.id
+                } else {
+                    choice.model.label
+                };
+                (
+                    choice.reference,
+                    label,
+                    service,
+                    efforts,
+                    effort,
+                    choice.model.context_window,
+                    true,
+                )
+            } else {
+                (
+                    self.unavailable_model()?,
+                    t(self.cfg.language, "Unavailable", "不可用").into(),
+                    None,
+                    Vec::new(),
+                    None,
+                    None,
+                    false,
+                )
+            };
+        let mark = model_picker::model_mark(&reference.model, &label)
+            .or_else(|| service_mark(service.map_or(reference.provider.as_str(), |s| s.id)));
+        let initial = if mark.is_none() {
+            service
+                .and_then(|s| s.name.chars().next())
+                .or_else(|| reference.provider.chars().next())
+                .map(|letter| letter.to_uppercase().collect())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let effort_label = effort
+            .as_deref()
+            .filter(|_| !efforts.is_empty())
+            .map(|effort| effort_label(effort, &efforts));
+        Some((
+            key,
+            ChipInfo {
+                provider: reference.provider,
+                model: reference.model,
+                mark,
+                context_window,
+                label,
+                initial,
+                efforts,
+                effort,
+                effort_label,
+                available,
+            },
+        ))
     }
 
     fn picker_models(&self) -> Vec<model_picker::PickerModel> {
@@ -2725,6 +3362,7 @@ impl App {
                     model_id: model.id.clone(),
                     label: model.label.clone(),
                     service_name: connection.label.clone(),
+                    service_id: connection.service.id,
                     efforts: barehand_core::models::efforts_for_model(connection.style, &model.efforts),
                 });
             }
@@ -2744,6 +3382,9 @@ impl App {
 
     fn remember_picker_model(&mut self, provider: &str, model_id: &str) {
         let recent = self.ui_state.recent_models.entry(provider.to_owned()).or_default();
+        if recent.first().is_some_and(|first| first == model_id) {
+            return;
+        }
         recent.retain(|id| id != model_id);
         recent.insert(0, model_id.to_owned());
         recent.truncate(8);
@@ -2751,14 +3392,6 @@ impl App {
     }
 
     fn apply_picker_choice(&mut self, choice: model_picker::PickerChoice, models: &[model_picker::PickerModel]) {
-        if let model_picker::PickerChoice::ToggleFavorite(index) = &choice {
-            if let Some(model) = models.get(*index) {
-                self.toggle_picker_favorite(&model.provider, &model.model_id);
-            }
-            self.model_search_focus = true;
-            return;
-        }
-        let staged = picker_choice_is_staged(&choice);
         match choice {
             model_picker::PickerChoice::Model(index) => {
                 let Some(picked) = models.get(index) else {
@@ -2769,61 +3402,40 @@ impl App {
                     .as_ref()
                     .and_then(|pending| pending.effort.clone())
                     .or_else(|| self.current_effort());
-                let fitted = fit_effort(effort, &picked.efforts);
+                let fitted = barehand_core::models::fit_effort_choice(effort.as_deref(), &picked.efforts);
                 self.pending_picker_model = Some(PendingPickerModel {
                     provider: picked.provider.clone(),
                     model: picked.model_id.clone(),
                     effort: fitted,
                 });
             }
-            model_picker::PickerChoice::Custom(model_id) => {
-                let model_id = model_id.trim().to_owned();
-                if model_id.is_empty() {
-                    return;
-                }
-                let provider = self
-                    .pending_picker_model
-                    .as_ref()
-                    .map(|pending| pending.provider.clone())
-                    .or_else(|| self.current_model().map(|choice| choice.reference.provider));
-                let Some(provider) = provider else {
-                    return;
-                };
-                let effort = self
-                    .pending_picker_model
-                    .as_ref()
-                    .and_then(|pending| pending.effort.clone())
-                    .or_else(|| self.current_effort());
-                let fitted = fit_effort(effort, &[]);
-                self.pending_picker_model = Some(PendingPickerModel {
-                    provider,
-                    model: model_id,
-                    effort: fitted,
-                });
-            }
             model_picker::PickerChoice::Effort(effort) => {
-                let model = self
-                    .pending_picker_model
-                    .as_ref()
-                    .map(|pending| (pending.provider.clone(), pending.model.clone()))
-                    .or_else(|| {
-                        self.current_model()
-                            .map(|choice| (choice.reference.provider, choice.reference.model))
+                if let Some(pending) = &mut self.pending_picker_model {
+                    pending.effort = Some(effort);
+                } else {
+                    let Some(reference) = self
+                        .current_model()
+                        .map(|choice| choice.reference)
+                        .or_else(|| self.unavailable_model())
+                    else {
+                        return;
+                    };
+                    self.pending_picker_model = Some(PendingPickerModel {
+                        provider: reference.provider,
+                        model: reference.model,
+                        effort: Some(effort),
                     });
-                let Some((provider, model)) = model else {
-                    return;
-                };
-                self.pending_picker_model = Some(PendingPickerModel {
-                    provider,
-                    model,
-                    effort: Some(effort),
-                });
+                }
             }
-            model_picker::PickerChoice::ToggleFavorite(_) => {}
+            model_picker::PickerChoice::ToggleFavorite(index) => {
+                if let Some(model) = models.get(index) {
+                    self.toggle_picker_favorite(&model.provider, &model.model_id);
+                }
+                // Reordering the list must not refocus and scroll the search field.
+                return;
+            }
         }
-        if staged {
-            self.model_search_focus = true;
-        }
+        self.model_search_focus = true;
     }
 
     /// Apply the picker's staged model/effort now that the person has dismissed its menu.
@@ -2831,8 +3443,21 @@ impl App {
         let Some(pending) = self.pending_picker_model.take() else {
             return;
         };
+        // A pending first message has no indexed session whose selection can be updated.
+        // Do not deliver it via a model different from the one now shown on the composer.
+        if self.view_new && self.current_preparing() {
+            self.cancel_direct_prep();
+            self.notice_l(
+                "Model selection changed. Send the draft again.",
+                "模型选择已更改，请重新发送草稿。",
+            );
+        }
         if let Some(session_id) = self.view_session.clone() {
-            let previous_ref = self.current_model().map(|choice| choice.reference);
+            // The saved reference (not a resolved fallback) is what changes against the pick.
+            let previous_ref = self
+                .current_model()
+                .map(|choice| choice.reference)
+                .or_else(|| self.unavailable_model());
             let Some(mut meta) = self.sessions.iter().find(|session| session.id == session_id).cloned() else {
                 return;
             };
@@ -2858,8 +3483,14 @@ impl App {
             }
             if let Some(slot) = self.sessions.iter_mut().find(|session| session.id == session_id) {
                 *slot = meta;
+                self.session_revision = self.session_revision.wrapping_add(1);
             }
             if busy {
+                // A prepared insertion still belongs to the old model. Keep its
+                // outbox entry intact for an explicit retry on the new target.
+                if model_changed {
+                    self.cancel_steer_preps(&session_id);
+                }
                 self.deliver_running_model_change(&session_id, previous_ref);
             }
             self.remember_picker_model(&pending.provider, &pending.model);
@@ -2879,6 +3510,11 @@ impl App {
             .is_some_and(|id| self.workers.contains_key(id))
     }
 
+    /// Whether the composer's current draft has a direct send waiting on the media worker.
+    fn current_preparing(&self) -> bool {
+        self.direct_prep_for(self.draft_id())
+    }
+
     fn replace_view_items(&mut self, items: Arc<Vec<ConvItem>>) {
         self.view_items = items;
         self.bump_view_items_revision();
@@ -2888,15 +3524,37 @@ impl App {
         self.view_items_revision = self.view_items_revision.wrapping_add(1);
     }
 
-    fn reload_sessions(&mut self) {
-        self.sessions = self.store.list();
-        self.sessions.retain(|session| !session.archived);
-        self.invalidate_session_index();
+    fn reload_session(&mut self, id: &str) {
+        if let Ok(meta) = self.store.load(id) {
+            self.index_session(meta);
+        }
+    }
+
+    fn poll_initial_index(&mut self) {
+        let Some(index) = &self.initial_index else { return };
+        match index.job.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.notice_l("The conversation index could not be loaded.", "无法加载对话索引。");
+            }
+            Ok(scanned) => {
+                index.merge(&mut self.sessions, scanned);
+                self.prune_unread();
+                self.invalidate_session_index();
+            }
+        }
+        self.initial_index = None;
     }
 
     fn invalidate_session_index(&mut self) {
-        self.archive_rows.invalidate();
         self.sidebar_rows.valid = false;
+        self.invalidate_session_queries();
+    }
+
+    fn invalidate_session_queries(&mut self) {
+        self.session_revision = self.session_revision.wrapping_add(1);
+        self.activity_badges = None;
+        self.archive_rows.invalidate();
         self.sidebar_filter_last_query.clear();
         self.sidebar_filter_search.invalidate();
         self.palette_search.invalidate();
@@ -2904,8 +3562,14 @@ impl App {
 
     /// Publish the snapshot just saved, without opening and parsing it again.
     fn index_session(&mut self, meta: SessionMeta) {
+        if meta.archived
+            && let Some(index) = &mut self.initial_index
+        {
+            index.removed.insert(meta.id.clone());
+        }
+        self.sidebar_rows.update_one(&meta);
         update_session_index(&mut self.sessions, meta);
-        self.invalidate_session_index();
+        self.invalidate_session_queries();
     }
 
     fn notify(&mut self, text: impl Into<String>, seconds: f32, mark: Option<&'static str>) {
@@ -2938,244 +3602,50 @@ impl App {
 
     /// A notice whose wording follows the interface language.
     fn notice_l(&mut self, english: &'static str, chinese: &'static str) {
-        let text = match self.cfg.language {
-            Language::Chinese => chinese,
-            Language::English => english,
-        };
-        self.notice(text);
+        self.notice(t(self.cfg.language, english, chinese));
     }
 
     /// A notice whose prefix follows the interface language, followed by a system detail.
     fn notice_with(&mut self, english: &'static str, chinese: &'static str, detail: impl std::fmt::Display) {
-        let text = detail_text(self.cfg.language, english, chinese, &detail);
-        self.notice(&text);
+        self.notify(detail_text(self.cfg.language, english, chinese, &detail), 4.0, None);
     }
 
     /// A toast whose wording follows the interface language.
     fn notify_l(&mut self, english: &'static str, chinese: &'static str, seconds: f32, mark: Option<&'static str>) {
-        let text = match self.cfg.language {
-            Language::Chinese => chinese,
-            Language::English => english,
-        };
-        self.notify(text, seconds, mark);
+        self.notify(t(self.cfg.language, english, chinese), seconds, mark);
     }
 
-    fn remember_sent(&mut self, text: &str) {
+    fn remember_sent(&mut self, text: String) {
         if text.is_empty() {
             return;
         }
-        self.sent_history.retain(|entry| entry != text);
-        self.sent_history.push(text.to_owned());
+        self.sent_history.retain(|entry| entry != &text);
+        self.sent_history.push(text);
         if self.sent_history.len() > 100 {
             let overflow = self.sent_history.len() - 100;
             self.sent_history.drain(..overflow);
         }
     }
 
-    fn draft_id(&self) -> &str {
-        if self.view_new {
-            ""
-        } else {
-            self.view_session.as_deref().unwrap_or_default()
-        }
-    }
-
-    fn draft_key(&self) -> String {
-        self.draft_id().to_owned()
-    }
-
-    fn drafts_path(&self) -> PathBuf {
-        self.paths.root().join("drafts.json")
-    }
-
-    fn has_draft(&self, id: &str) -> bool {
-        if self.view_session.as_deref() == Some(id)
-            && (!self.composer.trim().is_empty() || !self.composer_attachments.is_empty())
-        {
-            return true;
-        }
-        self.drafts
-            .get(id)
-            .is_some_and(|draft| !draft.text.trim().is_empty() || !draft.attachments.is_empty())
-    }
-
-    /// Move the active composer into the draft store, leaving it empty.
-    fn stash_draft(&mut self) {
-        let key = self.draft_key();
-        let text = std::mem::take(&mut self.composer);
-        let attachments = std::mem::take(&mut self.composer_attachments);
-        if text.is_empty() && attachments.is_empty() {
-            self.drafts.remove(&key);
-        } else {
-            self.drafts.insert(key, ComposerDraft { text, attachments });
-        }
-        self.history_nav = None;
-    }
-
-    /// Put the target conversation's draft back in the composer.
-    fn restore_draft(&mut self) {
-        let key = self.draft_key();
-        if let Some(draft) = self.drafts.remove(&key) {
-            self.composer = draft.text;
-            self.composer_attachments = draft.attachments;
-        } else {
-            self.composer.clear();
-            self.composer_attachments.clear();
-        }
-        self.history_nav = None;
-    }
-
-    fn load_drafts(&mut self, ctx: &Context) {
-        for (key, stored) in crate::drafts::load(&self.drafts_path()) {
-            let images = self.store.files(&key).ok().map(|files| files.images());
-            if let Some(draft) = restore_stored_draft(
-                stored,
-                &mut self.next_attachment_id,
-                images.as_deref().map(|dir| (ctx, dir)),
-            ) {
-                self.drafts.insert(key, draft);
-            }
-        }
-    }
-
-    fn persist_drafts(&mut self) {
-        self.profile_writes.drafts = true;
-    }
-
-    /// Snapshot the store plus the active composer without copying image bytes.
-    fn stored_drafts(&self) -> HashMap<String, crate::drafts::StoredDraft> {
-        let mut stored = HashMap::with_capacity(self.drafts.len());
-        let active = self.draft_id();
-        for (key, draft) in &self.drafts {
-            if key == active {
-                continue;
-            }
-            if let Some(snapshot) = store_draft(&draft.text, &draft.attachments) {
-                stored.insert(key.clone(), snapshot);
-            }
-        }
-        if let Some(snapshot) = store_draft(&self.composer, &self.composer_attachments) {
-            stored.insert(active.to_owned(), snapshot);
-        }
-        stored
-    }
-
-    fn ui_state_path(&self) -> PathBuf {
-        self.paths.root().join("ui.json")
-    }
-
-    fn load_ui_state(&mut self) {
-        self.ui_state = crate::ui_state::load(&self.ui_state_path());
-        self.folded_conversations = self.ui_state.folded_conversations;
-        let known: HashSet<_> = self.sessions.iter().map(|s| s.id.as_str()).collect();
-        self.manual_unread = self
-            .ui_state
-            .manual_unread
-            .iter()
-            .filter(|id| known.contains(id.as_str()))
-            .cloned()
-            .collect();
-        self.unread = self
-            .ui_state
-            .unread
-            .iter()
-            .filter(|id| known.contains(id.as_str()))
-            .cloned()
-            .collect();
-        self.unread.extend(self.manual_unread.iter().cloned());
-    }
-
-    fn save_ui_state(&mut self) {
-        self.profile_writes.ui = true;
-    }
-
-    fn flush_profile(&mut self, ctx: &Context) {
-        if let Some(job) = &self.profile_writes.pending {
-            match job.try_recv() {
-                Err(mpsc::TryRecvError::Empty) => return,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.notice_l("The profile writer stopped.", "用户数据保存线程已停止。")
-                }
-                Ok(Err(error)) => {
-                    self.notice_with("Could not save window state or drafts", "无法保存窗口状态或草稿", error)
-                }
-                Ok(Ok(())) => {}
-            }
-            self.profile_writes.pending = None;
-        }
-        if !self.profile_writes.ui && !self.profile_writes.drafts {
-            return;
-        }
-        let ui = std::mem::take(&mut self.profile_writes.ui).then(|| (self.ui_state_path(), self.ui_state.clone()));
-        let drafts =
-            std::mem::take(&mut self.profile_writes.drafts).then(|| (self.drafts_path(), self.stored_drafts()));
-        let writer = super::background::Worker::spawn(ctx, "barehand-profile", move |_, sender| {
-            // Try both files independently; a failure writing one must not discard the other.
-            let ui = ui.map_or(Ok(()), |(path, state)| crate::ui_state::save(&path, &state));
-            let drafts = drafts.map_or(Ok(()), |(path, stored)| crate::drafts::save(&path, &stored));
-            let _ = sender.send(ui.and(drafts));
-        });
-        match writer {
-            Ok(job) => self.profile_writes.pending = Some(job),
-            Err(error) => self.notice_with("Could not start the profile writer", "无法启动用户数据保存线程", error),
-        }
-    }
-
-    fn persist_unread(&mut self) {
-        let mut unread: Vec<String> = self.unread.iter().cloned().collect();
-        unread.sort();
-        self.ui_state.unread = unread;
-        let mut manual: Vec<String> = self.manual_unread.iter().cloned().collect();
-        manual.sort();
-        self.ui_state.manual_unread = manual;
-        self.save_ui_state();
-    }
-
-    /// Explicit "Mark as unread": the row stays unread until the conversation is opened again or
-    /// the person sends into it, unlike an automatic completion reminder that focus can clear.
-    fn mark_session_unread(&mut self, id: &str) {
-        self.unread.insert(id.to_owned());
-        self.manual_unread.insert(id.to_owned());
-        self.persist_unread();
-    }
-
-    /// Opening, sending, archiving or deleting a conversation reviews its reminder.
-    fn clear_session_unread(&mut self, id: &str) -> bool {
-        self.unread.remove(id) | self.manual_unread.remove(id)
-    }
-
-    /// Remember which conversation (or which new-conversation folder) the person is looking at.
-    fn remember_view(&mut self) {
-        self.ui_state.last_session = if self.view_new { None } else { self.view_session.clone() };
-        self.ui_state.last_folder = self.current_working_directory();
-        self.persist_unread();
-    }
-
-    fn restore_last_view(&mut self) {
-        if let Some(id) = self.ui_state.last_session.clone()
-            && self.sessions.iter().any(|session| session.id == id)
-        {
-            self.open_session(&id);
-            return;
-        }
-        if let Some(folder) = self.ui_state.last_folder.clone()
-            && let Some(name) = project_name_for_folder(&self.cfg.projects, &folder)
-        {
-            self.pending_project = Some(name);
-        }
-        self.ui_state.last_session = None;
-    }
-
     fn new_conversation(&mut self) {
+        self.new_conversation_with_project(None);
+    }
+
+    fn new_conversation_with_project(&mut self, folder: Option<String>) {
+        self.keep_project_in_sidebar();
+        self.dismiss_model_picker();
         self.discard_pending_final();
         self.clear_reading_state();
+        // A direct send from the draft being left is no longer the current draft.
+        self.cancel_direct_prep();
         self.stash_draft();
         self.attachment_images.clear();
         self.view_new = true;
         self.view_session = None;
+        self.pending_folder = folder;
         self.release_inactive_side_chats();
         self.history.session = None;
-        self.history.generation = self.history.generation.wrapping_add(1);
+        self.history.invalidate();
         self.history.dirty = false;
         self.history.cursor = None;
         self.history.optimistic.clear();
@@ -3185,29 +3655,32 @@ impl App {
         self.mention.clear();
         self.slash.clear();
         self.welcome_picker = None;
+        // The reply menu belongs to the conversation that was showing when it opened.
+        self.context_menu = None;
+        self.context_focus_before = None;
         self.close_sidebar_filter();
         self.focus_composer = true;
         self.nav_open = false;
-        self.model_picker_open = false;
         self.pick_files_requested = false;
-        self.pending_project = None;
         self.remember_view();
         self.persist_drafts();
         self.reload_user_commands();
     }
 
-    /// Bring the conversation to its latest row. Opening a session jumps; everything else glides.
-    fn scroll_conversation_to_latest(&mut self, smooth: bool) {
+    /// Bring the conversation to its latest row. The log itself owns any eased travel (the
+    /// reading jump and the back-to-latest departure); the scroll area always jumps.
+    fn scroll_conversation_to_latest(&mut self) {
         self.conversation_scroll_override = None;
-        self.timeline_jump = None;
+        self.reading_jump = None;
         self.finish_anchor = None;
-        self.find_scroll = None;
         self.conversation_scroll_to_bottom = true;
-        self.conversation_scroll_smooth = smooth;
     }
 
     /// One in-flight journal job per window; requests coalesce into at most one follow-up.
     fn start_history(&mut self) {
+        if self.history.busy || !self.history.dirty {
+            return;
+        }
         let Some(id) = self.history.session.as_deref() else {
             return;
         };
@@ -3218,15 +3691,16 @@ impl App {
         let Some((generation, mut cursor)) = self.history.begin() else {
             return;
         };
+        let cancel = self.history.cancel.clone();
         let tx = self.worker_tx.clone();
         let spawn = thread::Builder::new().name("barehand-history".into()).spawn(move || {
-            let result = cursor.refresh(&path);
+            let result = cursor.refresh_cancellable(&path, &cancel);
             if result
                 .as_ref()
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
             {
                 // Continuous writes must not turn completion/retry into a native/UI wake spin.
-                thread::sleep(Duration::from_millis(100));
+                cancel.wait_timeout(Duration::from_millis(100));
             }
             let _ = tx.send(WorkerMessage::History(Box::new(HistoryLoaded {
                 generation,
@@ -3265,12 +3739,17 @@ impl App {
                         );
                         self.bump_view_items_revision();
                         if cold && self.view_session == self.history.session {
-                            self.scroll_conversation_to_latest(false);
+                            self.scroll_conversation_to_latest();
                         }
                     }
                     self.acknowledge_optimistic_final();
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
                     self.history.dirty = true;
                 }
                 Err(error) => self.notice_with("The conversation history could not be read", "无法读取对话历史", error),
@@ -3314,9 +3793,8 @@ impl App {
     }
 
     fn clear_reading_state(&mut self) {
-        self.timeline_jump = None;
+        self.reading_jump = None;
         self.finish_anchor = None;
-        self.find_scroll = None;
         self.conversation_scroll_override = None;
     }
 
@@ -3338,7 +3816,7 @@ impl App {
             )
         });
         let stale_session = self
-            .timeline_jump
+            .reading_jump
             .as_ref()
             .is_some_and(|jump| jump.session != session_id)
             || self
@@ -3347,9 +3825,8 @@ impl App {
                 .is_some_and(|anchor| anchor.session != session_id);
         let stale = stale_session || self.view_session.as_deref() != Some(session_id) || self.find.scroll_to.is_some();
         if wheel || press || escape || stale {
-            self.timeline_jump = None;
+            self.reading_jump = None;
             self.finish_anchor = None;
-            self.find_scroll = None;
             self.conversation_scroll_override = None;
         }
         if direct {
@@ -3359,101 +3836,110 @@ impl App {
         }
     }
 
-    /// Scroll to the current find occurrence. The first pass uses the item top because a skipped
-    /// row may not have text shapes yet or its fold is still unfolding; keep following the exact
-    /// matched text until its position settles, not merely on the first frame it is painted.
-    fn drive_find_scroll(&mut self, ui: &mut Ui, session_id: &str, content_width: f32) {
-        let open = self.find.open && !self.find.scanning;
-        let hit = self.find.hit();
-        if !open {
-            self.find_scroll = None;
-            return;
-        }
-        if let Some(target) = self.find.scroll_to.take()
-            && hit.is_some_and(|(item, _)| item == target)
-        {
-            self.find_scroll = hit.map(|(_, ordinal)| FindScroll {
-                session: session_id.to_owned(),
-                target,
-                ordinal,
-                frames_left: 30,
-                last_y: None,
-                stable_frames: 0,
-            });
-        }
-        let Some(mut scroll) = self.find_scroll.take() else {
-            return;
-        };
-        if scroll.session != session_id || hit != Some((scroll.target, scroll.ordinal)) {
-            return;
-        }
-        let exact = self.conversation_ui.find_target_rect;
-        let rect = exact.or_else(|| {
-            self.conversation_ui
-                .item_top(scroll.target)
-                .map(|top| Rect::from_min_size(Pos2::new(0.0, top), Vec2::new(content_width, 1.0)))
+    /// Start a reading jump from wherever the log is now.
+    fn start_reading_jump(&mut self, ctx: &Context, session_id: &str, kind: ReadingJumpKind) {
+        self.reading_jump = Some(ReadingJump {
+            session: session_id.to_owned(),
+            kind,
+            // One id per jump: a new one must start from the reader's offset, never from the
+            // resting place of the last one.
+            id: Id::unique(("reading-jump", session_id, ctx.cumulative_frame_nr())),
+            seconds: 0.0,
+            started: ctx.input(|input| input.time),
+            aim: None,
+            settled_frames: 0,
+            frames_left: READING_JUMP_WAIT_FRAMES,
+            exact_seen: false,
         });
-        scroll.frames_left = scroll.frames_left.saturating_sub(1);
-        if let Some(rect) = rect {
-            ui.scroll_to_rect(rect, Some(egui::Align::Center));
-            let center = rect.center().y;
-            scroll.stable_frames = if scroll.last_y.is_some_and(|last| (last - center).abs() < 0.5) {
-                scroll.stable_frames.saturating_add(1)
-            } else {
-                0
-            };
-            scroll.last_y = Some(center);
-        } else {
-            scroll.stable_frames = 0;
-            scroll.last_y = None;
-        }
-        if scroll.frames_left > 0 && !(exact.is_some() && scroll.stable_frames >= 2) {
-            ui.ctx().request_repaint_after(Duration::from_millis(16));
-            self.timeline_jump = None;
-            self.find_scroll = Some(scroll);
-        }
     }
 
-    /// Keep a timeline jump aimed at its item while images and the final history layout settle.
-    fn drive_timeline_jump(&mut self, ui: &mut Ui, content_width: f32) {
-        let Some((index, started, mut settled)) = self
-            .timeline_jump
-            .as_ref()
-            .map(|jump| (jump.index, jump.started, jump.settled_frames))
-        else {
-            return;
-        };
-        let Some(top) = self.conversation_ui.item_top(index) else {
-            self.timeline_jump = None;
-            return;
-        };
-        let center = ui.clip_rect().center().y;
-        let error = (top - center).abs();
-        let elapsed = started.elapsed().as_secs_f32();
-        let pending_images = self.attachment_images.has_pending();
-        let mut clear = elapsed > TIMELINE_JUMP_MAX_SECONDS;
-        if error > 2.0 {
-            ui.scroll_to_rect(
-                Rect::from_min_size(Pos2::new(0.0, top), Vec2::new(content_width, 1.0)),
-                Some(egui::Align::Center),
-            );
-            settled = 0;
-        } else if elapsed < TIMELINE_JUMP_MIN_SECONDS || pending_images {
-            settled = 0;
-        } else {
-            settled = settled.saturating_add(1);
-            if settled >= 3 {
-                clear = true;
-            }
+    /// Clamp the jump target before easing. Otherwise the scroll area's edge
+    /// correction fights the animation, especially near the first and last rows.
+    fn reading_jump_offset(&mut self, ctx: &Context, session_id: &str, viewport: Rect, max_offset: f32) -> Option<f32> {
+        let hit = self.find.hit();
+        if self.find.open
+            && !self.find.scanning
+            && let Some(target) = self.find.scroll_to.take()
+            && let Some((item, ordinal)) = hit
+            && item == target
+        {
+            self.start_reading_jump(ctx, session_id, ReadingJumpKind::Find { target, ordinal });
         }
-        if clear {
-            self.timeline_jump = None;
-        } else {
-            if let Some(jump) = self.timeline_jump.as_mut() {
-                jump.settled_frames = settled;
-            }
-            ui.ctx().request_repaint_after(Duration::from_millis(16));
+        let mut jump = self.reading_jump.take()?;
+        if jump.session != session_id {
+            return None;
         }
+        let band = match jump.kind {
+            ReadingJumpKind::Timeline { index } => self
+                .conversation_ui
+                .item_content_top_or_page(index)
+                .map(|top| (top, top + 1.0)),
+            ReadingJumpKind::Find { target, ordinal } => {
+                if hit != Some((target, ordinal)) {
+                    return None;
+                }
+                // Aim at the row until the exact match is laid out, then follow it as folds settle.
+                let origin = self.conversation_ui.content_origin();
+                let exact = self
+                    .conversation_ui
+                    .find_target_rect
+                    .map(|rect| (rect.top() - origin, rect.bottom() - origin));
+                jump.exact_seen |= exact.is_some();
+                exact.or_else(|| {
+                    self.conversation_ui
+                        .item_content_top_or_page(target)
+                        .map(|top| (top, top + 1.0))
+                })
+            }
+        };
+        let Some((top, bottom)) = band else {
+            // The target row is not laid out yet. Wait for it; an image or a fold arriving later
+            // wakes the window, and the jump re-aims then.
+            jump.frames_left = jump.frames_left.saturating_sub(1);
+            if jump.frames_left == 0 {
+                return None;
+            }
+            self.reading_jump = Some(jump);
+            return None;
+        };
+        // The content's first row sits this far below the viewport's top edge at offset zero: the
+        // log's own top padding, measured from the last layout rather than assumed.
+        let top_pad = self.conversation_ui.content_origin() + self.conversation_scroll_offset - viewport.top();
+        let aim = ((top + bottom) * 0.5 + top_pad - viewport.height() * 0.5).clamp(0.0, max_offset.max(0.0));
+        if jump.seconds <= 0.0 {
+            // The distance of the first aim fixes the clock; a refining aim must not restart it.
+            jump.seconds =
+                ((aim - self.conversation_scroll_offset).abs() / barehand_ui::motion::JUMP_POINTS_PER_SECOND).clamp(
+                    barehand_ui::motion::JUMP_SECONDS_MIN,
+                    barehand_ui::motion::JUMP_SECONDS_MAX,
+                );
+        }
+        let offset = barehand_ui::motion::travel(ctx, jump.id, self.conversation_scroll_offset, aim, jump.seconds);
+        let at_rest = (offset - aim).abs() < 0.5;
+        let aim_held = jump.aim.is_some_and(|last| (last - aim).abs() < 0.5);
+        jump.aim = Some(aim);
+        jump.settled_frames = if at_rest && aim_held {
+            jump.settled_frames.saturating_add(1)
+        } else {
+            0
+        };
+        let elapsed = (ctx.input(|input| input.time) - jump.started).max(0.0) as f32;
+        let (min_seconds, waiting) = match jump.kind {
+            // Images arriving above the target move it; the final history layout takes a moment.
+            ReadingJumpKind::Timeline { .. } => (READING_JUMP_MIN_SECONDS, self.attachment_images.has_pending()),
+            ReadingJumpKind::Find { .. } => (0.0, !jump.exact_seen),
+        };
+        if elapsed > READING_JUMP_MAX_SECONDS
+            || (jump.settled_frames >= READING_JUMP_SETTLE_FRAMES && elapsed >= min_seconds && !waiting)
+        {
+            return None;
+        }
+        if !waiting && jump.settled_frames < READING_JUMP_SETTLE_FRAMES {
+            // Let the settle counter advance once the travel has arrived.
+            ctx.request_repaint();
+        }
+        self.reading_jump = Some(jump);
+        Some(offset)
     }
 
     /// Correct the scroll offset once the finished reply's new layout is measured. The stored old
@@ -3496,7 +3982,7 @@ impl App {
                     .insert(&previous, self.history.bytes, Arc::clone(&self.view_items));
             }
             self.history.session = Some(id.to_owned());
-            self.history.generation = self.history.generation.wrapping_add(1);
+            self.history.invalidate();
             self.history.cursor = None;
             self.history.optimistic.clear();
             self.history.bytes = 0;
@@ -3520,7 +4006,8 @@ impl App {
     }
 
     fn rewind_view_history(&mut self, user_index: u32) {
-        self.history.generation = self.history.generation.wrapping_add(1);
+        self.attachment_images.clear();
+        self.history.invalidate();
         self.history.cursor = None;
         self.history.optimistic.clear();
         let cut = self
@@ -3547,16 +4034,19 @@ impl App {
     }
 
     fn open_session(&mut self, id: &str) {
+        self.keep_project_in_sidebar();
         if !self.sessions.iter().any(|session| session.id == id) {
-            self.reload_sessions();
+            self.reload_session(id);
+            if !self.sessions.iter().any(|session| session.id == id) {
+                self.notice_l("That conversation is no longer available.", "该对话已不存在。");
+                return;
+            }
         }
-        if !self.sessions.iter().any(|session| session.id == id) {
-            self.notice_l("That conversation is no longer available.", "该对话已不存在。");
-            return;
-        }
+        self.dismiss_model_picker();
         if self.view_session.as_deref() != Some(id) {
             self.discard_pending_final();
             self.clear_reading_state();
+            self.cancel_direct_prep();
         }
         self.stash_draft();
         self.attachment_images.clear();
@@ -3565,30 +4055,27 @@ impl App {
         self.release_inactive_side_chats();
         let fresh_items = self.conversation_items(id);
         self.replace_view_items(fresh_items);
-        // A session opens as a fresh surface: folds, pending arrivals and layout measurements
-        // belong to the conversation that was open, not to this one. The open itself schedules the
-        // latest row's rise (cached and cold opens alike).
+        // Reset per-view disclosure state even when the history came from cache.
         self.conversation_ui = ConversationUiState::default();
         self.conversation_ui.open_rise = true;
         self.mention.clear();
         self.slash.clear();
         self.welcome_picker = None;
+        // The reply menu belongs to the conversation that was showing when it opened.
+        self.context_menu = None;
+        self.context_focus_before = None;
         self.close_sidebar_filter();
-        self.scroll_conversation_to_latest(false);
+        self.scroll_conversation_to_latest();
         self.clear_session_unread(id);
         self.restore_draft();
         self.focus_composer = true;
         self.nav_open = false;
-        self.model_picker_open = false;
         self.pick_files_requested = false;
-        self.pending_project = None;
+        self.pending_folder = None;
         self.remember_view();
         self.reload_user_commands();
-        if let Some(cwd) = self
-            .sessions
-            .iter()
-            .find(|session| session.id == id)
-            .map(|session| PathBuf::from(&session.cwd))
+        if !self.cfg.hooks.on_session_start.is_empty()
+            && let Some(cwd) = self.current_meta().map(|session| PathBuf::from(&session.cwd))
         {
             self.start_session_hooks(id, &cwd);
         }
@@ -3680,14 +4167,17 @@ impl App {
         let Some(source_id) = self.view_session.clone() else {
             return;
         };
-        if self.transfer.is_some() || self.storage.busy() {
+        if self.transfer.is_some() || self.file_operation_busy() {
             self.notice_l(
                 "Wait for the current file operation to finish.",
                 "请等待当前文件操作完成。",
             );
             return;
         }
-        if self.workers.contains_key(&source_id) {
+        if self.workers.contains_key(&source_id)
+            || self.send_prep_for(&source_id)
+            || self.waiting.contains_key(&source_id)
+        {
             self.notice_l(
                 "Wait until this turn finishes before branching.",
                 "请等本轮结束后再分支。",
@@ -3708,19 +4198,23 @@ impl App {
     }
 
     /// Rewind the latest failed turn to before its user message and send that message again.
-    fn retry_turn(&mut self, request: RetryRequest, ctx: &egui::Context) {
+    fn retry_turn(&mut self, request: RewindRequest, ctx: &egui::Context) {
         let Some(session_id) = self.view_session.clone() else {
             return;
         };
         let Some(choice) = self.current_model() else {
-            self.notice_l("Connect a model before trying again.", "请先连接模型再重试。");
+            if let Some(reference) = self.unavailable_model() {
+                self.notice_unavailable_model(&reference, true);
+            } else {
+                self.notice_l("Connect a model before trying again.", "请先连接模型再重试。");
+            }
             return;
         };
         if let Err(error) = self.validate_turnable(&choice) {
             self.notice(&error);
             return;
         }
-        self.start_rewind(ctx, session_id, request, None);
+        self.start_rewind(ctx, session_id, request, None, true);
     }
 
     fn overlay_open(&self) -> bool {
@@ -3741,41 +4235,37 @@ impl App {
     /// True while every click in the top strip must stay client-side. Menus, sheets and the
     /// sliding overlay sidebar dismiss on a click there; a native caption would move the window.
     fn caption_suspended(&self) -> bool {
-        self.context_menu.is_some()
-            || self.menu.is_some()
-            || self.overlay_open()
-            || self.any_modal()
-            || self.nav_open
-            || self.sidebar_overlay_progress > 0.001
+        self.context_menu.is_some() || self.any_modal() || self.nav_open || self.sidebar_overlay_progress > 0.001
     }
 
     /// Turn the recorded interactive rectangles into native caption hit-test regions. The title
     /// bar is the whole 64-px top strip, not a set of hand-picked gaps beside the main header.
-    fn finish_titlebar(&self, ctx: &Context, rect: Rect) {
+    fn finish_titlebar(&mut self, ctx: &Context, rect: Rect) {
         if self.caption_suspended() {
             barehand_platform::window::set_caption_rects(Vec::new());
             return;
         }
         let strip = Rect::from_min_size(Pos2::new(rect.left(), 0.0), Vec2::new(rect.width(), HEADER_HEIGHT));
-        let regions = titlebar_regions(strip, &self.titlebar_exclusions);
+        titlebar_regions(strip, &self.titlebar_exclusions, &mut self.titlebar_regions);
         let scale = ctx.pixels_per_point();
-        let rects: Vec<(i32, i32, i32, i32)> = regions
-            .into_iter()
-            .filter(|region| region.width() > 0.5 && region.height() > 0.5)
-            .map(|region| {
-                (
-                    (region.left() * scale).round() as i32,
-                    (region.top() * scale).round() as i32,
-                    (region.right() * scale).round() as i32,
-                    (region.bottom() * scale).round() as i32,
-                )
-            })
-            .collect();
+        let rects = self.titlebar_regions.iter().map(|region| {
+            (
+                (region.left() * scale).round() as i32,
+                (region.top() * scale).round() as i32,
+                (region.right() * scale).round() as i32,
+                (region.bottom() * scale).round() as i32,
+            )
+        });
         barehand_platform::window::set_caption_rects(rects);
     }
 
     fn any_modal(&self) -> bool {
         self.settings.is_some() || self.overlay_open()
+    }
+
+    /// File-drop hit testing and the composer's highlight share this gate.
+    fn drop_blocked(&self) -> bool {
+        self.any_modal() || self.context_menu.is_some() || self.model_picker_open || self.nav_open
     }
 
     /// Where the isolated WebView2 profile lives for temporary browsing and local files.
@@ -3794,21 +4284,15 @@ impl App {
 
     /// The Preview rectangle the Workbench assigned this frame, unless something covers it.
     pub(super) fn preview_surface(&self) -> Option<super::PreviewSurface> {
-        if self.preview_blocked() {
-            return None;
-        }
-        self.preview_surface.clone().map(|mut surface| {
-            surface.retained = self.workbench.preview_retained();
-            surface
-        })
+        self.preview_surface.filter(|_| !self.preview_blocked())
     }
 
     pub(super) fn preview_context(&mut self) {
         self.workbench.preview_context(self.view_session.as_deref());
     }
 
-    pub(super) fn preview_retained(&self) -> Vec<u64> {
-        self.workbench.preview_retained()
+    pub(super) fn preview_tabs(&self) -> &super::preview::PreviewState {
+        self.workbench.preview_tabs()
     }
 
     /// The Shell reports a WebView2 startup/content failure here for the Preview tab to show.
@@ -3821,24 +4305,20 @@ impl App {
     }
 
     fn open_sidebar_filter(&mut self) {
-        // The global session filter replaces the sidebar, so an in-place history page cannot
-        // survive behind it and later reappear as if nothing happened.
+        self.close_sidebar_filter();
         self.sidebar_history.clear();
         self.sidebar_filter_open = true;
         self.sidebar_filter_focus = true;
-        self.sidebar_filter.clear();
-        self.sidebar_filter_rows.clear();
-        self.sidebar_filter_projects.clear();
-        self.sidebar_filter_last_query.clear();
-        self.sidebar_filter_search.invalidate();
         self.focus_composer = false;
-        self.model_picker_open = false;
+        self.dismiss_model_picker();
         self.welcome_picker = None;
     }
 
     fn close_sidebar_filter(&mut self) {
         self.sidebar_filter_open = false;
         self.sidebar_filter_focus = false;
+        self.sidebar_filter_scroll = 0.0;
+        self.sidebar_filter_scroll_max = 0.0;
         self.sidebar_filter.clear();
         self.sidebar_filter_rows.clear();
         self.sidebar_filter_projects.clear();
@@ -3846,36 +4326,49 @@ impl App {
         self.sidebar_filter_search.invalidate();
     }
 
-    fn open_command_palette(&mut self) {
-        self.overlay_suppress = true;
+    /// A context menu belongs to the surface it was opened on; another surface taking over
+    /// dismisses it, with the focus token it saved.
+    fn dismiss_context_menu(&mut self) {
+        self.context_menu = None;
+        self.context_focus_before = None;
+    }
+
+    /// Dismissal commits the staged choice to the conversation that opened the picker.
+    fn dismiss_model_picker(&mut self) {
+        self.commit_pending_picker_model();
         self.model_picker_open = false;
         self.model_search_focus = false;
+    }
+
+    fn open_command_palette(&mut self) {
+        self.dismiss_context_menu();
+        self.overlay_suppress = true;
+        self.dismiss_model_picker();
         self.command_palette = Some(overlays::PaletteState::new());
     }
 
     fn open_activity(&mut self) {
+        self.dismiss_context_menu();
         self.overlay_suppress = true;
-        self.model_picker_open = false;
+        self.dismiss_model_picker();
         self.activity_open = true;
     }
 
     fn open_workspace(&mut self) {
         self.overlay_suppress = true;
-        self.model_picker_open = false;
+        self.dismiss_model_picker();
         self.workbench.invalidate_quick_git();
         self.workspace_open = true;
     }
 
-    /// The workspace overview's Git button: the read is handed to the workbench worker, so the
-    /// overview still opens on the next frame even in a large repository.
-    pub(super) fn workspace_git_quick(&mut self) -> crate::gui::git_panel::QuickAction {
-        let cwd = self.current_working_directory().map(PathBuf::from);
-        self.workbench.quick_git(cwd.as_deref())
+    pub(super) fn workspace_git_quick(&mut self, ctx: &Context) -> crate::gui::git_panel::QuickAction {
+        let cwd = self.current_folder().map(PathBuf::from);
+        self.workbench.quick_git(ctx, cwd.as_deref())
     }
 
     fn open_archived(&mut self) {
         self.overlay_suppress = true;
-        self.model_picker_open = false;
+        self.dismiss_model_picker();
         self.archive_rows.clear();
         self.archived_project = None;
         self.archived_open = true;
@@ -3883,7 +4376,7 @@ impl App {
 
     fn open_archived_project(&mut self, name: &str, path: &str) {
         self.overlay_suppress = true;
-        self.model_picker_open = false;
+        self.dismiss_model_picker();
         self.archived_project = Some((name.to_owned(), path.to_owned()));
         self.archived_open = true;
     }
@@ -3896,7 +4389,7 @@ impl App {
         let Some(meta) = self.sessions.iter().find(|session| session.id == id).cloned() else {
             return;
         };
-        self.model_picker_open = false;
+        self.dismiss_model_picker();
         self.menu = Some(overlays::MenuState::session(&meta, busy, unread, anchor));
     }
 
@@ -3904,16 +4397,18 @@ impl App {
         self.archive_rows.clear();
         self.context_menu = None;
         self.overlay_suppress = true;
-        self.model_picker_open = false;
+        self.dismiss_model_picker();
         self.menu = Some(overlays::MenuState::project(project, anchor));
     }
 
     /// Release any text field before a context menu takes the keyboard. Otherwise Enter meant
     /// for the menu would first submit the composer underneath.
-    fn release_text_focus(&self, ctx: &Context) {
-        if let Some(focused) = ctx.memory(|memory| memory.focused()) {
-            ctx.memory_mut(|memory| memory.surrender_focus(focused));
-        }
+    fn release_text_focus(ctx: &Context) {
+        ctx.memory_mut(|memory| {
+            if let Some(focused) = memory.focused() {
+                memory.surrender_focus(focused);
+            }
+        });
     }
 
     fn show_context_menu(&mut self, ctx: &Context, menu: ContextMenu) {
@@ -3933,18 +4428,16 @@ impl App {
         if !menu.selection {
             // A selection menu must leave the TextEdit focused; otherwise its highlight
             // disappears as soon as the menu opens.
-            self.release_text_focus(ctx);
+            Self::release_text_focus(ctx);
         }
         self.menu = None;
-        self.model_picker_open = false;
+        self.dismiss_model_picker();
         self.overlay_suppress = true;
         barehand_platform::window::set_caption_rects(Vec::new());
         self.context_menu = Some(menu);
     }
 
-    /// Close menus that belong to the title bar when the window loses activation or the
-    /// pointer presses outside them. Their backdrop cannot see a click that lands on a
-    /// native caption, so activation loss is the reliable outside-window signal.
+    /// Native caption clicks bypass the menu backdrop; also dismiss on deactivation.
     pub fn dismiss_transient_menus(&mut self, ctx: &Context) {
         let had_menu = self.context_menu.take().is_some();
         self.menu = None;
@@ -3953,9 +4446,7 @@ impl App {
         }
     }
 
-    /// The pointer left the window during a text drag. Native OLE owns the gesture from here on;
-    /// egui will not deliver the matching release, so release the held label selection explicitly
-    /// or the next click would treat its old range as still being dragged.
+    /// OLE takes over the drag, so egui will not receive a matching release.
     pub fn begin_text_drag(&mut self, ctx: &Context) {
         self.label_drag = LabelDrag::Native;
         ctx.plugin::<egui::text_selection::LabelSelectionState>()
@@ -3963,7 +4454,7 @@ impl App {
             .hold_selection(true);
     }
 
-    pub(super) fn drag_preview(&self, ctx: &Context, text: &str) -> String {
+    pub(super) fn drag_preview(ctx: &Context, text: &str) -> String {
         let flat = barehand_platform::drag_out::preview_text(text);
         ellipsize_font(ctx, &flat, FontId::new(12.5, fonts::regular()), 220.0)
     }
@@ -3984,9 +4475,6 @@ impl App {
         }
     }
 
-    /// A small floating preview follows a text drag. It is deliberately quiet: the same
-    /// raised card, hairline and rounded corners as the menus, with the selection's violet
-    /// grip as the only accent, so it belongs to the text it is carrying.
     fn draw_drag_ghost(&mut self, ctx: &Context, screen: Rect) {
         if self.any_modal() || !ctx.input(|input| input.pointer.primary_down()) {
             return;
@@ -4023,11 +4511,15 @@ impl App {
                 Color32::from_black_alpha(55)
             },
         };
+        // Foreground so the presence sweep mirrors it when the drag ends; the sweep replays the
+        // exit on the shared foreground clock. The ghost never takes pointer input.
         egui::Area::new(Id::unique("text-drag-ghost"))
-            .order(egui::Order::Tooltip)
+            .order(egui::Order::Foreground)
+            .fade_in(false)
             .fixed_pos(pos)
             .interactable(false)
             .show(ctx, |ui| {
+                ui.multiply_opacity(barehand_ui::motion::appear(ctx, Id::unique("text-drag-ghost")));
                 egui::Frame::new()
                     .fill(palette.raised)
                     .stroke(Stroke::new(1.0, palette.hair))
@@ -4113,15 +4605,90 @@ impl App {
     /// destination; this is the one place that turns it into a small, keyboard-accessible menu.
     fn open_link_menu(&mut self, ctx: &Context, request: crate::gui::markdown::LinkMenuRequest) {
         use crate::gui::markdown::LinkTarget;
+        let language = self.cfg.language;
         let (url, local) = match request.target {
             LinkTarget::Web(url) => (url, false),
-            LinkTarget::Local(path) => (path.display().to_string(), true),
+            LinkTarget::Local { path, explicit } => {
+                let roots = self.local_link_roots();
+                let outside = super::file_links::link_outside_roots(&path, &roots);
+                let mut menu = ContextMenu::new(request.anchor);
+                if outside {
+                    // Outside workspace roots: no in-app preview or open, matching upstream.
+                    // Only Explorer reveal (for explicitly named absolute paths) and copy.
+                    menu.heading = Some(
+                        path.file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .filter(|name| !name.is_empty())
+                            .unwrap_or_else(|| t(language, "Link", "链接").to_owned()),
+                    );
+                    if explicit {
+                        menu.item(
+                            t(language, "Show in folder", "在文件夹中显示"),
+                            Some("folder"),
+                            None,
+                            ContextAction::RevealFileLocation {
+                                path: path.clone(),
+                                explicit: true,
+                            },
+                        );
+                    }
+                    menu.item(
+                        t(language, "Copy path", "复制路径"),
+                        Some("copy"),
+                        None,
+                        ContextAction::Copy(path.display().to_string()),
+                    );
+                } else {
+                    menu.heading = Some(t(language, "Link", "链接").to_owned());
+                    menu.item(
+                        t(language, "Show in Files", "在文件中显示"),
+                        Some("file"),
+                        None,
+                        ContextAction::OpenLinkPreview {
+                            url: path.display().to_string(),
+                            local: true,
+                        },
+                    );
+                    menu.item(
+                        t(language, "Open in default app", "在默认应用中打开"),
+                        Some("external"),
+                        None,
+                        ContextAction::OpenLinkExternal {
+                            url: path.display().to_string(),
+                            local: true,
+                        },
+                    );
+                    menu.item(
+                        t(language, "Show in folder", "在文件夹中显示"),
+                        Some("folder"),
+                        None,
+                        ContextAction::RevealFileLocation {
+                            path: path.clone(),
+                            explicit,
+                        },
+                    );
+                    menu.separator();
+                    menu.item(
+                        t(language, "Copy path", "复制路径"),
+                        Some("copy"),
+                        None,
+                        ContextAction::Copy(path.display().to_string()),
+                    );
+                }
+                self.show_context_menu(ctx, menu);
+                return;
+            }
         };
         let mut menu = ContextMenu::new(request.anchor);
         menu.heading = Some("Link".to_owned());
         menu.item(
-            t(self.cfg.language, "Open in Preview", "在Preview打开"),
-            Some("panel"),
+            if local {
+                // A local link opens in the Files tree, not in the browser preview.
+                t(self.cfg.language, "Show in Files", "在文件中显示")
+            } else {
+                t(self.cfg.language, "Open in Preview", "在Preview打开")
+            },
+            Some(if local { "file" } else { "panel" }),
             None,
             ContextAction::OpenLinkPreview {
                 url: url.clone(),
@@ -4152,11 +4719,34 @@ impl App {
             .and_then(|state| state.cursor.char_range())
             .is_some_and(|range| !range.is_empty());
         let has_text = !self.composer.is_empty();
+        let (can_undo, can_redo) = self.composer_history(ctx);
         let mut menu = if has_selection {
             ContextMenu::selection(language, anchor)
         } else {
             ContextMenu::new(anchor)
         };
+        // Keep unavailable editing actions visible but disabled.
+        if can_undo {
+            menu.item(
+                t(language, "Undo", "撤销"),
+                Some("undo"),
+                Some("Ctrl+Z".to_owned()),
+                ContextAction::ComposerUndo,
+            );
+        } else {
+            menu.disabled(t(language, "Undo", "撤销"), Some("undo"), Some("Ctrl+Z".to_owned()));
+        }
+        if can_redo {
+            menu.item(
+                t(language, "Redo", "重做"),
+                Some("redo"),
+                Some("Ctrl+Y".to_owned()),
+                ContextAction::ComposerRedo,
+            );
+        } else {
+            menu.disabled(t(language, "Redo", "重做"), Some("redo"), Some("Ctrl+Y".to_owned()));
+        }
+        menu.separator();
         if has_selection {
             menu.item(
                 t(language, "Cut", "剪切"),
@@ -4180,6 +4770,7 @@ impl App {
             Some("Ctrl+V".to_owned()),
             ContextAction::ComposerPaste,
         );
+        menu.separator();
         if has_text {
             menu.item(
                 t(language, "Select all", "全选"),
@@ -4232,7 +4823,9 @@ impl App {
             ContextAction::ComposerCopy => self.composer_copy(ctx),
             ContextAction::ComposerPaste => self.composer_paste(ctx),
             ContextAction::ComposerSelectAll => self.composer_select_all(ctx),
-            ContextAction::ToggleWork(key) => self.conversation_ui.toggle_work(&key),
+            ContextAction::ComposerUndo => self.composer_history_step(ctx, false),
+            ContextAction::ComposerRedo => self.composer_history_step(ctx, true),
+            ContextAction::ToggleWork(key) => self.conversation_ui.toggle_work(key),
             ContextAction::AttachFiles => {
                 self.pick_files_requested = true;
             }
@@ -4273,30 +4866,19 @@ impl App {
                     self.notice(&error);
                 }
             }
+            ContextAction::RevealFileLocation { path, explicit } => {
+                self.start_link_reveal(ctx, path, explicit);
+            }
             ContextAction::Branch(request) => self.branch_in_new_chat(ctx, request),
             ContextAction::Retry(request) => self.retry_turn(request, ctx),
             ContextAction::RewindTo { user_index } => {
-                if let Some(ConvItem::User {
-                    text,
-                    images,
-                    audio,
-                    ts,
-                    ..
-                }) = self
+                if let Some(request) = self
                     .view_items
                     .iter()
                     .find(|item| matches!(item, ConvItem::User { user_index: index, .. } if *index == user_index))
+                    .and_then(RewindRequest::from_user)
                 {
-                    self.open_rewind(
-                        conversation::RewindRequest {
-                            user_index,
-                            text: text.clone(),
-                            images: images.clone(),
-                            audio: audio.clone(),
-                            ts: *ts,
-                        },
-                        ctx,
-                    );
+                    self.open_rewind(request, ctx);
                 }
             }
         }
@@ -4307,6 +4889,64 @@ impl App {
         let state = egui::text_edit::TextEditState::load(ctx, id)?;
         let range = state.cursor.char_range().filter(|range| !range.is_empty())?;
         Some((range, range.slice_str(&self.composer).to_owned()))
+    }
+
+    /// Give the composer editor the draft `owner`'s state, parking the outgoing draft's selection
+    /// and undo history.
+    fn adopt_draft_edit_state(&mut self, ctx: &Context, input_id: Id, owner: String) {
+        if self.composer_state_owner.as_deref() == Some(&owner) {
+            return;
+        }
+        let incoming = self.draft_edit_states.remove(&owner).unwrap_or_default();
+        if let Some(outgoing) = self.composer_state_owner.replace(owner)
+            && let Some(state) = egui::text_edit::TextEditState::load(ctx, input_id)
+        {
+            self.draft_edit_states.insert(outgoing, state);
+        }
+        // A fresh draft needs a new undoer: clearing a shared Arc would also erase
+        // the outgoing draft's parked history.
+        incoming.store(ctx, input_id);
+    }
+
+    fn forget_draft_edit_state(&mut self, id: &str) {
+        self.draft_edit_states.remove(id);
+        if self.composer_state_owner.as_deref() == Some(id) {
+            self.composer_state_owner = None;
+        }
+    }
+
+    fn adopt_new_draft_owner(&mut self, from: &str, session: &str) {
+        // A first send gives this editor a permanent owner. Its undo stack (including edits
+        // during preparation) must not come back in the next blank conversation.
+        if let Some(owner) = self
+            .composer_state_owner
+            .as_mut()
+            .filter(|owner| owner.as_str() == from)
+        {
+            session.clone_into(owner);
+        } else if let Some(state) = self.draft_edit_states.remove(from) {
+            self.draft_edit_states.insert(session.to_owned(), state);
+        }
+    }
+
+    /// Whether the composer has an undo or a redo step to take, for the menu's dimmed rows.
+    fn composer_history(&self, ctx: &Context) -> (bool, bool) {
+        editor_history(ctx, Id::unique("composer-input"), &self.composer)
+    }
+
+    /// Take one step through the composer's own history, the same one Ctrl+Z and Ctrl+Y take.
+    fn composer_history_step(&mut self, ctx: &Context, redo: bool) {
+        if self.composer_state_owner.as_deref() != Some(self.draft_id()) {
+            return;
+        }
+        let id = Id::unique("composer-input");
+        if !editor_history_step(ctx, id, &mut self.composer, redo) {
+            return;
+        }
+        ctx.memory_mut(|memory| memory.request_focus(id));
+        self.focus_composer = true;
+        self.persist_drafts();
+        ctx.request_repaint();
     }
 
     fn composer_copy(&mut self, ctx: &Context) {
@@ -4341,6 +4981,10 @@ impl App {
 
     fn composer_paste(&mut self, ctx: &Context) {
         self.composer_paste_from_host(ctx, false);
+    }
+
+    pub(super) fn terminal_wants_keys(&self) -> bool {
+        self.workbench.terminal_focused() && !self.any_modal() && self.splash.is_none() && !self.model_picker_open
     }
 
     pub(super) fn composer_wants_clipboard_paste(&self, ctx: &Context) -> bool {
@@ -4417,95 +5061,55 @@ impl App {
 
     fn open_rename_dialog(&mut self, id: &str) {
         self.overlay_suppress = true;
+        self.dismiss_model_picker();
         let Some(meta) = self.sessions.iter().find(|session| session.id == id) else {
             return;
         };
-        self.model_picker_open = false;
         self.rename_dialog = Some(overlays::RenameState::new(id, &meta.title));
     }
 
     fn open_delete_dialog(&mut self, id: &str) {
         self.overlay_suppress = true;
+        self.dismiss_model_picker();
         let Some(meta) = self.sessions.iter().find(|session| session.id == id) else {
             return;
         };
-        self.model_picker_open = false;
         self.delete_dialog = Some(overlays::DeleteState::new(id, &meta.title));
     }
 
-    fn open_rewind(&mut self, request: conversation::RewindRequest, ctx: &Context) {
+    fn open_rewind(&mut self, request: RewindRequest, ctx: &Context) {
         let Some(session_id) = self.view_session.clone() else {
             return;
         };
-        if self.workers.contains_key(&session_id) || self.transfer_reads(&session_id) {
+        if self.workers.contains_key(&session_id) || self.send_prep_for(&session_id) || self.transfer_reads(&session_id)
+        {
             self.notice_l(
                 "Wait for the conversation to finish working before rewinding.",
                 "请等对话处理完成后再回退。",
             );
             return;
         }
-        let Some(meta) = self.sessions.iter().find(|session| session.id == session_id).cloned() else {
-            self.notice_l("That conversation is no longer available.", "该对话已不存在。");
-            return;
-        };
-        let session_files = match self.store.files(&session_id) {
-            Ok(files) => files,
-            Err(error) => {
-                self.notice_with("The conversation files are unavailable", "对话文件不可用", error);
-                return;
-            }
-        };
-        let work_dir = std::path::Path::new(&meta.cwd).to_path_buf();
-        let user_index = request.user_index;
-        let text = request.text;
-        let images = request.images;
-        let audio = request.audio;
-        let ts = request.ts;
         self.overlay_suppress = true;
-        self.model_picker_open = false;
-        self.pending_picker_model = None;
-        self.rewind_dialog = Some(rewind_dialog::RewindState::loading(
-            session_id,
-            user_index,
-            text,
-            images,
-            audio,
-            ctx,
-            &session_files.dir,
-            &work_dir,
-            ts,
-        ));
-    }
-
-    fn perform_rewind(&mut self, ctx: &Context, state: rewind_dialog::RewindState) {
-        let message = RetryRequest {
-            user_index: state.user_index,
-            text: state.text,
-            images: state.images,
-            audio: state.audio,
-            ts: state.ts,
-        };
-        let plan = crate::rewind::FilePlan {
-            turn: state.turn,
-            boundary: state.boundary,
-            restore: state.restore_files,
-            force: state.conflicts > 0,
-        };
-        self.start_rewind(ctx, state.session_id, message, Some(plan));
+        self.dismiss_model_picker();
+        self.rewind_dialog = Some(rewind_dialog::RewindState::new(session_id, request));
+        ctx.request_repaint();
     }
 
     fn start_rewind(
         &mut self,
         ctx: &Context,
         session_id: String,
-        message: RetryRequest,
+        message: RewindRequest,
         plan: Option<crate::rewind::FilePlan>,
+        retry: bool,
     ) {
         if self.file_operation_busy()
             || self.view_session.as_deref() != Some(&session_id)
             || self.workers.contains_key(&session_id)
+            || self.send_prep_for(&session_id)
+            || self.waiting.contains_key(&session_id)
             || self.transfer_reads(&session_id)
-            || self.imports.pending(&session_id)
+            || self.attachments_pending(&session_id)
         {
             self.notice_l(
                 "Wait for the conversation to finish working before rewinding.",
@@ -4562,7 +5166,8 @@ impl App {
                         text: message.text,
                         attachments,
                     },
-                    retry: plan.is_none(),
+                    retry,
+                    restored_files: plan.is_some(),
                     warning,
                 })
             })();
@@ -4599,91 +5204,52 @@ impl App {
                 None,
                 &done.session,
             );
-            self.drafts.insert(done.session, done.draft);
+            self.restore_submitted_draft(&done.session, done.draft);
             return;
         }
         self.rewind_view_history(done.index);
         if let Some(error) = done.warning {
-            self.notice_with("The checkpoint list could not be updated", "无法更新检查点列表", error);
+            self.notice_with(
+                "Rewound, but could not update recovery data",
+                "已回退，但无法更新恢复数据",
+                error,
+            );
         }
-        let previous = std::mem::replace(&mut self.composer, done.draft.text);
-        let attachments = std::mem::replace(&mut self.composer_attachments, done.draft.attachments);
         self.focus_composer = true;
         let fresh_items = self.conversation_items(&done.session);
         self.replace_view_items(fresh_items);
         self.conversation_ui = ConversationUiState::default();
-        self.scroll_conversation_to_latest(false);
-        self.workbench.refresh_changes();
-        self.workbench.refresh_files();
+        self.scroll_conversation_to_latest();
+        if done.restored_files {
+            self.workbench.refresh_changes();
+            self.workbench.refresh_files();
+            self.workbench.refresh_git();
+        }
+        self.workbench.refresh_context();
         self.invalidate_session_index();
         if done.retry {
-            // Retry is already expanded user text, not a new slash command.
-            self.send_message(ctx, false);
-            if self.workers.contains_key(&done.session) {
-                self.composer = previous;
-                self.composer_attachments = attachments;
-                return;
-            }
+            self.retry_draft(ctx, &done.session, done.draft);
         } else {
+            self.restore_submitted_draft(&done.session, done.draft);
             self.notice_l(
                 "Rewound. The message is back in the composer for editing.",
                 "已回退。消息已回到输入框，可继续编辑。",
             );
         }
-        if !previous.is_empty() {
-            if !self.composer.is_empty() {
-                self.composer.push_str("\n\n");
-            }
-            self.composer.push_str(&previous);
-        }
-        self.composer_attachments.extend(attachments);
     }
 
-    fn new_conversation_in_project(&mut self, name: &str) {
-        let Some(project) = self.cfg.projects.iter().find(|project| project.name == name).cloned() else {
+    fn new_conversation_in_project(&mut self, folder: &str) {
+        let Some(project) = projects::by_path(&self.cfg.projects, folder) else {
             self.notice_l("That project is no longer in the sidebar.", "该项目已不在侧栏中。");
             return;
         };
-        if !std::path::Path::new(&project.path).is_dir() {
+        // The send worker checks the actual directory again before publication.
+        if !self.project_available(&project.path) {
+            self.project_availability.invalidate();
             self.notice_l("That project folder is missing.", "该项目的文件夹不存在。");
             return;
         }
-        self.new_conversation();
-        self.pending_project = Some(project.name);
-        self.remember_view();
-    }
-
-    /// Add or select a project folder (a Git worktree from the Git panel) and start a new
-    /// conversation there.
-    fn open_project_path(&mut self, path: PathBuf) {
-        if !path.is_dir() {
-            self.notice_l(
-                "That project folder is no longer available.",
-                "该项目的文件夹已不可用。",
-            );
-            return;
-        }
-        let name = match self
-            .cfg
-            .projects
-            .iter()
-            .find(|project| crate::same_file_path(std::path::Path::new(&project.path), &path))
-        {
-            Some(project) => project.name.clone(),
-            None => {
-                self.add_project_path(path.clone());
-                match self
-                    .cfg
-                    .projects
-                    .iter()
-                    .find(|project| crate::same_file_path(std::path::Path::new(&project.path), &path))
-                {
-                    Some(project) => project.name.clone(),
-                    None => return,
-                }
-            }
-        };
-        self.new_conversation_in_project(&name);
+        self.new_conversation_with_project(Some(project.path.clone()));
     }
 
     fn add_project(&mut self) {
@@ -4691,54 +5257,7 @@ impl App {
         self.start_picked_project = false;
     }
 
-    fn add_project_path(&mut self, path: PathBuf) {
-        if let Some(name) = self.register_project_path(path) {
-            let text = match self.cfg.language {
-                Language::Chinese => format!("{name} 已添加到侧栏"),
-                Language::English => format!("{name} added to the sidebar"),
-            };
-            self.notify(text, 4.0, Some("check"));
-        }
-    }
-
-    /// Add a folder to the sidebar, returning the unique project name, or explain why it was
-    /// refused. Callers that have already added it to a new location can use this directly.
-    fn register_project_path(&mut self, path: PathBuf) -> Option<String> {
-        if !path.is_dir() {
-            self.notice_l("That folder is no longer available.", "该文件夹已不可用。");
-            return None;
-        }
-        let path_text = path.to_string_lossy().into_owned();
-        if self
-            .cfg
-            .projects
-            .iter()
-            .any(|project| crate::same_file_path(std::path::Path::new(&project.path), &path))
-        {
-            self.notice_l("That folder is already a project.", "该文件夹已经是项目了。");
-            return None;
-        }
-        let base = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .filter(|name| !name.is_empty())
-            .unwrap_or("Project")
-            .to_owned();
-        let mut name = base.clone();
-        let mut suffix = 2u32;
-        while self.cfg.projects.iter().any(|project| project.name == name) {
-            name = format!("{base} {suffix}");
-            suffix += 1;
-        }
-        self.cfg.projects.push(Project {
-            path: path_text,
-            name: name.clone(),
-        });
-        self.save_config();
-        Some(name)
-    }
-
-    fn remove_project(&mut self, path: &str) {
+    fn remove_project(&mut self, ctx: &Context, path: &str) {
         let removed: Vec<String> = self
             .cfg
             .projects
@@ -4753,40 +5272,136 @@ impl App {
         if self.cfg.projects.len() == before {
             return;
         }
-        let mut changed = false;
-        let mut save_error = None;
-        for index in 0..self.sessions.len() {
-            let belongs = self.sessions[index]
-                .project
-                .as_ref()
-                .is_some_and(|name| removed.iter().any(|removed| removed == name));
-            if !belongs {
-                continue;
+        if let Some(index) = &mut self.initial_index {
+            index.detached.extend(removed.iter().cloned());
+        }
+        for session in &mut self.sessions {
+            if session.project.as_ref().is_some_and(|name| removed.contains(name)) {
+                session.project = None;
             }
-            let old_project = self.sessions[index].project.take();
-            match self.store.save_meta(&self.sessions[index]) {
-                Ok(()) => changed = true,
-                Err(error) => {
-                    self.sessions[index].project = old_project;
-                    save_error = Some(error);
+        }
+        let store = self.store.clone();
+        match super::background::Worker::spawn(ctx, "barehand-detach-project", move |_, sender| {
+            let mut changed = false;
+            let mut save_error = None;
+            // Include archived and not-yet-indexed sessions, but never write a
+            // pre-scan snapshot over a newer title, pin, model or archive state.
+            store.visit_metadata(None, |meta| {
+                if !meta.project.as_ref().is_some_and(|name| removed.contains(name)) {
+                    return;
                 }
-            }
+                match store.update_meta(&meta.id, |latest| {
+                    if latest.project != meta.project {
+                        return false;
+                    }
+                    latest.project = None;
+                    true
+                }) {
+                    Ok(updated) => changed |= updated,
+                    Err(error) => save_error = Some(error.to_string()),
+                }
+            });
+            let _ = sender.send((changed, save_error));
+        }) {
+            Ok(job) => self.project_detach.push(job),
+            Err(error) => self.notice_with("The conversation could not be saved", "无法保存对话", error),
         }
-        if let Some(error) = save_error {
-            self.notice_with("The conversation could not be saved", "无法保存对话", error);
-        }
-        if changed {
-            self.invalidate_session_index();
-        }
+        self.invalidate_session_index();
         if self
-            .pending_project
+            .pending_folder
             .as_ref()
-            .is_some_and(|name| !self.cfg.projects.iter().any(|project| &project.name == name))
+            .is_some_and(|folder| folder.eq_ignore_ascii_case(path))
         {
-            self.pending_project = None;
+            self.new_conversation();
         }
         self.save_config();
         self.notice_l("Project removed from the sidebar.", "项目已从侧栏移除。");
+    }
+
+    fn poll_project_detach(&mut self) {
+        let mut i = 0;
+        while i < self.project_detach.len() {
+            let (changed, error) = match self.project_detach[i].try_recv() {
+                Ok(outcome) => outcome,
+                Err(mpsc::TryRecvError::Empty) => {
+                    i += 1;
+                    continue;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => (true, Some("The project worker stopped.".into())),
+            };
+            self.project_detach.swap_remove(i);
+            if let Some(error) = error {
+                self.notice_with("The conversation could not be saved", "无法保存对话", error);
+            }
+            if changed {
+                self.invalidate_session_index();
+            }
+        }
+    }
+
+    /// Roots used to classify local links for display, without filesystem probes.
+    fn local_link_roots(&self) -> Vec<PathBuf> {
+        let session = self
+            .view_session
+            .as_deref()
+            .and_then(|id| self.paths.session_dir(id).ok());
+        super::file_links::roots(
+            self.current_folder().map(Path::new),
+            session.as_deref(),
+            self.paths.root(),
+        )
+    }
+
+    fn start_link_reveal(&mut self, ctx: &Context, path: PathBuf, explicit: bool) {
+        let roots = self.local_link_roots();
+        let language = self.cfg.language;
+        self.start_reveal(ctx, move || {
+            super::file_links::resolve_reveal(&path, &roots, explicit).map_err(|reason| {
+                let (en, zh) = reason.message();
+                t(language, en, zh).to_owned()
+            })
+        });
+    }
+
+    /// Explorer's PIDL lookup can block as long as a network drive. Check capacity before spawning:
+    /// dropping a receiver would not interrupt a Shell call that is already in progress.
+    fn start_reveal(&mut self, ctx: &Context, resolve: impl FnOnce() -> Result<PathBuf, String> + Send + 'static) {
+        if self.link_reveals.len() >= 8 {
+            return self.notice_l(
+                "Wait for Explorer to finish opening files.",
+                "请等待资源管理器打开文件。",
+            );
+        }
+        let language = self.cfg.language;
+        match super::background::Worker::spawn(ctx, "barehand-reveal", move |cancel, sender| {
+            let result = resolve().and_then(|path| {
+                if cancel.is_cancelled() {
+                    return Ok(());
+                }
+                barehand_platform::system::reveal_path(&path).map_err(|error| match language {
+                    Language::Chinese => format!("无法在文件夹中显示 {}：{error}", path.display()),
+                    Language::English => format!("Could not reveal {}: {error}", path.display()),
+                })
+            });
+            let _ = sender.send(result);
+        }) {
+            Ok(job) => self.link_reveals.push(job),
+            Err(error) => self.notice(&error.to_string()),
+        }
+    }
+
+    fn poll_link_reveals(&mut self) {
+        for i in (0..self.link_reveals.len()).rev() {
+            match self.link_reveals[i].try_recv() {
+                Err(mpsc::TryRecvError::Empty) => continue,
+                Ok(Err(error)) => self.notice(&error),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.notice_l("Explorer failed to start.", "无法启动资源管理器。")
+                }
+                Ok(Ok(())) => {}
+            }
+            self.link_reveals.swap_remove(i);
+        }
     }
 
     fn pin_session(&mut self, id: &str, pinned: bool) {
@@ -4812,6 +5427,23 @@ impl App {
     }
 
     fn archive_session(&mut self, id: &str) {
+        // Removing an active conversation from the index would strand its receipts or imports.
+        if self.workers.contains_key(id)
+            || self.imports.pending(id)
+            || self.send_prep_for(id)
+            || self.transfer_reads(id)
+            || self.rewinding.is_some()
+            || self.waiting.contains_key(id)
+        {
+            self.notice_l(
+                "Wait for the reply and attachments to finish before archiving.",
+                "请等回复及附件加载完成后再归档。",
+            );
+            return;
+        }
+        if self.view_session.as_deref() == Some(id) {
+            self.dismiss_model_picker();
+        }
         let Some(mut meta) = self.sessions.iter().find(|session| session.id == id).cloned() else {
             return;
         };
@@ -4823,16 +5455,18 @@ impl App {
         if self.view_session.as_deref() == Some(id) {
             self.new_conversation();
         }
-        if self.clear_session_unread(id) {
-            self.persist_unread();
-        }
+        self.clear_session_unread(id);
         self.index_session(meta);
+        self.forget_draft_edit_state(id);
         self.notify_l("archived", "已归档", 4.0, None);
     }
 
     fn export_session(&mut self, ctx: &Context, id: &str, format: crate::export::Format) {
-        if self.transfer.is_some() {
-            self.notice_l("Wait for the current copy to finish.", "请等待当前复制操作完成。");
+        if self.transfer.is_some() || self.rewinding.is_some() || self.send_prep_for(id) {
+            self.notice_l(
+                "Wait for the current file operation to finish.",
+                "请等待当前文件操作完成。",
+            );
             return;
         }
         let Some(meta) = self.sessions.iter().find(|meta| meta.id == id) else {
@@ -4898,8 +5532,13 @@ impl App {
 
     fn workspace_busy(&self, workspace: &Path) -> bool {
         self.file_operation_busy()
+            || self.project_check.is_some()
+            || self.send_preps.iter().any(|prep| {
+                matches!(&prep.kind, SendPrepKind::Direct(send) if send.was_new && crate::same_file_path(Path::new(&send.meta.cwd), workspace))
+            })
             || self.sessions.iter().any(|meta| {
                 (self.workers.contains_key(&meta.id)
+                    || self.send_prep_for(&meta.id)
                     || self.side_running.contains_key(&meta.id)
                     || self.transfer_reads(&meta.id))
                     && crate::same_file_path(Path::new(&meta.cwd), workspace)
@@ -4910,7 +5549,7 @@ impl App {
         self.workbench.refresh_files();
     }
 
-    fn poll_git_write(&mut self) {
+    fn poll_git_write(&mut self, ctx: &Context) {
         use super::git_panel::WriteResult;
         if !self.workbench.git_busy() {
             return;
@@ -4922,7 +5561,7 @@ impl App {
                 WriteResult::Done => {}
                 WriteResult::Notice(text) => self.notify(text, 4.0, Some("check")),
                 WriteResult::Failed(error) => self.notice(&error),
-                WriteResult::OpenProject(path) => self.open_project_path(path),
+                WriteResult::OpenProject(path) => self.check_project(ctx, path, ProjectAction::Open),
             }
         }
     }
@@ -4952,7 +5591,7 @@ impl App {
         let Some(mut meta) = self.sessions.iter().find(|session| session.id == id).cloned() else {
             return;
         };
-        meta.title = title.to_owned();
+        title.clone_into(&mut meta.title);
         meta.title_auto = false;
         meta.updated = now_unix();
         if let Err(error) = self.store.save_meta(&meta) {
@@ -4963,11 +5602,11 @@ impl App {
     }
 
     fn delete_session(&mut self, id: &str) -> bool {
-        if self.transfer_reads(id) {
-            self.notice_l("Wait for the current copy to finish.", "请等待当前复制操作完成。");
+        if self.transfer_reads(id) || self.file_operation_busy() {
+            self.notice_l("Wait for the file operation to finish.", "请等待文件操作完成。");
             return false;
         }
-        if self.workers.contains_key(id) {
+        if self.workers.contains_key(id) || self.send_prep_for(id) || self.waiting.contains_key(id) {
             self.notice_l(
                 "Stop the running turn before deleting this conversation.",
                 "请先停止正在运行的本轮，再删除此对话。",
@@ -4985,23 +5624,25 @@ impl App {
         self.clear_side_lane(id);
         self.workbench.stop_terminals_for_session(id);
         self.title_attempted.remove(id);
+        self.profile_writes.derived.remove(id);
+        self.failed_sessions.remove(id);
         self.hooks_started.remove(id);
         self.drafts.remove(id);
+        self.forget_draft_edit_state(id);
+        self.draft_files.pending.remove(id);
         if self.view_session.as_deref() == Some(id) {
             self.composer.clear();
             self.composer_attachments.clear();
             self.history_nav = None;
             self.new_conversation();
         }
-        if self.clear_session_unread(id) {
-            self.persist_unread();
-        }
+        self.clear_session_unread(id);
         self.waiting.remove(id);
+        if let Some(index) = &mut self.initial_index {
+            index.removed.insert(id.to_owned());
+        }
         self.sessions.retain(|session| session.id != id);
-        self.sidebar_rows.valid = false;
-        self.sidebar_filter_last_query.clear();
-        self.sidebar_filter_search.invalidate();
-        self.palette_search.invalidate();
+        self.invalidate_session_index();
         self.conv_cache.remove(id);
         self.activity_details.remove(id);
         self.persist_drafts();
@@ -5009,310 +5650,60 @@ impl App {
         true
     }
 
-    fn current_working_directory(&self) -> Option<String> {
-        self.current_folder().map(str::to_owned)
+    /// Keep the actual cwd spelling: the terminal key distinguishes, for example, a folder
+    /// opened via a link. A new project draft has a cwd even though it has no session id yet.
+    fn refresh_view_paths(&mut self) {
+        let id = self.view_session.as_deref().unwrap_or_default();
+        let cwd = self.current_folder();
+        if self.view_paths.id == id && self.view_paths.cwd.as_deref().and_then(Path::to_str) == cwd {
+            return;
+        }
+        self.view_paths.cwd = cwd.map(PathBuf::from);
+        self.view_paths.terminal.clear();
+        if self.view_paths.id != id {
+            id.clone_into(&mut self.view_paths.id);
+            self.view_paths.images = self
+                .view_session
+                .as_deref()
+                .and_then(|id| self.store.files(id).ok())
+                .map(|files| files.images())
+                .unwrap_or_default();
+        }
     }
 
     fn current_folder(&self) -> Option<&str> {
         if let Some(meta) = self.current_meta() {
             return (!meta.cwd.trim().is_empty()).then_some(meta.cwd.as_str());
         }
-        if self.view_new
-            && let Some(name) = &self.pending_project
-        {
-            return self
-                .cfg
-                .projects
-                .iter()
-                .find(|project| &project.name == name)
-                .map(|project| project.path.as_str())
-                .filter(|path| !path.trim().is_empty());
-        }
-        None
+        self.pending_folder.as_deref().filter(|_| self.view_new)
     }
 
-    fn first_message_context(&self, cwd: &Path, journal: Option<&Path>) -> barehand_agent::FirstMessageContext {
+    fn turn_context(&self, journal: Option<PathBuf>) -> impl FnOnce(&mut TurnConfig) + use<> {
         let projects: Vec<_> = self
             .cfg
             .projects
             .iter()
             .map(|project| PathBuf::from(&project.path))
             .collect();
-        let context_cwd = cwd.to_path_buf();
-        let context_journal = journal.map(Path::to_path_buf);
-        Arc::new(move || -> String {
-            let host = barehand_agent::context::Host::default();
-            let mut env = barehand_agent::context::EnvInfo::collect(&context_cwd, &host);
-            env.date = barehand_platform::system::local_today();
-            env.journal = context_journal.clone();
-            let project_instructions = projects
-                .iter()
-                .find(|root| crate::folder_is_inside_or_equal(root, &context_cwd))
-                .and_then(|root| barehand_agent::context::load_project_instructions(root));
-            barehand_agent::context::render_context(&env, project_instructions.as_ref())
-        }) as barehand_agent::FirstMessageContext
+        move |turn| {
+            turn.tools = vec![shell_tool(&turn.cwd)];
+            let context_cwd = turn.cwd.clone();
+            turn.first_message_context = Some(Arc::new(move || {
+                let host = barehand_agent::context::Host::default();
+                let mut env = barehand_agent::context::EnvInfo::collect(&context_cwd, &host);
+                env.date = barehand_platform::system::local_today();
+                env.journal = journal.clone();
+                let project_instructions = projects
+                    .iter()
+                    .find(|root| crate::folder_is_inside_or_equal(root, &context_cwd))
+                    .and_then(|root| barehand_agent::context::load_project_instructions(root));
+                barehand_agent::context::render_context(&env, project_instructions.as_ref())
+            }));
+        }
     }
 
     fn validate_turnable(&self, choice: &ModelChoice) -> Result<(), String> {
         validate_turnable_choice(&self.connections, choice, self.engine.is_some())
-    }
-
-    /// Store the queued pictures in the session and turn them into model content parts.
-    /// A text-only model gets the stored file's path instead, like an ordinary file attachment.
-    #[allow(clippy::type_complexity)]
-    fn prepare_images(
-        &self,
-        session_id: &str,
-        supported: bool,
-    ) -> Result<(Vec<UserImage>, Vec<String>, Vec<String>), String> {
-        let images: Vec<&attachments::PendingImage> = self
-            .composer_attachments
-            .iter()
-            .filter_map(|attachment| match &attachment.kind {
-                attachments::PendingKind::Image(image) => Some(image),
-                attachments::PendingKind::Audio(_) | attachments::PendingKind::File(_) => None,
-            })
-            .collect();
-        if images.is_empty() {
-            return Ok((Vec::new(), Vec::new(), Vec::new()));
-        }
-        let files = self.store.files(session_id).map_err(|error| error.to_string())?;
-        let mut user_images = Vec::with_capacity(images.len());
-        let mut names = Vec::with_capacity(images.len());
-        let mut fallback = Vec::new();
-        for image in images {
-            let name = store_image(&files, &image.bytes, &image.extension).map_err(|error| error.to_string())?;
-            if supported {
-                let data_uri = attachments::data_uri(&image.mime, &image.bytes);
-                user_images.push(UserImage {
-                    file_name: name.clone(),
-                    data_uri,
-                    detail: "auto".into(),
-                });
-            } else {
-                fallback.push(attachments::quote_path(&files.images().join(&name)));
-            }
-            names.push(name);
-        }
-        Ok((user_images, names, fallback))
-    }
-
-    /// Turn native audio attachments into transcript parts. A non-full model keeps the original
-    /// file as an ordinary path attachment instead.
-    #[allow(clippy::type_complexity)]
-    fn prepare_audio(
-        &self,
-        session_id: &str,
-        supported: bool,
-    ) -> Result<(Vec<UserAudio>, Vec<String>, Vec<String>), String> {
-        let audios: Vec<&attachments::PendingAudio> = self
-            .composer_attachments
-            .iter()
-            .filter_map(|attachment| match &attachment.kind {
-                attachments::PendingKind::Audio(audio) => Some(audio),
-                attachments::PendingKind::Image(_) | attachments::PendingKind::File(_) => None,
-            })
-            .collect();
-        if audios.is_empty() {
-            return Ok((Vec::new(), Vec::new(), Vec::new()));
-        }
-        if !supported {
-            return Ok((
-                Vec::new(),
-                Vec::new(),
-                audios
-                    .iter()
-                    .map(|audio| attachments::quote_path(&audio.path))
-                    .collect(),
-            ));
-        }
-        let files = self.store.files(session_id).map_err(|error| error.to_string())?;
-        let mut user_audio = Vec::with_capacity(audios.len());
-        let mut names = Vec::with_capacity(audios.len());
-        for audio in audios {
-            let bytes = attachments::read_bounded(&audio.path, attachments::MAX_AUDIO_BYTES)?;
-            let name = store_audio(&files, &bytes, &audio.extension).map_err(|error| error.to_string())?;
-            let data_uri = attachments::data_uri(&audio.mime, &bytes);
-            user_audio.push(UserAudio {
-                file_name: name.clone(),
-                name: audio.name.clone(),
-                data_uri,
-                format: audio.format.clone(),
-                path: Some(audio.path.to_string_lossy().into_owned()),
-            });
-            names.push(name);
-        }
-        Ok((user_audio, names, Vec::new()))
-    }
-
-    /// Move the composer's attachments into a queued message. Images are stored in the session's
-    /// images folder right away so the outbox can show their thumbnails while they wait.
-    fn queued_attachments(&self, session_id: &str) -> Result<Vec<outbox::WaitingAttachment>, String> {
-        let has_images = self
-            .composer_attachments
-            .iter()
-            .any(|attachment| matches!(&attachment.kind, attachments::PendingKind::Image(_)));
-        let files = if has_images {
-            Some(self.store.files(session_id).map_err(|error| error.to_string())?)
-        } else {
-            None
-        };
-        let mut queued = Vec::new();
-        for attachment in &self.composer_attachments {
-            match &attachment.kind {
-                attachments::PendingKind::Image(image) => {
-                    let files = files.as_ref().expect("images were checked above");
-                    let stored =
-                        store_image(files, &image.bytes, &image.extension).map_err(|error| error.to_string())?;
-                    queued.push(outbox::WaitingAttachment::Image {
-                        name: image.name.clone(),
-                        stored,
-                    });
-                }
-                attachments::PendingKind::Audio(audio) => {
-                    queued.push(outbox::WaitingAttachment::File(Arc::new(outbox::QueuedFile {
-                        name: audio.name.clone(),
-                        size: audio.size,
-                        content: outbox::QueuedFileContent::Path(audio.path.clone()),
-                    })));
-                }
-                attachments::PendingKind::File(file) => {
-                    let content = match &file.content {
-                        attachments::PendingFileContent::Text(text) => outbox::QueuedFileContent::Text(text.clone()),
-                        attachments::PendingFileContent::Path(path) => outbox::QueuedFileContent::Path(path.clone()),
-                    };
-                    queued.push(outbox::WaitingAttachment::File(Arc::new(outbox::QueuedFile {
-                        name: file.name.clone(),
-                        size: file.size,
-                        content,
-                    })));
-                }
-            }
-        }
-        Ok(queued)
-    }
-
-    /// Turn a queued message's attachments into model parts and ordinary-file fallbacks.
-    #[allow(clippy::type_complexity)]
-    fn queued_media(
-        &self,
-        session_id: &str,
-        attachments: &[outbox::WaitingAttachment],
-        supports_image: bool,
-        supports_audio: bool,
-    ) -> Result<(Vec<UserImage>, Vec<String>, Vec<UserAudio>, Vec<String>, Vec<String>), String> {
-        let images: Vec<&str> = attachments
-            .iter()
-            .filter_map(|attachment| match attachment {
-                outbox::WaitingAttachment::Image { stored, .. } => Some(stored.as_str()),
-                outbox::WaitingAttachment::File(_) => None,
-            })
-            .collect();
-        let audio_files: Vec<&outbox::QueuedFile> = attachments
-            .iter()
-            .filter_map(|attachment| match attachment {
-                outbox::WaitingAttachment::File(file)
-                    if supports_audio
-                        && matches!(&file.content, outbox::QueuedFileContent::Path(path) if attachments::is_audio_path(path)) =>
-                {
-                    Some(file.as_ref())
-                }
-                _ => None,
-            })
-            .collect();
-        if images.is_empty() && audio_files.is_empty() {
-            return Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()));
-        }
-        let files = self.store.files(session_id).map_err(|error| error.to_string())?;
-        let mut user_images = Vec::with_capacity(images.len());
-        let mut image_names = Vec::with_capacity(images.len());
-        let mut image_fallback = Vec::new();
-        for stored in images {
-            let path = files.images().join(stored);
-            if supports_image {
-                let bytes = attachments::read_bounded(&path, attachments::MAX_IMAGE_BYTES)
-                    .map_err(|error| format!("Could not read the queued image {stored}: {error}"))?;
-                let extension = Path::new(stored)
-                    .extension()
-                    .and_then(|extension| extension.to_str())
-                    .unwrap_or("png")
-                    .to_ascii_lowercase();
-                let mime = attachments::image_mime(&extension);
-                let data_uri = attachments::data_uri(&mime, &bytes);
-                user_images.push(UserImage {
-                    file_name: stored.to_owned(),
-                    data_uri,
-                    detail: "auto".into(),
-                });
-            } else {
-                image_fallback.push(attachments::quote_path(&path));
-            }
-            image_names.push(stored.to_owned());
-        }
-        let mut user_audio = Vec::with_capacity(audio_files.len());
-        let mut audio_names = Vec::with_capacity(audio_files.len());
-        for file in audio_files {
-            let outbox::QueuedFileContent::Path(path) = &file.content else {
-                continue;
-            };
-            let extension = path
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .unwrap_or("wav")
-                .to_ascii_lowercase();
-            let bytes = attachments::read_bounded(path, attachments::MAX_AUDIO_BYTES)?;
-            let stored = store_audio(&files, &bytes, &extension).map_err(|error| error.to_string())?;
-            let data_uri = attachments::data_uri(attachments::audio_mime(&extension), &bytes);
-            user_audio.push(UserAudio {
-                file_name: stored.clone(),
-                name: file.name.clone(),
-                data_uri,
-                format: if extension == "mp3" { "mp3".into() } else { extension },
-                path: Some(path.to_string_lossy().into_owned()),
-            });
-            audio_names.push(stored);
-        }
-        Ok((user_images, image_names, user_audio, audio_names, image_fallback))
-    }
-
-    /// The text that goes to the model: typed words first, then file contents or local paths.
-    fn compose_attachment_text(&self, typed: &str) -> String {
-        let mut parts = Vec::new();
-        if !typed.is_empty() {
-            parts.push(typed.to_owned());
-        }
-        for attachment in &self.composer_attachments {
-            if let attachments::PendingKind::File(file) = &attachment.kind {
-                match &file.content {
-                    attachments::PendingFileContent::Text(text) => {
-                        parts.push(attachments::file_block(&file.name, text));
-                    }
-                    attachments::PendingFileContent::Path(path) => {
-                        parts.push(attachments::quote_path(path));
-                    }
-                }
-            }
-        }
-        parts.join("\n\n")
-    }
-
-    fn append_fallback_paths(text: &mut String, fallback: Vec<String>) {
-        for path in fallback {
-            if !text.is_empty() {
-                text.push_str("\n\n");
-            }
-            text.push_str(&path);
-        }
-    }
-
-    fn attachment_title_source(&self, typed: &str) -> String {
-        if !typed.is_empty() {
-            return typed.to_owned();
-        }
-        self.composer_attachments
-            .first()
-            .map(|attachment| attachment.display_name().to_owned())
-            .unwrap_or_default()
     }
 
     fn attach_paths(&mut self, ctx: &Context, paths: Vec<PathBuf>) {
@@ -5326,7 +5717,11 @@ impl App {
     }
 
     fn queue_attachment(&mut self, ctx: &Context, source: attachments::Import) {
-        let key = self.view_session.as_deref().unwrap_or_default();
+        let key = self
+            .view_session
+            .as_deref()
+            .or(self.pending_folder.as_deref())
+            .unwrap_or_default();
         if !self.imports.push(key, self.next_attachment_id, source) {
             self.notice_l(
                 "Too many attachments waiting. Try a smaller batch.",
@@ -5340,10 +5735,12 @@ impl App {
     }
 
     fn poll_imports(&mut self, ctx: &Context) {
+        self.poll_draft_files(ctx);
         if let Some((key, batch)) = self.imports.poll() {
             let errors = if key == self.draft_id() {
                 batch.append_to(&mut self.composer_attachments)
-            } else if key.is_empty() || self.sessions.iter().any(|meta| meta.id == key) {
+            } else if key.is_empty() || Path::new(&key).is_absolute() || self.sessions.iter().any(|meta| meta.id == key)
+            {
                 batch.append_to(&mut self.drafts.entry(key).or_default().attachments)
             } else {
                 Vec::new() // deleted while loading
@@ -5353,6 +5750,9 @@ impl App {
             }
         }
         if let Some(key) = self.imports.next_draft() {
+            if self.needs_draft_read(key) {
+                return;
+            }
             let existing = if key == self.draft_id() {
                 self.composer_attachments.as_slice()
             } else {
@@ -5369,6 +5769,9 @@ impl App {
 
     fn remove_attachment(&mut self, id: u64) {
         self.composer_attachments.retain(|attachment| attachment.id != id);
+        // Changing the pending attachments makes a running direct preparation stale.
+        self.cancel_direct_prep();
+        self.persist_drafts();
         self.focus_composer = true;
     }
 
@@ -5392,7 +5795,7 @@ impl App {
 
     /// Files dropped anywhere on the window attach to the current message.
     pub fn dropped_files(&mut self, ctx: &Context, paths: Vec<PathBuf>) {
-        if self.settings.is_some() {
+        if self.drop_blocked() {
             return;
         }
         self.attach_paths(ctx, paths);
@@ -5400,9 +5803,6 @@ impl App {
     }
 
     pub fn dropped_text(&mut self, ctx: &Context, text: String, pos: Option<Pos2>) {
-        if self.settings.is_some() {
-            // Settings inputs consume the pending text as a normal text event on the next pass.
-        }
         let pos = pos
             .or_else(|| ctx.input(|input| input.pointer.latest_pos()))
             .unwrap_or_else(|| ctx.input(|input| input.viewport_rect().center()));
@@ -5410,75 +5810,39 @@ impl App {
         ctx.request_repaint();
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn spawn_session_turn(
-        &mut self,
-        meta: &SessionMeta,
+    fn gui_turn(
+        &self,
+        meta: Option<&SessionMeta>,
         choice: &ModelChoice,
         effort: Option<String>,
-        text: String,
-        images: Vec<UserImage>,
-        audios: Vec<UserAudio>,
-    ) -> Result<(), String> {
+        transcript: PathBuf,
+        cwd: PathBuf,
+        session_id: String,
+    ) -> Result<TurnConfig, String> {
         self.validate_turnable(choice)?;
-        if self.storage.transferring(Path::new(&meta.cwd)) {
-            return Err(t(
-                self.cfg.language,
-                "Wait for the workspace transfer to finish.",
-                "请等待工作区传输完成。",
-            )
-            .to_owned());
-        }
-        let files = self.store.files(&meta.id).map_err(|error| error.to_string())?;
-        let transcript = files.transcript();
-        let cwd = PathBuf::from(&meta.cwd);
         let connection = self
             .connections
             .get(choice.connection_index)
             .ok_or_else(|| "The selected model is no longer available.".to_owned())?;
-        let (cache_keepalive_s, cache_keepalive_max) = connection.cache_keepalive(&self.cfg);
-        // A conversation keeps the connection settings it started with; only conversations
-        // started after an edit see the new address, wire API or extra request fields.
-        let (style, base_url, extra_body) = turn_wire(meta.connection.as_ref(), connection);
-        let service_id = connection.service.id.to_owned();
-        let api_key = connection.api_key.clone();
-        let engine = self
-            .engine
-            .clone()
-            .ok_or_else(|| "PowerShell 7 or Windows PowerShell 5.1 was not found.".to_owned())?;
-        let journal = files.journal();
-        // The runtime already has the authoritative transcript and invokes this
-        // only when needed. Never read the entire history twice to decide here.
-        let first_message_context = Some(self.first_message_context(&cwd, Some(&journal)));
-        let transport: Arc<dyn Transport> = Arc::new(WinHttpTransport::default());
+        let (style, base_url, extra_body) = turn_wire(meta.and_then(|m| m.connection.as_ref()), connection);
         let mut turn = TurnConfig::base(
             transcript,
-            cwd.clone(),
-            meta.id.clone(),
+            cwd,
+            session_id,
             style,
             base_url,
             choice.reference.model.clone(),
-            transport,
+            Arc::new(WinHttpTransport::default()),
         );
-        turn.service_id = service_id;
-        turn.first_message_context = first_message_context;
+        turn.service_id = connection.service.id.to_owned();
         turn.context_window = choice.model.context_window;
         turn.input_type = choice.model.input_type();
-        turn.new_user_audio = audios;
-        turn.api_key = api_key;
+        turn.api_key = connection.api_key.clone();
         turn.effort = effort;
         turn.extra_body = extra_body;
-        turn.prompt_cache_key = Some(prompt_cache_key(&meta.id));
+        turn.prompt_cache_key = Some(prompt_cache_key(&turn.session_id));
         turn.setup = connection.setup();
-        turn.tools = vec![shell_tool(&cwd)];
-        // The workbench keys its terminal with the same Option<PathBuf> / Option<String> Debug form
-        // the drawer uses, so the turn's shell and the visible Shell tab are one ConPTY.
-        let context = format!("{:?}|{:?}", Some(cwd.clone()), Some(meta.id.clone()));
-        if self.cfg.shell_environment_policy.is_none() {
-            turn.shared_shell = self.workbench.ensure_shared_shell(&context, Some(&engine), &cwd);
-        }
-        turn.engine = Some(engine);
-        turn.retry = RetryPolicy::default();
+        turn.engine = self.engine.clone();
         turn.set_network_limits(
             self.cfg.request_max_retries,
             self.cfg.stream_max_retries,
@@ -5486,76 +5850,9 @@ impl App {
             self.cfg.retry_budget_s,
             self.cfg.unbounded_connection_retries,
         );
-        turn.cache_keepalive_s = cache_keepalive_s;
-        turn.cache_keepalive_max = cache_keepalive_max;
+        (turn.cache_keepalive_s, turn.cache_keepalive_max) = connection.cache_keepalive(&self.cfg);
         turn.shell_env_policy = self.cfg.shell_environment_policy.clone();
-        let hook_runner = turn.attach_hooks(self.cfg.hooks.clone());
-        let post_turn_hook = (!self.cfg.hooks.post_turn.is_empty()).then(|| Arc::clone(&hook_runner));
-        let model_updates = Arc::new(Mutex::new(None::<ModelUpdate>));
-        turn.model_updates = Some(Arc::clone(&model_updates));
-
-        let cancel = CancelToken::new();
-        let worker_cancel = cancel.clone();
-        let (steer_tx, steer_rx) = mpsc::channel::<SteerMessage>();
-        let event_tx = self.worker_tx.clone();
-        let done_tx = self.worker_tx.clone();
-        let event_session = meta.id.clone();
-        let done_session = meta.id.clone();
-        let start_text = text;
-        let start_images = images;
-        let spawn = thread::Builder::new().name("barehand-turn".into()).spawn(move || {
-            let mut emit = |event: AgentEvent| {
-                let _ = event_tx.send(WorkerMessage::Event {
-                    session_id: event_session.clone(),
-                    event,
-                });
-            };
-            let started = Instant::now();
-            let outcome = run_turn_with_steer(
-                &turn,
-                Start::NewUser {
-                    text: start_text,
-                    images: start_images,
-                },
-                &worker_cancel,
-                &steer_rx,
-                &mut emit,
-            );
-            if let Some(runner) = post_turn_hook {
-                let status = outcome.status.as_str();
-                let elapsed = started.elapsed().as_secs_f64();
-                let _ = thread::Builder::new()
-                    .name("barehand-hooks".into())
-                    .spawn(move || runner.post_turn(status, elapsed));
-            }
-            let _ = done_tx.send(WorkerMessage::Done {
-                session_id: done_session,
-                outcome,
-            });
-        });
-        if let Err(error) = spawn {
-            return Err(format!("The turn worker could not start: {error}"));
-        }
-        self.workers.insert(
-            meta.id.clone(),
-            WorkerHandle {
-                cancel,
-                steer: steer_tx,
-                model_updates,
-                unconfirmed: None,
-            },
-        );
-        self.live.insert(
-            meta.id.clone(),
-            LiveTurn {
-                started: now_unix(),
-                ..LiveTurn::default()
-            },
-        );
-        if self.view_new || self.view_session.as_deref() == Some(meta.id.as_str()) {
-            self.conversation_ui.live_work_open = true;
-        }
-        Ok(())
+        Ok(turn)
     }
 
     fn accept_mention(&mut self, ctx: &Context, index: Option<usize>) -> bool {
@@ -5578,6 +5875,9 @@ impl App {
     }
 
     fn accept_slash(&mut self, ctx: &Context, index: Option<usize>) -> bool {
+        if self.draft_in_flight() {
+            return true;
+        }
         let accepted = match index {
             Some(index) => self.slash.accept(&mut self.composer, index),
             None => self.slash.accept_selected(&mut self.composer),
@@ -5606,7 +5906,7 @@ impl App {
     }
 
     fn edit_completion_folders(&mut self, add: bool, argument: &str) {
-        let Some(cwd) = self.current_working_directory() else {
+        let Some(cwd) = self.current_folder() else {
             self.notice_l("Choose a project first.", "请先选择项目。");
             return;
         };
@@ -5622,7 +5922,7 @@ impl App {
                 Err(error) => return self.notice(&error),
             }
         } else {
-            Path::new(&cwd).join(argument.trim_matches('"'))
+            Path::new(cwd).join(argument.trim_matches('"'))
         };
         let Ok(folder) = std::path::absolute(folder) else {
             return self.notice_l("Invalid folder path.", "文件夹路径无效。");
@@ -5630,7 +5930,7 @@ impl App {
         if add && !folder.is_dir() {
             return self.notice_l("Folder not found.", "未找到该文件夹。");
         }
-        let key = mentions::folder_key(&cwd);
+        let key = mentions::folder_key(cwd);
         let path = folder.to_string_lossy().into_owned();
         let target = mentions::folder_key(&path);
         let folders = self.cfg.completion_folders.entry(key.clone()).or_default();
@@ -5741,28 +6041,26 @@ impl App {
     }
 
     fn new_conversation_like_current(&mut self) {
-        let project = self
+        let folder = self
             .current_meta()
-            .and_then(|meta| meta.project.clone())
-            .filter(|name| self.cfg.projects.iter().any(|project| &project.name == name))
-            .or_else(|| {
-                self.current_working_directory()
-                    .and_then(|folder| project_name_for_folder(&self.cfg.projects, &folder))
+            .filter(|meta| !meta.cwd.trim().is_empty())
+            .and_then(|meta| {
+                let index = display_project_index(meta, &self.cfg.projects)?;
+                let root = &self.cfg.projects[index].path;
+                let cwd = Path::new(&meta.cwd);
+                // A lexical descendant can cross a junction out of the displayed project.
+                (Path::new(root) == cwd || crate::folder_is_inside_or_equal(Path::new(root), cwd)).then(|| root.clone())
             })
-            .or_else(|| {
-                self.pending_project
-                    .clone()
-                    .filter(|name| self.cfg.projects.iter().any(|project| &project.name == name))
-            });
-        if let Some(name) = project {
-            self.new_conversation_in_project(&name);
+            .or_else(|| self.pending_folder.clone());
+        if let Some(folder) = folder {
+            self.new_conversation_in_project(&folder);
         } else {
             self.new_conversation();
         }
     }
 
     fn open_model_chooser(&mut self, ctx: &Context, focus_search: bool) {
-        self.refresh_auth_models(false);
+        self.refresh_auth_models(None);
         let Some(choice) = self.current_model() else {
             if focus_search {
                 settings::open_models(self, ctx, None, false);
@@ -5776,9 +6074,9 @@ impl App {
         };
         if !focus_search && choice.model.efforts.is_empty() {
             let name = if choice.model.label.trim().is_empty() {
-                choice.reference.model.clone()
+                choice.reference.model
             } else {
-                choice.model.label.clone()
+                choice.model.label
             };
             let text = match self.cfg.language {
                 Language::Chinese => format!("{} 的推理强度由模型决定。", name),
@@ -5797,23 +6095,12 @@ impl App {
     }
 
     fn open_rewind_latest(&mut self, ctx: &Context) {
-        let request = self.view_items.iter().rev().find_map(|item| match item {
-            ConvItem::User {
-                text,
-                images,
-                audio,
-                queued: false,
-                ts,
-                user_index,
-            } => Some(conversation::RewindRequest {
-                user_index: *user_index,
-                text: text.clone(),
-                images: images.clone(),
-                audio: audio.clone(),
-                ts: *ts,
-            }),
-            _ => None,
-        });
+        let request = self
+            .view_items
+            .iter()
+            .rev()
+            .find(|item| matches!(item, ConvItem::User { queued: false, .. }))
+            .and_then(RewindRequest::from_user);
         let Some(request) = request else {
             self.notice_l("There is nothing to go back to yet.", "还没有可回退的内容。");
             return;
@@ -5823,7 +6110,12 @@ impl App {
 
     fn copy_last_reply(&mut self, ctx: &Context) {
         let text = self.view_items.iter().rev().find_map(|item| match item {
-            ConvItem::Assistant { text, .. } if !text.trim().is_empty() => Some(text.clone()),
+            // The finished answer, not intermediate work the model emitted before a tool call.
+            ConvItem::Assistant {
+                text,
+                final_reply: true,
+                ..
+            } if !text.trim().is_empty() => Some(text.clone()),
             _ => None,
         });
         if let Some(text) = text {
@@ -5836,1088 +6128,6 @@ impl App {
                 "目前没有可复制的内容。",
             ));
         }
-    }
-
-    fn send_current(&mut self, ctx: &Context) {
-        self.send_message(ctx, true);
-    }
-
-    fn send_message(&mut self, ctx: &Context, parse_commands: bool) {
-        if self.imports.pending(self.draft_id()) {
-            self.notice_l("Wait for attachments to finish loading.", "请等待附件加载完成。");
-            return;
-        }
-        if self.view_session.as_deref().is_some_and(|id| self.transfer_reads(id)) {
-            self.notice_l("Wait for the current copy to finish.", "请等待当前复制操作完成。");
-            return;
-        }
-        let mut typed = self.composer.trim().to_owned();
-        let was_new = self.view_new;
-        if typed.is_empty() && self.composer_attachments.is_empty() {
-            return;
-        }
-        if parse_commands && self.composer.starts_with('/') {
-            match slash::parse(&typed) {
-                slash::Parsed::Command(command) => {
-                    self.composer.clear();
-                    self.mention.clear();
-                    self.slash.clear();
-                    self.history_nav = None;
-                    self.focus_composer = true;
-                    let argument = typed
-                        .split_once(char::is_whitespace)
-                        .map_or("", |(_, rest)| rest.trim());
-                    self.execute_slash(ctx, command, argument);
-                    ctx.request_repaint();
-                    return;
-                }
-                slash::Parsed::Unknown { name, near } => {
-                    // A local file can override /init or /review. Don't send an old body while
-                    // the new catalogue is still being read, and never consume the draft on failure.
-                    if self.user_commands.pending() {
-                        self.notice_l(
-                            "Still reading commands. Try again shortly.",
-                            "正在读取命令，请稍后重试。",
-                        );
-                        return;
-                    }
-                    if let Some(commands) = self.user_commands.value.as_deref()
-                        && let Some(expanded) = user_commands::expand(commands, &typed)
-                    {
-                        typed = expanded;
-                    } else {
-                        self.notice(&slash::unknown_message(&name, near));
-                        return;
-                    }
-                }
-                slash::Parsed::Message => {}
-            }
-        }
-        if typed.trim().is_empty() && self.composer_attachments.is_empty() {
-            self.notice_l("That command has no text.", "该命令没有可发送的文本。");
-            return;
-        }
-        if let Some(id) = self.view_session.clone()
-            && self.workers.contains_key(&id)
-        {
-            let attachments = match self.queued_attachments(&id) {
-                Ok(attachments) => attachments,
-                Err(error) => {
-                    self.notice_with("The attachments could not be queued", "无法将附件加入队列", error);
-                    return;
-                }
-            };
-            self.wait_current(&id, &typed, outbox::WaitingMode::Queue, attachments);
-            return;
-        }
-        let Some(choice) = self.current_model() else {
-            self.notice_l(
-                "Connect a model to send this. Your message stays here until you do.",
-                "请先连接模型再发送；在此之前消息会保留在这里。",
-            );
-            return;
-        };
-        if let Err(message) = self.validate_turnable(&choice) {
-            self.notice(&message);
-            return;
-        }
-        let effort = self.current_effort();
-        let timestamp = now_unix();
-        let supports_image = choice.model.supports_image();
-        let supports_audio = choice.model.supports_audio();
-        let mut outgoing_text = self.compose_attachment_text(&typed);
-        let title_source = self.attachment_title_source(&typed);
-
-        if self.view_new {
-            let pending_project = self.pending_project.clone();
-            let project = match pending_project.as_deref() {
-                Some(name) => match self.cfg.projects.iter().find(|project| project.name == name).cloned() {
-                    Some(project) if std::path::Path::new(&project.path).is_dir() => Some(project),
-                    Some(_) => {
-                        self.notice_l("That project folder is missing.", "该项目的文件夹不存在。");
-                        return;
-                    }
-                    None => {
-                        self.notice_l("That project is no longer in the sidebar.", "该项目已不在侧栏中。");
-                        return;
-                    }
-                },
-                None => None,
-            };
-            let mut meta = match self.store.create("") {
-                Ok(meta) => meta,
-                Err(error) => {
-                    self.notice_with("The conversation could not be created", "无法创建对话", error);
-                    return;
-                }
-            };
-            if let Some(project) = &project {
-                meta.cwd = project.path.clone();
-                meta.project = Some(project.name.clone());
-            } else {
-                let workspace = self.paths.root().join("conversations").join(&meta.id);
-                if let Err(error) = std::fs::create_dir_all(&workspace) {
-                    let _ = self.store.trash(&meta.id);
-                    self.notice_with(
-                        "The conversation folder could not be created",
-                        "无法创建对话文件夹",
-                        error,
-                    );
-                    return;
-                }
-                meta.cwd = workspace.to_string_lossy().into_owned();
-            }
-            meta.title = title_from_message(&title_source);
-            meta.title_auto = true;
-            meta.updated = timestamp;
-            meta.interactive = true;
-            meta.provider = Some(choice.reference.provider.clone());
-            meta.model = Some(choice.reference.model.clone());
-            meta.effort = effort.clone();
-            self.capture_connection(&mut meta, &choice);
-            if let Err(error) = self.store.save_meta(&meta) {
-                let _ = self.store.trash(&meta.id);
-                self.notice_with("The conversation could not be saved", "无法保存对话", error);
-                return;
-            }
-            let (user_images, image_names, image_fallback) = match self.prepare_images(&meta.id, supports_image) {
-                Ok(images) => images,
-                Err(error) => {
-                    let _ = self.store.trash(&meta.id);
-                    self.notice_with("The images could not be stored", "无法保存图片", error);
-                    return;
-                }
-            };
-            let (user_audio, audio_names, audio_fallback) = match self.prepare_audio(&meta.id, supports_audio) {
-                Ok(audio) => audio,
-                Err(error) => {
-                    let _ = self.store.trash(&meta.id);
-                    self.notice_with("The audio could not be stored", "无法保存音频", error);
-                    return;
-                }
-            };
-            Self::append_fallback_paths(&mut outgoing_text, image_fallback);
-            Self::append_fallback_paths(&mut outgoing_text, audio_fallback);
-            if let Err(error) =
-                self.spawn_session_turn(&meta, &choice, effort, outgoing_text.clone(), user_images, user_audio)
-            {
-                let _ = self.store.trash(&meta.id);
-                self.notice(&error);
-                return;
-            }
-            self.view_new = false;
-            self.view_session = Some(meta.id.clone());
-            let fresh_items = self.conversation_items(&meta.id);
-            self.replace_view_items(fresh_items);
-            self.append_view_item(ConvItem::User {
-                text: outgoing_text,
-                images: image_names,
-                audio: audio_names,
-                queued: false,
-                ts: timestamp,
-                user_index: 0,
-            });
-            self.conversation_ui = ConversationUiState::default();
-            self.clear_session_unread(&meta.id);
-            self.start_session_hooks(&meta.id, Path::new(&meta.cwd));
-            self.adopt_side_lane("", &meta.id);
-            self.index_session(meta);
-            self.next_model = None;
-            self.next_effort = None;
-            self.pending_project = None;
-        } else if let Some(id) = self.view_session.clone() {
-            let Some(mut meta) = self.sessions.iter().find(|session| session.id == id).cloned() else {
-                self.notice_l("That conversation is no longer available.", "该对话已不存在。");
-                return;
-            };
-            let workspace = PathBuf::from(&meta.cwd);
-            if let Err(error) = std::fs::create_dir_all(&workspace) {
-                self.notice_with("The working folder could not be prepared", "无法准备工作文件夹", error);
-                return;
-            }
-            meta.updated = timestamp;
-            meta.interactive = true;
-            meta.provider = Some(choice.reference.provider.clone());
-            meta.model = Some(choice.reference.model.clone());
-            meta.effort = effort.clone();
-            self.capture_connection(&mut meta, &choice);
-            if let Err(error) = self.store.save_meta(&meta) {
-                self.notice_with("The conversation could not be saved", "无法保存对话", error);
-                return;
-            }
-            let (user_images, image_names, image_fallback) = match self.prepare_images(&id, supports_image) {
-                Ok(images) => images,
-                Err(error) => {
-                    self.notice_with("The images could not be stored", "无法保存图片", error);
-                    return;
-                }
-            };
-            let (user_audio, audio_names, audio_fallback) = match self.prepare_audio(&id, supports_audio) {
-                Ok(audio) => audio,
-                Err(error) => {
-                    self.notice_with("The audio could not be stored", "无法保存音频", error);
-                    return;
-                }
-            };
-            Self::append_fallback_paths(&mut outgoing_text, image_fallback);
-            Self::append_fallback_paths(&mut outgoing_text, audio_fallback);
-            if let Err(error) =
-                self.spawn_session_turn(&meta, &choice, effort, outgoing_text.clone(), user_images, user_audio)
-            {
-                self.notice(&error);
-                return;
-            }
-            let user_index = self
-                .view_items
-                .iter()
-                .rev()
-                .find_map(|item| match item {
-                    ConvItem::User { user_index, .. } => Some(user_index.saturating_add(1)),
-                    _ => None,
-                })
-                .unwrap_or(0);
-            self.append_view_item(ConvItem::User {
-                text: outgoing_text,
-                images: image_names,
-                audio: audio_names,
-                queued: false,
-                ts: timestamp,
-                user_index,
-            });
-            self.clear_session_unread(&id);
-            self.index_session(meta);
-        }
-
-        self.remember_sent(&typed);
-        self.history_nav = None;
-        if let Some(id) = self.view_session.as_deref()
-            && let Some(worker) = self.workers.get_mut(id)
-        {
-            worker.unconfirmed = Some(Submitted::Draft(ComposerDraft {
-                text: std::mem::take(&mut self.composer),
-                attachments: std::mem::take(&mut self.composer_attachments),
-            }));
-        }
-        self.mention.clear();
-        self.slash.clear();
-        self.focus_composer = true;
-        self.nav_open = false;
-        self.model_picker_open = false;
-        self.scroll_conversation_to_latest(false);
-        if was_new {
-            self.drafts.remove("");
-        }
-        self.remember_view();
-        self.persist_drafts();
-    }
-
-    /// Ctrl+Enter: ask a temporary Side Chat question without interrupting the main turn.
-    fn send_side_current(&mut self, ctx: &Context) {
-        if self
-            .current_folder()
-            .is_some_and(|cwd| self.storage.transferring(Path::new(cwd)))
-        {
-            self.notice_l("Wait for the workspace transfer to finish.", "请等待工作区传输完成。");
-            return;
-        }
-        let key = self.draft_key();
-        let mut typed = self.composer.trim().to_owned();
-        if self.side_running.contains_key(&key) || self.side_chats.get(&key).is_some_and(side_chat::Chat::is_running) {
-            self.notice_l(
-                "The side chat is still working. Wait for its reply, or clear the input and press Ctrl+Enter to stop it.",
-                "过问仍在运行。等待回复，或清空输入后按 Ctrl+Enter 停止。",
-            );
-            return;
-        }
-        if !self.composer_attachments.is_empty() || self.imports.pending(self.draft_id()) {
-            self.notice_l(
-                "Side chat is text-only. Remove the attachments or send them with Enter.",
-                "过问只支持文本。请移除附件，或用 Enter 发送。",
-            );
-            return;
-        }
-        if typed.is_empty() {
-            let Some(message) = self.side_chat_default_message() else {
-                return;
-            };
-            typed = message;
-        }
-        let Some(choice) = self.current_model() else {
-            self.notice_l(
-                "Connect a model to send this. Your message stays here until you do.",
-                "请先连接模型再发送；在此之前消息会保留在这里。",
-            );
-            return;
-        };
-        if let Err(error) = self.validate_turnable(&choice) {
-            self.notice(&error);
-            return;
-        }
-        let worker_id = self.next_side_worker;
-        self.next_side_worker = self.next_side_worker.wrapping_add(1).max(1);
-        // Every Side Chat message gets its own folder; no earlier Side transcript or log is reused.
-        let temp_dir = self
-            .paths
-            .root()
-            .join("side-chat")
-            .join(format!("{}-{}", std::process::id(), worker_id));
-        if let Err(error) = std::fs::create_dir_all(&temp_dir) {
-            self.notice_with("The side chat folder could not be created", "无法创建过问文件夹", error);
-            return;
-        }
-        let transcript = temp_dir.join("transcript.json");
-        let workspace = temp_dir.join("workspace");
-        let meta = if key.is_empty() {
-            None
-        } else {
-            let Some(meta) = self.sessions.iter().find(|session| session.id == key).cloned() else {
-                let _ = std::fs::remove_dir_all(&temp_dir);
-                self.notice_l("That conversation is no longer available.", "该对话已不存在。");
-                return;
-            };
-            Some(meta)
-        };
-        let source = if key.is_empty() {
-            None
-        } else {
-            self.store.files(&key).ok().map(|files| files.transcript())
-        };
-        let source_journal = if key.is_empty() {
-            None
-        } else {
-            self.store.files(&key).ok().map(|files| files.journal())
-        };
-        let cwd = meta
-            .as_ref()
-            .map(|meta| PathBuf::from(&meta.cwd))
-            .or_else(|| {
-                if key.is_empty() {
-                    self.current_working_directory().map(PathBuf::from)
-                } else {
-                    None
-                }
-            })
-            .filter(|cwd| cwd.is_dir())
-            .or_else(|| std::fs::create_dir_all(&workspace).ok().map(|()| workspace.clone()));
-        let Some(cwd) = cwd else {
-            let _ = std::fs::remove_dir_all(&temp_dir);
-            self.notice_l(
-                "The side chat workspace could not be created.",
-                "无法创建过问的工作区。",
-            );
-            return;
-        };
-        if let Some(source) = &source
-            && let Err(error) = side_chat::seed_context(source, &transcript)
-        {
-            let _ = std::fs::remove_dir_all(&temp_dir);
-            self.notice_with(
-                "The side chat could not read this conversation",
-                "过问无法读取此对话",
-                error,
-            );
-            return;
-        }
-        let session_id = format!("side-chat-{}-{}", std::process::id(), worker_id);
-        let tagged = side_chat::wrap_user_input(&typed);
-        let cancel = match self.spawn_side_worker(
-            &choice,
-            self.current_effort(),
-            cwd,
-            transcript,
-            session_id,
-            source_journal,
-            worker_id,
-            tagged,
-        ) {
-            Ok(cancel) => cancel,
-            Err(error) => {
-                let _ = std::fs::remove_dir_all(&temp_dir);
-                self.notice(&error);
-                return;
-            }
-        };
-        let chat = self.side_chats.entry(key.clone()).or_insert_with(side_chat::Chat::new);
-        chat.begin_turn(temp_dir);
-        chat.cancel = Some(cancel);
-        self.side_running.insert(key, worker_id);
-        self.composer.clear();
-        self.mention.clear();
-        self.slash.clear();
-        self.history_nav = None;
-        self.focus_composer = true;
-        self.persist_drafts();
-        ctx.request_repaint();
-    }
-
-    fn current_side_chat(&self) -> Option<&side_chat::Chat> {
-        self.side_chats.get(self.draft_id())
-    }
-
-    /// The message Ctrl+Enter sends when the composer is empty. `None` means the shortcut is
-    /// deliberately disabled by an empty configured prompt.
-    fn side_chat_default_message(&self) -> Option<String> {
-        match self.cfg.side_chat_default_prompt.as_deref() {
-            Some(prompt) if !prompt.trim().is_empty() => Some(side_chat::custom_message(prompt, self.cfg.language)),
-            Some(_) => None,
-            None => Some(side_chat::default_message(self.cfg.language)),
-        }
-    }
-
-    fn stop_side_current(&mut self) {
-        if let Some(chat) = self.current_side_chat()
-            && chat.is_running()
-        {
-            chat.cancel();
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn spawn_side_worker(
-        &self,
-        choice: &ModelChoice,
-        effort: Option<String>,
-        cwd: PathBuf,
-        transcript: PathBuf,
-        session_id: String,
-        journal: Option<PathBuf>,
-        worker_id: u64,
-        text: String,
-    ) -> Result<CancelToken, String> {
-        let connection = self
-            .connections
-            .get(choice.connection_index)
-            .ok_or_else(|| "The selected model is no longer available.".to_owned())?;
-        let (cache_keepalive_s, cache_keepalive_max) = connection.cache_keepalive(&self.cfg);
-        let engine = self
-            .engine
-            .clone()
-            .ok_or_else(|| "PowerShell 7 or Windows PowerShell 5.1 was not found.".to_owned())?;
-        let transport: Arc<dyn Transport> = Arc::new(WinHttpTransport::default());
-        let mut turn = TurnConfig::base(
-            transcript,
-            cwd.clone(),
-            session_id.clone(),
-            connection.style,
-            connection.base_url.clone(),
-            choice.reference.model.clone(),
-            transport,
-        );
-        turn.service_id = connection.service.id.to_owned();
-        turn.first_message_context = Some(self.first_message_context(&cwd, journal.as_deref()));
-        turn.context_window = choice.model.context_window;
-        turn.input_type = choice.model.input_type();
-        turn.api_key = connection.api_key.clone();
-        turn.effort = effort;
-        turn.extra_body = extra_body_for(connection);
-        turn.prompt_cache_key = Some(prompt_cache_key(&session_id));
-        turn.setup = connection.setup();
-        turn.tools = vec![shell_tool(&cwd)];
-        turn.engine = Some(engine);
-        turn.retry = RetryPolicy::default();
-        turn.set_network_limits(
-            self.cfg.request_max_retries,
-            self.cfg.stream_max_retries,
-            self.cfg.stream_idle_timeout_ms,
-            self.cfg.retry_budget_s,
-            self.cfg.unbounded_connection_retries,
-        );
-        turn.cache_keepalive_s = cache_keepalive_s;
-        turn.cache_keepalive_max = cache_keepalive_max;
-        turn.shell_env_policy = self.cfg.shell_environment_policy.clone();
-
-        let cancel = CancelToken::new();
-        let worker_cancel = cancel.clone();
-        let event_tx = self.worker_tx.clone();
-        let done_tx = self.worker_tx.clone();
-        let spawn = thread::Builder::new().name("barehand-side-chat".into()).spawn(move || {
-            let mut emit = |event: AgentEvent| {
-                let _ = event_tx.send(WorkerMessage::SideEvent {
-                    side_id: worker_id,
-                    event,
-                });
-            };
-            let outcome = run_turn(
-                &turn,
-                Start::NewUser {
-                    text,
-                    images: Vec::new(),
-                },
-                &worker_cancel,
-                &mut emit,
-            );
-            let _ = done_tx.send(WorkerMessage::SideDone {
-                side_id: worker_id,
-                outcome,
-            });
-        });
-        if let Err(error) = spawn {
-            return Err(format!("The side chat worker could not start: {error}"));
-        }
-        Ok(cancel)
-    }
-
-    fn steer_message(
-        &self,
-        session_id: &str,
-        id: u64,
-        text: &str,
-        attachments: &[outbox::WaitingAttachment],
-    ) -> Result<SteerMessage, String> {
-        let model = self.current_model();
-        let supports_image = model.as_ref().is_some_and(|choice| choice.model.supports_image());
-        let supports_audio = model.as_ref().is_some_and(|choice| choice.model.supports_audio());
-        let (images, image_names, audio, _audio_names, image_fallback) =
-            self.queued_media(session_id, attachments, supports_image, supports_audio)?;
-        let mut attachments_text = queued_outgoing_text(
-            &outbox::WaitingMessage {
-                id,
-                text: String::new(),
-                mode: outbox::WaitingMode::Steer,
-                attachments: attachments.to_vec(),
-            },
-            supports_audio,
-        );
-        Self::append_fallback_paths(&mut attachments_text, image_fallback);
-        let mut files = Vec::new();
-        for attachment in attachments {
-            if let outbox::WaitingAttachment::File(file) = attachment
-                && !(supports_audio
-                    && matches!(&file.content, outbox::QueuedFileContent::Path(path) if attachments::is_audio_path(path)))
-            {
-                files.push(file.name.clone());
-            }
-        }
-        for stored in image_names {
-            if !images.iter().any(|image| image.file_name == stored) && !files.iter().any(|name| name == &stored) {
-                files.push(stored);
-            }
-        }
-        Ok(SteerMessage {
-            id,
-            text: text.to_owned(),
-            attachments_text,
-            images,
-            audio,
-            files,
-        })
-    }
-
-    fn wait_current(
-        &mut self,
-        session_id: &str,
-        text: &str,
-        mode: outbox::WaitingMode,
-        attachments: Vec<outbox::WaitingAttachment>,
-    ) {
-        let id = self.next_waiting_id;
-        self.next_waiting_id = self.next_waiting_id.wrapping_add(1);
-        if mode == outbox::WaitingMode::Steer {
-            let Ok(message) = self.steer_message(session_id, id, text, &attachments) else {
-                self.notice_l("The steer attachments could not be prepared.", "无法准备插话附件。");
-                return;
-            };
-            let sent = self
-                .workers
-                .get(session_id)
-                .is_some_and(|worker| worker.steer.send(message).is_ok());
-            if !sent {
-                self.notice_l(
-                    "That conversation is no longer working. Send the message again.",
-                    "该对话已不再运行，请重新发送消息。",
-                );
-                return;
-            }
-        }
-        self.waiting
-            .entry(session_id.to_owned())
-            .or_default()
-            .push(outbox::WaitingMessage {
-                id,
-                text: text.to_owned(),
-                mode,
-                attachments,
-            });
-        self.remember_sent(text);
-        self.history_nav = None;
-        self.composer.clear();
-        self.composer_attachments.clear();
-        self.mention.clear();
-        self.slash.clear();
-        self.focus_composer = true;
-        self.nav_open = false;
-        self.persist_drafts();
-    }
-
-    fn take_back_waiting(&mut self, session_id: &str, id: u64, ctx: &Context) {
-        let Some(waiting) = self.waiting.get_mut(session_id) else {
-            return;
-        };
-        let Some(index) = waiting.iter().position(|message| message.id == id) else {
-            return;
-        };
-        let message = waiting.remove(index);
-        if waiting.is_empty() {
-            self.waiting.remove(session_id);
-        }
-        self.restore_unsent(ctx, session_id, vec![message]);
-        self.focus_composer = true;
-    }
-
-    fn restore_unsent(&mut self, ctx: &Context, session_id: &str, messages: Vec<outbox::WaitingMessage>) {
-        let current = self.draft_id() == session_id;
-        let mut draft = if current {
-            self.history_nav = None;
-            ComposerDraft {
-                text: std::mem::take(&mut self.composer),
-                attachments: std::mem::take(&mut self.composer_attachments),
-            }
-        } else {
-            self.drafts.remove(session_id).unwrap_or_default()
-        };
-        let images_dir = self.store.files(session_id).ok().map(|files| files.images());
-        for message in messages {
-            self.waiting_expanded.remove(&message.id);
-            let errors = draft.append_waiting(ctx, message, images_dir.as_deref(), &mut self.next_attachment_id);
-            for error in errors {
-                self.notice_with("The queued image could not be restored", "无法恢复排队中的图片", error);
-            }
-        }
-        if current {
-            self.composer = draft.text;
-            self.composer_attachments = draft.attachments;
-        } else {
-            self.drafts.insert(session_id.to_owned(), draft);
-        }
-        self.persist_drafts();
-    }
-}
-
-impl ComposerDraft {
-    fn append_draft(&mut self, other: Self) {
-        if !other.text.is_empty() {
-            if !self.text.is_empty() && !self.text.ends_with('\n') {
-                self.text.push('\n');
-            }
-            self.text.push_str(&other.text);
-        }
-        self.attachments.extend(other.attachments);
-    }
-
-    fn append_waiting(
-        &mut self,
-        ctx: &Context,
-        message: outbox::WaitingMessage,
-        images_dir: Option<&Path>,
-        next_id: &mut u64,
-    ) -> Vec<String> {
-        if !message.text.is_empty() {
-            if !self.text.is_empty() && !self.text.ends_with('\n') {
-                self.text.push('\n');
-            }
-            self.text.push_str(&message.text);
-        }
-        let mut errors = Vec::new();
-        for attachment in message.attachments {
-            match attachment {
-                outbox::WaitingAttachment::File(file) => {
-                    let content = match &file.content {
-                        outbox::QueuedFileContent::Text(text) => attachments::PendingFileContent::Text(text.clone()),
-                        outbox::QueuedFileContent::Path(path) => attachments::PendingFileContent::Path(path.clone()),
-                    };
-                    let attachment_id = *next_id;
-                    *next_id = next_id.wrapping_add(1);
-                    self.attachments.push(attachments::PendingAttachment {
-                        id: attachment_id,
-                        kind: attachments::PendingKind::File(attachments::PendingFile {
-                            name: file.name.clone(),
-                            size: file.size,
-                            content,
-                        }),
-                    });
-                }
-                outbox::WaitingAttachment::Image { name, stored } => {
-                    let Some(images_dir) = images_dir else {
-                        errors.push(name);
-                        continue;
-                    };
-                    match returned_image(ctx, *next_id, images_dir, name, stored) {
-                        Ok(attachment) => {
-                            *next_id = next_id.wrapping_add(1);
-                            self.attachments.push(attachment);
-                        }
-                        Err(error) => {
-                            errors.push(error);
-                        }
-                    }
-                }
-            }
-        }
-        errors
-    }
-}
-
-impl App {
-    fn send_waiting_now(&mut self, session_id: &str, id: u64, ctx: &Context) {
-        let Some(waiting) = self.waiting.get(session_id) else {
-            return;
-        };
-        let Some(index) = waiting.iter().position(|message| message.id == id) else {
-            return;
-        };
-        let message = &waiting[index];
-        if message.mode != outbox::WaitingMode::Queue {
-            return;
-        }
-        let steer = match self.steer_message(session_id, message.id, &message.text, &message.attachments) {
-            Ok(steer) => steer,
-            Err(error) => {
-                self.notice(&error);
-                return;
-            }
-        };
-        let sent = self
-            .workers
-            .get(session_id)
-            .is_some_and(|worker| worker.steer.send(steer).is_ok());
-        if !sent {
-            self.notice_l(
-                "That conversation is no longer working. The message is still queued.",
-                "该对话已不再运行，消息仍在队列中。",
-            );
-            return;
-        }
-        if let Some(waiting) = self.waiting.get_mut(session_id) {
-            waiting[index].mode = outbox::WaitingMode::Steer;
-        }
-        ctx.request_repaint();
-    }
-
-    fn stop_current(&mut self) {
-        if let Some(id) = self.view_session.as_deref()
-            && let Some(worker) = self.workers.get(id)
-        {
-            worker.cancel.cancel();
-        }
-    }
-
-    fn finish_turn(&mut self, ctx: &Context, session_id: String, outcome: TurnOutcome) {
-        let detail = match outcome.status {
-            TurnStatus::Replied => "Finished since you looked",
-            TurnStatus::Interrupted => "Stopped",
-            TurnStatus::ContextFull => "Ran out of context",
-            TurnStatus::Refused => "Refused",
-            TurnStatus::Error => "Failed",
-        };
-        self.activity_details.insert(session_id.clone(), detail.to_owned());
-        let current = self.view_session.as_deref() == Some(session_id.as_str());
-        let away = !self.focused;
-        let title = self
-            .sessions
-            .iter()
-            .find(|session| session.id == session_id)
-            .map(|session| session.title.clone())
-            .unwrap_or_else(|| "a conversation".to_owned());
-        if current {
-            self.mention.invalidate_files();
-            self.workbench.refresh_files();
-            self.workbench.refresh_changes();
-            self.workbench.refresh_git();
-            self.acknowledge_optimistic_final();
-        }
-        let final_text = (current && outcome.status == TurnStatus::Replied && !outcome.final_text.trim().is_empty())
-            .then_some(outcome.final_text.as_str());
-        let finish_anchor = if current
-            && let Some(final_text) = final_text
-            && !self.conversation_at_bottom
-            && let Some(reply) = self.conversation_ui.live_reply_rect
-            && let Some(viewport) = self.conversation_viewport
-            && reply.bottom() > viewport.top()
-            && reply.top() < viewport.bottom()
-        {
-            Some(FinishAnchor {
-                session: session_id.clone(),
-                final_text: final_text.to_owned(),
-                old_content_top: reply.top() + self.conversation_scroll_offset,
-                started: Instant::now(),
-            })
-        } else {
-            None
-        };
-
-        if let Some(input) = self.workers.remove(&session_id).and_then(|handle| handle.unconfirmed) {
-            // Local preflight failed before the user message entered either history. Recover
-            // the actual composer contents (including unexpanded slash commands and media).
-            match input {
-                Submitted::Draft(mut original) => {
-                    if current {
-                        original.append_draft(ComposerDraft {
-                            text: std::mem::take(&mut self.composer),
-                            attachments: std::mem::take(&mut self.composer_attachments),
-                        });
-                        self.composer = original.text;
-                        self.composer_attachments = original.attachments;
-                        self.history
-                            .optimistic
-                            .retain(|item| !matches!(item, ConvItem::User { .. }));
-                        let items = Arc::make_mut(&mut self.view_items);
-                        items.truncate(self.history.rows);
-                        items.extend_from_slice(&self.history.optimistic);
-                        self.bump_view_items_revision();
-                    } else {
-                        if let Some(later) = self.drafts.remove(&session_id) {
-                            original.append_draft(later);
-                        }
-                        self.drafts.insert(session_id.clone(), original);
-                    }
-                    self.persist_drafts();
-                }
-                Submitted::Queued(message) => self.waiting.entry(session_id.clone()).or_default().insert(0, message),
-            }
-            self.notice_with(
-                "Message not sent; restored to drafts",
-                "消息未发送，已放回草稿",
-                &outcome.summary,
-            );
-        }
-        self.live.remove(&session_id);
-        if matches!(
-            outcome.status,
-            TurnStatus::Error | TurnStatus::ContextFull | TurnStatus::Refused
-        ) {
-            self.failed_sessions.insert(session_id.clone());
-            // UserSteer acknowledgements are delivered before Done on the same
-            // FIFO. Only unconsumed messages remain; never auto-send on failure.
-            if let Some(messages) = self.waiting.remove(&session_id) {
-                self.restore_unsent(ctx, &session_id, messages);
-            }
-        } else {
-            self.failed_sessions.remove(&session_id);
-        }
-
-        if let Some(mut meta) = self.sessions.iter().find(|session| session.id == session_id).cloned() {
-            meta.updated = now_unix();
-            if let Err(error) = self.store.save_meta(&meta) {
-                self.notice_with("The conversation could not be saved", "无法保存对话", error);
-            } else {
-                self.index_session(meta);
-            }
-        }
-        if current {
-            let fresh_items = self.conversation_items(&session_id);
-            self.replace_view_items(fresh_items);
-            if let Some(text) = final_text
-                && final_reply_after_last_user(&self.view_items, text).is_none()
-                && self.pending_final.is_none()
-            {
-                let before = persisted_final_replies(&self.view_items, self.history.rows, text);
-                self.append_view_item(ConvItem::Assistant {
-                    text: text.to_owned(),
-                    ts: now_unix(),
-                    final_reply: true,
-                });
-                self.pending_final = Some(PendingFinalReply {
-                    text: text.to_owned(),
-                    persisted_finals_before: before,
-                });
-            }
-            let finish_anchor =
-                if final_text.is_some_and(|text| final_reply_after_last_user(&self.view_items, text).is_some()) {
-                    finish_anchor
-                } else {
-                    None
-                };
-            if finish_anchor.is_some() {
-                self.timeline_jump = None;
-                self.conversation_scroll_override = None;
-            }
-            self.finish_anchor = finish_anchor;
-        }
-        if outcome.status == TurnStatus::Replied {
-            self.maybe_request_title(&session_id);
-        }
-        // A queued follow-up is not a finished conversation: keep the busy indicator and wait
-        // for the last turn in the chain before drawing attention to it.
-        if !self.start_next_waiting(ctx, &session_id) {
-            // A preflight failure (missing connection, unreadable attachment,
-            // worker startup) leaves the entire batch unsent too.
-            if let Some(messages) = self.waiting.remove(&session_id) {
-                self.restore_unsent(ctx, &session_id, messages);
-            }
-            if !(self.focused && current) {
-                self.unread.insert(session_id.clone());
-                self.persist_unread();
-                if self.cfg.notifications.sound {
-                    barehand_platform::system::notice_sound();
-                }
-                if self.cfg.notifications.toast {
-                    self.notify_open(turn_done_text(&title, &outcome), 5.0, Some("check"), &session_id);
-                }
-            }
-            if away && self.cfg.notifications.taskbar_flash {
-                self.request_attention = true;
-            }
-        }
-    }
-
-    /// Name a new conversation once after its first successful reply. Manual renames and
-    /// branched copies are never overwritten.
-    fn maybe_request_title(&mut self, session_id: &str) {
-        if !self.cfg.auto_titles || self.title_attempted.contains(session_id) {
-            return;
-        }
-        let Some(meta) = self.sessions.iter().find(|session| session.id == session_id).cloned() else {
-            return;
-        };
-        if !meta.title_auto {
-            return;
-        }
-        let Some(target) = auto_title_target(&self.connections, &self.cfg) else {
-            return;
-        };
-        let Some(connection) = self.connections.get(target.connection_index) else {
-            return;
-        };
-        let mut request = auxiliary_request(connection, &target.model, target.effort.as_deref(), Vec::new());
-        let history_paths = self.paths.clone();
-        self.title_attempted.insert(session_id.to_owned());
-        let thread_session = session_id.to_owned();
-        let expected_title = meta.title;
-        let tx = self.worker_tx.clone();
-        let _ = thread::Builder::new().name("barehand-title".into()).spawn(move || {
-            let store = SessionStore::new(history_paths);
-            let items = conversation::load_items(&store, &thread_session);
-            let Some((asked, said)) = titles::first_exchange(&items) else {
-                return;
-            };
-            request.items = vec![
-                transcript::system_message(titles::PROMPT),
-                transcript::user_message(&titles::request_text(&asked, &said), &[]),
-            ];
-            let cancel = CancelToken::with_timeout(Duration::from_secs(15));
-            let mut sink = IgnoreStreamText;
-            let Ok(completion) = complete(&WinHttpTransport::default(), &request, &cancel, &mut sink) else {
-                return;
-            };
-            if completion.finish != FinishReason::Stop || !completion.tool_calls.is_empty() {
-                return;
-            }
-            let title = titles::clean(&completion.text);
-            if title.is_empty() {
-                return;
-            }
-            let _ = tx.send(WorkerMessage::TitleDone {
-                session_id: thread_session,
-                expected_title,
-                title,
-            });
-        });
-    }
-
-    /// Apply a generated title only if the conversation still carries its derived, unnamed title.
-    fn apply_auto_title(&mut self, session_id: &str, expected_title: &str, title: String) {
-        if !self.cfg.auto_titles {
-            return;
-        }
-        let Some(mut meta) = self.sessions.iter().find(|session| session.id == session_id).cloned() else {
-            return;
-        };
-        if !titles::apply(&mut meta, expected_title, &title) {
-            return;
-        }
-        if self.store.save_meta(&meta).is_ok() {
-            self.index_session(meta);
-        }
-    }
-
-    /// Return every queued message of `session_id` to the composer, unsent.
-    fn abandon_waiting(&mut self, ctx: &Context, session_id: &str) {
-        if let Some(messages) = self.waiting.remove(session_id) {
-            self.restore_unsent(ctx, session_id, messages);
-        }
-    }
-
-    /// Turn a queued message into the next turn. Steering that was never injected becomes a
-    /// queued follow-up here, so a message typed near the end of a turn is not lost.
-    ///
-    /// The target model, connection and effort are resolved and validated before the message is
-    /// taken from the queue. A switch that cannot be applied returns the queued messages to the
-    /// composer unsent instead of sending them to the previous connection.
-    fn start_next_waiting(&mut self, ctx: &Context, session_id: &str) -> bool {
-        let Some(waiting) = self.waiting.get_mut(session_id) else {
-            return false;
-        };
-        for message in waiting.iter_mut() {
-            if message.mode == outbox::WaitingMode::Steer {
-                message.mode = outbox::WaitingMode::Queue;
-            }
-        }
-        if waiting.is_empty() {
-            self.waiting.remove(session_id);
-            return false;
-        }
-        let Some(meta) = self.sessions.iter().find(|session| session.id == session_id).cloned() else {
-            self.abandon_waiting(ctx, session_id);
-            self.notice_l(
-                "The queued message belongs to a conversation that is no longer available.",
-                "排队消息所属的对话已不存在。",
-            );
-            return false;
-        };
-        let prepared = match prepare_next_waiting(meta, &self.connections, &self.cfg, self.engine.is_some()) {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                self.abandon_waiting(ctx, session_id);
-                self.notice_with(
-                    "The queued message was not sent; it is back in the composer",
-                    "排队消息未发送，已放回输入框",
-                    error,
-                );
-                return false;
-            }
-        };
-        let PreparedNextTurn { meta, choice, effort } = prepared;
-        let Some(waiting) = self.waiting.get_mut(session_id) else {
-            return false;
-        };
-        let next = waiting.remove(0);
-        if waiting.is_empty() {
-            self.waiting.remove(session_id);
-        }
-        self.waiting_expanded.remove(&next.id);
-
-        if let Err(error) = self.store.save_meta(&meta) {
-            self.waiting.entry(session_id.to_owned()).or_default().insert(0, next);
-            self.notice_with("The queued message could not be prepared", "无法准备排队消息", error);
-            return false;
-        }
-        let supports_image = choice.model.supports_image();
-        let supports_audio = choice.model.supports_audio();
-        let mut outgoing = queued_outgoing_text(&next, supports_audio);
-        let (user_images, _image_names, user_audio, _audio_names, image_fallback) =
-            match self.queued_media(session_id, &next.attachments, supports_image, supports_audio) {
-                Ok(media) => media,
-                Err(error) => {
-                    self.waiting.entry(session_id.to_owned()).or_default().insert(0, next);
-                    self.notice_with(
-                        "The queued attachments could not be prepared",
-                        "无法准备排队附件",
-                        error,
-                    );
-                    return false;
-                }
-            };
-        Self::append_fallback_paths(&mut outgoing, image_fallback);
-        if let Err(error) = self.spawn_session_turn(&meta, &choice, effort, outgoing, user_images, user_audio) {
-            self.waiting.entry(session_id.to_owned()).or_default().insert(0, next);
-            self.notice(&error);
-            return false;
-        }
-        if let Some(worker) = self.workers.get_mut(session_id) {
-            worker.unconfirmed = Some(Submitted::Queued(next));
-        }
-        self.index_session(meta);
-        true
     }
 
     fn sync_leave_mode_power(&mut self) {
@@ -6968,11 +6178,16 @@ impl App {
             if room < line_height + 18.0 {
                 break;
             }
-            let (opacity, next) = toast_frame(toast, now, barehand_ui::motion::enabled(ctx));
+            let (opacity, pose, next) = toast_pose(toast, now, barehand_ui::motion::enabled(ctx));
             ctx.request_repaint_after(next);
             let layer = egui::LayerId::new(egui::Order::Foreground, Id::unique("toast-layer"));
             let mark = barehand_ui::motion::mark(ctx, layer);
             let mut painter = ctx.layer_painter(layer);
+            if opacity <= 0.0 {
+                // Invisible: the toast has not arrived yet (its first frame) or has fully faded.
+                // Nothing is painted and the hit target below is disabled.
+                continue;
+            }
             painter.set_opacity(opacity);
             let gutter = if toast.mark.is_some() { 37.0 } else { 15.0 };
             let mut job = egui::text::LayoutJob::default();
@@ -7000,11 +6215,13 @@ impl App {
             } else {
                 Color32::from_rgba_unmultiplied(24, 24, 27, 235)
             };
-            painter.add(barehand_ui::theme::popup_shadow(self.dark).as_shape(toast_rect, 12.0));
-            painter.rect_filled(toast_rect, 12.0, background);
+            // A toast is a floating panel: the shared panel radius, not a value of its own.
+            let radius = f32::from(barehand_ui::theme::PANEL_RADIUS);
+            painter.add(barehand_ui::theme::popup_shadow(self.dark).as_shape(toast_rect, radius));
+            painter.rect_filled(toast_rect, radius, background);
             painter.rect_stroke(
                 toast_rect,
-                12.0,
+                radius,
                 Stroke::new(
                     1.0,
                     Color32::from_rgba_unmultiplied(255, 255, 255, if self.dark { 23 } else { 16 }),
@@ -7028,17 +6245,16 @@ impl App {
                 toast_rect.center().y,
                 galley,
             );
-            barehand_ui::motion::transform_since(
-                ctx,
-                layer,
-                mark,
-                toast_arrival(toast, now, barehand_ui::motion::enabled(ctx)),
-            );
+            barehand_ui::motion::transform_since(ctx, layer, mark, pose);
+            // A toast accepts clicks only at its settled, visible position.
+            let settled = opacity >= 1.0 && pose == egui::emath::TSTransform::IDENTITY;
             if let Some(session) = &toast.session
                 && !self.any_modal()
+                && settled
             {
                 let clicked = egui::Area::new(Id::unique(("toast-open", toast.started)))
                     .order(egui::Order::Foreground)
+                    .fade_in(false)
                     .fixed_pos(toast_rect.min)
                     .interactable(true)
                     .show(ctx, |ui| {
@@ -7060,2231 +6276,43 @@ impl App {
         }
     }
 
-    // ---------------------------------------------------------------------------------------------
-    // Sidebar
-
-    fn project_available(&self, path: &str) -> bool {
-        self.project_availability
-            .value
-            .as_deref()
-            .is_none_or(|missing| !missing.contains(path))
-    }
-
-    fn refresh_project_availability(&mut self, ctx: &Context) {
-        if self.project_availability_key != self.cfg.projects {
-            self.project_availability.invalidate();
-            self.project_availability_key.clone_from(&self.cfg.projects);
-        }
-        if self.cfg.projects.is_empty() || !self.project_availability.needs_load() {
-            return;
-        }
-        let paths: Vec<_> = self.cfg.projects.iter().map(|project| project.path.clone()).collect();
-        self.project_availability.update(ctx, move |_, cancel| {
-            Ok(paths
-                .into_iter()
-                .take_while(|_| !cancel.is_cancelled())
-                .filter(|path| !Path::new(path).is_dir())
-                .collect())
-        });
-    }
-
-    fn draw_sidebar(&mut self, ui: &mut Ui, rect: Rect, sidebar_width: f32) {
-        self.refresh_project_availability(ui.ctx());
-        let bindings = shortcuts::KeyBindings::from_config(&self.cfg.shortcuts);
-        let new_shortcut = bindings.chord(shortcuts::ShortcutAction::New).label();
-        let search_shortcut = bindings.chord(shortcuts::ShortcutAction::Switcher).label();
-        let palette = self.palette;
-        let language = self.cfg.language;
-        let ctx = ui.ctx().clone();
-        let applied = self.sidebar_history.apply_pending().is_some();
-        let pruned = self
-            .sidebar_history
-            .retain_projects(|path| self.cfg.projects.iter().any(|project| project.path == path));
-        if applied || pruned {
-            ctx.request_repaint();
-        }
-        if let Some(scroll) = self.sidebar_history.take_compact_scroll_restore() {
-            self.sidebar_scroll = scroll;
-        }
-        let painter = ui.painter().clone();
-        let height = rect.height();
-        painter.rect_filled(
-            Rect::from_min_size(rect.min, Vec2::new(sidebar_width, height)),
-            0.0,
-            palette.side,
-        );
-        painter.rect_filled(
-            Rect::from_min_max(Pos2::new(sidebar_width - 1.0, 0.0), Pos2::new(sidebar_width, height)),
-            0.0,
-            palette.hair,
-        );
-
-        // Brand: the lockup at 27 px, plus the sidebar-toggle button.
-        let brand_x = SIDEBAR_PAD + 8.0;
-        // Keep the lockup's top-left anchored where the 24 px card placed it; the larger lockup
-        // grows to the right and down until its lowercase top meets the toggle's centre axis.
-        let logo_height = 27.0;
-        let brand_y = HEADER_HEIGHT * 0.5 - 12.0;
-        let logo_width = logo_height * LOCKUP_ASPECT;
-        let logo_rect = Rect::from_min_size(Pos2::new(brand_x, brand_y), Vec2::new(logo_width, logo_height));
-        self.sidebar_brand_rect = Some(logo_rect);
-        if self.splash.is_none()
-            && let Some(texture) = self.brand.lockup(&ctx, self.dark, logo_width)
-        {
-            painter.add(egui::Shape::image(
-                texture.id(),
-                logo_rect,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
-            ));
-        }
-        let hide_rect = Rect::from_min_size(
-            Pos2::new(sidebar_width - SIDEBAR_PAD - 30.0, (HEADER_HEIGHT - 30.0) * 0.5),
-            Vec2::new(30.0, 30.0),
-        );
-        let hide = ui.interact(hide_rect, Id::unique("sidebar-hide"), Sense::click());
-        let toggle_color = widgets::paint_button(ui, hide_rect, &hide, widgets::ButtonKind::Quiet, palette);
-        let clicked = hide.clicked();
-        hide.on_hover_cursor(CursorIcon::PointingHand);
-        self.icons
-            .paint(&ctx, &painter, "side", centered_square(hide_rect, 20.0), toggle_color);
-        if clicked {
-            if !self.nav_open {
-                self.cfg.window.sidebar_visible = false;
-                self.save_config();
-            }
-            self.nav_open = false;
-        }
-
-        // Main navigation.
-        let nav_x = SIDEBAR_PAD;
-        let nav_width = sidebar_width - SIDEBAR_PAD * 2.0;
-        let row_height = 13.0 * BODY_LINE + 18.0;
-        let gap = 3.0;
-        // #side's 8px flex gap between the brand row and the primary navigation.
-        let mut top = HEADER_HEIGHT + 8.0;
-        let new_active = self.view_new;
-        if self.nav_row(
-            ui,
-            Rect::from_min_size(Pos2::new(nav_x, top), Vec2::new(nav_width, row_height)),
-            "sidebar-new",
-            Some("plus"),
-            t(language, "New Conversation", "新对话"),
-            Some(new_shortcut.as_str()),
-            true,
-            new_active,
-        ) {
-            self.new_conversation();
-        }
-        top += row_height + gap;
-        if self.nav_row(
-            ui,
-            Rect::from_min_size(Pos2::new(nav_x, top), Vec2::new(nav_width, row_height)),
-            "sidebar-search",
-            Some("search"),
-            t(language, "Search", "搜索"),
-            Some(search_shortcut.as_str()),
-            false,
-            false,
-        ) {
-            self.open_command_palette();
-        }
-        top += row_height + gap;
-        let activity_rect = Rect::from_min_size(Pos2::new(nav_x, top), Vec2::new(nav_width, row_height));
-        if self.nav_row(
-            ui,
-            activity_rect,
-            "sidebar-activity",
-            Some("activity"),
-            t(language, "Activity", "活动"),
-            None,
-            false,
-            self.activity_open,
-        ) {
-            self.open_activity();
-        }
-        let (running, review) = overlays::activity_counts(self);
-        let mut right = activity_rect.right() - 14.0;
-        for (count, color) in [(review, palette.ok), (running, palette.violet)] {
-            if count == 0 {
-                continue;
-            }
-            let count_text = if count > 99 {
-                "99+".to_owned()
-            } else {
-                count.to_string()
-            };
-            let galley = line(&ctx, &count_text, FontId::new(11.0, fonts::regular()), palette.muted);
-            let text_left = right - galley.size().x;
-            let dot_x = text_left - 10.0;
-            painter.circle_filled(Pos2::new(dot_x, activity_rect.center().y), 3.0, color);
-            paint_galley(
-                &painter,
-                barehand_ui::widgets::text_band_centered_top(&galley, text_left, activity_rect.center().y),
-                galley,
-            );
-            right = dot_x - 14.0;
-        }
-        let nav_bottom = top + row_height;
-        let mut filter_visible = self.sidebar_filter_open && !self.any_modal();
-        let filter_id = Id::unique("sidebar-session-filter");
-        if filter_visible
-            && ctx.memory(|memory| memory.has_focus(filter_id))
-            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            self.close_sidebar_filter();
-            self.focus_composer = true;
-            filter_visible = false;
-        }
-        let history_visible = self.sidebar_history.is_open() && !filter_visible;
-        if !filter_visible && !self.any_modal() {
-            let focus = self.sidebar_history.take_focus();
-            self.request_sidebar_focus(&ctx, focus);
-        }
-        let sessions_top = if filter_visible {
-            nav_bottom + 6.0 + 30.0 + 10.0
-        } else {
-            nav_bottom + SIDEBAR_NAV_GAP
-        };
-
-        // The sessions list.
-        let footer_height = 12.0 + 13.0 * BODY_LINE + 14.0;
-        let footer_top = height - SIDEBAR_PAD - footer_height;
-        let sessions_bottom = footer_top - 8.0 - 12.0;
-        // The session/project list sits four points wider on each side than the navigation,
-        // as FreeHand's #sessions negative margin does.
-        let content_x = SIDEBAR_PAD - 4.0;
-        let content_w = sidebar_width - 2.0 * (SIDEBAR_PAD - 4.0);
-        let list_rect = Rect::from_min_max(Pos2::new(0.0, sessions_top), Pos2::new(sidebar_width, sessions_bottom));
-        let wheel = if ui.rect_contains_pointer(list_rect) {
-            ctx.input(|input| input.smooth_scroll_delta.y)
-        } else {
-            0.0
-        };
-        if wheel.abs() > 0.0 {
-            if history_visible {
-                if let Some(page) = self.sidebar_history.current_mut() {
-                    page.scroll = (page.scroll - wheel).clamp(0.0, page.scroll_max);
-                }
-            } else {
-                self.sidebar_scroll = (self.sidebar_scroll - wheel).clamp(0.0, self.sidebar_scroll_max);
-            }
-            ctx.request_repaint();
-        }
-        let scroll = self.sidebar_scroll.min(self.sidebar_scroll_max);
-        let mut y = if filter_visible {
-            sessions_top
-        } else {
-            sessions_top - scroll
-        };
-        let mut filter_submit = false;
-        if filter_visible {
-            self.draw_sidebar_filter(ui, &ctx, &painter, content_x, nav_bottom + 6.0, content_w);
-            filter_visible = self.sidebar_filter_open && !self.any_modal();
-            if filter_visible {
-                self.refresh_sidebar_filter(&ctx);
-                filter_submit = !self.sidebar_filter.trim().is_empty()
-                    && ctx.memory(|memory| memory.has_focus(filter_id))
-                    && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-            }
-        }
-        if filter_visible && !self.sidebar_filter.trim().is_empty() {
-            let old_clip = ui.clip_rect();
-            ui.set_clip_rect(list_rect);
-            self.draw_sidebar_filter_results(
-                &mut SidebarCanvas {
-                    ui: &mut *ui,
-                    ctx: &ctx,
-                    painter: &painter,
-                    x: content_x,
-                    width: content_w,
-                    now: now_unix(),
-                },
-                &mut y,
-                sessions_bottom,
-                filter_submit,
-            );
-            ui.set_clip_rect(old_clip);
-        } else if history_visible {
-            self.draw_sidebar_history(
-                ui,
-                &ctx,
-                sidebar_width,
-                content_x,
-                content_w,
-                sessions_top,
-                sessions_bottom,
-            );
-        } else {
-            // The compact content is the surface that leaves when a View-all page arrives and
-            // returns from the top when the stack empties. Remember it before applying the
-            // incoming entrance transform so the exit ghost carries the untransformed shapes.
-            let compact_layer = ui.layer_id();
-            let compact_start = motion::mark(&ctx, compact_layer);
-            let compact_entrance = motion::Entrance::swift(Id::unique("sidebar-compact-enter"));
-            let compact_opacity = compact_entrance.opacity(&ctx);
-            let compact_sign = self.sidebar_history.compact_enter_sign().unwrap_or(0.0);
-            let list_clip = list_rect.intersect(ui.clip_rect());
-            ui.scope_builder(UiBuilder::new().max_rect(list_clip), |ui| {
-                ui.multiply_opacity(compact_opacity);
-                let old_clip = ui.clip_rect();
-                ui.set_clip_rect(list_clip.intersect(old_clip));
-                let list_painter = ui.painter().clone();
-                self.draw_sidebar_sections(
-                    &mut SidebarCanvas {
-                        ui: &mut *ui,
-                        ctx: &ctx,
-                        painter: &list_painter,
-                        x: content_x,
-                        width: content_w,
-                        now: now_unix(),
-                    },
-                    &mut y,
-                );
-                ui.set_clip_rect(old_clip);
-            });
-            let compact_end = motion::mark(&ctx, compact_layer);
-            let content_bottom = y + scroll;
-            self.sidebar_scroll_max = (content_bottom - sessions_top - (sessions_bottom - sessions_top)).max(0.0);
-            if self.sidebar_scroll_max <= 0.0 {
-                self.sidebar_scroll = 0.0;
-            } else {
-                self.sidebar_scroll = self.sidebar_scroll.min(self.sidebar_scroll_max);
-            }
-            let exit_offset = self.sidebar_history.exit_offset();
-            // Overwrite any snapshot from before a history page. Skipping this on the entrance
-            // frame would let the old compact snapshot start an exit ghost over the returning list.
-            motion::remember_slide_in(
-                &ctx,
-                sidebar_slide_group(),
-                Id::unique("sidebar-compact-slide"),
-                compact_layer,
-                compact_start..compact_end,
-                exit_offset,
-                motion::SLIDE_SECONDS,
-            );
-            compact_entrance.settle(
-                &ctx,
-                compact_layer,
-                compact_start,
-                Vec2::new(0.0, compact_sign * motion::RISE_FROM),
-            );
-        }
-        if filter_visible {
-            self.sidebar_scroll = 0.0;
-            self.sidebar_scroll_max = 0.0;
-        }
-        let (active_scroll, active_scroll_max, scrollbar_top) = if history_visible {
-            self.sidebar_history
-                .current()
-                .map(|page| {
-                    (
-                        page.scroll,
-                        page.scroll_max,
-                        sessions_top + SIDEBAR_HISTORY_HEADER_HEIGHT,
-                    )
-                })
-                .unwrap_or((0.0, 0.0, sessions_top))
-        } else {
-            (self.sidebar_scroll, self.sidebar_scroll_max, sessions_top)
-        };
-        let sidebar_scrollbar = if barehand_ui::widgets::scrollbars_always_visible(&ctx) {
-            1.0
-        } else {
-            motion::toggle(&ctx, Id::unique("sidebar-scrollbar-visible"), wheel.abs() > 0.0)
-        };
-        if active_scroll_max > 0.0 && sidebar_scrollbar > 0.01 {
-            let track = Rect::from_min_max(
-                Pos2::new(sidebar_width - 6.0, scrollbar_top + 4.0),
-                Pos2::new(sidebar_width - 4.0, sessions_bottom - 4.0),
-            );
-            let view = (sessions_bottom - scrollbar_top - 8.0).max(1.0);
-            let total = view + active_scroll_max;
-            let thumb = (view / total).clamp(0.08, 1.0);
-            let thumb_h = track.height() * thumb;
-            let travel = track.height() - thumb_h;
-            let progress = if active_scroll_max > 0.0 {
-                active_scroll / active_scroll_max
-            } else {
-                0.0
-            };
-            painter.rect_filled(
-                Rect::from_min_size(
-                    Pos2::new(track.left(), track.top() + travel * progress),
-                    Vec2::new(2.0, thumb_h),
-                ),
-                1.0,
-                with_alpha(palette.faint, sidebar_scrollbar),
-            );
-        }
-
-        // Footer.
-        let settings_rect = Rect::from_min_size(
-            Pos2::new(SIDEBAR_PAD, height - SIDEBAR_PAD - (13.0 * BODY_LINE + 14.0)),
-            Vec2::new(96.0, 13.0 * BODY_LINE + 14.0),
-        );
-        let settings = ui.interact(settings_rect, Id::unique("sidebar-settings"), Sense::click());
-        let settings_color = widgets::paint_button(ui, settings_rect, &settings, widgets::ButtonKind::Quiet, palette);
-        self.icons.paint(
-            &ctx,
-            &painter,
-            "gear",
-            Rect::from_min_size(
-                Pos2::new(settings_rect.left() + 10.0, settings_rect.center().y - 8.0),
-                Vec2::new(16.0, 16.0),
-            ),
-            palette.muted,
-        );
-        widgets::paint_galley_midline_centered(
-            &painter,
-            settings_rect.left() + 36.0,
-            settings_rect.center().y,
-            line(
-                &ctx,
-                t(language, "Settings", "设置"),
-                FontId::new(13.0, fonts::regular()),
-                settings_color,
-            ),
-        );
-        let settings_clicked = settings.clicked();
-        settings.on_hover_cursor(CursorIcon::PointingHand);
-        if settings_clicked {
-            self.pending_service = Some("settings");
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn nav_row(
-        &mut self,
-        ui: &mut Ui,
-        rect: Rect,
-        id: &'static str,
-        icon: Option<&'static str>,
-        label: &'static str,
-        shortcut: Option<&str>,
-        emphasised: bool,
-        active: bool,
-    ) -> bool {
-        let palette = self.palette;
-        let ctx = ui.ctx().clone();
-        let painter = ui.painter().clone();
-        let response = ui.interact(rect, Id::unique(id), Sense::click());
-        let color = widgets::paint_row(ui, rect, &response, active || emphasised, palette);
-        let center_y = rect.center().y;
-        if let Some(icon) = icon {
-            self.icons.paint_optical(
-                &ctx,
-                &painter,
-                icon,
-                Rect::from_min_size(Pos2::new(rect.left() + 10.0, center_y - 8.0), Vec2::new(16.0, 16.0)),
-                palette.muted,
-            );
-        }
-        let family = if emphasised {
-            fonts::named(fonts::SEMIBOLD)
-        } else {
-            fonts::regular()
-        };
-        let label_galley = line(&ctx, label, FontId::new(13.0, family), Color32::WHITE);
-        painter.galley_with_override_text_color(
-            widgets::midline_centered_top(&label_galley, rect.left() + 36.0, center_y),
-            label_galley,
-            color,
-        );
-        if let Some(shortcut) = shortcut {
-            let shortcut_galley = line(
-                &ctx,
-                shortcut,
-                FontId::new(11.0, fonts::named(fonts::MONO)),
-                palette.faint,
-            );
-            let x = rect.right() - 10.0 - shortcut_galley.size().x;
-            let y = barehand_ui::widgets::midline_centered_top(&shortcut_galley, x, center_y);
-            paint_galley(&painter, y, shortcut_galley);
-        }
-        let clicked = response.clicked();
-        response.on_hover_cursor(CursorIcon::PointingHand);
-        clicked
-    }
-
-    fn sidebar_active_status(&self) -> HashMap<&str, RowStatus> {
-        let mut active: HashMap<&str, RowStatus> = HashMap::new();
-        for id in self.workers.keys() {
-            active.entry(id.as_str()).or_default().busy = true;
-        }
-        for id in &self.unread {
-            active.entry(id.as_str()).or_default().unread = true;
-        }
-        for id in &self.failed_sessions {
-            active.entry(id.as_str()).or_default().failed = true;
-        }
-        for (id, draft) in &self.drafts {
-            if !draft.text.trim().is_empty() || !draft.attachments.is_empty() {
-                active.entry(id.as_str()).or_default().draft = true;
-            }
-        }
-        if let Some(id) = self.view_session.as_deref()
-            && (!self.composer.trim().is_empty() || !self.composer_attachments.is_empty())
-        {
-            active.entry(id).or_default().draft = true;
-        }
-        active
-    }
-
-    fn sidebar_rows_snapshot(&mut self) -> SidebarRows {
-        let mut rows = std::mem::take(&mut self.sidebar_rows);
-        let projects = self.cfg.projects.clone();
-        let active = self.sidebar_active_status();
-        rows.prepare(&self.sessions, &projects, &active);
-        rows
-    }
-
-    /// Keep a history page current without resetting it. A settled query replaces only its list
-    /// (and only when the result set changed); live session metadata refreshes rows in place.
-    fn refresh_sidebar_history(&mut self, rows: &SidebarRows, ctx: &Context) {
-        let Some(current) = self.sidebar_history.current() else {
-            return;
-        };
-        let kind = current.kind;
-        let project = current.project.clone();
-        let now = ctx.input(|input| input.time);
-        self.sidebar_history.apply_due_search(now, |query| {
-            sidebar_history_matches(rows, kind, project.as_deref(), query)
-                .map(|(matches, _)| matches)
-                .unwrap_or_default()
-        });
-        let Some(current) = self.sidebar_history.current() else {
-            return;
-        };
-        let query = current.applied_query.clone();
-        if let Some((matches, total)) = sidebar_history_matches(rows, kind, project.as_deref(), &query) {
-            let generation = rows.generation;
-            if let Some(page) = self.sidebar_history.current_mut() {
-                page.refresh_matches(generation, matches, total);
-            }
-        }
-        if let Some(wait) = self.sidebar_history.current().and_then(|page| page.search_wait(now)) {
-            ctx.request_repaint_after(wait);
-        }
-    }
-
-    /// Paint one in-sidebar history page: a fixed header (back row and search) over a clipped,
-    /// independently scrolling list. The two paint surfaces and the appended load-more batch get
-    /// their own entrances so typing never restarts the header and an append never redraws the
-    /// rows above it.
-    #[allow(clippy::too_many_arguments)]
-    fn draw_sidebar_history(
-        &mut self,
-        ui: &mut Ui,
-        ctx: &Context,
-        sidebar_width: f32,
-        content_x: f32,
-        content_w: f32,
-        sessions_top: f32,
-        sessions_bottom: f32,
-    ) {
-        let palette = self.palette;
-        let language = self.cfg.language;
-        let layer = ui.layer_id();
-        let now = ctx.input(|input| input.time);
-        let list_top = sessions_top + SIDEBAR_HISTORY_HEADER_HEIGHT;
-        let list_rect = Rect::from_min_max(Pos2::new(0.0, list_top), Pos2::new(sidebar_width, sessions_bottom));
-
-        let current = self.view_session.clone();
-        let current_project_path = self.current_meta().and_then(|meta| {
-            self.cfg
-                .projects
-                .iter()
-                .find(|project| Some(project.name.as_str()) == meta.project.as_deref() || project.path == meta.cwd)
-                .map(|project| project.path.clone())
-        });
-        let rows = self.sidebar_rows_snapshot();
-        self.refresh_sidebar_history(&rows, ctx);
-        let Some(page) = self.sidebar_history.current() else {
-            self.sidebar_rows = rows;
-            return;
-        };
-        let serial = page.serial;
-        let kind = page.kind;
-        let project = page.project.clone();
-        let query = page.query.clone();
-        let applied_query = page.applied_query.clone();
-        let total = page.total;
-        let revision = page.list_revision;
-        let header_sign = page.header_sign;
-        let list_sign = page.list_sign;
-        let more_previous = page.more_previous;
-        let scroll = page.scroll;
-        let visible_count = page.visible_rows();
-        let visible_ids: Vec<String> = page.matches.iter().take(visible_count).cloned().collect();
-
-        let title = match kind {
-            PageKind::Conversations => t(language, "Conversations", "对话").to_owned(),
-            PageKind::Projects => t(language, "All projects", "全部项目").to_owned(),
-            PageKind::Sessions => project
-                .as_deref()
-                .and_then(|path| rows.projects.iter().find(|project| project.path == path))
-                .map(|project| project.name.clone())
-                .or_else(|| project.clone())
-                .unwrap_or_default(),
-        };
-        let count_text = match kind {
-            PageKind::Sessions => match language {
-                Language::English => format!("{total} {}", if total == 1 { "session" } else { "sessions" }),
-                Language::Chinese => format!("{total} 个对话"),
-            },
-            PageKind::Conversations | PageKind::Projects => total.to_string(),
-        };
-        let placeholder = match kind {
-            PageKind::Conversations => t(language, "Search conversations", "搜索对话"),
-            PageKind::Sessions => t(language, "Search sessions", "搜索对话"),
-            PageKind::Projects => t(language, "Search projects", "搜索项目"),
-        };
-        let empty_text = sidebar_history_empty_label(language, kind, !applied_query.is_empty());
-        let back_tip = t(language, "Back to previous list", "返回上一级");
-        let back_id = sidebar_history::history_back_id(serial);
-        let search_id = sidebar_history::history_search_id(serial);
-
-        let ime = sidebar_ime_preedit(ctx).unwrap_or(self.sidebar_history.ime_composing);
-        self.sidebar_history.ime_composing = ime;
-        if !ime && self.menu.is_none() && !self.any_modal() {
-            let focus_inside = ctx.memory(|memory| {
-                let Some(focused) = memory.focused() else {
-                    return true;
-                };
-                focused == back_id
-                    || focused == search_id
-                    || visible_ids.iter().any(|id| {
-                        focused
-                            == if kind == PageKind::Projects {
-                                sidebar_project_head_id(id)
-                            } else {
-                                sidebar_session_row_id(id)
-                            }
-                    })
-            });
-            if focus_inside
-                && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-                && self.sidebar_history.request_pop()
-            {
-                ctx.request_repaint();
-            }
-        }
-
-        let header_rect = Rect::from_min_size(
-            Pos2::new(0.0, sessions_top),
-            Vec2::new(sidebar_width, SIDEBAR_HISTORY_HEADER_HEIGHT),
-        );
-        let header_start = motion::mark(ctx, layer);
-        let header_entrance = motion::Entrance::swift(sidebar_history::history_header_entrance_id(serial));
-        let header_opacity = header_entrance.opacity(ctx);
-        let mut query = query;
-        let mut back_clicked = false;
-        let mut search_changed = false;
-        let mut open_first_search = false;
-        ui.scope_builder(UiBuilder::new().max_rect(header_rect), |ui| {
-            ui.multiply_opacity(header_opacity);
-            let painter = ui.painter();
-            painter.rect_filled(header_rect, 0.0, palette.side);
-
-            let back = Rect::from_min_size(
-                Pos2::new(content_x, sessions_top),
-                Vec2::new(content_w, SIDEBAR_HISTORY_BACK_HEIGHT),
-            );
-            let response = ui.interact(back, back_id, Sense::click());
-            let _ = widgets::paint_row(ui, back, &response, false, palette);
-            let nudge = motion::hover(ctx, response.id.with("chevron"), response.hovered());
-            self.icons.paint(
-                ctx,
-                painter,
-                "back",
-                Rect::from_center_size(
-                    Pos2::new(back.left() + 12.0 - 2.0 * nudge, back.center().y),
-                    Vec2::splat(17.0),
-                ),
-                palette.soft,
-            );
-            let count = line(ctx, &count_text, FontId::new(12.0, fonts::regular()), palette.muted);
-            let count_width = count.size().x;
-            let title_x = back.left() + 30.0;
-            let title_width = (back.right() - 8.0 - count_width - 10.0 - title_x).max(20.0);
-            let title = widgets::truncated_line(
-                ctx,
-                &title,
-                FontId::new(14.0, fonts::named(fonts::SEMIBOLD)),
-                palette.ink,
-                title_width,
-            );
-            widgets::paint_galley_midline_centered(painter, title_x, back.center().y, title);
-            widgets::paint_galley_midline_centered(painter, back.right() - 8.0 - count_width, back.center().y, count);
-            back_clicked = response.clicked();
-            response
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text(back_tip);
-
-            let field = Rect::from_min_size(
-                Pos2::new(
-                    content_x + 3.0,
-                    sessions_top + SIDEBAR_HISTORY_BACK_HEIGHT + SIDEBAR_HISTORY_BACK_GAP,
-                ),
-                Vec2::new(content_w - 6.0, SIDEBAR_HISTORY_SEARCH_HEIGHT),
-            );
-            let focused = ctx.memory(|memory| memory.has_focus(search_id));
-            painter.rect_filled(field, 8.0, palette.bg);
-            painter.rect_stroke(
-                field,
-                8.0,
-                Stroke::new(1.0, if focused { palette.edge } else { palette.hair }),
-                StrokeKind::Inside,
-            );
-            self.icons.paint(
-                ctx,
-                painter,
-                "search",
-                Rect::from_center_size(Pos2::new(field.left() + 15.0, field.center().y), Vec2::splat(14.0)),
-                palette.faint,
-            );
-            let edit_rect = Rect::from_min_max(
-                Pos2::new(field.left() + 27.0, field.top() + 3.0),
-                Pos2::new(field.right() - 6.0, field.bottom() - 3.0),
-            );
-            let field_response = ui.put(
-                edit_rect,
-                egui::TextEdit::singleline(&mut query)
-                    .id(search_id)
-                    .frame(egui::Frame::NONE)
-                    .margin(egui::Margin::ZERO)
-                    .hint_text(placeholder)
-                    .font(FontId::new(12.5, fonts::regular()))
-                    .text_color(palette.ink)
-                    .desired_width(f32::INFINITY),
-            );
-            search_changed = field_response.changed();
-            if field_response.has_focus()
-                && !ime
-                && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
-            {
-                open_first_search = true;
-            }
-        });
-        let header_end = motion::mark(ctx, layer);
-        if search_changed && let Some(page) = self.sidebar_history.current_mut() {
-            page.query = query;
-            page.note_search_edit(now);
-            if page.pending_search_at.is_some() {
-                ctx.request_repaint_after(Duration::from_secs_f32(sidebar_history::HISTORY_SEARCH_TYPING));
-            }
-        }
-        if back_clicked && self.sidebar_history.request_pop() {
-            ctx.request_repaint();
-        }
-
-        let mut items: Vec<HistoryListRow<'_>> = Vec::with_capacity(visible_ids.len());
-        match kind {
-            PageKind::Conversations => {
-                let by_id: HashMap<&str, &SidebarSession> =
-                    rows.loose.iter().map(|row| (row.id.as_str(), row)).collect();
-                for id in &visible_ids {
-                    if let Some(row) = by_id.get(id.as_str()) {
-                        items.push(HistoryListRow::Session {
-                            row,
-                            current: current.as_deref() == Some(row.id.as_str()),
-                        });
-                    }
-                }
-            }
-            PageKind::Sessions => {
-                let wanted = project.as_deref();
-                if let Some(index) = rows
-                    .projects
-                    .iter()
-                    .position(|project| Some(project.path.as_str()) == wanted)
-                {
-                    let by_id: HashMap<&str, &SidebarSession> = rows.project_rows[index]
-                        .iter()
-                        .map(|row| (row.id.as_str(), row))
-                        .collect();
-                    for id in &visible_ids {
-                        if let Some(row) = by_id.get(id.as_str()) {
-                            items.push(HistoryListRow::Session {
-                                row,
-                                current: current.as_deref() == Some(row.id.as_str()),
-                            });
-                        }
-                    }
-                }
-            }
-            PageKind::Projects => {
-                let by_path: HashMap<&str, usize> = rows
-                    .projects
-                    .iter()
-                    .enumerate()
-                    .map(|(index, project)| (project.path.as_str(), index))
-                    .collect();
-                for id in &visible_ids {
-                    if let Some(&index) = by_path.get(id.as_str()) {
-                        let project = &rows.projects[index];
-                        items.push(HistoryListRow::Project {
-                            project,
-                            here: current_project_path.as_deref() == Some(project.path.as_str()),
-                            count: rows.project_rows[index].len(),
-                        });
-                    }
-                }
-            }
-        }
-
-        let mut actions = HistoryRowActions::default();
-        if open_first_search
-            && !self.sidebar_history.has_pending()
-            && let Some(first) = items.first()
-        {
-            match first {
-                HistoryListRow::Session { row, .. } => actions.open = Some(row.id.clone()),
-                HistoryListRow::Project { project, .. } => {
-                    actions.browse = Some((
-                        PageKind::Sessions,
-                        Some(project.path.clone()),
-                        FocusToken::Project(project.path.clone()),
-                    ));
-                }
-            }
-        }
-
-        let list_start = motion::mark(ctx, layer);
-        let list_entrance = motion::Entrance::swift(sidebar_history::history_list_entrance_id(serial, revision));
-        let list_opacity = list_entrance.opacity(ctx);
-        let batch = more_previous
-            .filter(|previous| *previous < items.len())
-            .map(|previous| {
-                (
-                    motion::Entrance::swift(sidebar_history::history_more_entrance_id(serial, revision, previous)),
-                    previous,
-                )
-            });
-        let batch_previous = batch.map(|(_, previous)| previous);
-        let mut batch_complete = batch.is_none();
-        let mut batch_start = None;
-        let mut visible_row_ids: Vec<Id> = Vec::new();
-        let mut y = list_top - scroll;
-        let mut last_period = None;
-        ui.scope_builder(UiBuilder::new().max_rect(list_rect), |list_ui| {
-            list_ui.multiply_opacity(list_opacity);
-            let old_clip = list_ui.clip_rect();
-            list_ui.set_clip_rect(list_rect.intersect(old_clip));
-            let list_painter = list_ui.painter().clone();
-            let stable_end = batch_previous.unwrap_or(items.len());
-            self.draw_history_rows(
-                list_ui,
-                ctx,
-                &list_painter,
-                content_x,
-                content_w,
-                &items,
-                0..stable_end,
-                &mut y,
-                &mut last_period,
-                &mut visible_row_ids,
-                &mut actions,
-            );
-            if let Some(previous) = batch_previous {
-                let (entrance, _) = batch.expect("a batch start has an entrance");
-                let opacity = entrance.opacity(ctx);
-                batch_start = Some(motion::mark(ctx, layer));
-                list_ui.scope_builder(UiBuilder::new().max_rect(list_rect), |batch_ui| {
-                    batch_ui.multiply_opacity(opacity);
-                    let old_clip = batch_ui.clip_rect();
-                    batch_ui.set_clip_rect(list_rect.intersect(old_clip));
-                    let batch_painter = batch_ui.painter().clone();
-                    self.draw_history_rows(
-                        batch_ui,
-                        ctx,
-                        &batch_painter,
-                        content_x,
-                        content_w,
-                        &items,
-                        previous..items.len(),
-                        &mut y,
-                        &mut last_period,
-                        &mut visible_row_ids,
-                        &mut actions,
-                    );
-                });
-                batch_complete = opacity >= 1.0;
-            }
-            if items.is_empty() {
-                let empty = layout_text(
-                    ctx,
-                    empty_text,
-                    FontId::new(12.0, fonts::regular()),
-                    palette.faint,
-                    f32::INFINITY,
-                    Some(12.0 * BODY_LINE),
-                );
-                paint_galley(
-                    &list_painter,
-                    Pos2::new(content_x + 24.0, (list_top - scroll) + 8.0),
-                    empty,
-                );
-                y = list_top + 38.0;
-            }
-        });
-        let list_end = motion::mark(ctx, layer);
-
-        let view_height = (sessions_bottom - list_top).max(1.0);
-        let scroll_max = (y - list_top - view_height).max(0.0);
-        let mut load_more = false;
-        let navigation_pending = self.sidebar_history.has_pending();
-        if let Some(page) = self.sidebar_history.current_mut() {
-            page.scroll_max = scroll_max;
-            page.clamp_scroll();
-            if batch_complete && page.more_previous.is_some() && page.more_previous == batch_previous {
-                page.more_previous = None;
-            }
-            if page.pending_search_at.is_none()
-                && !navigation_pending
-                && page.more_previous.is_none()
-                && page.has_more()
-                && scroll_max - page.scroll < sidebar_history::HISTORY_LOAD_MORE_PX
-                && actions.browse.is_none()
-                && page.load_more().is_some()
-            {
-                load_more = true;
-            }
-        }
-        if load_more {
-            ctx.request_repaint();
-        }
-
-        if !ime && !self.sidebar_history.has_pending() {
-            let focused = ctx.memory(|memory| memory.focused());
-            let mut order = Vec::with_capacity(visible_row_ids.len() + 1);
-            order.push(search_id);
-            order.extend(visible_row_ids.iter().copied());
-            if let Some(index) = order.iter().position(|id| Some(*id) == focused) {
-                let (down, up) = ctx.input_mut(|input| {
-                    (
-                        input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
-                        input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
-                    )
-                });
-                let next = if down {
-                    order.get(index + 1).copied()
-                } else if up {
-                    index.checked_sub(1).and_then(|previous| order.get(previous).copied())
-                } else {
-                    None
-                };
-                if let Some(next) = next {
-                    ctx.memory_mut(|memory| memory.request_focus(next));
-                    ctx.request_repaint();
-                }
-            }
-        }
-
-        if let Some((kind, project, focus)) = actions.browse {
-            if self.sidebar_history.request_push(kind, project, focus, 0.0) {
-                ctx.request_repaint();
-            }
-        } else {
-            if let Some(id) = actions.open {
-                self.open_session(&id);
-            }
-            if let Some((id, anchor)) = actions.session_menu {
-                self.open_session_menu(&id, anchor);
-            }
-            if let Some((project, anchor)) = actions.project_menu {
-                self.open_project_menu(&project, anchor);
-            }
-            if let Some(name) = actions.new_in_project {
-                self.new_conversation_in_project(&name);
-            }
-        }
-
-        let exit_offset = self.sidebar_history.exit_offset();
-        motion::remember_slide_in(
-            ctx,
-            sidebar_slide_group(),
-            sidebar_history::history_header_slide_id(serial),
-            layer,
-            header_start..header_end,
-            exit_offset,
-            motion::SLIDE_SECONDS,
-        );
-        // Keyed by revision, so a replaced list's old snapshot is untouched and replays as the
-        // exit ghost; the incoming list starts a fresh key. Growing pages keep the same key.
-        motion::remember_slide_in(
-            ctx,
-            sidebar_slide_group(),
-            sidebar_history::history_list_slide_id(serial, revision),
-            layer,
-            list_start..list_end,
-            exit_offset,
-            motion::SLIDE_SECONDS,
-        );
-        header_entrance.settle(
-            ctx,
-            layer,
-            header_start,
-            Vec2::new(0.0, header_sign * motion::RISE_FROM),
-        );
-        list_entrance.settle(ctx, layer, list_start, Vec2::new(0.0, list_sign * motion::RISE_FROM));
-        if let (Some((entrance, _)), Some(start)) = (batch, batch_start) {
-            entrance.settle(ctx, layer, start, Vec2::new(0.0, motion::RISE_FROM));
-        }
-
-        self.sidebar_rows = rows;
-    }
-
-    /// Paint a contiguous range of a history list. Period headings are content, not a fixed
-    /// overlay; the caller can split this at an appended batch without resetting the period.
-    #[allow(clippy::too_many_arguments)]
-    fn draw_history_rows(
-        &mut self,
-        ui: &mut Ui,
-        ctx: &Context,
-        painter: &egui::Painter,
-        x: f32,
-        width: f32,
-        items: &[HistoryListRow<'_>],
-        range: Range<usize>,
-        y: &mut f32,
-        last_period: &mut Option<sidebar_history::HistoryPeriod>,
-        visible_row_ids: &mut Vec<Id>,
-        actions: &mut HistoryRowActions,
-    ) {
-        let palette = self.palette;
-        let language = self.cfg.language;
-        let row_height = sidebar_session_height(self.cfg.density);
-        let now = ctx.input(|input| input.time);
-        for index in range {
-            let Some(item) = items.get(index) else {
-                continue;
-            };
-            match item {
-                HistoryListRow::Session { row, current } => {
-                    let period = sidebar_history::history_period(row.updated, now);
-                    if *last_period != Some(period) {
-                        paint_history_period(
-                            ui,
-                            ctx,
-                            painter,
-                            x,
-                            width,
-                            y,
-                            sidebar_history_period_label(language, period),
-                            palette,
-                        );
-                        *last_period = Some(period);
-                    }
-                    let row_rect =
-                        Rect::from_min_size(Pos2::new(x + 4.0, *y), Vec2::new((width - 8.0).max(20.0), row_height));
-                    if ui.is_rect_visible(row_rect) {
-                        visible_row_ids.push(sidebar_session_row_id(&row.id));
-                    }
-                    match self.side_session_row(
-                        &mut SidebarCanvas {
-                            ui: &mut *ui,
-                            ctx,
-                            painter,
-                            x,
-                            width,
-                            now: now_unix(),
-                        },
-                        *y,
-                        row,
-                        *current,
-                    ) {
-                        SessionRowAction::Open => actions.open = Some(row.id.clone()),
-                        SessionRowAction::Menu(anchor) => actions.session_menu = Some((row.id.clone(), anchor)),
-                        SessionRowAction::None => {}
-                    }
-                    *y += row_height;
-                }
-                HistoryListRow::Project { project, here, count } => {
-                    if last_period.is_none() {
-                        paint_history_period(
-                            ui,
-                            ctx,
-                            painter,
-                            x,
-                            width,
-                            y,
-                            t(language, "Recently active", "最近活跃"),
-                            palette,
-                        );
-                        // Projects have one heading, so any marker after it is enough.
-                        *last_period = Some(sidebar_history::HistoryPeriod::Today);
-                    }
-                    let row_rect = Rect::from_min_size(Pos2::new(x, *y), Vec2::new(width, 30.0));
-                    if ui.is_rect_visible(row_rect) {
-                        visible_row_ids.push(sidebar_project_head_id(&project.path));
-                    }
-                    match self.project_head(ui, ctx, painter, x, *y, width, project, *here, *here, true, *count) {
-                        ProjectHeadAction::Browse => {
-                            actions.browse = Some((
-                                PageKind::Sessions,
-                                Some(project.path.clone()),
-                                FocusToken::Project(project.path.clone()),
-                            ));
-                        }
-                        ProjectHeadAction::NewConversation => actions.new_in_project = Some(project.name.clone()),
-                        ProjectHeadAction::Menu(anchor) => actions.project_menu = Some(((*project).clone(), anchor)),
-                        ProjectHeadAction::Toggle | ProjectHeadAction::None => {}
-                    }
-                    *y += 30.0;
-                }
-            }
-        }
-    }
-
-    /// Consume a restoration token by focusing the same addressable row. The compact and history
-    /// surfaces share these widget ids, so no extra focus plumbing is needed.
-    fn request_sidebar_focus(&self, ctx: &Context, focus: Option<FocusToken>) {
-        let Some(focus) = focus else {
-            return;
-        };
-        let id = match focus {
-            FocusToken::Back(serial) => sidebar_history::history_back_id(serial),
-            FocusToken::ViewAll { kind, project } => sidebar_view_all_id(kind, project.as_deref()),
-            FocusToken::Project(path) => sidebar_project_head_id(&path),
-        };
-        ctx.memory_mut(|memory| memory.request_focus(id));
-    }
-
-    fn refresh_sidebar_filter(&mut self, ctx: &Context) {
-        let query = self.sidebar_filter.trim().to_lowercase();
-        if query != self.sidebar_filter_last_query || self.sidebar_filter_project_source != self.cfg.projects {
-            self.sidebar_filter_last_query.clone_from(&query);
-            self.sidebar_filter_project_source.clone_from(&self.cfg.projects);
-            self.sidebar_filter_search.invalidate();
-            // Metadata already in memory gives immediate feedback; archived/content matches
-            // and project availability arrive from the disk worker, never from paint().
-            self.sidebar_filter_rows = filter_sidebar_sessions(&self.sessions, &self.cfg.projects, &[], &query);
-            self.sidebar_filter_projects.clear();
-        }
-        if query.is_empty() {
-            return;
-        }
-        if self
-            .sidebar_filter_search
-            .update(ctx, &self.store, &query, &self.cfg.projects)
-            && let Some(result) = &self.sidebar_filter_search.result
-        {
-            self.sidebar_filter_rows =
-                filter_sidebar_sessions(&result.sessions, &self.cfg.projects, &result.hits, &query);
-            self.sidebar_filter_projects = filtered_sidebar_projects(&result.projects, &query);
-        }
-    }
-
-    fn draw_sidebar_filter(
-        &mut self,
-        ui: &mut Ui,
-        ctx: &Context,
-        painter: &egui::Painter,
-        x: f32,
-        top: f32,
-        width: f32,
-    ) {
-        let palette = self.palette;
-        let language = self.cfg.language;
-        let rect = Rect::from_min_size(Pos2::new(x, top), Vec2::new(width, 30.0));
-        let id = Id::unique("sidebar-session-filter");
-        if self.sidebar_filter_focus {
-            ctx.memory_mut(|memory| memory.request_focus(id));
-            self.sidebar_filter_focus = false;
-        }
-        let focused = ctx.memory(|memory| memory.has_focus(id));
-        painter.rect_filled(rect, 8.0, palette.bg);
-        painter.rect_stroke(
-            rect,
-            8.0,
-            Stroke::new(1.0, if focused { palette.edge } else { palette.hair }),
-            StrokeKind::Inside,
-        );
-        self.icons.paint(
-            ctx,
-            painter,
-            "search",
-            Rect::from_center_size(Pos2::new(rect.left() + 16.0, rect.center().y), Vec2::splat(13.0)),
-            palette.muted,
-        );
-        let close_rect = Rect::from_center_size(Pos2::new(rect.right() - 14.0, rect.center().y), Vec2::splat(22.0));
-        let close = ui
-            .interact(close_rect, Id::unique("sidebar-session-filter-close"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        if close.hovered() {
-            wash(painter, close_rect, 6.0, palette.hover);
-        }
-        self.icons.paint(
-            ctx,
-            painter,
-            "close",
-            centered_square(close_rect, 12.0),
-            if close.hovered() { palette.ink } else { palette.muted },
-        );
-        let edit_rect = Rect::from_min_max(
-            Pos2::new(rect.left() + 28.0, rect.top() + 3.0),
-            Pos2::new(close_rect.left() - 4.0, rect.bottom() - 3.0),
-        );
-        let _ = ui.put(
-            edit_rect,
-            egui::TextEdit::singleline(&mut self.sidebar_filter)
-                .id(id)
-                .frame(egui::Frame::NONE)
-                .margin(egui::Margin::ZERO)
-                .hint_text(t(language, "Filter sessions", "筛选对话"))
-                .font(FontId::new(12.5, fonts::regular()))
-                .text_color(palette.ink)
-                .desired_width(f32::INFINITY),
-        );
-        if close.clicked() {
-            self.close_sidebar_filter();
-            self.focus_composer = true;
-        }
-    }
-
-    fn draw_sidebar_filter_results(&mut self, canvas: &mut SidebarCanvas, y: &mut f32, bottom: f32, submit: bool) {
-        let (ui, ctx, painter) = (&mut *canvas.ui, canvas.ctx, canvas.painter);
-        let (x, width) = (canvas.x, canvas.width);
-        let palette = self.palette;
-        let language = self.cfg.language;
-        let query = self.sidebar_filter.trim().to_lowercase();
-        if query.is_empty() {
-            return;
-        }
-        let projects = &self.sidebar_filter_projects;
-        let rows = &self.sidebar_filter_rows;
-        let mut opened: Option<(String, bool)> = None;
-        let mut new_in_project: Option<String> = None;
-        if submit {
-            if let Some(project) = projects.first() {
-                new_in_project = Some(project.name.clone());
-            } else if let Some(session) = rows.first() {
-                opened = Some((session.id.clone(), session.archived));
-            }
-        }
-
-        for project in projects {
-            if *y + 30.0 > bottom {
-                break;
-            }
-            let row = Rect::from_min_size(Pos2::new(x, *y), Vec2::new(width, 30.0));
-            let response = ui.interact(
-                row,
-                Id::unique(("sidebar-filter-project", project.path.as_str())),
-                Sense::click(),
-            );
-            if response.hovered() {
-                wash(painter, row, 8.0, palette.hover);
-            }
-            self.icons.paint(
-                ctx,
-                painter,
-                "folder",
-                Rect::from_center_size(Pos2::new(row.left() + 14.0, row.center().y), Vec2::splat(15.0)),
-                palette.muted,
-            );
-            let name = ellipsize_font(
-                ctx,
-                &project.name,
-                FontId::new(13.0, fonts::named(fonts::SEMIBOLD)),
-                (width - 34.0).max(20.0),
-            );
-            paint_galley(
-                painter,
-                Pos2::new(row.left() + 27.0, row.center().y - 13.0 * BODY_LINE * 0.5),
-                layout_text(
-                    ctx,
-                    &name,
-                    FontId::new(13.0, fonts::named(fonts::SEMIBOLD)),
-                    palette.ink,
-                    f32::INFINITY,
-                    Some(13.0 * BODY_LINE),
-                ),
-            );
-            if response.clicked() {
-                new_in_project = Some(project.name.clone());
-            }
-            response.on_hover_cursor(CursorIcon::PointingHand);
-            *y += 30.0;
-        }
-        if !projects.is_empty() {
-            *y += 6.0;
-        }
-
-        for session in rows {
-            const ROW_HEIGHT: f32 = 46.0;
-            if *y + ROW_HEIGHT > bottom {
-                break;
-            }
-            let row = Rect::from_min_size(Pos2::new(x, *y), Vec2::new(width, ROW_HEIGHT));
-            let response = ui.interact(
-                row,
-                Id::unique(("sidebar-filter-session", session.id.as_str())),
-                Sense::click(),
-            );
-            let current = self.view_session.as_deref() == Some(session.id.as_str());
-            if current {
-                wash(painter, row, 8.0, palette.press);
-            } else if response.hovered() {
-                wash(painter, row, 8.0, palette.hover);
-            }
-            let busy = self.workers.contains_key(&session.id);
-            let unread = self.unread.contains(&session.id);
-            let draft = self.has_draft(&session.id);
-            if busy {
-                painter.circle_filled(Pos2::new(row.left() + 12.5, row.top() + 16.0), 4.5, palette.violet);
-            } else if unread {
-                painter.circle_filled(Pos2::new(row.left() + 12.5, row.top() + 16.0), 4.5, palette.ok);
-            } else if draft {
-                self.icons.paint(
-                    ctx,
-                    painter,
-                    "pencil",
-                    Rect::from_center_size(Pos2::new(row.left() + 12.5, row.top() + 16.0), Vec2::splat(12.0)),
-                    palette.muted,
-                );
-            }
-            let family = if current || unread {
-                fonts::named(fonts::SEMIBOLD)
-            } else {
-                fonts::regular()
-            };
-            let title = ellipsize_font(
-                ctx,
-                &session.title,
-                FontId::new(13.5, family.clone()),
-                (width - 34.0).max(20.0),
-            );
-            paint_galley(
-                painter,
-                Pos2::new(row.left() + 24.0, row.top() + 5.0),
-                layout_text(
-                    ctx,
-                    &title,
-                    FontId::new(13.5, family),
-                    if current { palette.ink } else { palette.soft },
-                    f32::INFINITY,
-                    Some(13.5 * BODY_LINE),
-                ),
-            );
-            let detail = ellipsize_font(
-                ctx,
-                &session.detail,
-                FontId::new(11.5, fonts::regular()),
-                (width - 32.0).max(20.0),
-            );
-            paint_galley(
-                painter,
-                Pos2::new(row.left() + 24.0, row.top() + 25.0),
-                layout_text(
-                    ctx,
-                    &detail,
-                    FontId::new(11.5, fonts::regular()),
-                    palette.muted,
-                    f32::INFINITY,
-                    Some(11.5 * BODY_LINE),
-                ),
-            );
-            if response.clicked() {
-                opened = Some((session.id.clone(), session.archived));
-            }
-            response.on_hover_cursor(CursorIcon::PointingHand);
-            *y += ROW_HEIGHT;
-        }
-        if projects.is_empty() && rows.is_empty() {
-            let empty = line(
-                ctx,
-                if self.sidebar_filter_search.error.is_some() {
-                    t(language, "Search could not start.", "无法启动搜索。")
-                } else if self.sidebar_filter_search.pending() {
-                    t(language, "Searching conversation history…", "正在搜索对话历史…")
-                } else {
-                    t(language, "No session matches.", "没有匹配的对话。")
-                },
-                FontId::new(12.0, fonts::regular()),
-                palette.muted,
-            );
-            painter.galley(Pos2::new(x + 10.0, *y + 6.0), empty, Color32::PLACEHOLDER);
-            *y += 28.0;
-        }
-
-        if let Some((id, archived)) = opened {
-            if archived {
-                self.unarchive_session(&id);
-            }
-            self.open_session(&id);
-        }
-        if let Some(name) = new_in_project {
-            self.new_conversation_in_project(&name);
-        }
-    }
-
-    fn draw_sidebar_sections(&mut self, canvas: &mut SidebarCanvas, y: &mut f32) {
-        let (ui, ctx, painter) = (&mut *canvas.ui, canvas.ctx, canvas.painter);
-        let (content_x, content_w) = (canvas.x, canvas.width);
-        let palette = self.palette;
-        let language = self.cfg.language;
-        let projects = self.cfg.projects.clone();
-        let current = self.view_session.clone();
-        let current_project_path = self.current_meta().and_then(|meta| {
-            projects
-                .iter()
-                .find(|project| Some(project.name.as_str()) == meta.project.as_deref() || project.path == meta.cwd)
-                .map(|project| project.path.clone())
-        });
-
-        let mut rows = std::mem::take(&mut self.sidebar_rows);
-        let active = self.sidebar_active_status();
-        rows.prepare(&self.sessions, &projects, &active);
-        let pinned = &rows.pinned;
-        let loose = &rows.loose;
-        let project_rows = &rows.project_rows;
-        let (conversations_busy, conversations_unread) = conversations_activity(loose);
-
-        let mut open: Option<String> = None;
-        let mut new_conversation = false;
-        let mut add_project = false;
-        let mut toggle_fold: Option<String> = None;
-        let mut session_menu: Option<(String, Pos2)> = None;
-        let mut project_menu: Option<(Project, Pos2)> = None;
-        let mut new_in_project: Option<String> = None;
-        let mut browse: Option<(PageKind, Option<String>, FocusToken)> = None;
-        let loose_visible = sidebar_history::recent_indices(loose, sidebar_history::RECENT_CONVERSATIONS, |row| {
-            current.as_deref() == Some(row.id.as_str())
-        });
-        let projects_visible =
-            sidebar_history::recent_indices(&projects, sidebar_history::RECENT_PROJECTS, |project| {
-                Some(project.path.as_str()) == current_project_path.as_deref()
-            });
-
-        if !pinned.is_empty() {
-            self.side_head(
-                ui,
-                ctx,
-                painter,
-                content_x,
-                content_w,
-                *y,
-                t(language, "Pinned", "置顶"),
-                "pinned",
-                false,
-            );
-            *y += 30.0;
-            for row in pinned {
-                match self.side_session_row(
-                    &mut SidebarCanvas {
-                        ui: &mut *ui,
-                        ctx,
-                        painter,
-                        x: content_x,
-                        width: content_w,
-                        now: now_unix(),
-                    },
-                    *y,
-                    row,
-                    current.as_deref() == Some(row.id.as_str()),
-                ) {
-                    SessionRowAction::Open => open = Some(row.id.clone()),
-                    SessionRowAction::Menu(anchor) => session_menu = Some((row.id.clone(), anchor)),
-                    SessionRowAction::None => {}
-                }
-                *y += sidebar_session_height(self.cfg.density);
-            }
-            *y += SIDEBAR_SECTION_GAP;
-        }
-
-        let head = Rect::from_min_size(Pos2::new(content_x, *y), Vec2::new(content_w, 30.0));
-        let title = layout_text(
-            ctx,
-            t(language, "Conversations", "对话"),
-            FontId::new(11.5, fonts::named(fonts::SEMIBOLD)),
-            palette.faint,
-            f32::INFINITY,
-            Some(11.5 * BODY_LINE),
-        );
-        let title_width = title.size().x;
-        let heading = Rect::from_min_size(head.min, Vec2::new((head.width() - 32.0).max(20.0), head.height()));
-        let heading_response = ui
-            .interact(heading, Id::unique(("side-head", "conversations")), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        if heading_response.hovered() {
-            wash(painter, heading, 7.0, palette.hover);
-        }
-        paint_galley(
-            painter,
-            barehand_ui::widgets::text_band_centered_top(&title, head.left() + 8.0, head.center().y),
-            title,
-        );
-        if self.folded_conversations && (conversations_busy > 0 || conversations_unread > 0) {
-            let dot = Pos2::new(head.left() + 8.0 + title_width + 9.0, head.center().y);
-            painter.circle_filled(
-                dot,
-                4.5,
-                if conversations_busy > 0 {
-                    palette.violet
-                } else {
-                    palette.ok
-                },
-            );
-            let dot_response = ui.interact(
-                Rect::from_center_size(dot, Vec2::splat(14.0)),
-                Id::unique(("conversations-activity", "dot")),
-                Sense::hover(),
-            );
-            let tip = if conversations_busy > 0 {
-                match language {
-                    Language::Chinese => {
-                        format!("{conversations_busy} 个会话正在运行")
-                    }
-                    Language::English => {
-                        format!(
-                            "{conversations_busy} conversation{} working",
-                            if conversations_busy == 1 { "" } else { "s" }
-                        )
-                    }
-                }
-            } else {
-                match language {
-                    Language::Chinese => {
-                        format!("{conversations_unread} 个会话已完成，尚未查看")
-                    }
-                    Language::English => {
-                        format!(
-                            "{conversations_unread} conversation{} finished since you last looked",
-                            if conversations_unread == 1 { "" } else { "s" }
-                        )
-                    }
-                }
-            };
-            dot_response.on_hover_text(tip);
-        }
-        self.icons.paint(
-            ctx,
-            painter,
-            if self.folded_conversations { "forward" } else { "down" },
-            Rect::from_center_size(Pos2::new(head.right() - 42.0, head.center().y), Vec2::splat(14.0)),
-            if heading_response.hovered() {
-                palette.ink
-            } else {
-                palette.muted
-            },
-        );
-        let plus = Rect::from_min_size(
-            Pos2::new(head.right() - 24.0, head.center().y - 12.0),
-            Vec2::new(24.0, 24.0),
-        );
-        let plus_response = ui.interact(plus, Id::unique(("side-head-plus", "conversations")), Sense::click());
-        if plus_response.hovered() {
-            wash(painter, plus, 7.0, palette.hover);
-        }
-        self.icons.paint(
-            ctx,
-            painter,
-            "plus",
-            centered_square(plus, 16.0),
-            if plus_response.hovered() {
-                palette.ink
-            } else {
-                palette.muted
-            },
-        );
-        if plus_response.clicked() {
-            new_conversation = true;
-        }
-        plus_response.on_hover_cursor(CursorIcon::PointingHand);
-        if heading_response.clicked() {
-            self.folded_conversations = !self.folded_conversations;
-            self.ui_state.folded_conversations = self.folded_conversations;
-            self.save_ui_state();
-        }
-        *y += 30.0;
-        let conversations_start = *y;
-        let line_h = 12.0 * BODY_LINE;
-        let row_height = sidebar_session_height(self.cfg.density);
-        let loose_more = loose.len() > loose_visible.len();
-        let conversations_height = if loose.is_empty() {
-            3.0 + line_h + 4.0
-        } else {
-            loose_visible.len() as f32 * row_height + if loose_more { SIDEBAR_VIEW_ALL_HEIGHT } else { 0.0 }
-        };
-        let conversations_progress = motion::fraction(
-            ctx,
-            Id::unique("sidebar-conversations-open"),
-            if self.folded_conversations { 0.0 } else { 1.0 },
-        );
-        let conversations_visible = conversations_height * conversations_progress;
-        if conversations_visible > 0.0 {
-            let old_clip = ui.clip_rect();
-            let body_clip = Rect::from_min_max(
-                Pos2::new(content_x, conversations_start),
-                Pos2::new(content_x + content_w, conversations_start + conversations_visible),
-            )
-            .intersect(old_clip);
-            ui.set_clip_rect(body_clip);
-            let body_painter = painter.with_clip_rect(body_clip);
-            if loose.is_empty() {
-                paint_galley(
-                    &body_painter,
-                    Pos2::new(content_x + 24.0, conversations_start + 3.0),
-                    layout_text(
-                        ctx,
-                        t(language, "No conversations yet", "还没有对话"),
-                        FontId::new(12.0, fonts::regular()),
-                        palette.faint,
-                        f32::INFINITY,
-                        Some(line_h),
-                    ),
-                );
-            } else {
-                let mut row_y = conversations_start;
-                for &index in &loose_visible {
-                    let row = &loose[index];
-                    match self.side_session_row(
-                        &mut SidebarCanvas {
-                            ui: &mut *ui,
-                            ctx,
-                            painter: &body_painter,
-                            x: content_x,
-                            width: content_w,
-                            now: now_unix(),
-                        },
-                        row_y,
-                        row,
-                        current.as_deref() == Some(row.id.as_str()),
-                    ) {
-                        SessionRowAction::Open => open = Some(row.id.clone()),
-                        SessionRowAction::Menu(anchor) => session_menu = Some((row.id.clone(), anchor)),
-                        SessionRowAction::None => {}
-                    }
-                    row_y += row_height;
-                }
-                if loose_more
-                    && self.side_view_all_row(
-                        ui,
-                        ctx,
-                        &body_painter,
-                        content_x,
-                        row_y,
-                        content_w,
-                        PageKind::Conversations,
-                        None,
-                        sidebar_view_all_label(language, PageKind::Conversations),
-                        24.0,
-                    )
-                {
-                    browse = Some((
-                        PageKind::Conversations,
-                        None,
-                        FocusToken::ViewAll {
-                            kind: PageKind::Conversations,
-                            project: None,
-                        },
-                    ));
-                }
-            }
-            ui.set_clip_rect(old_clip);
-        }
-        *y = conversations_start + conversations_visible + SIDEBAR_SECTION_GAP;
-
-        if self.side_head(
-            ui,
-            ctx,
-            painter,
-            content_x,
-            content_w,
-            *y,
-            t(language, "Projects", "项目"),
-            "projects",
-            true,
-        ) {
-            add_project = true;
-        }
-        *y += 30.0;
-        if projects.is_empty() {
-            let line_h = 12.0 * BODY_LINE;
-            paint_galley(
-                painter,
-                Pos2::new(content_x + 24.0, *y + 3.0),
-                layout_text(
-                    ctx,
-                    t(language, "No projects yet", "还没有项目"),
-                    FontId::new(12.0, fonts::regular()),
-                    palette.faint,
-                    f32::INFINITY,
-                    Some(line_h),
-                ),
-            );
-            *y += 3.0 + line_h + 4.0;
-        }
-        for &index in &projects_visible {
-            let project = &projects[index];
-            let group = &project_rows[index];
-            let open_project = !self.folded_projects.contains(&project.path);
-            let here = current_project_path.as_deref() == Some(project.path.as_str());
-            let visible_sessions = sidebar_history::recent_indices(group, sidebar_history::RECENT_SESSIONS, |row| {
-                current.as_deref() == Some(row.id.as_str())
-            });
-            let sessions_more = group.len() > visible_sessions.len();
-            match self.project_head(
-                ui,
-                ctx,
-                painter,
-                content_x,
-                *y,
-                content_w,
-                project,
-                open_project,
-                here,
-                false,
-                group.len(),
-            ) {
-                ProjectHeadAction::Toggle => toggle_fold = Some(project.path.clone()),
-                ProjectHeadAction::NewConversation => new_in_project = Some(project.name.clone()),
-                ProjectHeadAction::Menu(anchor) => project_menu = Some((project.clone(), anchor)),
-                ProjectHeadAction::Browse => {}
-                ProjectHeadAction::None => {}
-            }
-            *y += 30.0;
-            let content_start = *y;
-            let content_height = if group.is_empty() {
-                3.0 + line_h + 4.0
-            } else {
-                visible_sessions.len() as f32 * row_height + if sessions_more { SIDEBAR_VIEW_ALL_HEIGHT } else { 0.0 }
-            };
-            let progress = motion::fraction(
-                ctx,
-                Id::unique(("sidebar-project-open", project.path.as_str())),
-                if open_project { 1.0 } else { 0.0 },
-            );
-            let visible = content_height * progress;
-            if visible > 0.0 {
-                let old_clip = ui.clip_rect();
-                let body_clip = Rect::from_min_max(
-                    Pos2::new(content_x, content_start),
-                    Pos2::new(content_x + content_w, content_start + visible),
-                )
-                .intersect(old_clip);
-                ui.set_clip_rect(body_clip);
-                let body_painter = painter.with_clip_rect(body_clip);
-                if group.is_empty() {
-                    paint_galley(
-                        &body_painter,
-                        Pos2::new(content_x + 24.0, content_start + 3.0),
-                        layout_text(
-                            ctx,
-                            t(language, "No sessions yet", "还没有对话"),
-                            FontId::new(12.0, fonts::regular()),
-                            palette.faint,
-                            f32::INFINITY,
-                            Some(line_h),
-                        ),
-                    );
-                } else {
-                    let mut row_y = content_start;
-                    for &row_index in &visible_sessions {
-                        let row = &group[row_index];
-                        match self.side_session_row(
-                            &mut SidebarCanvas {
-                                ui: &mut *ui,
-                                ctx,
-                                painter: &body_painter,
-                                x: content_x,
-                                width: content_w,
-                                now: now_unix(),
-                            },
-                            row_y,
-                            row,
-                            current.as_deref() == Some(row.id.as_str()),
-                        ) {
-                            SessionRowAction::Open => open = Some(row.id.clone()),
-                            SessionRowAction::Menu(anchor) => session_menu = Some((row.id.clone(), anchor)),
-                            SessionRowAction::None => {}
-                        }
-                        row_y += row_height;
-                    }
-                    if sessions_more
-                        && self.side_view_all_row(
-                            ui,
-                            ctx,
-                            &body_painter,
-                            content_x,
-                            row_y,
-                            content_w,
-                            PageKind::Sessions,
-                            Some(project.path.as_str()),
-                            sidebar_view_all_label(language, PageKind::Sessions),
-                            24.0,
-                        )
-                    {
-                        browse = Some((
-                            PageKind::Sessions,
-                            Some(project.path.clone()),
-                            FocusToken::ViewAll {
-                                kind: PageKind::Sessions,
-                                project: Some(project.path.clone()),
-                            },
-                        ));
-                    }
-                }
-                ui.set_clip_rect(old_clip);
-            }
-            *y = content_start + visible + 6.0;
-        }
-        if projects.len() > projects_visible.len() {
-            if self.side_view_all_row(
-                ui,
-                ctx,
-                painter,
-                content_x,
-                *y,
-                content_w,
-                PageKind::Projects,
-                None,
-                sidebar_view_all_label(language, PageKind::Projects),
-                2.0,
-            ) {
-                browse = Some((
-                    PageKind::Projects,
-                    None,
-                    FocusToken::ViewAll {
-                        kind: PageKind::Projects,
-                        project: None,
-                    },
-                ));
-            }
-            *y += SIDEBAR_VIEW_ALL_HEIGHT;
-        }
-
-        self.sidebar_rows = rows;
-        if let Some(id) = open {
-            self.open_session(&id);
-        }
-        if new_conversation {
-            self.new_conversation();
-        }
-        if add_project {
-            self.add_project();
-        }
-        if let Some(path) = toggle_fold
-            && !self.folded_projects.remove(&path)
-        {
-            self.folded_projects.insert(path);
-        }
-        if let Some((id, anchor)) = session_menu {
-            self.open_session_menu(&id, anchor);
-        }
-        if let Some((project, anchor)) = project_menu {
-            self.open_project_menu(&project, anchor);
-        }
-        if let Some(name) = new_in_project {
-            self.new_conversation_in_project(&name);
-        }
-        if let Some((kind, project, focus)) = browse {
-            let compact_scroll = self.sidebar_scroll;
-            if self.sidebar_history.request_push(kind, project, focus, compact_scroll) {
-                ctx.request_repaint();
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn side_head(
-        &mut self,
-        ui: &mut Ui,
-        ctx: &Context,
-        painter: &egui::Painter,
-        content_x: f32,
-        content_w: f32,
-        top: f32,
-        title: &str,
-        key: &'static str,
-        plus: bool,
-    ) -> bool {
-        let palette = self.palette;
-        let rect = Rect::from_min_size(Pos2::new(content_x, top), Vec2::new(content_w, 30.0));
-        let line_h = 11.5 * BODY_LINE;
-        paint_galley(
-            painter,
-            Pos2::new(rect.left() + 8.0, rect.center().y - line_h * 0.5),
-            layout_text(
-                ctx,
-                title,
-                FontId::new(11.5, fonts::named(fonts::SEMIBOLD)),
-                palette.faint,
-                f32::INFINITY,
-                Some(line_h),
-            ),
-        );
-        if !plus {
-            return false;
-        }
-        let button = Rect::from_min_size(
-            Pos2::new(rect.right() - 24.0, rect.center().y - 12.0),
-            Vec2::new(24.0, 24.0),
-        );
-        let response = ui.interact(button, Id::unique(("side-head-plus", key)), Sense::click());
-        let ink = widgets::paint_button(ui, button, &response, widgets::ButtonKind::Quiet, palette);
-        self.icons
-            .paint(ctx, painter, "plus", centered_square(button, 16.0), ink);
-        let clicked = response.clicked();
-        response.on_hover_cursor(CursorIcon::PointingHand);
-        clicked
-    }
-
-    /// A "View all" row is a normal row: it shares the hover/press plate and focus ring with the
-    /// list around it, and its chevron alone eases two points while the hit rectangle stays fixed.
-    #[allow(clippy::too_many_arguments)]
-    fn side_view_all_row(
-        &mut self,
-        ui: &mut Ui,
-        ctx: &Context,
-        painter: &egui::Painter,
-        x: f32,
-        top: f32,
-        width: f32,
-        kind: PageKind,
-        project: Option<&str>,
-        label: &str,
-        indent: f32,
-    ) -> bool {
-        let palette = self.palette;
-        let row = Rect::from_min_size(
-            Pos2::new(x + 4.0, top),
-            Vec2::new((width - 8.0).max(20.0), SIDEBAR_VIEW_ALL_HEIGHT),
-        );
-        if !ui.is_rect_visible(row) {
-            return false;
-        }
-        let response = ui.interact(row, sidebar_view_all_id(kind, project), Sense::click());
-        let color = widgets::paint_row(ui, row, &response, false, palette);
-        let label = line(ctx, label, FontId::new(12.5, fonts::regular()), color);
-        let label_width = label.size().x;
-        let label_x = row.left() + indent;
-        widgets::paint_galley_midline_centered(painter, label_x, row.center().y, label);
-        let nudge = motion::hover(ctx, response.id.with("chevron"), response.hovered());
-        self.icons.paint(
-            ctx,
-            painter,
-            "chev",
-            Rect::from_center_size(
-                Pos2::new(label_x + label_width + 4.0 + 6.5 + 2.0 * nudge, row.center().y),
-                Vec2::splat(13.0),
-            ),
-            color,
-        );
-        let clicked = response.clicked();
-        response.on_hover_cursor(CursorIcon::PointingHand);
-        clicked
-    }
-
-    fn side_session_row(
-        &mut self,
-        canvas: &mut SidebarCanvas,
-        top: f32,
-        session: &SidebarSession,
-        current: bool,
-    ) -> SessionRowAction {
-        let ui = &mut *canvas.ui;
-        let (ctx, painter) = (canvas.ctx, canvas.painter);
-        let (x, width) = (canvas.x, canvas.width);
-        let palette = self.palette;
-        let row = Rect::from_min_size(
-            Pos2::new(x + 4.0, top),
-            Vec2::new((width - 8.0).max(20.0), sidebar_session_height(self.cfg.density)),
-        );
-        if !ui.is_rect_visible(row) {
-            return SessionRowAction::None;
-        }
-        let response = ui.interact(row, sidebar_session_row_id(&session.id), Sense::click());
-        let menu_open = self.menu.as_ref().is_some_and(|menu| menu.is_session(&session.id));
-        let more_rect = Rect::from_center_size(Pos2::new(row.right() - 15.0, row.center().y), Vec2::splat(24.0));
-        let more = ui.interact(more_rect, response.id.with("more"), Sense::click());
-        let show_more = response.hovered() || response.has_focus() || more.hovered() || more.has_focus() || menu_open;
-        let reveal = motion::hover(ctx, response.id.with("more-reveal"), show_more);
-        let name_color = widgets::paint_row(ui, row, &response, current, palette);
-        let strip = if session.busy {
-            Some(palette.violet)
-        } else if session.failed {
-            Some(palette.red)
-        } else if session.unread {
-            Some(palette.amber)
-        } else if session.draft {
-            Some(palette.muted)
-        } else {
-            None
-        };
-        if let Some(color) = strip {
-            painter.rect_filled(
-                Rect::from_center_size(Pos2::new(row.left() + 12.0, row.center().y), Vec2::new(3.0, 16.0)),
-                1.5,
-                color,
-            );
-        }
-        let meta = relative_when(canvas.now - session.updated);
-        let meta_galley = line(ctx, &meta, FontId::new(11.5, fonts::regular()), palette.faint);
-        let meta_w = meta_galley.size().x;
-        let name_w = (row.width() - 24.0 - 8.0 - meta_w.max(24.0) - 10.0).max(0.0);
-        let family = if current || session.unread {
-            fonts::named(fonts::SEMIBOLD)
-        } else {
-            fonts::regular()
-        };
-        let name_galley =
-            widgets::truncated_line(ctx, &session.title, FontId::new(13.5, family), Color32::WHITE, name_w);
-        painter.galley_with_override_text_color(
-            widgets::midline_centered_top(&name_galley, row.left() + 24.0, row.center().y),
-            name_galley,
-            name_color,
-        );
-        let meta_pos = widgets::midline_centered_top(&meta_galley, row.right() - 8.0 - meta_w, row.center().y);
-        painter.galley_with_override_text_color(meta_pos, meta_galley, palette.faint.gamma_multiply(1.0 - reveal));
-        let more_color = widgets::paint_button(ui, more_rect, &more, widgets::ButtonKind::Quiet, palette);
-        self.icons.paint(
-            ctx,
-            painter,
-            "more",
-            centered_square(more_rect, 16.0),
-            more_color.gamma_multiply(reveal),
-        );
-        let more_clicked = more.clicked();
-        more.on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(t(self.cfg.language, "Session menu", "对话菜单"));
-        let secondary = response.secondary_clicked();
-        let clicked = response.clicked();
-        response.on_hover_cursor(CursorIcon::PointingHand);
-        let menu_anchor = Pos2::new(more_rect.right(), more_rect.bottom() + 2.0);
-        if more_clicked || secondary {
-            SessionRowAction::Menu(menu_anchor)
-        } else if clicked {
-            SessionRowAction::Open
-        } else {
-            SessionRowAction::None
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn project_head(
-        &mut self,
-        ui: &mut Ui,
-        ctx: &Context,
-        painter: &egui::Painter,
-        x: f32,
-        top: f32,
-        width: f32,
-        project: &Project,
-        open: bool,
-        here: bool,
-        browse: bool,
-        count: usize,
-    ) -> ProjectHeadAction {
-        let palette = self.palette;
-        let language = self.cfg.language;
-        let row = Rect::from_min_size(Pos2::new(x, top), Vec2::new(width, 30.0));
-        if !ui.is_rect_visible(row) {
-            return ProjectHeadAction::None;
-        }
-        let exists = self.project_available(&project.path);
-        let more_x = if exists {
-            row.right() - 5.0 - 48.0
-        } else {
-            row.right() - 5.0 - 24.0
-        };
-        let more_rect = Rect::from_min_size(Pos2::new(more_x, row.center().y - 12.0), Vec2::splat(24.0));
-        let plus_rect = Rect::from_min_size(
-            Pos2::new(row.right() - 5.0 - 24.0, row.center().y - 12.0),
-            Vec2::splat(24.0),
-        );
-        let response = ui.interact(row, sidebar_project_head_id(&project.path), Sense::click());
-        let hovered = response.hovered();
-        let menu_open = self.menu.as_ref().is_some_and(|menu| menu.is_project(&project.path));
-        let show_tools = hovered || menu_open;
-        let pointer = ctx.input(|input| input.pointer.latest_pos());
-        let primary_clicked = ctx.input(|input| input.pointer.primary_clicked());
-        let on_more = primary_clicked && pointer.is_some_and(|position| more_rect.contains(position));
-        let on_plus = exists && primary_clicked && pointer.is_some_and(|position| plus_rect.contains(position));
-        let color = if browse {
-            let color = widgets::paint_row(ui, row, &response, here, palette);
-            if exists { color } else { palette.faint }
-        } else {
-            let hover = barehand_ui::motion::row_hover(ctx, response.id.with("hover"), hovered);
-            wash(
-                painter,
-                row,
-                barehand_ui::theme::control_radius(row.height()),
-                palette.hover.gamma_multiply(hover),
-            );
-            if !exists {
-                palette.faint
-            } else if here {
-                palette.ink
-            } else {
-                palette.muted
-            }
-        };
-        self.icons.paint(
-            ctx,
-            painter,
-            if open { "folderOpen" } else { "folder" },
-            Rect::from_min_size(Pos2::new(row.left() + 5.0, row.center().y - 7.5), Vec2::new(15.0, 15.0)),
-            if !exists {
-                palette.faint
-            } else if hovered || here {
-                palette.soft
-            } else {
-                palette.muted
-            },
-        );
-        let count_galley = browse.then(|| {
-            let count_text = match language {
-                Language::English => {
-                    format!("{count} {}", if count == 1 { "session" } else { "sessions" })
-                }
-                Language::Chinese => format!("{count} 个对话"),
-            };
-            line(ctx, &count_text, FontId::new(11.0, fonts::regular()), palette.muted)
-        });
-        let tools_full: f32 = if exists { 50.0 } else { 26.0 };
-        let count_width = count_galley.as_ref().map_or(0.0, |galley| galley.size().x + 8.0);
-        let tools_width = if show_tools { tools_full } else { 0.0 };
-        let reserved = if browse {
-            tools_full.max(count_width)
-        } else {
-            tools_width
-        };
-        let name = barehand_ui::widgets::truncated_line(
-            ctx,
-            &project.name,
-            FontId::new(13.0, fonts::named(fonts::SEMIBOLD)),
-            color,
-            (width - 34.0 - reserved).max(0.0),
-        );
-        barehand_ui::widgets::paint_galley_midline_centered(painter, row.left() + 25.0, row.center().y, name);
-        if !show_tools && let Some(galley) = count_galley {
-            let x = row.right() - 8.0 - galley.size().x;
-            barehand_ui::widgets::paint_galley_midline_centered(painter, x, row.center().y, galley);
-        }
-        let mut more_clicked = false;
-        let mut plus_clicked = false;
-        let mut anchor = Pos2::new(row.right() - 5.0, row.center().y + 12.0 + 2.0);
-        if show_tools {
-            let more = ui.interact(
-                more_rect,
-                Id::unique(("project-more", project.path.as_str())),
-                Sense::click(),
-            );
-            if more.hovered() {
-                wash(painter, more_rect, 7.0, palette.hover);
-            }
-            self.icons.paint(
-                ctx,
-                painter,
-                "more",
-                centered_square(more_rect, 16.0),
-                if more.hovered() || menu_open {
-                    palette.ink
-                } else {
-                    palette.muted
-                },
-            );
-            more_clicked = more.clicked();
-            more.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(t(
-                self.cfg.language,
-                "Project menu",
-                "项目菜单",
-            ));
-            anchor = Pos2::new(more_rect.right(), more_rect.bottom() + 2.0);
-            if exists {
-                let plus = ui.interact(
-                    plus_rect,
-                    Id::unique(("project-plus", project.path.as_str())),
-                    Sense::click(),
-                );
-                if plus.hovered() {
-                    wash(painter, plus_rect, 7.0, palette.hover);
-                }
-                self.icons.paint(
-                    ctx,
-                    painter,
-                    "plus",
-                    centered_square(plus_rect, 16.0),
-                    if plus.hovered() { palette.ink } else { palette.muted },
-                );
-                plus_clicked = plus.clicked();
-                plus.on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text(match self.cfg.language {
-                        Language::Chinese => format!("在 {} 中新建对话", project.name),
-                        Language::English => format!("New Conversation in {}", project.name),
-                    });
-            }
-        }
-        let secondary = response.secondary_clicked();
-        let clicked = response.clicked();
-        response.on_hover_cursor(CursorIcon::PointingHand);
-        if more_clicked || secondary {
-            ProjectHeadAction::Menu(anchor)
-        } else if plus_clicked {
-            ProjectHeadAction::NewConversation
-        } else if on_more {
-            ProjectHeadAction::Menu(anchor)
-        } else if on_plus {
-            ProjectHeadAction::NewConversation
-        } else if clicked && browse {
-            ProjectHeadAction::Browse
-        } else if clicked {
-            ProjectHeadAction::Toggle
-        } else {
-            ProjectHeadAction::None
-        }
-    }
-
-    fn draw_sidebar_overlay(&mut self, ui: &mut Ui, rect: Rect, progress: f32) {
-        let painter = ui.painter().clone();
-        let width = (rect.width() * 0.86).clamp(210.0, 300.0).min(rect.width());
-        let progress = progress.clamp(0.0, 1.0);
-        let scrim = (102.0 * progress).round() as u8;
-        painter.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(10, 10, 14, scrim));
-        let scrim = ui.interact(rect, Id::unique("sidebar-overlay-scrim"), Sense::click());
-        let layer = ui.layer_id();
-        let mark = barehand_ui::motion::mark(ui.ctx(), layer);
-        self.draw_sidebar(ui, rect, width);
-        if progress < 1.0 {
-            barehand_ui::motion::transform_since(
-                ui.ctx(),
-                layer,
-                mark,
-                egui::emath::TSTransform::from_translation(egui::Vec2::new(-width * (1.0 - progress), 0.0)),
-            );
-        }
-        if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-            self.nav_open = false;
-        }
-        if scrim.clicked()
-            && ui
-                .ctx()
-                .pointer_interact_pos()
-                .is_some_and(|position| position.x >= rect.left() + width)
-        {
-            self.nav_open = false;
-        }
-    }
-
-    fn header_height(&self) -> f32 {
-        HEADER_HEIGHT
-    }
-
     /// The host reports the real window state every frame; a click also flips it immediately.
     pub(super) fn set_window_maximized(&mut self, maximized: bool) {
         self.window_maximized = maximized;
     }
 
+    fn cancel_turns(&self) {
+        for worker in self.workers.values() {
+            worker.cancel.cancel();
+        }
+        for chat in self.side_chats.values() {
+            chat.cancel();
+        }
+    }
+
+    pub(super) fn awaiting_input(&self) -> bool {
+        self.workers.iter().any(|(session, worker)| {
+            worker.unconfirmed.is_some()
+                || self
+                    .waiting
+                    .get(session)
+                    .is_some_and(|queue| queue.iter().any(|m| m.mode == outbox::WaitingMode::Steer))
+        }) || self.side_chats.values().any(side_chat::Chat::awaiting_input)
+    }
+
     /// True when the window may close now. A running task turns the first Close click into an
     /// armed confirmation and a toast; a second click inside the arm window exits.
     pub(super) fn confirm_close(&mut self) -> bool {
+        if self.closing {
+            return !self.awaiting_input();
+        }
         if self.storage.busy()
             || self.branch_chip.busy()
+            || !self.project_detach.is_empty()
             || self.transfer.is_some()
+            || self.image_save.is_some()
+            || !self.queue_writes.is_empty()
+            || self.workbench.saving_copy()
             || self.workbench.restoring()
             || self.rewinding.is_some()
         {
@@ -9294,9 +6322,17 @@ impl App {
             );
             return false;
         }
-        let running = !self.workers.is_empty() || !self.side_running.is_empty() || self.workbench.git_busy();
+        let running = !self.workers.is_empty()
+            || !self.side_running.is_empty()
+            || self.workbench.git_busy()
+            || self.project_check.is_some();
         let now = Instant::now();
         if !close_should_wait(running, self.close_armed_until, now) {
+            if self.awaiting_input() {
+                self.closing = true;
+                self.cancel_turns();
+                return false;
+            }
             return true;
         }
         self.close_armed_until = Some(now + CLOSE_ARM_WINDOW);
@@ -9309,21 +6345,15 @@ impl App {
         false
     }
 
-    // ---------------------------------------------------------------------------------------------
     // Header
 
-    fn draw_header(
-        &mut self,
-        ui: &mut Ui,
-        main_rect: Rect,
-        window_right: f32,
-        drawer_left: Option<f32>,
-        menu_weight: f32,
-    ) {
+    fn draw_header(&mut self, ui: &mut Ui, main_rect: Rect, window_right: f32, drawer_left: f32, menu_weight: f32) {
+        // A docked drawer shortens the main column; only an overlay covers its header.
+        let tools_reveal = header_tool_opacity(main_rect.right() - drawer_left);
         let palette = self.palette;
         let ctx = ui.ctx().clone();
         let painter = ui.painter().clone();
-        let header_height = self.header_height();
+        let header_height = HEADER_HEIGHT;
         let header = Rect::from_min_size(main_rect.min, Vec2::new(window_right - main_rect.left(), header_height));
         painter.rect_filled(header, 0.0, palette.bg);
         let maximized = self.window_maximized;
@@ -9331,37 +6361,60 @@ impl App {
         let control_step = 34.0;
         let controls_left = window_right - CAPTION_WIDTH;
         let controls_top = (header_height - control_width) * 0.5;
+        // The drawer's tab strip owns the title strip to the right of the page; a right click
+        // there belongs to the drawer, not to the header menu.
+        let header_context_right = drawer_left.min(controls_left) - 4.0;
         let header_context_rect =
-            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(controls_left - 4.0, header.bottom()));
-        // The menu replaces the sidebar's own hide button. Ease the title's extra inset with the
-        // same sidebar fraction, and reveal the button only once the inset has made room for it,
-        // so the two titles never jump sideways when the button changes place.
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(header_context_right, header.bottom()));
+        // Share the sidebar fraction between the menu button and the title inset.
         let menu_weight = menu_weight.clamp(0.0, 1.0);
-        // A floating drawer owns the title strip. It still needs a close affordance when
-        // there isn't a single pixel of scrim left to click outside it.
-        let hide_head_tools = drawer_left.is_some() && window_right <= 760.0;
-        let show_menu = menu_weight > 0.75 && !hide_head_tools;
+        // The same eased coverage that fades the tools takes the button away, so a drawer
+        // arriving mid-fade finishes the fade instead of cutting it.
+        let menu_reveal = menu_weight * tools_reveal;
+        let show_menu = menu_reveal > 0.0;
         let title_x = main_rect.left() + 24.0 + 36.0 * menu_weight;
         if show_menu {
             let menu_rect = Rect::from_min_size(
                 Pos2::new(main_rect.left() + 16.0, (header_height - 28.0) * 0.5),
                 Vec2::new(28.0, 28.0),
             );
-            let menu = ui.interact(menu_rect, Id::unique("header-menu"), Sense::click());
-            self.titlebar_exclusions.push(menu_rect);
-            let color = widgets::paint_button(ui, menu_rect, &menu, widgets::ButtonKind::Quiet, palette);
-            self.icons
-                .paint(&ctx, &painter, "menu", centered_square(menu_rect, 16.0), color);
+            // The whole button (plate, focus ring and glyph) fades with the reveal, and it only
+            // takes clicks once it can be seen.
+            let live = menu_reveal > 0.25;
+            let menu = ui.interact(
+                menu_rect,
+                Id::unique("header-menu"),
+                if live { Sense::click() } else { Sense::hover() },
+            );
+            if live {
+                self.titlebar_exclusions.push(menu_rect);
+            }
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(menu_rect));
+            child.multiply_opacity(menu_reveal);
+            let color = widgets::paint_button(&child, menu_rect, &menu, widgets::ButtonKind::Quiet, palette);
+            self.icons.paint_icon_faded(
+                &ctx,
+                &painter,
+                "menu",
+                centered_square(menu_rect, 16.0),
+                color,
+                menu_reveal,
+            );
             if menu.clicked() {
                 if window_right <= 760.0 {
                     self.nav_open = !self.nav_open;
+                    if self.nav_open {
+                        // The overlay owns the keyboard: the composer underneath must not
+                        // submit a covered draft while navigation is open.
+                        self.focus_composer = false;
+                    }
                 } else {
                     self.cfg.window.sidebar_visible = true;
                     self.save_config();
                     self.nav_open = false;
                 }
                 if window_right <= 1320.0 {
-                    self.workbench.open = false;
+                    self.workbench.close();
                 }
             }
         }
@@ -9380,9 +6433,9 @@ impl App {
             }
         }
         self.branch_chip.ensure(self.workbench.queue_mut());
-        let branch_visible = self.branch_chip.visible() && !hide_head_tools;
-        // Reserve a readable title and the three tool targets before fitting the branch chip.
-        let tools_right = drawer_left.map_or(controls_left - 8.0, |left| left - 8.0);
+        // Follow the moving seam without ever crossing the fixed window controls.
+        let branch_visible = self.branch_chip.visible() && tools_reveal > 0.0;
+        let tools_right = main_rect.right().min(controls_left) - 8.0;
         let branch_width = if branch_visible {
             if tools_right - title_x >= 80.0 + 18.0 + branch_chip::CHIP_WIDTH + 8.0 + 98.0 {
                 branch_chip::CHIP_WIDTH
@@ -9393,18 +6446,17 @@ impl App {
             0.0
         };
         let branch_gap = if branch_visible { 8.0 } else { 0.0 };
-        let tools_total = branch_width + branch_gap + if hide_head_tools { 0.0 } else { 98.0 };
+        let tools_total = branch_width + branch_gap + 98.0;
         let tools_left = tools_right - tools_total;
         let available_title = (tools_left - title_x - 18.0).max(20.0);
         let mut title_hit: Option<Rect> = None;
-        if hide_head_tools {
+        if tools_reveal <= 0.0 {
             // The selector occupies the former title and menu hit regions.
         } else if self.view_new {
             // The new-conversation composer belongs to the Conversations group until a project is
             // selected; keep its crumb visible there rather than showing only the draft title.
             let project = self
-                .pending_project
-                .as_deref()
+                .pending_label()
                 .unwrap_or_else(|| t(self.cfg.language, "Barehand Conversation", "Barehand 对话"));
             let crumb = header_crumb_galley(&ctx, project, palette, available_title);
             let title = header_title_galley(
@@ -9414,21 +6466,17 @@ impl App {
                 available_title,
             );
             let (crumb_pos, title_pos) = header_title_positions(title_x, header_height, crumb.size().y);
-            paint_galley(&painter, crumb_pos, crumb);
-            paint_galley(&painter, title_pos, title);
+            let mut title_painter = painter.clone();
+            title_painter.set_opacity(tools_reveal);
+            paint_galley(&title_painter, crumb_pos, crumb);
+            paint_galley(&title_painter, title_pos, title);
         } else {
             let (crumb, title) = match self.current_meta() {
                 Some(meta) => {
-                    let crumb = meta
-                        .project
-                        .as_deref()
-                        .or_else(|| {
-                            self.cfg
-                                .projects
-                                .iter()
-                                .find(|project| project.path == meta.cwd)
-                                .map(|project| project.name.as_str())
-                        })
+                    // A reused project name must not redirect the crumb to a different folder.
+                    let crumb = display_project_index(meta, &self.cfg.projects)
+                        .map(|index| &self.cfg.projects[index])
+                        .map(|project| self.ui_state.project_label(project))
                         .unwrap_or_else(|| t(self.cfg.language, "Barehand Conversation", "Barehand 对话"));
                     let title = if meta.title.trim().is_empty() {
                         t(self.cfg.language, "(no title)", "（无标题）")
@@ -9445,25 +6493,33 @@ impl App {
             let crumb_galley = header_crumb_galley(&ctx, crumb, palette, available_title);
             let title_galley = header_title_galley(&ctx, title, palette.ink, available_title);
             let (crumb_pos, title_pos) = header_title_positions(title_x, header_height, crumb_galley.size().y);
-            paint_galley(&painter, crumb_pos, crumb_galley);
+            let mut title_painter = painter.clone();
+            title_painter.set_opacity(tools_reveal);
+            paint_galley(&title_painter, crumb_pos, crumb_galley);
             let title_rect =
                 Rect::from_min_size(title_pos, Vec2::new(title_galley.size().x.max(24.0), HEADER_TITLE_LINE));
-            let title_response = ui.interact(
-                title_rect.expand2(Vec2::new(4.0, 2.0)),
-                Id::unique("header-title"),
-                Sense::click(),
-            );
-            title_hit = Some(title_rect.expand2(Vec2::new(4.0, 2.0)));
-            let title_galley = if title_response.hovered() {
-                header_title_galley(&ctx, title, palette.violet, available_title)
-            } else {
-                title_galley
-            };
-            paint_galley(&painter, title_pos, title_galley);
+            // The rename target answers clicks only while the title is still showing; once the
+            // eased drawer edge has covered it, the selector above owns that strip instead.
+            let hit = title_rect.expand2(Vec2::new(4.0, 2.0));
+            title_hit = Some(hit);
+            let title_response = ui
+                .interact(hit, Id::unique("header-title"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let title_hover = motion::hover(&ctx, title_response.id.with("hover"), title_response.hovered());
             let rename = title_response.clicked();
-            title_response
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text(t(self.cfg.language, "Rename (F2)", "重命名（F2）"));
+            if title_response.hovered() {
+                let action = t(self.cfg.language, "Rename (F2)", "重命名（F2）");
+                if title_galley.elided {
+                    title_response.on_hover_text(format!("{title}\n{action}"));
+                } else {
+                    title_response.on_hover_text(action);
+                }
+            }
+            title_painter.galley_with_override_text_color(
+                title_pos,
+                title_galley,
+                palette.ink.lerp_to_gamma(palette.violet, title_hover),
+            );
             if rename && let Some(id) = self.view_session.clone() {
                 self.open_rename_dialog(&id);
             }
@@ -9482,7 +6538,17 @@ impl App {
                 Pos2::new(branch_x, (header_height - 28.0) * 0.5),
                 Vec2::new(branch_width, 28.0),
             );
-            let response = self.branch_chip.chip(ui, chip_rect, &ctx, &mut self.icons, palette);
+            let response = {
+                let mut child = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(chip_rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                child.set_clip_rect(chip_rect.intersect(ui.clip_rect()));
+                child.multiply_opacity(tools_reveal);
+                self.branch_chip
+                    .chip(&mut child, chip_rect, &ctx, &mut self.icons, palette)
+            };
             self.titlebar_exclusions.push(chip_rect);
             if response.clicked() && !self.file_operation_busy() {
                 self.branch_chip.toggle();
@@ -9496,13 +6562,12 @@ impl App {
                 self.notify(error, 5.0, None);
             }
         }
-        let mut x = if hide_head_tools {
-            controls_left - PANEL_TOGGLE_SPACE
-        } else {
-            tools_left + branch_width + branch_gap
-        };
+        let mut x = tools_left + branch_width + branch_gap;
         for (id, icon, enabled) in tools {
-            if hide_head_tools && id != "header-panel" {
+            // The selector always reserves a slot for the collapse button, even mid-slide.
+            let reveal = if id == "header-panel" { 1.0 } else { tools_reveal };
+            if reveal <= 0.0 {
+                x += 34.0;
                 continue;
             }
             let rect = Rect::from_min_size(Pos2::new(x, (header_height - 30.0) * 0.5), Vec2::new(30.0, 30.0));
@@ -9519,8 +6584,31 @@ impl App {
             } else {
                 palette.faint
             };
-            self.icons
-                .paint(&ctx, &painter, icon, centered_square(rect, 20.0), color);
+            let glyph_rect = centered_square(rect, 20.0);
+            if id == "header-panel" {
+                // The panel glyph cross-fades between its expanded and collapsed marks on the
+                // shared quick clock, like the project row's folder glyph.
+                let open_t = motion::toggle(&ctx, response.id.with("panel-open"), self.workbench.open);
+                self.icons.paint_icon_faded(
+                    &ctx,
+                    &painter,
+                    "panel",
+                    glyph_rect,
+                    color.gamma_multiply(reveal),
+                    1.0 - open_t,
+                );
+                self.icons.paint_icon_faded(
+                    &ctx,
+                    &painter,
+                    "panelCollapse",
+                    glyph_rect,
+                    color.gamma_multiply(reveal),
+                    open_t,
+                );
+            } else {
+                self.icons
+                    .paint_icon_faded(&ctx, &painter, icon, glyph_rect, color, reveal);
+            }
             if response.clicked() && enabled {
                 match id {
                     "header-more" => {
@@ -9553,24 +6641,17 @@ impl App {
             x += 34.0;
         }
 
-        // The window's entire top strip is one title bar. The app records the controls it placed
-        // in that strip (menu, title, branch chip, page tools, Workbench selector and the window
-        // buttons); `finish_titlebar` subtracts them from the strip. Every remaining square, on
-        // either side of the window, is native caption: drag to move, double-click to maximize.
+        // `finish_titlebar` subtracts every control from the native drag region.
         if let Some(title) = title_hit {
             self.titlebar_exclusions.push(title);
         }
         let caption_scale = ctx.pixels_per_point();
-        // While a menu is open, the title bar must behave as client area: its clicks have to
-        // reach the menu backdrop so any click on the bar dismisses the menu. The native
-        // caption hit-test would otherwise swallow that click and move the window instead.
+        // A menu backdrop needs client clicks even in the caption strip.
         let caption_suspended = self.caption_suspended();
 
-        // Window controls use the same 30 x 30 icon button as the panel tools.
-        let maximize_icon = if maximized { "restore" } else { "maximize" };
         let controls = [
             ("window-minimize", "minimize"),
-            ("window-maximize", maximize_icon),
+            ("window-maximize", "maximize"),
             ("window-close", "close"),
         ];
         let maximize_hovered = barehand_platform::window::maximize_button_hovered();
@@ -9605,8 +6686,16 @@ impl App {
             let color = palette
                 .muted
                 .lerp_to_gamma(if close { Color32::WHITE } else { palette.ink }, hover);
-            self.icons
-                .paint(&ctx, &painter, icon, centered_square(rect, 20.0), color);
+            let glyph_rect = centered_square(rect, 20.0);
+            if id == "window-maximize" {
+                let restore_t = motion::toggle(&ctx, response.id.with("restore"), maximized);
+                self.icons
+                    .paint_icon_faded(&ctx, &painter, "maximize", glyph_rect, color, 1.0 - restore_t);
+                self.icons
+                    .paint_icon_faded(&ctx, &painter, "restore", glyph_rect, color, restore_t);
+            } else {
+                self.icons.paint(&ctx, &painter, icon, glyph_rect, color);
+            }
             if response.clicked() {
                 if id == "window-maximize" {
                     self.window_maximized = !self.window_maximized;
@@ -9639,11 +6728,10 @@ impl App {
             (maximize_rect.left() * caption_scale).round() as i32,
             (maximize_rect.top() * caption_scale).round() as i32,
             (maximize_rect.right() * caption_scale).round() as i32,
-            ((maximize_rect.bottom() + 6.0) * caption_scale).round() as i32,
+            (maximize_rect.bottom() * caption_scale).round() as i32,
         )));
-        // Only the upper half answers `HTMAXBUTTON`; the lower half stays a normal client
-        // button so it remains clickable. When the window is already maximized the whole
-        // restore button is client area, because Windows does not offer snap layouts there.
+        // Reserve only the upper half for native snap layouts. The lower half and
+        // the entire Restore button stay clickable in the client area.
         barehand_platform::window::set_maximize_snap_rect((!caption_suspended && !maximized).then_some((
             (maximize_rect.left() * caption_scale).round() as i32,
             (maximize_rect.top() * caption_scale).round() as i32,
@@ -9669,7 +6757,6 @@ impl App {
         }
     }
 
-    // ---------------------------------------------------------------------------------------------
     // Welcome
 
     fn welcome_log_geometry(&self, main_rect: Rect) -> (f32, f32) {
@@ -9687,9 +6774,7 @@ impl App {
         (x, width, pad)
     }
 
-    /// The dock width the main page settles at. The sidebar's slide changes the page's visible
-    /// width frame by frame; measuring the composer against that animated width makes its
-    /// wrapping and height oscillate (a placeholder line briefly wraps and then unwraps).
+    /// Measure at the settled width to avoid oscillating placeholder line counts.
     fn settled_dock_width(&self, settled_main_width: f32, height: f32) -> f32 {
         self.welcome_dock_geometry(Rect::from_min_size(Pos2::ZERO, Vec2::new(settled_main_width, height)))
             .1
@@ -9699,7 +6784,7 @@ impl App {
         self.cfg.font_size * BODY_LINE
     }
 
-    fn composer_inner_text_width(&self, composer_width: f32) -> f32 {
+    fn composer_inner_text_width(composer_width: f32) -> f32 {
         (composer_width - 2.0 - 16.0 - 10.0 - COMPOSER_SCROLL_GUTTER).max(1.0)
     }
 
@@ -9714,34 +6799,16 @@ impl App {
             self.palette.faint,
             self.cfg.font,
             self.cfg.font_size,
-            self.composer_inner_text_width(composer_width),
+            Self::composer_inner_text_width(composer_width),
             self.composer_line_height(),
         )
     }
 
-    fn composer_text_height(&self, ctx: &Context, composer_width: f32, max_height: f32) -> f32 {
-        let line_h = self.composer_line_height();
-        let max_height = max_height.max(line_h);
-        if self.composer.is_empty() {
-            if let Some(galley) = self.side_placeholder_galley(ctx, composer_width) {
-                return galley.size().y.clamp(line_h, max_height);
-            }
-            return self
-                .composer_placeholder(ctx, composer_width)
-                .size()
-                .y
-                .clamp(line_h, max_height);
+    fn placeholder(&self, ctx: &Context, width: f32) -> (bool, Arc<egui::Galley>) {
+        match self.side_placeholder_galley(ctx, width) {
+            Some(side) => (true, side),
+            None => (false, self.composer_placeholder(ctx, width)),
         }
-        let text_width = self.composer_inner_text_width(composer_width);
-        let galley = layout_text(
-            ctx,
-            &self.composer,
-            FontId::new(self.cfg.font_size, reading_family(self.cfg.font)),
-            self.palette.ink,
-            text_width,
-            Some(line_h),
-        );
-        galley.size().y.clamp(line_h, max_height)
     }
 
     fn side_placeholder_galley(&self, ctx: &Context, composer_width: f32) -> Option<Arc<egui::Galley>> {
@@ -9757,7 +6824,7 @@ impl App {
             color,
             self.cfg.font,
             self.cfg.font_size,
-            self.composer_inner_text_width(composer_width),
+            Self::composer_inner_text_width(composer_width),
             self.composer_line_height(),
         ))
     }
@@ -9773,52 +6840,103 @@ impl App {
         let content_height = galley.size().y;
         let view_height = rect.height().max(1.0);
         let max_scroll = (content_height - view_height).max(0.0);
-        let running = self.current_side_chat().is_some_and(|chat| chat.is_running());
-        let side_key = self.draft_key();
+        let key = self
+            .view_session
+            .as_deref()
+            .or(self.pending_folder.as_deref())
+            .unwrap_or_default();
+        let Some(chat) = self.side_chats.get_mut(key) else {
+            return;
+        };
+        let running = chat.is_running();
         if max_scroll > 0.0 && !running {
-            if ctx
-                .input(|input| input.pointer.hover_pos())
-                .is_some_and(|pointer| rect.contains(pointer))
-            {
-                let delta = ctx.input(|input| input.smooth_scroll_delta.y);
-                if delta != 0.0 {
-                    if let Some(chat) = self.side_chats.get_mut(&side_key) {
-                        chat.scroll = (chat.scroll - delta).clamp(0.0, max_scroll);
-                    }
-                    ctx.input_mut(|input| input.smooth_scroll_delta = Vec2::ZERO);
+            let delta = ctx.input_mut(|input| {
+                if input.pointer.hover_pos().is_some_and(|pointer| rect.contains(pointer)) {
+                    std::mem::take(&mut input.smooth_scroll_delta.y)
+                } else {
+                    0.0
                 }
-            }
-            if let Some(chat) = self.side_chats.get_mut(&side_key) {
-                chat.scroll = chat.scroll.clamp(0.0, max_scroll);
-            }
+            });
+            chat.scroll = (chat.scroll - delta).clamp(0.0, max_scroll);
         }
         let offset = if running {
-            // Show the latest upstream reasoning or stage summary when it does not fit.
             max_scroll
         } else {
-            self.current_side_chat()
-                .map(|chat| chat.scroll)
-                .unwrap_or(0.0)
-                .clamp(0.0, max_scroll)
+            chat.scroll.min(max_scroll)
         };
-        painter.with_clip_rect(rect).galley(
-            Pos2::new(rect.left(), rect.top() - offset),
-            galley,
-            Color32::PLACEHOLDER,
-        );
-        if max_scroll > 0.0 && !running {
+        // The placeholder is paint-only; progress updates never move the caret.
+        Self::paint_placeholder_swap(ctx, painter, rect, Pos2::new(rect.left(), rect.top() - offset), galley);
+        // The thumb fades with the shared toggle rather than appearing or vanishing in one frame.
+        let thumb_visible = motion::toggle(ctx, Id::unique("side-placeholder-thumb"), max_scroll > 0.0 && !running);
+        if thumb_visible > 0.0 {
             let track = Rect::from_min_size(Pos2::new(rect.right() + 5.0, rect.top()), Vec2::new(3.0, view_height));
-            let thumb_height = (view_height / content_height * view_height).clamp(18.0, view_height);
-            let thumb_top = track.top() + offset / max_scroll * (track.height() - thumb_height).max(0.0);
+            let thumb_height =
+                (view_height / content_height.max(1.0) * view_height).clamp(view_height.min(18.0), view_height);
+            // While the thumb fades out the text may no longer overflow: with no scroll range it
+            // rests at the top instead of dividing by zero.
+            let position = if max_scroll > 0.0 {
+                (offset / max_scroll).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let thumb_top = track.top() + position * (track.height() - thumb_height).max(0.0);
             painter.rect_filled(
                 Rect::from_min_size(
                     Pos2::new(track.left(), thumb_top),
                     Vec2::new(track.width(), thumb_height),
                 ),
                 1.5,
-                palette.faint,
+                palette.faint.gamma_multiply(thumb_visible),
             );
         }
+    }
+
+    /// Use a single entrance clock so frequent progress edits can't restart the fade at zero.
+    fn paint_placeholder_swap(
+        ctx: &Context,
+        painter: &egui::Painter,
+        clip: Rect,
+        origin: Pos2,
+        galley: Arc<egui::Galley>,
+    ) {
+        let now = ctx.input(|input| input.time);
+        let motion_on = motion::enabled(ctx);
+        let (previous, changed) = ctx.data_mut(|data| {
+            let swap = data.get_temp_mut_or_default::<PlaceholderSwap>(Id::unique("composer-placeholder"));
+            if swap
+                .galley
+                .as_ref()
+                .is_none_or(|old| !Arc::ptr_eq(old, &galley) && old.text() != galley.text())
+            {
+                swap.previous = swap.galley.take();
+                swap.changed = now;
+            }
+            if swap.galley.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &galley)) {
+                swap.galley = Some(Arc::clone(&galley));
+            }
+            // Drop the dissolved value once its clock has run out (or at once with motion off).
+            if swap.previous.is_some() && (!motion_on || now - swap.changed >= f64::from(motion::ENTER_SECONDS)) {
+                swap.previous = None;
+            }
+            (swap.previous.clone(), swap.changed)
+        });
+        let t = if motion_on {
+            motion::ease(((now - changed) / f64::from(motion::ENTER_SECONDS)).clamp(0.0, 1.0) as f32)
+        } else {
+            1.0
+        };
+        // A wording change is not a `motion` transition, so nothing else would wake egui while
+        // the previous stand-in dissolves.
+        if previous.is_some() && t < 1.0 {
+            ctx.request_repaint();
+        }
+        let mut faded = painter.with_clip_rect(clip);
+        if let Some(previous) = previous {
+            faded.set_opacity(1.0 - t);
+            faded.galley(origin, previous, Color32::PLACEHOLDER);
+        }
+        faded.set_opacity(t);
+        faded.galley(origin, galley, Color32::PLACEHOLDER);
     }
 
     /// Whether a finished Side Chat is currently painted as the placeholder.
@@ -9831,23 +6949,37 @@ impl App {
         let expanded = self.expanded_side_final() && (!self.view_new || self.has_usable_model());
         let (tray_height, text_limit) = composer_budget(
             main.height(),
-            self.header_height() + if self.view_new { 60.0 } else { 0.0 },
+            HEADER_HEIGHT + if self.view_new { 60.0 } else { 0.0 },
             outbox,
             tray.height,
             self.composer_line_height(),
             expanded,
         );
+        let line_h = self.composer_line_height();
+        let placeholder = self.composer.is_empty().then(|| self.placeholder(ctx, width));
+        let height = if let Some((_, galley)) = &placeholder {
+            galley.size().y
+        } else {
+            layout_text(
+                ctx,
+                &self.composer,
+                FontId::new(self.cfg.font_size, reading_family(self.cfg.font)),
+                self.palette.ink,
+                Self::composer_inner_text_width(width),
+                Some(line_h),
+            )
+            .size()
+            .y
+        };
         ComposerLayout {
             tray,
             tray_height,
-            text_height: self.composer_text_height(ctx, width, text_limit),
+            text_height: height.clamp(line_h, text_limit.max(line_h)),
+            placeholder,
         }
     }
 
-    /// The composer's box and tray space ease between their measured sizes, so typing a new line
-    /// or attaching a file raises the card instead of snapping it. The text itself is rendered at
-    /// its final geometry and clipped to the moving viewport; its scroll area therefore never
-    /// re-lays out or auto-scrolls because the animation is in progress.
+    /// Animate the clip, not the scroll area's viewport or the text's wrap width.
     fn animated_composer(&self, ctx: &Context, layout: &ComposerLayout) -> (f32, f32) {
         (
             motion::scalar_with(
@@ -9865,13 +6997,14 @@ impl App {
         )
     }
 
-    /// Wrap the pending file chips and image tiles inside the composer's width.
-    fn file_chip_small(&self, file: &attachments::PendingFile) -> String {
+    fn file_chip_small(file: &attachments::PendingFile, language: Language) -> String {
+        let size = attachments::file_size_text(file.size);
         match &file.content {
             attachments::PendingFileContent::Text(_) => {
-                format!("Contents \u{b7} {}", attachments::file_size_text(file.size))
+                format!("{} · {size}", t(language, "Contents", "文本内容"))
             }
             attachments::PendingFileContent::Path(_) => {
+                let label = t(language, "Local file", "本地文件");
                 let extension = file
                     .name
                     .rsplit_once('.')
@@ -9882,12 +7015,8 @@ impl App {
                             && extension.chars().all(|ch| ch.is_ascii_alphanumeric())
                     });
                 match extension {
-                    Some(extension) => format!(
-                        "Local file \u{b7} {} \u{b7} {}",
-                        extension.to_ascii_uppercase(),
-                        attachments::file_size_text(file.size)
-                    ),
-                    None => format!("Local file \u{b7} {}", attachments::file_size_text(file.size)),
+                    Some(extension) => format!("{label} · {} · {size}", extension.to_ascii_uppercase()),
+                    None => format!("{label} · {size}"),
                 }
             }
         }
@@ -9906,104 +7035,101 @@ impl App {
         let inner_width = (width - 28.0 - COMPOSER_SCROLL_GUTTER).max(1.0);
         let name_font = FontId::new(12.5, fonts::regular());
         let small_font = FontId::new(11.0, fonts::regular());
-        let gap = 8.0;
-        let mut x = 0.0_f32;
-        let mut y = 0.0_f32;
+        let mut x = 0.0;
+        let mut y = 0.0;
         let mut row_height = 0.0_f32;
+        let mut place = |size: Vec2| {
+            if x > 0.0 && x + size.x > inner_width {
+                x = 0.0;
+                y += row_height + 8.0;
+                row_height = 0.0;
+            }
+            let rect = Rect::from_min_size(Pos2::new(x, y), size);
+            x += size.x + 8.0;
+            row_height = row_height.max(size.y);
+            rect
+        };
         for attachment in &self.composer_attachments {
-            let (item_width, item_height) = match &attachment.kind {
-                attachments::PendingKind::File(file) => {
-                    let path = match &file.content {
-                        attachments::PendingFileContent::Path(path) => Some(path),
-                        attachments::PendingFileContent::Text(_) => None,
-                    };
-                    let preview = path.and_then(|path| self.file_thumbnails.preview(ctx, path));
-                    let small = self.file_chip_small(file);
-                    if path.is_some() {
-                        let width = TRAY_FILE_CARD_WIDTH.min(inner_width);
-                        let height =
-                            TRAY_FILE_CARD_CAPTION + if preview.is_some() { TRAY_FILE_CARD_PREVIEW } else { 0.0 };
-                        layout.files.push(TrayFileItem {
-                            id: attachment.id,
-                            rect: Rect::from_min_size(Pos2::new(x, y), Vec2::new(width, height)),
-                            name: file.name.clone(),
-                            small,
-                            card: true,
-                            preview,
-                        });
-                        (width, height)
-                    } else {
-                        let small_width = line(ctx, &small, small_font.clone(), Color32::BLACK).size().x;
-                        let fixed = 10.0 + 16.0 + 6.0 + 6.0 + 6.0 + 20.0 + 4.0;
-                        let max_name = (260.0 - fixed - small_width).max(40.0);
-                        let name = ellipsize_font(ctx, &file.name, name_font.clone(), max_name);
-                        let name_width = line(ctx, &name, name_font.clone(), Color32::BLACK).size().x;
-                        let width = (fixed + name_width + small_width).clamp(110.0, 260.0).min(inner_width);
-                        layout.files.push(TrayFileItem {
-                            id: attachment.id,
-                            rect: Rect::from_min_size(Pos2::new(x, y), Vec2::new(width, 32.0)),
-                            name,
-                            small,
-                            card: false,
-                            preview: None,
-                        });
-                        (width, 32.0)
-                    }
-                }
+            let id = attachment.id;
+            let small = match &attachment.kind {
                 attachments::PendingKind::Image(image) => {
                     layout.images.push(TrayImageItem {
-                        id: attachment.id,
-                        rect: Rect::from_min_size(Pos2::new(x, y), Vec2::new(76.0, 76.0)),
+                        id,
+                        rect: place(Vec2::splat(inner_width.min(76.0))),
                         texture: image.texture.id(),
                         texture_size: image.texture.size_vec2(),
                     });
-                    (76.0, 76.0)
+                    continue;
                 }
-                attachments::PendingKind::Audio(audio) => {
-                    let small = format!(
-                        "Audio \u{b7} {} \u{b7} {}",
-                        audio.extension.to_ascii_uppercase(),
-                        attachments::file_size_text(audio.size)
-                    );
-                    let small_width = line(ctx, &small, small_font.clone(), Color32::BLACK).size().x;
-                    let fixed = 10.0 + 16.0 + 6.0 + 6.0 + 6.0 + 20.0 + 4.0;
-                    let max_name = (260.0 - fixed - small_width).max(40.0);
-                    let name = ellipsize_font(ctx, &audio.name, name_font.clone(), max_name);
-                    let name_width = line(ctx, &name, name_font.clone(), Color32::BLACK).size().x;
-                    let width = (fixed + name_width + small_width).clamp(110.0, 260.0).min(inner_width);
-                    layout.files.push(TrayFileItem {
-                        id: attachment.id,
-                        rect: Rect::from_min_size(Pos2::new(x, y), Vec2::new(width, 32.0)),
-                        name,
-                        small,
-                        card: false,
-                        preview: None,
-                    });
-                    (width, 32.0)
+                attachments::PendingKind::File(file) => {
+                    let small = Self::file_chip_small(file, self.cfg.language);
+                    if let attachments::PendingFileContent::Path(path) = &file.content {
+                        let preview = self.file_thumbnails.preview(ctx, path);
+                        let width = TRAY_FILE_CARD_WIDTH.min(inner_width);
+                        let height =
+                            TRAY_FILE_CARD_CAPTION + if preview.is_some() { TRAY_FILE_CARD_PREVIEW } else { 0.0 };
+                        let room = (width - 86.0).max(0.0);
+                        layout.files.push(TrayFileItem {
+                            id,
+                            rect: place(Vec2::new(width, height)),
+                            name: widgets::truncated_line(ctx, &file.name, name_font.clone(), self.palette.ink, room),
+                            small: Some(widgets::truncated_line(
+                                ctx,
+                                &small,
+                                small_font.clone(),
+                                self.palette.muted,
+                                room,
+                            )),
+                            card: true,
+                            preview,
+                        });
+                        continue;
+                    }
+                    small
                 }
+                attachments::PendingKind::Audio(audio) => format!(
+                    "{} · {} · {}",
+                    t(self.cfg.language, "Audio", "音频"),
+                    audio.extension.to_ascii_uppercase(),
+                    attachments::file_size_text(audio.size)
+                ),
+                attachments::PendingKind::ReturnedImage { missing, .. } => if *missing {
+                    t(self.cfg.language, "Unavailable", "不可用")
+                } else {
+                    t(self.cfg.language, "Loading…", "加载中…")
+                }
+                .to_owned(),
             };
-            if x > 0.0 && x + item_width > inner_width {
-                x = 0.0;
-                y += row_height + gap;
-                row_height = 0.0;
-                match &attachment.kind {
-                    attachments::PendingKind::Image(_) => {
-                        if let Some(item) = layout.images.last_mut() {
-                            item.rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(item_width, item_height));
-                        }
-                    }
-                    attachments::PendingKind::Audio(_) | attachments::PendingKind::File(_) => {
-                        if let Some(item) = layout.files.last_mut() {
-                            item.rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(item_width, item_height));
-                        }
-                    }
-                }
-            }
-            x += item_width + gap;
-            row_height = row_height.max(item_height);
+            // Reserve the same icon, gaps and remove target as draw_attachment_tray.
+            // Drop secondary metadata first; neither line can cover the remove button.
+            let limit = inner_width.min(260.0);
+            let fixed = 10.0 + 16.0 + 6.0 + 6.0 + 20.0 + 4.0;
+            let small = line(ctx, &small, small_font.clone(), self.palette.muted);
+            let small = (fixed + small.size().x + 46.0 <= limit).then_some(small);
+            let detail = small.as_ref().map_or(0.0, |g| g.size().x + 6.0);
+            let available = limit - fixed - detail;
+            let name = widgets::truncated_line(
+                ctx,
+                if available >= 16.0 {
+                    attachment.display_name()
+                } else {
+                    ""
+                },
+                name_font.clone(),
+                self.palette.soft,
+                available,
+            );
+            let width = (fixed + name.size().x + detail).max(110.0).min(limit);
+            layout.files.push(TrayFileItem {
+                id,
+                rect: place(Vec2::new(width, 32.0)),
+                name,
+                small,
+                card: false,
+                preview: None,
+            });
         }
-        y += row_height;
-        layout.height = y;
+        layout.height = y + row_height;
         align_tray_file_chips(&mut layout.files, &layout.images);
         layout
     }
@@ -10094,7 +7220,7 @@ impl App {
         let hint_h = 24.0;
         let dock_h = composer_h + hint_h + 18.0;
         let layout = setup_layout(
-            main_rect.height() - self.header_height() - dock_h,
+            main_rect.height() - HEADER_HEIGHT - dock_h,
             content_w,
             title_line + lede.size().y + note.size().y + tile_gap * (tile_rows - 1.0),
             tile_rows,
@@ -10102,7 +7228,7 @@ impl App {
         let tile_h = layout.tile_height;
         let tiles_h = tile_h * tile_rows + tile_gap * (tile_rows - 1.0);
         let log_h = layout.height;
-        let (body_rect, composer_top) = welcome_regions(main_rect, self.header_height(), log_h, dock_h);
+        let (body_rect, composer_top) = welcome_regions(main_rect, HEADER_HEIGHT, log_h, dock_h);
         let mut body = ui.new_child(egui::UiBuilder::new().max_rect(body_rect));
         body.set_clip_rect(body_rect.intersect(ui.clip_rect()));
         egui::ScrollArea::vertical()
@@ -10170,7 +7296,12 @@ impl App {
                 let note_top = tiles_top + tiles_h + layout.tile_gap;
                 paint_galley(&painter, Pos2::new(center_x - note.size().x * 0.5, note_top), note);
             });
-        self.draw_composer(ui, dock_x, dock_w, composer_top, composer, composer_h, composer_tray);
+        self.draw_composer(
+            ui,
+            Rect::from_min_size(Pos2::new(dock_x, composer_top), Vec2::new(dock_w, composer_h)),
+            composer,
+            composer_tray,
+        );
         entrance.settle(&ctx, layer, mark, Vec2::new(0.0, motion::RISE_FROM));
         ui.set_opacity(previous_opacity);
     }
@@ -10181,38 +7312,53 @@ impl App {
         let palette = self.palette;
         let language = self.cfg.language;
         let chip_height = 34.5;
-        let current = self.pending_project.clone();
-        let prefix = if current.is_some() {
-            Some(t(language, "Work in", "在以下位置工作"))
-        } else {
-            None
-        };
+        let current = self.pending_label();
         let small_font = FontId::new(14.5, fonts::regular());
         let bold_font = FontId::new(14.5, fonts::named(fonts::SEMIBOLD));
-        let max_label = (content_w * 0.55).clamp(80.0, 220.0);
-        let name = ellipsize_font(
-            &ctx,
-            current.as_deref().unwrap_or(t(language, "Conversation", "对话")),
-            bold_font.clone(),
-            max_label,
-        );
-        let prefix_galley = prefix.map(|prefix| line(&ctx, prefix, small_font, palette.muted));
-        let name_galley = line(&ctx, &name, bold_font, palette.ink);
         let pad = 14.0;
         let folder_width = 16.0;
         let gap = 8.0;
         let chevron_width = 13.0;
+        let fixed = 2.0 * pad + folder_width + gap + 8.0 + chevron_width;
+        let prefix_galley = current
+            .map(|_| {
+                line(
+                    &ctx,
+                    t(language, "Work in", "在以下位置工作"),
+                    small_font,
+                    palette.muted,
+                )
+            })
+            .filter(|g| fixed + g.size().x + 5.0 + 64.0 <= content_w);
         let prefix_width = prefix_galley
             .as_ref()
             .map(|galley| galley.size().x + 5.0)
             .unwrap_or(0.0);
-        let content_width = pad + folder_width + gap + prefix_width + name_galley.size().x + 8.0 + chevron_width + pad;
+        let max_label = (content_w * 0.55)
+            .clamp(80.0, 220.0)
+            .min((content_w - fixed - prefix_width).max(0.0));
+        let name_galley = widgets::truncated_line(
+            &ctx,
+            current.unwrap_or(t(language, "Conversation", "对话")),
+            bold_font,
+            palette.ink,
+            max_label,
+        );
+        let content_width = fixed + prefix_width + name_galley.size().x;
         let chip_width = content_width.max(96.0);
         let chip_rect = Rect::from_min_size(
             Pos2::new(center_x - chip_width * 0.5, chip_top),
             Vec2::new(chip_width, chip_height),
         );
         let chip = ui.interact(chip_rect, Id::unique("welcome-project-chip"), Sense::click());
+        // The chip is a selector trigger like the composer's model chip: one raised pill with the
+        // shared radius scale that eases its hover and press wash.
+        let hover = barehand_ui::motion::hover(&ctx, chip.id.with("hover"), chip.hovered());
+        let press = barehand_ui::motion::hover(&ctx, chip.id.with("press"), chip.is_pointer_button_down_on());
+        let chip_radius = barehand_ui::theme::control_radius(chip_height);
+        let pill = Rect::from_center_size(chip_rect.center(), chip_rect.size() * (1.0 - 0.02 * press));
+        painter.rect_filled(pill, chip_radius, palette.raised_state(hover, press));
+        painter.rect_stroke(pill, chip_radius, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
         self.icons.paint(
             &ctx,
             &painter,
@@ -10225,12 +7371,8 @@ impl App {
         );
         let mut x = chip_rect.left() + pad + folder_width + gap;
         if let Some(galley) = prefix_galley {
-            painter.galley(
-                barehand_ui::widgets::text_band_centered_top(&galley, x, chip_rect.center().y),
-                galley.clone(),
-                Color32::PLACEHOLDER,
-            );
-            x += galley.size().x + 5.0;
+            widgets::paint_galley_text_band_centered(&painter, x, chip_rect.center().y, galley);
+            x += prefix_width;
         }
         painter.galley(
             barehand_ui::widgets::text_band_centered_top(&name_galley, x, chip_rect.center().y),
@@ -10259,18 +7401,22 @@ impl App {
                 state.just_opened = true;
                 self.welcome_picker = Some(state);
                 self.focus_composer = false;
-                self.model_picker_open = false;
+                self.dismiss_model_picker();
             }
         }
         let outcome = if self.welcome_picker.is_some() && !self.any_modal() {
             self.refresh_project_availability(&ctx);
             if let Some(state) = self.welcome_picker.as_mut() {
-                state.update_catalogue(&self.cfg.projects, self.project_availability.value.as_deref(), language);
+                state.update_catalogue(
+                    &self.cfg.projects,
+                    self.project_availability.value.as_deref(),
+                    language,
+                    &self.ui_state,
+                );
                 welcome_picker::show(
                     &ctx,
                     chip_rect,
-                    &self.cfg.projects,
-                    current.as_deref(),
+                    self.pending_folder.as_deref(),
                     state,
                     &mut self.icons,
                     palette,
@@ -10291,8 +7437,8 @@ impl App {
                 self.welcome_picker = None;
                 match choice {
                     welcome_picker::Choice::Conversation => self.new_conversation(),
-                    welcome_picker::Choice::Project(name) => {
-                        self.new_conversation_in_project(&name);
+                    welcome_picker::Choice::Project(path) => {
+                        self.new_conversation_in_project(&path);
                     }
                     welcome_picker::Choice::AddProject => {
                         self.start_picked_project = true;
@@ -10328,12 +7474,10 @@ impl App {
         let composer = self.composer_layout(&ctx, main_rect, measure_dock_w, 0.0);
         let (composer_h, composer_tray) = self.animated_composer(&ctx, &composer);
         let dock_h = composer_h + 24.0 + 18.0;
-        let (body_rect, composer_top) = welcome_regions(main_rect, self.header_height(), log_h, dock_h);
+        let (body_rect, composer_top) = welcome_regions(main_rect, HEADER_HEIGHT, log_h, dock_h);
         let painter = ui.painter().with_clip_rect(body_rect.intersect(ui.clip_rect()));
         let (brand, tagline, chip_top) = welcome_art_regions(body_rect, brand_w, tagline_w);
-        // Scale the decorative lockups continuously into the space above the project picker. The
-        // branch thresholds only decide when a rect exists; these washes fade it in and out over a
-        // band before that threshold, so raising the composer never pops the artwork off.
+        // Fade the lockup before it loses its layout slot to the rising composer.
         let art_chip_top = (body_rect.bottom() - 24.0 - 34.5).max(body_rect.top());
         let art_bottom = (art_chip_top - 22.0).max(body_rect.top());
         let art_available = (art_bottom - body_rect.top() - 12.0).max(0.0);
@@ -10368,12 +7512,16 @@ impl App {
         let mut body = ui.new_child(egui::UiBuilder::new().max_rect(body_rect));
         body.set_clip_rect(body_rect.intersect(ui.clip_rect()));
         self.draw_welcome_project_chip(&mut body, chip_top, center_x, content_w);
-        self.draw_composer(ui, dock_x, dock_w, composer_top, composer, composer_h, composer_tray);
+        self.draw_composer(
+            ui,
+            Rect::from_min_size(Pos2::new(dock_x, composer_top), Vec2::new(dock_w, composer_h)),
+            composer,
+            composer_tray,
+        );
         entrance.settle(&ctx, layer, mark, Vec2::new(0.0, motion::RISE_FROM));
         ui.set_opacity(previous_opacity);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn setup_tile(
         &mut self,
         ui: &mut Ui,
@@ -10468,16 +7616,12 @@ impl App {
         clicked
     }
 
-    // ---------------------------------------------------------------------------------------------
     // Composer
 
     fn draw_session(&mut self, ui: &mut Ui, main_rect: Rect, settled_width: f32) {
         let palette = self.palette;
         let ctx = ui.ctx().clone();
         let height = main_rect.height();
-        // The Composer and the log column keep the width they will settle at (so wrapping, caret
-        // and scroll position never churn mid-transition) and glide horizontally with main_rect's
-        // eased edge. Composer hints and Side Chat notes live inside draw_composer and move with it.
         let measure_dock_w = self.settled_dock_width(settled_width, main_rect.height());
         let (dock_x, dock_w) = session_slide_dock(main_rect, measure_dock_w, self.slide_in_flight);
         let waiting = self
@@ -10486,12 +7630,20 @@ impl App {
             .and_then(|id| self.waiting.get(id))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let outbox_h = if waiting.is_empty() {
+        let outbox_target = if waiting.is_empty() {
             0.0
         } else {
             outbox::height(&ctx, measure_dock_w, waiting, &self.waiting_expanded, self.cfg.language).min(height * 0.30)
         };
-        let outbox_gap = if outbox_h > 0.0 { 8.0 } else { 0.0 };
+        // The queue and its gap share one clock so the first row is never hidden by a full gap.
+        let outbox_h = motion::scalar_with(&ctx, Id::unique("outbox-height"), outbox_target, motion::CALM_SECONDS);
+        let outbox_presence = motion::fraction_with(
+            &ctx,
+            Id::unique("outbox-presence"),
+            if waiting.is_empty() { 0.0 } else { 1.0 },
+            motion::CALM_SECONDS,
+        );
+        let outbox_gap = OUTBOX_GAP * outbox_presence;
         let composer = self.composer_layout(&ctx, main_rect, measure_dock_w, outbox_h + outbox_gap);
         let (composer_height, composer_tray) = self.animated_composer(&ctx, &composer);
         let dock_h = outbox_h + outbox_gap + composer_height + 24.0 + 18.0;
@@ -10502,7 +7654,7 @@ impl App {
         // it. The extra bottom spacer below keeps the settled view ending above the composer.
         let log_bottom = main_rect.bottom();
         let log_rect = Rect::from_min_max(
-            Pos2::new(main_rect.left(), (self.header_height() - HEADER_FADE).max(0.0)),
+            Pos2::new(main_rect.left(), (HEADER_HEIGHT - HEADER_FADE).max(0.0)),
             Pos2::new(main_rect.right(), log_bottom),
         );
         let mut log_marks = None;
@@ -10512,26 +7664,35 @@ impl App {
             .view_session
             .as_ref()
             .map(|session_id| Id::unique(("back-to-latest-flight", session_id.as_str())));
-        if let Some(session_id) = self.view_session.clone() {
+        if self.view_session.is_some() {
+            self.refresh_view_paths();
+            let paths = std::mem::take(&mut self.view_paths);
+            let session_id = paths.id.as_str();
             // Continue independently of TextEdit::changed: a long scan spans
             // many paints after the last keystroke. Never aim at stale rows.
+            self.find.set_language(self.cfg.language);
             if self.find.open && refresh_find_snapshot(&mut self.find, &mut self.find_source, &self.view_items) {
                 ctx.request_repaint();
             }
-            self.cancel_reading_anchors_for_input(&ctx, log_rect, dock_rect, &session_id);
-            let reading_active = self.timeline_jump.is_some()
-                || self.finish_anchor.is_some()
-                || self.find_scroll.is_some()
-                || self.find.scroll_to.is_some();
-            let images_dir = self
-                .store
-                .files(&session_id)
-                .map(|files| files.images())
-                .unwrap_or_default();
-            let link_base = self.current_meta().map(|meta| PathBuf::from(&meta.cwd));
-            let base_id = Id::unique(("conversation", session_id.as_str()));
+            self.cancel_reading_anchors_for_input(&ctx, log_rect, dock_rect, session_id);
+            // A timeline or find jump owns the offset while it travels: one eased, clamped aim
+            // recomputed from the last layout, applied before the scroll area is built.
+            let jump_viewport = self.conversation_viewport.unwrap_or(log_rect);
+            let jump_max_offset = (self.conversation_content_height - jump_viewport.height()).max(0.0);
+            let jump_offset = self.reading_jump_offset(&ctx, session_id, jump_viewport, jump_max_offset);
+            let reading_active = self.reading_jump.is_some() || self.finish_anchor.is_some();
+            let base_id = Id::unique(("conversation", session_id));
+            // Interpolate the inset; centering in the moving viewport would overshoot.
+            let settled_column = conversation::log_column(settled_width, settled_width);
+            if self.slide_in_flight && !self.log_was_sliding {
+                // A slide starts from where the column is, even when another one was still
+                // travelling.
+                self.log_column_from = self.log_column_now;
+            }
+            self.log_was_sliding = self.slide_in_flight;
+            let (column_from_left, column_from_viewport) = self.log_column_from;
+            let column_span = settled_width - column_from_viewport;
             let scroll_to_bottom = self.conversation_scroll_to_bottom;
-            let scroll_smooth = self.conversation_scroll_smooth;
             let scroll_override = self.conversation_scroll_override.take();
             let log_layer = ui.layer_id();
             let flight_stage = flight_id.and_then(|id| barehand_ui::motion::departure_progress(&ctx, id));
@@ -10551,10 +7712,7 @@ impl App {
                         ui.multiply_opacity(if stage.leaving < 1.0 { 0.0 } else { stage.arriving });
                     }
                     conversation::install_log_scroll_style(ui);
-                    let mut content_w_used = 0.0;
-                    // A click inside the log may expand a node. Keeping stick-to-bottom on during
-                    // that click would consume the new height by scrolling older content up; turn
-                    // it off for the click frame so the expanded node pushes what follows down.
+                    let content_w = self.conversation_ui.wrap_width(&ctx, settled_column.content_width);
                     let pointer_on_log = ctx
                         .input(|input| input.pointer.primary_down() || input.pointer.primary_released())
                         && ctx.input(|input| input.pointer.latest_pos()).is_some_and(|position| {
@@ -10562,13 +7720,11 @@ impl App {
                                 && !dock_rect.contains(position)
                                 && pointer_owns_main_layer(&ctx, position)
                         });
-                    // A click inside the log pins its offset for the click frame, so a node that
-                    // expands under the pointer cannot be consumed by stick-to-bottom. A drag
-                    // (the scrollbar thumb, text selection) must keep its own offset; pinning it
-                    // every frame is what made dragging the scrollbar stutter.
+                    // Pin the offset only on the click frame. A fold then pushes later content
+                    // down without interfering with scrollbar or text-selection drags.
                     let pin_offset = pointer_on_log && !ctx.input(|input| input.pointer.is_decidedly_dragging());
                     let mut scroll_area = egui::ScrollArea::vertical()
-                        .id_salt(("conversation-log", session_id.as_str()))
+                        .id_salt(("conversation-log", session_id))
                         .scroll_source(conversation_scroll_source(
                             dock_rect,
                             ctx.input(|input| input.pointer.hover_pos()),
@@ -10580,17 +7736,21 @@ impl App {
                         // An explicit go-to-latest re-arms follow; live rows then stick on their own.
                         scroll_area = scroll_area.rearm_stick_to_end();
                     }
-                    if let Some(offset) =
-                        scroll_override.or_else(|| pin_offset.then_some(self.conversation_scroll_offset))
+                    if let Some(offset) = jump_offset
+                        .or(scroll_override)
+                        .or_else(|| pin_offset.then_some(self.conversation_scroll_offset))
                     {
                         scroll_area = scroll_area.vertical_scroll_offset(offset);
                     }
                     let scroll_output = scroll_area.show(ui, |ui| {
                         let viewport = ui.available_width();
-                        let column = conversation::log_column(settled_width, viewport);
-                        let content_w = column.content_width;
-                        content_w_used = content_w;
-                        let left = column.left;
+                        let left = if self.slide_in_flight && column_span.abs() > 0.5 {
+                            let travelled = ((viewport - column_from_viewport) / column_span).clamp(0.0, 1.0);
+                            column_from_left + (settled_column.left - column_from_left) * travelled
+                        } else {
+                            settled_column.left
+                        };
+                        self.log_column_now = (left, viewport);
                         // 20px log padding plus the 14px the log extends under the header
                         // fade, so unscrolled content keeps its position.
                         ui.add_space(20.0 + HEADER_FADE);
@@ -10598,13 +7758,6 @@ impl App {
                             ui.add_space(left);
                             ui.vertical(|ui| {
                                 ui.set_width(content_w);
-                                let mut open_image = None;
-                                let mut rewind_request = None;
-                                let mut branch_request = None;
-                                let mut retry_request = None;
-                                let mut open_file_request = None;
-                                let mut open_image_path_request = None;
-                                let mut context_request = None;
                                 self.conversation_ui.note_items_revision(self.view_items_revision);
                                 let find = self.find.hit().filter(|_| self.find.open);
                                 if let Some((current, ordinal)) = find
@@ -10619,64 +7772,64 @@ impl App {
                                     self.find.last_revealed = Some((current, ordinal));
                                 }
                                 let find = find.map(|(target, ordinal)| (&self.find.compiled, target, ordinal));
-                                let live = self.view_session.as_deref().and_then(|id| self.live.get(id));
-                                // A session opens with a breath.
+                                let live = self.live.get(session_id);
+                                // The optimistic user timestamp and the reply count can both change
+                                // when the journal catches up. Never publish a preview under either.
+                                self.attachment_images.defer_reply_reads = self.history.busy
+                                    || self.history.dirty
+                                    || !self.history.optimistic.is_empty()
+                                    || self.rewinding.is_some();
                                 ui.multiply_opacity(
                                     barehand_ui::motion::Entrance::swift(base_id.with("arrive")).opacity(&ctx),
                                 );
-                                conversation::render(
+                                let actions = conversation::render(
                                     ui,
-                                    &self.view_items,
-                                    live,
-                                    content_w,
-                                    main_rect.top() + HEADER_HEIGHT,
-                                    palette,
-                                    self.cfg.language,
-                                    self.cfg.font,
-                                    self.cfg.font_size,
-                                    self.cfg.density,
-                                    &mut self.icons,
-                                    base_id,
+                                    conversation::LogView {
+                                        items: &self.view_items,
+                                        live,
+                                        width: content_w,
+                                        content_top: main_rect.top() + HEADER_HEIGHT,
+                                        style: conversation::LogStyle {
+                                            palette,
+                                            language: self.cfg.language,
+                                            font: self.cfg.font,
+                                            font_size: self.cfg.font_size,
+                                            density: self.cfg.density,
+                                        },
+                                        base_id,
+                                        images_dir: &paths.images,
+                                        link_base: paths.cwd.as_deref(),
+                                        find,
+                                    },
                                     &mut self.conversation_ui,
+                                    &mut self.icons,
                                     &mut self.attachment_images,
-                                    &images_dir,
-                                    &mut open_image,
-                                    &mut rewind_request,
-                                    &mut branch_request,
-                                    &mut retry_request,
-                                    &mut open_file_request,
-                                    &mut open_image_path_request,
-                                    link_base.as_deref(),
-                                    &mut context_request,
-                                    find,
                                 );
-                                if let Some(menu) = context_request {
+                                if let Some(menu) = actions.menu {
                                     let ctx = ui.ctx().clone();
                                     self.show_context_menu(&ctx, menu);
                                 }
-                                self.drive_find_scroll(ui, &session_id, content_w);
-                                self.drive_timeline_jump(ui, content_w);
-                                if let Some(open) = open_image {
+                                if let Some(open) = actions.open_image {
                                     self.image_viewer = Some(image_viewer::ImageViewer::open_session(
-                                        &images_dir,
+                                        &paths.images,
                                         open.images,
                                         open.index,
                                     ));
                                 }
-                                if let Some(request) = rewind_request {
+                                if let Some(request) = actions.rewind {
                                     self.open_rewind(request, &ctx);
                                 }
-                                if let Some(request) = branch_request {
+                                if let Some(request) = actions.branch {
                                     self.branch_in_new_chat(&ctx, request);
                                 }
-                                if let Some(request) = retry_request {
+                                if let Some(request) = actions.retry {
                                     let ctx = ui.ctx().clone();
                                     self.retry_turn(request, &ctx);
                                 }
-                                if let Some(path) = open_image_path_request {
-                                    self.image_viewer = Some(image_viewer::ImageViewer::open_path(&path));
+                                if let Some(image) = actions.open_reply_image {
+                                    self.image_viewer = Some(image_viewer::ImageViewer::open_reply(image));
                                 }
-                                if let Some(path) = open_file_request {
+                                if let Some(path) = actions.open_file {
                                     self.workbench.open_file(path);
                                     ui.ctx().request_repaint();
                                 }
@@ -10684,23 +7837,19 @@ impl App {
                         });
                         ui.add_space(dock_h + 32.0);
                         if scroll_to_bottom {
-                            if scroll_smooth {
-                                ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
-                            } else {
-                                ui.scroll_to_cursor_animation(
-                                    Some(egui::Align::BOTTOM),
-                                    egui::style::ScrollAnimation::none(),
-                                );
-                            }
+                            // Only the log animates jumps. Do not run a second egui scroll animation.
+                            ui.scroll_to_cursor_animation(
+                                Some(egui::Align::BOTTOM),
+                                egui::style::ScrollAnimation::none(),
+                            );
                         }
                     });
                     let inner = scroll_output.inner_rect;
                     self.conversation_viewport = Some(inner);
+                    self.conversation_content_height = scroll_output.content_size.y;
                     let offset = scroll_output.state.clamped_offset().y;
-                    // `item_tops` and `reply.top()` were recorded while laying out at
-                    // `layout_offset`. Pair them with that exact offset, never with the
-                    // post-wheel or clamped offset, and never move the anchor to a width-reflow
-                    // target while the log is rubber-banding past an edge.
+                    // Pair anchors with the offset used for layout, not the post-wheel offset.
+                    // Ignore rubber-band overscroll when recording a reflow target.
                     let layout_offset = scroll_output.layout_offset.y;
                     let overscrolled = scroll_output.state.overscroll().y.abs() > 0.01;
                     let latest_offset = (scroll_output.content_size.y - inner.height()).max(0.0);
@@ -10708,11 +7857,11 @@ impl App {
                     back_to_latest_remaining = (latest_offset - offset).max(0.0);
                     if let Some(target) = self.conversation_ui.settle_viewport_reflow(
                         &ctx,
-                        content_w_used,
+                        content_w,
                         layout_offset,
                         inner.top(),
-                        scroll_output.state.is_stuck_to_end().y || overscrolled,
-                        scroll_output.state.user_scrolled(),
+                        scroll_output.state.is_stuck_to_end().y.then_some(offset),
+                        scroll_output.state.user_scrolled() || overscrolled || reading_active,
                     ) {
                         // The reflow pass is discarded and replayed at this offset, so the reader's
                         // row never moves on screen.
@@ -10731,13 +7880,7 @@ impl App {
                         if let Some(index) = timeline::draw(ui, gutter, ticks, palette, self.cfg.language, base_id) {
                             self.finish_anchor = None;
                             self.conversation_scroll_override = None;
-                            self.find_scroll = None;
-                            self.timeline_jump = Some(TimelineJump {
-                                session: session_id.clone(),
-                                index,
-                                started: Instant::now(),
-                                settled_frames: 0,
-                            });
+                            self.start_reading_jump(&ctx, session_id, ReadingJumpKind::Timeline { index });
                             ui.ctx().request_repaint();
                         }
                     }
@@ -10751,7 +7894,6 @@ impl App {
                 },
             );
             self.conversation_scroll_to_bottom = false;
-            self.conversation_scroll_smooth = true;
             let log_end = barehand_ui::motion::mark(&ctx, log_layer);
             log_marks = Some((log_layer, log_mark..log_end));
             if let Some(stage) = flight_stage
@@ -10777,18 +7919,19 @@ impl App {
             }
             if outbox_h > 0.0 {
                 let rect = Rect::from_min_size(Pos2::new(dock_x, dock_top), Vec2::new(dock_w, outbox_h));
-                let waiting = self.waiting.get(&session_id).map(Vec::as_slice).unwrap_or(&[]);
+                let waiting = self.waiting.get(session_id).map(Vec::as_slice).unwrap_or(&[]);
                 let action = outbox::draw(
                     ui,
-                    &ctx,
                     rect,
-                    &session_id,
-                    waiting,
-                    &self.waiting_expanded,
+                    outbox::QueueView {
+                        session_id,
+                        messages: waiting,
+                        expanded: &self.waiting_expanded,
+                        images_dir: &paths.images,
+                    },
                     &mut self.icons,
                     palette,
                     self.cfg.language,
-                    &images_dir,
                     &mut self.attachment_images,
                 );
                 match action {
@@ -10798,18 +7941,19 @@ impl App {
                         }
                     }
                     outbox::OutboxAction::TakeBack(id) => {
-                        self.take_back_waiting(&session_id, id, &ctx);
+                        self.take_back_waiting(session_id, id, &ctx);
                     }
                     outbox::OutboxAction::SendNow(id) => {
-                        self.send_waiting_now(&session_id, id, &ctx);
+                        self.send_waiting_now(session_id, id, &ctx);
                     }
                     outbox::OutboxAction::None => {}
                 }
             }
+            self.view_paths = paths;
         }
         // The conversation can scroll into the last few pixels of the header. A short page
         // gradient there hides it gradually instead of ending the log at a hard line.
-        let header_bottom = self.header_height();
+        let header_bottom = HEADER_HEIGHT;
         for step in 0..HEADER_FADE as usize {
             let fraction = 1.0 - step as f32 / (HEADER_FADE - 1.0).max(1.0);
             let alpha = (fraction * 255.0).round() as u8;
@@ -10824,15 +7968,14 @@ impl App {
         }
         self.draw_composer(
             ui,
-            dock_x,
-            dock_w,
-            dock_top + outbox_h + outbox_gap,
+            Rect::from_min_size(
+                Pos2::new(dock_x, dock_top + outbox_h + outbox_gap),
+                Vec2::new(dock_w, composer_height),
+            ),
             composer,
-            composer_height,
             composer_tray,
         );
-        self.toast_back_latest_top =
-            show_back_to_latest.then(|| (dock_top - 10.0 - 31.0).max(self.header_height() + 4.0));
+        self.toast_back_latest_top = show_back_to_latest.then(|| (dock_top - 10.0 - 31.0).max(HEADER_HEIGHT + 4.0));
         if show_back_to_latest {
             let label = t(self.cfg.language, "Back to latest ↓", "回到最新 ↓");
             let galley = layout_text(
@@ -10847,7 +7990,7 @@ impl App {
             let rect = Rect::from_min_size(
                 Pos2::new(
                     dock_x + dock_w * 0.5 - chip.x * 0.5,
-                    (dock_top - 10.0 - chip.y).max(self.header_height() + 4.0),
+                    (dock_top - 10.0 - chip.y).max(HEADER_HEIGHT + 4.0),
                 ),
                 chip,
             );
@@ -10859,15 +8002,14 @@ impl App {
             let mark = barehand_ui::motion::mark(&ctx, layer);
             let mut painter = ui.painter().clone();
             painter.multiply_opacity(arrival.opacity(&ctx));
-            // `motion::hover` applies the shared smoothstep curve, so the tint, text and
-            // lift ease in and out instead of snapping. The hit rectangle stays fixed while
-            // the painted pill moves by at most a point.
+            // Lift the painted pill without moving its hit target.
             let hover = barehand_ui::motion::hover(&ctx, response.id.with("hover"), response.hovered());
             let press =
                 barehand_ui::motion::hover(&ctx, response.id.with("press"), response.is_pointer_button_down_on());
             let emphasis = hover.max(press);
             let lift = press - hover;
             let painted = rect.translate(Vec2::new(0.0, lift));
+            let pill_radius = barehand_ui::theme::control_radius(chip.y);
             // `--shadow`: a soft 24px ambient shadow, not a hard ring. Layered rings fade
             // outward so the edge blends into the page instead of reading as an outline.
             let shadow_steps = 12;
@@ -10884,13 +8026,13 @@ impl App {
                 }
                 painter.rect_filled(
                     painted.translate(Vec2::new(0.0, 3.0)).expand(spread),
-                    7.0 + spread,
+                    pill_radius + spread,
                     Color32::from_black_alpha(alpha),
                 );
             }
             let fill = palette.raised_state(hover, press);
-            painter.rect_filled(painted, 7.0, fill);
-            painter.rect_stroke(painted, 7.0, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
+            painter.rect_filled(painted, pill_radius, fill);
+            painter.rect_stroke(painted, pill_radius, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
             painter.galley(
                 Pos2::new(
                     painted.center().x - galley.size().x * 0.5,
@@ -10910,9 +8052,10 @@ impl App {
                 barehand_ui::motion::ENTER_SECONDS,
             );
             if response.clicked() {
+                // Use a viewport transition only for jumps longer than one screen.
                 let animate = barehand_ui::motion::enabled(&ctx);
                 let far = back_to_latest_is_a_flight(back_to_latest_remaining, back_to_latest_viewport);
-                let flight = animate
+                let _flight = animate
                     && far
                     && log_marks.as_ref().is_some_and(|(layer, range)| {
                         flight_id.is_some_and(|key| {
@@ -10927,87 +8070,64 @@ impl App {
                             )
                         })
                     });
-                self.scroll_conversation_to_latest(!flight && animate);
+                self.scroll_conversation_to_latest();
                 ctx.request_repaint();
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn draw_composer(
-        &mut self,
-        ui: &mut Ui,
-        x: f32,
-        width: f32,
-        top: f32,
-        layout: ComposerLayout,
-        card_height: f32,
-        tray_space: f32,
-    ) {
+    fn draw_composer(&mut self, ui: &mut Ui, card_rect: Rect, layout: ComposerLayout, tray_space: f32) {
+        let (x, width) = (card_rect.left(), card_rect.width());
         let palette = self.palette;
         let language = self.cfg.language;
         let ctx = ui.ctx().clone();
         let painter = ui.painter().clone();
-        let text_width = self.composer_inner_text_width(width);
+        let text_width = Self::composer_inner_text_width(width);
         let running = self.current_running();
         let modal_open = self.any_modal();
-        let drop_highlight = composer_drop_highlight(self.file_drag_active, modal_open);
+        // A file drop must not attach behind the context menu, the model picker or the narrow
+        // navigation overlay either, so the highlight uses the same covering predicate.
+        let drop_highlight = composer_drop_highlight(self.file_drag_active, self.drop_blocked());
         if modal_open {
-            self.model_picker_open = false;
-        }
-        if !self.model_picker_open {
-            self.pending_picker_model = None;
+            // A covering surface dismisses the picker, applying whatever was staged in it.
+            self.dismiss_model_picker();
         }
         let composer_focused = !modal_open
             && !self.model_picker_open
             && ctx.memory(|memory| memory.has_focus(Id::unique("composer-input")));
         let slash_active = self.slash.is_active() && composer_focused;
         let mention_active = !slash_active && self.mention.is_active() && composer_focused;
-        if slash_active {
-            let tab = ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Tab));
-            let enter = ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-            let up = ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp));
-            let down = ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
-            let escape = ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-            if escape {
-                self.slash.dismiss();
-            } else if up {
-                self.slash.move_selection(-1);
-            } else if down {
-                self.slash.move_selection(1);
-            } else if tab || enter {
-                self.accept_slash(&ctx, None);
+        if slash_active || mention_active {
+            use egui::Key;
+            let (step, key) = ctx.input_mut(completion_keys);
+            if step != 0 {
+                if slash_active {
+                    self.slash.move_selection(step);
+                } else {
+                    self.mention.move_selection(step);
+                }
             }
-        } else if mention_active {
-            let tab = ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Tab));
-            let enter = ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-            let up = ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp));
-            let down = ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
-            let escape = ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-            if escape {
-                self.mention.dismiss();
-            } else if up {
-                self.mention.move_selection(-1);
-            } else if down {
-                self.mention.move_selection(1);
-            } else if tab || enter {
-                self.accept_mention(&ctx, None);
+            match key {
+                Some(Key::Escape) if slash_active => self.slash.dismiss(),
+                Some(Key::Escape) => self.mention.dismiss(),
+                Some(_) if slash_active => {
+                    self.accept_slash(&ctx, None);
+                }
+                Some(_) => {
+                    self.accept_mention(&ctx, None);
+                }
+                None => {}
             }
         }
         let text_height = layout.text_height;
-        let card_rect = Rect::from_min_size(Pos2::new(x, top), Vec2::new(width, card_height));
         self.composer_card_top = Some(card_rect.top());
         self.toast_dock_rect = Some(Rect::from_min_max(
             Pos2::new(x, card_rect.top()),
             Pos2::new(x + width, card_rect.bottom() + 40.0),
         ));
-        // The control bar rides the card's bottom edge while the text viewport grows upward. During
-        // the height animation the session viewport is clipped at this line, so its own scroll area
-        // never sees a temporarily shorter viewport and never scrolls the caret.
+        // Keep the controls at the bottom while the editor grows upward.
         let bar_top = card_rect.bottom() - 39.0;
-        // Only the strip below the card (the hint line) sits on a solid backdrop. Its top edge
-        // is raised by the card radius: the rounded bottom corners leave small transparent
-        // wedges that would otherwise leak log glyphs.
+        // Extend the solid backdrop behind the rounded corners to prevent text bleed.
         let blocker_raise = 18.0;
         painter.rect_filled(
             Rect::from_min_size(
@@ -11020,30 +8140,28 @@ impl App {
         let focus = motion::toggle(&ctx, Id::unique("composer-focus"), composer_focused);
         painter.add(composer_shadow(card_rect, focus));
         let mut submit = false;
-        let mut stop = false;
-        if running && !modal_open && !self.model_picker_open && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-            stop = true;
-        }
 
+        // The drop target highlight eases in and out on the shared control clock instead of
+        // flipping the card tint and its violet ring in one frame.
+        let drop_t = motion::toggle(&ctx, Id::unique("composer-drop"), drop_highlight);
         painter.rect_filled(
             card_rect,
-            16.0,
-            if drop_highlight {
-                mix(palette.raised, palette.violet, 0.10)
-            } else {
-                palette.raised
-            },
+            COMPOSER_RADIUS,
+            mix(palette.raised, palette.violet, 0.10 * drop_t),
         );
-        if drop_highlight {
+        if drop_t > 0.01 {
             painter.rect_stroke(
                 card_rect.expand(2.0),
-                18.0,
-                Stroke::new(3.0, with_alpha(palette.violet, 0.20)),
+                COMPOSER_RADIUS + 2.0,
+                Stroke::new(3.0, with_alpha(palette.violet, 0.20 * drop_t)),
                 StrokeKind::Outside,
             );
         }
 
         let input_id = Id::unique("composer-input");
+        if self.composer_state_owner.as_deref() != Some(self.draft_id()) {
+            self.adopt_draft_edit_state(&ctx, input_id, self.draft_key());
+        }
         if self.focus_composer && !self.any_modal() {
             ctx.memory_mut(|memory| memory.request_focus(input_id));
             self.focus_composer = false;
@@ -11063,7 +8181,7 @@ impl App {
             scroll.floating_allocated_width = 0.0;
             scroll.content_margin = egui::Margin::ZERO;
             let (removed, open_image) = egui::ScrollArea::vertical()
-                .id_salt(("composer-attachments", self.draft_key()))
+                .id_salt(("composer-attachments", self.draft_id()))
                 .auto_shrink([false, false])
                 .min_scrolled_height(0.0)
                 .scroll_bar_visibility(barehand_ui::widgets::scroll_bar_visibility(ui.ctx()))
@@ -11102,14 +8220,15 @@ impl App {
         // Placeholder underneath the editor. The caret (drawn by TextEdit) sits over it when the
         // field is focused and empty, as in the reference.
         if self.composer.is_empty() {
-            let side = self.side_placeholder_galley(&ctx, width);
-            if let Some(galley) = side {
-                self.paint_side_placeholder(&ctx, &painter, galley, text_rect, palette);
+            let (side, placeholder) = layout.placeholder.unwrap_or_else(|| self.placeholder(&ctx, width));
+            if side {
+                self.paint_side_placeholder(&ctx, &painter, placeholder, text_rect, palette);
             } else {
-                let placeholder = self.composer_placeholder(&ctx, width);
                 let clip = Rect::from_min_size(text_rect.min, Vec2::new(text_width, text_height));
-                paint_galley(
-                    &painter.with_clip_rect(clip.intersect(ui.clip_rect())),
+                Self::paint_placeholder_swap(
+                    &ctx,
+                    &painter,
+                    clip.intersect(ui.clip_rect()),
                     text_rect.min,
                     placeholder,
                 );
@@ -11122,36 +8241,33 @@ impl App {
         let mut side_stop = false;
         let side_running_here = self.current_side_chat().is_some_and(|chat| chat.is_running());
         let side_input_empty = self.composer.trim().is_empty();
-        if !modal_open && ctx.memory(|memory| memory.has_focus(input_id)) {
-            ctx.input(|input| {
-                if input.key_pressed(egui::Key::Enter) {
-                    if input.modifiers.shift {
-                        // New line.
-                    } else if input.modifiers.command && !input.modifiers.alt {
-                        if side_running_here && side_input_empty {
-                            side_stop = true;
-                        } else {
-                            side_send = true;
-                        }
-                    } else if !input.modifiers.alt {
-                        enter_send = true;
+        if composer_focused && !self.nav_open {
+            ctx.input_mut(|input| {
+                input.events.retain(|event| {
+                    let egui::Event::Key {
+                        key: egui::Key::Enter,
+                        pressed: true,
+                        modifiers,
+                        repeat,
+                        ..
+                    } = event
+                    else {
+                        return true;
+                    };
+                    if modifiers.shift || modifiers.alt {
+                        return true;
                     }
-                }
-            });
-            if enter_send || side_send || side_stop {
-                ctx.input_mut(|input| {
-                    input.events.retain(|event| {
-                        !matches!(
-                            event,
-                            egui::Event::Key {
-                                key: egui::Key::Enter,
-                                pressed: true,
-                                ..
-                            }
-                        )
-                    });
+                    if !repeat && !(enter_send || side_send || side_stop) {
+                        if modifiers.command || modifiers.ctrl {
+                            side_stop = side_running_here && side_input_empty;
+                            side_send = !side_stop;
+                        } else {
+                            enter_send = true;
+                        }
+                    }
+                    false
                 });
-            }
+            });
         }
 
         // Sent history: Up at the start of a draft, or on the first line of a recalled message,
@@ -11218,20 +8334,34 @@ impl App {
             }
         }
 
+        // A completion click reaches the editor before its popup. Preserve focus
+        // through release so the popup can still accept it. Route Escape separately.
+        let completion_open = slash_active || mention_active;
+        let surrender = completion_open.then(|| {
+            ctx.options_mut(|options| {
+                let previous = options.input_options.surrender_focus_on;
+                options.input_options.surrender_focus_on = egui::SurrenderFocusOn::Never;
+                previous
+            })
+        });
         let response = composer_editor(
             ui,
             text_rect,
             input_id,
-            &self.draft_key(),
+            self.composer_state_owner.as_deref().unwrap_or_default(),
             &mut self.composer,
-            FontId::new(self.cfg.font_size, reading_family(self.cfg.font)),
-            palette.ink,
-            line_h,
+            egui::TextFormat::simple(
+                FontId::new(self.cfg.font_size, reading_family(self.cfg.font)),
+                palette.ink,
+            ),
             bar_top,
         )
         .inner
         .response
         .response;
+        if let Some(previous) = surrender {
+            ctx.options_mut(|options| options.input_options.surrender_focus_on = previous);
+        }
         if response.changed() {
             ctx.request_repaint();
         }
@@ -11252,9 +8382,9 @@ impl App {
             None
         };
         let popup_focus = has_focus && !modal_open && !self.model_picker_open;
-        let cwd = (popup_focus && self.composer.contains('@'))
-            .then(|| self.current_working_directory())
-            .flatten();
+        if popup_focus && self.composer.contains('@') {
+            self.refresh_view_paths();
+        }
         let commands = self.user_commands.value.as_deref().map_or(&[][..], Vec::as_slice);
         self.slash.refresh(&self.composer, caret, popup_focus, commands);
         self.mention.refresh(
@@ -11262,10 +8392,17 @@ impl App {
             &self.composer,
             caret,
             popup_focus,
-            cwd.as_deref(),
+            self.view_paths.cwd.as_deref().and_then(Path::to_str),
             &self.cfg.completion_folders,
         );
-        if self.slash.is_active() {
+        // A list that opened on this very frame still owns an Escape pressed along with its
+        // trigger: the handlers above only see a list that was already open.
+        let opened_with_escape = (self.slash.is_active() || self.mention.is_active())
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if opened_with_escape {
+            self.slash.dismiss();
+            self.mention.dismiss();
+        } else if self.slash.is_active() {
             if let Some(index) = slash::draw(&ctx, card_rect, &self.slash, palette) {
                 self.accept_slash(&ctx, Some(index));
             }
@@ -11287,24 +8424,20 @@ impl App {
         // Card border, focused on the faint color as the stylesheet specifies.
         painter.rect_stroke(
             card_rect,
-            16.0,
+            COMPOSER_RADIUS,
             Stroke::new(
-                if drop_highlight { 1.5 } else { 1.0 },
-                if drop_highlight {
-                    palette.violet
-                } else {
-                    palette.hair.lerp_to_gamma(palette.edge, focus)
-                },
+                1.0 + 0.5 * drop_t,
+                palette
+                    .hair
+                    .lerp_to_gamma(palette.edge, focus)
+                    .lerp_to_gamma(palette.violet, drop_t),
             ),
             StrokeKind::Inside,
         );
 
         // Bottom bar: attach, spacing, send.
         let bar_height = 30.0;
-        let attach_rect = Rect::from_min_size(
-            Pos2::new(card_rect.left() + 1.0 + 16.0 - 8.0, bar_top + 1.0),
-            Vec2::new(28.0, 28.0),
-        );
+        let attach_rect = Rect::from_min_size(Pos2::new(card_rect.left() + 11.0, bar_top), Vec2::new(30.0, 30.0));
         let attach = ui.interact(attach_rect, Id::unique("composer-attach"), Sense::click());
         let attach_color = widgets::paint_button(ui, attach_rect, &attach, widgets::ButtonKind::Quiet, palette);
         self.icons
@@ -11325,327 +8458,314 @@ impl App {
 
         let mut chip_present = false;
         let chip_budget = (send_rect.left() - attach_rect.right() - 12.0).max(0.0);
-        if chip_budget >= 32.0 {
-            let chip = self.current_model().map(|choice| {
-                let effort = self.effort_for_choice(Some(&choice));
-                let efforts = self.connection_efforts_for(&choice.reference.provider, &choice.model);
-                let initial = self
-                    .connections
-                    .get(choice.connection_index)
-                    .and_then(|connection| connection.service.name.chars().next())
-                    .or_else(|| choice.reference.provider.chars().next())
-                    .map(|letter| letter.to_uppercase().collect::<String>())
-                    .unwrap_or_default();
-                ChipInfo {
-                    provider: choice.reference.provider,
-                    model: choice.reference.model,
-                    label: if choice.model.label.trim().is_empty() {
-                        choice.model.id
-                    } else {
-                        choice.model.label
-                    },
-                    efforts,
-                    effort,
-                    initial,
-                }
+        if chip_budget >= 32.0
+            && let Some((key, chip)) = self.take_model_chip()
+        {
+            chip_present = true;
+            let model_font = FontId::new(12.5, fonts::regular());
+            let compact = chip_budget < 100.0;
+            let picker_open = self.model_picker_open;
+            let hide_text = t(language, "Hide", "隐藏");
+            let effort_text = chip.effort_label.as_deref().filter(|_| chip_budget > 220.0);
+            let effort_galley = effort_text.map(|effort| line(&ctx, effort, model_font.clone(), Color32::PLACEHOLDER));
+            let hide_galley = (!compact).then(|| line(&ctx, hide_text, model_font.clone(), Color32::PLACEHOLDER));
+            // The tail reserves one stable slot for both labels, so the effort can become
+            // `Hide` in place without moving the name, the mark or the chevron.
+            let tail_width = effort_galley
+                .as_ref()
+                .map(|galley| galley.size().x)
+                .unwrap_or(0.0)
+                .max(hide_galley.as_ref().map(|galley| galley.size().x).unwrap_or(0.0));
+            let tail = if compact { 0.0 } else { tail_width + 5.0 + 19.0 };
+            let fixed = 18.0 + 14.0 + 6.0 + tail;
+            let available_name = (chip_budget.min(width * 0.78) - fixed).max(0.0);
+            let name_galley = (!compact).then(|| {
+                widgets::truncated_line(
+                    &ctx,
+                    &chip.label,
+                    model_font.clone(),
+                    Color32::PLACEHOLDER,
+                    available_name,
+                )
             });
-            if let Some(chip) = chip {
-                chip_present = true;
-                let model_font = FontId::new(12.5, fonts::regular());
-                let compact = chip_budget < 100.0;
-                let picker_open = self.model_picker_open;
-                let hide_text = t(language, "Hide", "隐藏");
-                let effort_text = chip
-                    .effort
-                    .as_ref()
-                    .filter(|_| !chip.efforts.is_empty() && chip_budget > 220.0)
-                    .map(|effort| effort_label(effort, &chip.efforts));
-                let effort_galley = effort_text
-                    .as_ref()
-                    .map(|effort| line(&ctx, effort, model_font.clone(), Color32::PLACEHOLDER));
-                let hide_galley = (!compact).then(|| line(&ctx, hide_text, model_font.clone(), Color32::PLACEHOLDER));
-                // The tail reserves one stable slot for both labels, so the effort can become
-                // `Hide` in place without moving the name, the mark or the chevron.
-                let tail_width = effort_galley
-                    .as_ref()
-                    .map(|galley| galley.size().x)
-                    .unwrap_or(0.0)
-                    .max(hide_galley.as_ref().map(|galley| galley.size().x).unwrap_or(0.0));
-                let tail = if compact { 0.0 } else { tail_width + 5.0 + 19.0 };
-                let fixed = 18.0 + 14.0 + 6.0 + tail;
-                let available_name = (chip_budget.min(width * 0.78) - fixed).max(0.0);
-                let name_galley = (!compact).then(|| {
-                    widgets::truncated_line(
-                        &ctx,
-                        &chip.label,
-                        model_font.clone(),
-                        Color32::PLACEHOLDER,
-                        available_name,
-                    )
-                });
-                let name_width = name_galley.as_ref().map_or(0.0, |galley| galley.size().x);
-                let total = if compact {
-                    32.0
-                } else {
-                    (fixed + name_width).min(chip_budget)
-                };
-                let chip_rect = Rect::from_min_size(
-                    Pos2::new(send_rect.left() - 6.0 - total, bar_top + 1.0),
-                    Vec2::new(total, 28.0),
-                );
-                // While the picker is open the mark and name fall away, so the chip's interactive
-                // area shrinks to the still-present tail. The vacated rectangle is inert; the
-                // popup's outside-click handling below still closes from anywhere beyond the
-                // full chip.
-                let text_x = chip_rect.left() + 29.0;
-                let tail_x = text_x + name_width + 5.0;
-                let active_rect = model_chip_hit_rect(chip_rect, tail_x, compact, picker_open);
-                let chip_response = ui
-                    .interact(active_rect, Id::unique("composer-model-chip"), Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text(if picker_open {
+            let name_width = name_galley.as_ref().map_or(0.0, |galley| galley.size().x);
+            let total = if compact {
+                32.0
+            } else {
+                (fixed + name_width).min(chip_budget)
+            };
+            let chip_rect = Rect::from_min_size(
+                Pos2::new(send_rect.left() - 6.0 - total, bar_top + 1.0),
+                Vec2::new(total, 28.0),
+            );
+            // When the label fades away, only the visible picker tail remains interactive.
+            let text_x = chip_rect.left() + 29.0;
+            let tail_x = text_x + name_width + 5.0;
+            let active_rect = model_chip_hit_rect(chip_rect, tail_x, compact, picker_open);
+            let chip_response = ui
+                .interact(active_rect, Id::unique("composer-model-chip"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_ui(|ui| {
+                    ui.label(if picker_open {
                         hide_text.to_owned()
+                    } else if !chip.available {
+                        format!(
+                            "{}: {}/{} — {}",
+                            t(language, "Unavailable", "不可用"),
+                            chip.provider,
+                            chip.model,
+                            t(language, "choose another model", "请选择其他模型"),
+                        )
                     } else {
                         match chip.effort.as_deref() {
                             Some(effort) => format!("{} · {}", chip.label, effort),
                             None => chip.label.clone(),
                         }
                     });
-                let hovered = chip_response.hovered() || chip_response.has_focus();
-                let hover = motion::hover(&ctx, chip_response.id.with("hover"), hovered);
-                let press = motion::hover(
-                    &ctx,
-                    chip_response.id.with("press"),
-                    chip_response.is_pointer_button_down_on(),
+                });
+            let hovered = chip_response.hovered() || chip_response.has_focus();
+            let hover = motion::hover(&ctx, chip_response.id.with("hover"), hovered);
+            let press = motion::hover(
+                &ctx,
+                chip_response.id.with("press"),
+                chip_response.is_pointer_button_down_on(),
+            );
+            let emphasis = hover.max(press);
+            let content_emphasis = if picker_open { 0.0 } else { emphasis };
+            let name_color = model_chip_color(palette.ink, palette.accent, content_emphasis);
+            let tail_base = if picker_open { palette.ink } else { palette.muted };
+            let tail_color = model_chip_color(tail_base, palette.accent, emphasis);
+            let chevron_color = model_chip_color(palette.faint, palette.accent, emphasis);
+            // An unresolved saved model is painted in the warning tint so the chip reads as
+            // "choose a model", not as a working selection.
+            let name_color = if chip.available { name_color } else { palette.violet };
+            // Hover is a tinted highlight rather than a rounded hover plate.
+            if chip_response.has_focus() {
+                let radius = barehand_ui::theme::control_radius(active_rect.height());
+                painter.rect_stroke(
+                    active_rect.expand(2.0),
+                    radius + 2.0,
+                    Stroke::new(1.5, palette.accent),
+                    StrokeKind::Inside,
                 );
-                let emphasis = hover.max(press);
-                let content_emphasis = if picker_open { 0.0 } else { emphasis };
-                let name_color = model_chip_color(palette.ink, palette.accent, content_emphasis);
-                let tail_base = if picker_open { palette.ink } else { palette.muted };
-                let tail_color = model_chip_color(tail_base, palette.accent, emphasis);
-                let chevron_color = model_chip_color(palette.faint, palette.accent, emphasis);
-                // Hover is a tinted highlight rather than a rounded hover plate.
-                if chip_response.has_focus() {
-                    let radius = barehand_ui::theme::control_radius(active_rect.height());
-                    painter.rect_stroke(
-                        active_rect.expand(2.0),
-                        radius + 2.0,
-                        Stroke::new(1.5, palette.accent),
-                        StrokeKind::Inside,
-                    );
-                }
-                if chip_response.clicked() && !modal_open {
-                    if self.model_picker_open {
-                        self.commit_pending_picker_model();
-                        self.model_picker_open = false;
-                        self.focus_composer = true;
-                    } else {
-                        self.pending_picker_model = None;
-                        self.model_picker_open = true;
-                        self.model_search.clear();
-                        self.model_search_focus = true;
-                        self.refresh_auth_models(false);
-                    }
-                }
-                let chip_open = motion::fraction_with(
-                    &ctx,
-                    Id::unique("composer-model-chip-open"),
-                    if self.model_picker_open { 1.0 } else { 0.0 },
-                    MODEL_CHIP_ANIM_SECONDS,
-                );
-                let fall = (card_rect.bottom() - chip_rect.top() + 30.0).max(36.0);
-                let (icon_drop, name_drop, name_swing) = if compact {
-                    (0.0, 0.0, 0.0)
+            }
+            if chip_response.clicked() && !modal_open {
+                if self.model_picker_open {
+                    self.commit_pending_picker_model();
+                    self.model_picker_open = false;
+                    self.focus_composer = true;
                 } else {
-                    (
-                        fall * model_chip_drop(chip_open, MODEL_CHIP_ICON_START, 2.0),
-                        fall * model_chip_drop(chip_open, MODEL_CHIP_NAME_START, 2.3),
-                        model_chip_swing(chip_open, MODEL_CHIP_NAME_START, -4.0),
-                    )
-                };
-                // The content falls inside the composer and is clipped by its bottom edge; the
-                // button stays as the anchor for the open picker and the chevron remains visible.
-                let content_clip = Rect::from_min_max(
-                    Pos2::new(chip_rect.left(), chip_rect.top()),
-                    Pos2::new(chip_rect.right(), card_rect.bottom()),
+                    self.pending_picker_model = None;
+                    self.model_picker_open = true;
+                    self.model_search.clear();
+                    self.model_search_focus = true;
+                    self.refresh_auth_models(None);
+                }
+            }
+            let chip_open = motion::fraction_with(
+                &ctx,
+                Id::unique("composer-model-chip-open"),
+                if self.model_picker_open { 1.0 } else { 0.0 },
+                motion::MODEL_CHIP_SECONDS,
+            );
+            let fall = (card_rect.bottom() - chip_rect.top() + 30.0).max(36.0);
+            let (icon_drop, name_drop, name_swing) = if compact {
+                (0.0, 0.0, 0.0)
+            } else {
+                (
+                    fall * motion::model_chip_drop(chip_open, motion::MODEL_CHIP_ICON_START, 2.0),
+                    fall * motion::model_chip_drop(chip_open, motion::MODEL_CHIP_NAME_START, 2.3),
+                    motion::model_chip_swing(chip_open, motion::MODEL_CHIP_NAME_START, -4.0),
                 )
-                .intersect(ui.clip_rect());
-                let falling_painter = painter.with_clip_rect(content_clip);
-                let mark_rect = Rect::from_center_size(
-                    Pos2::new(chip_rect.left() + 9.0 + 7.0, chip_rect.center().y + icon_drop),
-                    Vec2::splat(14.0),
+            };
+            // The content falls inside the composer and is clipped by its bottom edge; the
+            // button stays as the anchor for the open picker and the chevron remains visible.
+            let content_clip = Rect::from_min_max(
+                Pos2::new(chip_rect.left(), chip_rect.top()),
+                Pos2::new(chip_rect.right(), card_rect.bottom()),
+            )
+            .intersect(ui.clip_rect());
+            let falling_painter = painter.with_clip_rect(content_clip);
+            let mark_rect = Rect::from_center_size(
+                Pos2::new(chip_rect.left() + 9.0 + 7.0, chip_rect.center().y + icon_drop),
+                Vec2::splat(14.0),
+            );
+            if let Some(mark) = chip.mark {
+                self.icons
+                    .paint_mark(&ctx, &falling_painter, mark, mark_rect, name_color);
+            } else {
+                falling_painter.circle_filled(mark_rect.center(), 7.0, palette.fill_strong);
+                let letter = line(
+                    &ctx,
+                    &chip.initial,
+                    FontId::new(9.0, fonts::named(fonts::SEMIBOLD)),
+                    name_color,
                 );
-                let mark = model_picker::model_mark(&chip.model, &chip.label)
-                    .map(|mark| (mark, name_color))
-                    .or_else(|| service_mark(&chip.provider, &palette).map(|(mark, _)| (mark, name_color)));
-                if let Some((mark, color)) = mark {
-                    self.icons.paint_mark(&ctx, &falling_painter, mark, mark_rect, color);
-                } else {
-                    falling_painter.circle_filled(mark_rect.center(), 7.0, palette.fill_strong);
-                    let letter = line(
-                        &ctx,
-                        &chip.initial,
-                        FontId::new(9.0, fonts::named(fonts::SEMIBOLD)),
+                falling_painter.galley(
+                    Pos2::new(
+                        mark_rect.center().x - letter.size().x * 0.5,
+                        mark_rect.center().y - letter.size().y * 0.5,
+                    ),
+                    letter,
+                    Color32::PLACEHOLDER,
+                );
+            }
+            if !compact {
+                let words_right = chip_rect.right() - 28.0;
+                let clip = Rect::from_min_max(
+                    Pos2::new(text_x, chip_rect.top()),
+                    Pos2::new(words_right, card_rect.bottom()),
+                );
+                let text_painter = painter.with_clip_rect(clip.intersect(ui.clip_rect()));
+                if let Some(galley) = name_galley.as_ref() {
+                    text_painter.galley_with_override_text_color(
+                        widgets::midline_centered_top(galley, text_x + name_swing, chip_rect.center().y + name_drop),
+                        galley.clone(),
                         name_color,
                     );
-                    falling_painter.galley(
-                        Pos2::new(
-                            mark_rect.center().x - letter.size().x * 0.5,
-                            mark_rect.center().y - letter.size().y * 0.5,
-                        ),
-                        letter,
-                        Color32::PLACEHOLDER,
+                }
+                let tail_label = model_chip_tail_label(picker_open, effort_text, hide_text);
+                let tail_galley = if tail_label.is_empty() {
+                    None
+                } else if picker_open {
+                    hide_galley.as_ref()
+                } else {
+                    effort_galley.as_ref()
+                };
+                if let Some(galley) = tail_galley {
+                    text_painter.galley_with_override_text_color(
+                        widgets::midline_centered_top(galley, tail_x, chip_rect.center().y),
+                        galley.clone(),
+                        tail_color,
                     );
                 }
-                if !compact {
-                    let words_right = chip_rect.right() - 28.0;
-                    let clip = Rect::from_min_max(
-                        Pos2::new(text_x, chip_rect.top()),
-                        Pos2::new(words_right, card_rect.bottom()),
-                    );
-                    let text_painter = painter.with_clip_rect(clip.intersect(ui.clip_rect()));
-                    if let Some(galley) = name_galley.as_ref() {
-                        text_painter.galley_with_override_text_color(
-                            widgets::midline_centered_top(
-                                galley,
-                                text_x + name_swing,
-                                chip_rect.center().y + name_drop,
-                            ),
-                            galley.clone(),
-                            name_color,
-                        );
-                    }
-                    let tail_label = model_chip_tail_label(picker_open, effort_text.as_deref(), hide_text);
-                    let tail_galley = if tail_label.is_empty() {
-                        None
-                    } else if picker_open {
-                        hide_galley.as_ref()
+                self.icons.paint_rotated(
+                    &ctx,
+                    &painter,
+                    "up",
+                    Rect::from_center_size(
+                        Pos2::new(chip_rect.right() - 16.0, chip_rect.center().y),
+                        Vec2::splat(14.0),
+                    ),
+                    chevron_color,
+                    motion::model_chip_chevron(chip_open),
+                );
+            }
+            if (self.model_picker_open || self.picker_catalogue.is_some()) && !modal_open {
+                let picker_open = self.model_picker_open;
+                let mut search = std::mem::take(&mut self.model_search);
+                let mut focus_search = std::mem::take(&mut self.model_search_focus);
+                let (models, mut filter) = self
+                    .picker_catalogue
+                    .take()
+                    .unwrap_or_else(|| (self.picker_models(), model_picker::Filter::default()));
+                let (current_provider, current_model, offered_efforts, current_effort) =
+                    if let Some(pending) = self.pending_picker_model.as_ref() {
+                        let offered = models
+                            .iter()
+                            .find(|model| model.provider == pending.provider && model.model_id == pending.model)
+                            .map(|model| model.efforts.as_slice())
+                            .unwrap_or_default();
+                        (
+                            pending.provider.as_str(),
+                            pending.model.as_str(),
+                            offered,
+                            pending.effort.as_deref(),
+                        )
                     } else {
-                        effort_galley.as_ref()
-                    };
-                    if let Some(galley) = tail_galley {
-                        text_painter.galley_with_override_text_color(
-                            widgets::midline_centered_top(galley, tail_x, chip_rect.center().y),
-                            galley.clone(),
-                            tail_color,
-                        );
-                    }
-                    self.icons.paint_rotated(
-                        &ctx,
-                        &painter,
-                        "up",
-                        Rect::from_center_size(
-                            Pos2::new(chip_rect.right() - 16.0, chip_rect.center().y),
-                            Vec2::splat(14.0),
-                        ),
-                        chevron_color,
-                        model_chip_chevron(chip_open),
-                    );
-                }
-                if self.model_picker_open && !modal_open {
-                    let mut picker_open = self.model_picker_open;
-                    let mut search = std::mem::take(&mut self.model_search);
-                    let mut focus_search = std::mem::take(&mut self.model_search_focus);
-                    let models = self.picker_catalogue.take().unwrap_or_else(|| self.picker_models());
-                    let (current_provider, current_model, offered_efforts, current_effort) =
-                        if let Some(pending) = self.pending_picker_model.as_ref() {
-                            let offered = models
-                                .iter()
-                                .find(|model| model.provider == pending.provider && model.model_id == pending.model)
-                                .map(|model| model.efforts.as_slice())
-                                .unwrap_or_default();
-                            (
-                                pending.provider.as_str(),
-                                pending.model.as_str(),
-                                offered,
-                                pending.effort.as_deref(),
-                            )
-                        } else {
+                        // When the saved model no longer resolves, the picker starts with no
+                        // selection so the person picks a replacement explicitly.
+                        if chip.available {
                             (
                                 chip.provider.as_str(),
                                 chip.model.as_str(),
                                 chip.efforts.as_slice(),
                                 chip.effort.as_deref(),
                             )
-                        };
-                    let favorites = &self.ui_state.favorite_models;
-                    let recent = &self.ui_state.recent_models;
-                    let list_max = ((chip_rect.top() - 16.0) - 130.0).clamp(120.0, 340.0);
-                    let mut choice = None;
-                    let frame = egui::Frame::popup(ui.style())
-                        .fill(palette.raised)
-                        .stroke(Stroke::new(1.0, palette.hair))
-                        .corner_radius(10.0)
-                        .inner_margin(egui::Margin::same(6));
-                    let popup = egui::Popup::new(chip_response.id.with("popup"), ctx.clone(), chip_rect, ui.layer_id())
-                        .anchor_widget(chip_response.id)
-                        .align(egui::RectAlign::TOP_END)
-                        .gap(6.0)
-                        // The chip owns outside-click because the icon/name area is inert while
-                        // open; the popup itself should not treat a click there as dismissal.
-                        .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
-                        .open_bool(&mut picker_open)
-                        .width((ctx.content_rect().width() - 28.0).clamp(0.0, 340.0))
-                        .frame(frame)
-                        .layout(egui::Layout::top_down(egui::Align::Min))
-                        .show(|ui| {
-                            choice = model_picker::show(
-                                ui,
-                                palette,
-                                &mut self.icons,
-                                &models,
+                        } else {
+                            ("", "", [].as_slice(), None)
+                        }
+                    };
+                let favorites = &self.ui_state.favorite_models;
+                let recent = &self.ui_state.recent_models;
+                let list_max = ((chip_rect.top() - 16.0) - 130.0).clamp(120.0, 340.0);
+                let mut choice = None;
+                let mut visible = false;
+                // The shared dropdown measures once, then anchors both paint and input to
+                // this frame's height. A bottom-pivoted Area would use last frame's size.
+                let popup = super::dropdown::menu(
+                    ui,
+                    super::dropdown::MenuSpec::new(
+                        chip_response.id.with("popup"),
+                        chip_rect,
+                        340.0,
+                        egui::RectAlign::TOP_END,
+                    )
+                    .inset(6.0)
+                    .max_height(list_max + 130.0),
+                    picker_open,
+                    palette,
+                    |ui| {
+                        visible = true;
+                        choice = model_picker::show(
+                            ui,
+                            palette,
+                            &mut self.icons,
+                            model_picker::Menu {
+                                models: &models,
                                 favorites,
                                 recent,
-                                true,
-                                Some((current_provider, current_model)),
+                                filter: &mut filter,
+                                current: Some((current_provider, current_model)),
                                 offered_efforts,
                                 current_effort,
-                                &mut search,
-                                &mut focus_search,
-                                list_max,
-                            );
-                        });
-                    let popup_rect = popup.map(|shown| shown.response.rect);
-                    self.model_search = search;
-                    self.model_search_focus = focus_search;
-                    let made_choice = choice.is_some();
+                            },
+                            &mut search,
+                            &mut focus_search,
+                            list_max,
+                        );
+                    },
+                );
+                self.model_search = search;
+                self.model_search_focus = focus_search;
+                if picker_open {
                     if let Some(choice) = choice {
+                        let toggled = match choice {
+                            model_picker::PickerChoice::ToggleFavorite(index) => Some(index),
+                            _ => None,
+                        };
                         self.apply_picker_choice(choice, &models);
-                    }
-                    if made_choice {
-                        // A picker selection stages a value; it never doubles as the close gesture.
-                        picker_open = true;
-                    }
-                    if picker_open
-                        && !chip_response.clicked()
-                        && ctx.input(|input| input.pointer.any_click())
-                        && let Some(position) = ctx.input(|input| input.pointer.interact_pos())
-                        && !popup_rect.is_some_and(|rect| rect.contains(position))
-                        && !chip_rect.contains(position)
-                    {
-                        picker_open = false;
-                    }
-                    self.model_picker_open = picker_open;
-                    if picker_open {
-                        self.picker_catalogue = Some(models);
-                    } else {
-                        self.commit_pending_picker_model();
+                        if let Some(index) = toggled {
+                            filter.favorite_changed(
+                                &ctx,
+                                index,
+                                &models,
+                                &self.ui_state.favorite_models,
+                                &self.ui_state.recent_models,
+                            );
+                        }
+                    } else if popup.close {
+                        self.dismiss_model_picker();
                         self.focus_composer = true;
                     }
                 }
+                // Keep the same catalogue only through the dropdown's non-interactive exit.
+                self.picker_catalogue = visible.then_some((models, filter));
             }
+            self.model_chip = Some((key, chip));
         }
         if !chip_present {
-            self.model_picker_open = false;
-            self.pending_picker_model = None;
+            self.dismiss_model_picker();
         }
-        if !self.model_picker_open {
+        if !chip_present || modal_open {
             self.picker_catalogue = None;
         }
 
         let empty = self.composer.trim().is_empty() && self.composer_attachments.is_empty();
-        let importing = self.imports.pending(self.draft_id());
-        let can_send = running || (!empty && !importing);
+        let blocked = self.attachment_block();
+        let importing = blocked == Some(AttachmentBlock::Loading);
+        let preparing = !running && self.current_preparing();
+        let can_send = running || preparing || blocked == Some(AttachmentBlock::Retry) || (!empty && blocked.is_none());
         let send = ui.interact(
             send_rect,
             Id::unique("composer-send"),
@@ -11663,40 +8783,46 @@ impl App {
         let ink = mix(palette.raised, palette.bg, 0.28).lerp_to_gamma(palette.bg, ready);
         let radius = barehand_ui::theme::control_radius(send_rect.height());
         painter.rect_filled(send_rect, radius, fill);
-        if can_send && send.has_focus() {
-            painter.rect_stroke(
-                send_rect.expand(2.0),
-                radius + 2.0,
-                Stroke::new(1.5, palette.accent),
-                StrokeKind::Inside,
-            );
-        }
+        widgets::focus_ring(
+            ui,
+            send.id.with("focus"),
+            send_rect.expand(2.0),
+            radius + 2.0,
+            can_send && send.has_focus(),
+            palette,
+        );
         let send_icon = centered_square(send_rect, 16.0);
-        if running {
-            // FreeHand's `.round.stop svg.i`: a solid stop, not an outlined box, at the heavier
-            // stop weight. The kind of glyph changes with the state, so its paint does too.
+        // Blend all three faces with weights summing to one.
+        let stop_face = motion::toggle(&ctx, send.id.with("stop"), running);
+        // Running turns keep Stop. During preparation the ring itself cancels the send.
+        let import_face = motion::toggle(&ctx, send.id.with("importing"), (importing || preparing) && !running);
+        let send_face = (1.0 - stop_face - import_face).clamp(0.0, 1.0);
+        if send_face > 0.0 {
+            self.icons
+                .paint(&ctx, &painter, "send", send_icon, ink.gamma_multiply(send_face));
+        }
+        if stop_face > 0.0 {
             self.icons.paint_styled(
                 &ctx,
                 &painter,
                 "stop",
                 send_icon,
-                ink,
+                ink.gamma_multiply(stop_face),
                 GlyphStyle {
                     weight: Some(2.2),
                     fill: true,
                 },
             );
-        } else if importing {
-            egui::Spinner::new().color(palette.ink).paint_at(ui, send_icon);
-            send.clone()
-                .on_hover_text(t(language, "Preparing attachments…", "正在准备附件…"));
-        } else {
-            self.icons.paint(&ctx, &painter, "send", send_icon, ink);
+        }
+        if import_face > 0.0 {
+            paint_working_ring(&ctx, &painter, send_icon, ink.gamma_multiply(import_face), import_face);
         }
         if can_send {
             if send.clicked() {
                 if running {
-                    stop = true;
+                    self.stop_current();
+                } else if preparing {
+                    self.cancel_direct_prep();
                 } else {
                     submit = true;
                 }
@@ -11704,12 +8830,21 @@ impl App {
             send.on_hover_cursor(CursorIcon::PointingHand)
                 .on_hover_text(if running {
                     t(language, "Stop the turn (Esc)", "停止本轮（Esc）")
+                } else if preparing {
+                    t(language, "Preparing message… click to cancel", "正在准备消息…点击取消")
+                } else if let Some(reason) = blocked {
+                    reason.message(language)
                 } else {
                     t(language, "Send (Enter)", "发送（Enter）")
                 });
+        } else if let Some(reason) = blocked
+            && send.hovered()
+        {
+            send.on_hover_cursor(CursorIcon::Default)
+                .on_hover_text(reason.message(language));
         }
 
-        if enter_send {
+        if enter_send && !preparing {
             submit = true;
         }
 
@@ -11728,13 +8863,14 @@ impl App {
         let hint_side_running = self.current_side_chat().is_some_and(|chat| chat.is_running());
         let hint_side_empty = self.composer.trim().is_empty();
         let full = composer_hint_parts(language, running, hint_side_running, hint_side_empty, false);
-        let full_width = hint_parts_width(&ctx, &full, palette);
-        let parts = if full_width > card_rect.width() - 12.0 {
+        let full_width = hint_parts_width(&ctx, full, palette);
+        let compact = full_width > card_rect.width() - 12.0;
+        let parts = if compact {
             composer_hint_parts(language, running, hint_side_running, hint_side_empty, true)
         } else {
             full
         };
-        paint_hint_parts(
+        paint_composer_hint(
             &ctx,
             &painter.with_clip_rect(
                 Rect::from_min_max(
@@ -11744,14 +8880,17 @@ impl App {
                 .intersect(ui.clip_rect()),
             ),
             Pos2::new(card_rect.left() + 6.0, hint_top),
-            &parts,
+            parts,
             palette,
+            Id::unique(if compact {
+                "composer-hint-compact"
+            } else {
+                "composer-hint-full"
+            }),
         );
 
         if modal_open {
             // The settings sheet owns the keyboard and pointer while it is open.
-        } else if stop {
-            self.stop_current();
         } else if submit {
             self.send_current(&ctx);
         } else if side_send {
@@ -11773,8 +8912,6 @@ fn draw_attachment_tray(
 ) -> (Option<u64>, Option<u64>) {
     let mut removed = None;
     let mut opened = None;
-    let name_font = FontId::new(12.5, fonts::regular());
-    let small_font = FontId::new(11.0, fonts::regular());
     for item in &tray.files {
         let rect = item.rect.translate(origin.to_vec2());
         if !ui.is_rect_visible(rect) {
@@ -11782,15 +8919,16 @@ fn draw_attachment_tray(
         }
         let remove_rect;
         if item.card {
-            painter.rect_filled(rect, 12.0, palette.raised);
+            let card_radius = f32::from(barehand_ui::theme::INPUT_RADIUS);
+            painter.rect_filled(rect, card_radius, palette.raised);
             let mut caption_top = rect.top();
             if let Some((texture, texture_size)) = item.preview {
                 let preview_height = (rect.height() - TRAY_FILE_CARD_CAPTION).max(0.0);
                 if preview_height > 0.0 {
                     let preview_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), preview_height));
                     let corners = egui::CornerRadius {
-                        nw: 12,
-                        ne: 12,
+                        nw: barehand_ui::theme::INPUT_RADIUS,
+                        ne: barehand_ui::theme::INPUT_RADIUS,
                         sw: 0,
                         se: 0,
                     };
@@ -11836,36 +8974,31 @@ fn draw_attachment_tray(
                 Vec2::splat(24.0),
             );
             let name_x = caption.left() + 12.0 + 24.0 + 9.0;
-            let info_width = (remove_rect.left() - 9.0 - name_x).max(20.0);
-            let name = ellipsize_font(ctx, &item.name, name_font.clone(), info_width);
-            let name = line(ctx, &name, name_font.clone(), palette.ink);
-            let name_height = name.size().y;
-            let meta = ellipsize_font(ctx, &item.small, small_font.clone(), info_width);
-            let meta = line(ctx, &meta, small_font.clone(), palette.muted);
-            let total = name_height + 3.0 + meta.size().y;
+            let name_height = item.name.size().y;
+            let total = name_height + item.small.as_ref().map_or(0.0, |g| 3.0 + g.size().y);
             let top = caption.center().y - total * 0.5;
-            painter.galley(Pos2::new(name_x, top), name, Color32::PLACEHOLDER);
-            painter.galley(Pos2::new(name_x, top + name_height + 3.0), meta, Color32::PLACEHOLDER);
-            painter.rect_stroke(rect, 12.0, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
+            paint_galley(painter, Pos2::new(name_x, top), Arc::clone(&item.name));
+            if let Some(meta) = &item.small {
+                paint_galley(painter, Pos2::new(name_x, top + name_height + 3.0), Arc::clone(meta));
+            }
+            painter.rect_stroke(rect, card_radius, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
         } else {
-            painter.rect_filled(rect, 8.0, palette.side);
-            painter.rect_stroke(rect, 8.0, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
+            painter.rect_filled(rect, barehand_ui::theme::ROW_RADIUS, palette.side);
+            painter.rect_stroke(
+                rect,
+                barehand_ui::theme::ROW_RADIUS,
+                Stroke::new(1.0, palette.hair),
+                StrokeKind::Inside,
+            );
             let icon_rect =
                 Rect::from_center_size(Pos2::new(rect.left() + 10.0 + 8.0, rect.center().y), Vec2::splat(16.0));
             icons.paint(ctx, painter, "file", icon_rect, palette.muted);
             let name_x = rect.left() + 10.0 + 16.0 + 6.0;
-            let name = line(ctx, &item.name, name_font.clone(), palette.soft);
-            painter.galley(
-                barehand_ui::widgets::text_band_centered_top(&name, name_x, rect.center().y),
-                name.clone(),
-                Color32::PLACEHOLDER,
-            );
-            let small = line(ctx, &item.small, small_font.clone(), palette.muted);
-            painter.galley(
-                barehand_ui::widgets::text_band_centered_top(&small, name_x + name.size().x + 6.0, rect.center().y),
-                small,
-                Color32::PLACEHOLDER,
-            );
+            widgets::paint_galley_text_band_centered(painter, name_x, rect.center().y, Arc::clone(&item.name));
+            if let Some(small) = &item.small {
+                let small_x = name_x + item.name.size().x + 6.0;
+                widgets::paint_galley_text_band_centered(painter, small_x, rect.center().y, Arc::clone(small));
+            }
             remove_rect = Rect::from_min_size(
                 Pos2::new(rect.right() - 4.0 - 20.0, rect.center().y - 10.0),
                 Vec2::splat(20.0),
@@ -11878,15 +9011,13 @@ fn draw_attachment_tray(
                 Sense::click(),
             )
             .on_hover_cursor(CursorIcon::PointingHand);
-        if remove.hovered() {
-            painter.rect_filled(remove_rect, if item.card { 6.0 } else { 5.0 }, palette.hover);
-        }
+        let remove_color = widgets::paint_button(ui, remove_rect, &remove, widgets::ButtonKind::Quiet, palette);
         icons.paint(
             ctx,
             painter,
             "close",
             centered_square(remove_rect, if item.card { 13.0 } else { 12.0 }),
-            if remove.hovered() { palette.ink } else { palette.muted },
+            remove_color,
         );
         if remove.clicked() {
             removed = Some(item.id);
@@ -11900,14 +9031,19 @@ fn draw_attachment_tray(
         let open = ui
             .interact(rect, Id::unique(("attachment-image-open", item.id)), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
-        painter.rect_filled(rect, 10.0, palette.side);
-        painter.rect_stroke(rect, 10.0, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
+        let image_radius = f32::from(barehand_ui::theme::INPUT_RADIUS);
+        painter.rect_filled(rect, image_radius, palette.side);
+        painter.rect_stroke(rect, image_radius, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
         if item.texture_size.x > 0.0 && item.texture_size.y > 0.0 {
             let inner = rect.shrink(5.0);
             let scale = (inner.width() / item.texture_size.x).min(inner.height() / item.texture_size.y);
             let fit = Rect::from_center_size(inner.center(), item.texture_size * scale);
-            let shape = egui::epaint::RectShape::filled(fit, 6.0, Color32::WHITE)
-                .with_texture(item.texture, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)));
+            let shape = egui::epaint::RectShape::filled(
+                fit,
+                barehand_ui::theme::nested_radius(image_radius, 5.0),
+                Color32::WHITE,
+            )
+            .with_texture(item.texture, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)));
             painter.add(shape);
         }
         let remove_rect = Rect::from_min_size(
@@ -11921,19 +9057,28 @@ fn draw_attachment_tray(
                 Sense::click(),
             )
             .on_hover_cursor(CursorIcon::PointingHand);
-        painter.rect_filled(remove_rect, 6.0, palette.raised);
+        let remove_radius = barehand_ui::theme::control_radius(remove_rect.height());
+        let hover_t = motion::hover(ctx, remove.id.with("hover"), remove.hovered());
+        let press_t = motion::hover(ctx, remove.id.with("press"), remove.is_pointer_button_down_on());
+        let emphasis = hover_t.max(press_t);
+        // The badge is a small raised control over the thumbnail; it takes the same 0.96 press
+        // scale and ink emphasis as the shared painted buttons rather than only hovering.
+        let scale = 1.0 - 0.04 * press_t;
+        let visual = Rect::from_center_size(remove_rect.center(), remove_rect.size() * scale);
+        let radius = remove_radius * scale;
+        painter.rect_filled(visual, radius, palette.raised.lerp_to_gamma(palette.hover, press_t));
         painter.rect_stroke(
-            remove_rect,
-            6.0,
-            Stroke::new(1.0, if remove.hovered() { palette.faint } else { palette.hair }),
+            visual,
+            radius,
+            Stroke::new(1.0, palette.hair.lerp_to_gamma(palette.faint, emphasis)),
             StrokeKind::Inside,
         );
         icons.paint(
             ctx,
             painter,
             "close",
-            centered_square(remove_rect, 12.0),
-            if remove.hovered() { palette.ink } else { palette.muted },
+            centered_square(visual, 12.0),
+            palette.muted.lerp_to_gamma(palette.ink, emphasis),
         );
         if remove.clicked() {
             removed = Some(item.id);
@@ -11949,83 +9094,112 @@ fn centered_square(rect: Rect, size: f32) -> Rect {
     Rect::from_center_size(rect.center(), Vec2::splat(size))
 }
 
+/// Fraction of the ring the working indicator paints: a short arc that travels once per turn.
+const WORKING_RING_SWEEP: f32 = 0.7;
+
+/// The busy ring schedules frames only while visible and motion is enabled.
+fn paint_working_ring(ctx: &Context, painter: &egui::Painter, rect: Rect, color: Color32, opacity: f32) {
+    let opacity = opacity.clamp(0.0, 1.0);
+    if opacity <= 0.0 {
+        return;
+    }
+    let radius = (rect.width().min(rect.height()) * 0.5 - 1.0).max(1.0);
+    let center = rect.center();
+    let stroke = egui::Stroke::new(1.6, color.gamma_multiply(opacity));
+    let animating = motion::enabled(ctx);
+    if !animating {
+        painter.circle_stroke(center, radius, stroke);
+        return;
+    }
+    let turns = ctx.input(|input| input.time) * f64::from(1.0 / motion::WORKING_RING_SECONDS);
+    let turns = (turns - turns.floor()) as f32;
+    let start = turns * std::f32::consts::TAU;
+    let sweep = WORKING_RING_SWEEP * std::f32::consts::TAU;
+    // Sample the arc into a short polyline; 20 segments is smooth at this glyph size and uses
+    // no new dependency.
+    let steps = 20usize;
+    let mut points = Vec::with_capacity(steps + 1);
+    for step in 0..=steps {
+        let angle = start + sweep * step as f32 / steps as f32;
+        points.push(Pos2::new(
+            center.x + radius * angle.cos(),
+            center.y + radius * angle.sin(),
+        ));
+    }
+    painter.add(egui::Shape::line(points, stroke));
+    ctx.request_repaint();
+}
+
 /// Air between a key chip and the words around it, so a chip never reads as part of a word.
 const HINT_CHIP_GAP: f32 = 5.0;
 
+#[derive(Clone, Copy)]
 struct HintPart {
-    text: String,
+    text: &'static str,
     code: bool,
 }
 
-fn hint_text(text: impl Into<String>) -> HintPart {
-    HintPart {
-        text: text.into(),
-        code: false,
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SideHint {
+    Hidden,
+    Send,
+    Running,
+    Stop,
 }
 
-fn hint_key(text: impl Into<String>) -> HintPart {
-    HintPart {
-        text: text.into(),
-        code: true,
-    }
-}
-
-fn composer_hint_parts(
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HintRow {
     language: Language,
     running: bool,
-    side_running: bool,
-    side_empty: bool,
-    short: bool,
-) -> Vec<HintPart> {
-    let separator = || hint_text("·");
-    if short {
-        return if running {
-            vec![
-                hint_key("Enter"),
-                hint_text(t(language, "Queue", "排队")),
-                separator(),
-                hint_key("Esc"),
-                hint_text(t(language, "Stop", "停止")),
-            ]
-        } else {
-            vec![
-                hint_key("Enter"),
-                hint_text(t(language, "Send", "发送")),
-                separator(),
-                hint_key("Shift+Enter"),
-                hint_text(t(language, "New Line", "换行")),
-            ]
-        };
-    }
-    let mut parts = if running {
-        vec![hint_key("Enter"), hint_text(t(language, "Queue", "排队")), separator()]
-    } else {
-        vec![hint_key("Enter"), hint_text(t(language, "Send", "发送")), separator()]
-    };
-    if side_running {
-        if side_empty {
-            parts.push(hint_key("Ctrl+Enter"));
-            parts.push(hint_text(t(language, "Stop Side Chat", "停止过问")));
-        } else {
-            parts.push(hint_text(t(language, "Side Chat running", "过问运行中")));
-        }
-    } else {
-        parts.push(hint_key("Ctrl+Enter"));
-        parts.push(hint_text(t(language, "Side Send", "过问")));
-    }
-    parts.push(separator());
-    if running {
-        parts.push(hint_key("Esc"));
-        parts.push(hint_text(t(language, "Stop", "停止")));
-    } else {
-        parts.push(hint_key("Shift+Enter"));
-        parts.push(hint_text(t(language, "New Line", "换行")));
-    }
-    parts
+    side: SideHint,
 }
 
-fn hint_parts_width(ctx: &Context, parts: &[HintPart], palette: Palette) -> f32 {
+fn composer_hint_parts(language: Language, running: bool, side_running: bool, empty: bool, short: bool) -> HintRow {
+    let side = match (short, side_running, empty) {
+        (true, _, _) => SideHint::Hidden,
+        (_, false, _) => SideHint::Send,
+        (_, _, true) => SideHint::Stop,
+        _ => SideHint::Running,
+    };
+    HintRow {
+        language,
+        running,
+        side,
+    }
+}
+
+impl HintRow {
+    fn iter(self) -> impl Iterator<Item = HintPart> {
+        let text = |text| HintPart { text, code: false };
+        let key = |text| HintPart { text, code: true };
+        let lang = self.language;
+        let (send, shortcut, verb) = if self.running {
+            (t(lang, "Queue", "排队"), "Esc", t(lang, "Stop", "停止"))
+        } else {
+            (t(lang, "Send", "发送"), "Shift+Enter", t(lang, "New Line", "换行"))
+        };
+        let side = match self.side {
+            SideHint::Hidden => None,
+            SideHint::Send => Some(t(lang, "Side Send", "过问")),
+            SideHint::Running => Some(t(lang, "Side Chat running", "过问运行中")),
+            SideHint::Stop => Some(t(lang, "Stop Side Chat", "停止过问")),
+        };
+        [
+            Some(key("Enter")),
+            Some(text(send)),
+            Some(text("·")),
+            matches!(self.side, SideHint::Send | SideHint::Stop).then(|| key("Ctrl+Enter")),
+            side.map(text),
+            side.map(|_| text("·")),
+            Some(key(shortcut)),
+            Some(text(verb)),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+fn hint_parts_width(ctx: &Context, parts: HintRow, palette: Palette) -> f32 {
     let body = FontId::new(11.5, fonts::regular());
     let code = FontId::new(10.5, fonts::named(fonts::INLINE_MONO));
     let mut width = 0.0;
@@ -12035,43 +9209,138 @@ fn hint_parts_width(ctx: &Context, parts: &[HintPart], palette: Palette) -> f32 
         }
         if part.code {
             width += barehand_ui::widgets::inline_code_width(
-                line(ctx, &part.text, code.clone(), palette.faint).size().x,
+                line(ctx, part.text, code.clone(), palette.faint).size().x,
                 code.size,
             );
         } else {
-            width += line(ctx, &part.text, body.clone(), palette.faint).size().x;
+            width += line(ctx, part.text, body.clone(), palette.faint).size().x;
         }
     }
     width
 }
 
-fn paint_hint_parts(ctx: &Context, painter: &egui::Painter, pos: Pos2, parts: &[HintPart], palette: Palette) {
+/// Treat the keycaps, labels and separators as one row for both placement and fading.
+fn paint_hint_parts_faded(
+    ctx: &Context,
+    painter: &egui::Painter,
+    pos: Pos2,
+    parts: HintRow,
+    palette: Palette,
+    opacity: f32,
+) {
+    let opacity = opacity.clamp(0.0, 1.0);
+    if opacity <= 0.0 {
+        return;
+    }
     let body = FontId::new(11.5, fonts::regular());
     let code = FontId::new(10.5, fonts::named(fonts::INLINE_MONO));
+    use egui::emath::GuiRounding as _;
     let body_probe = line(ctx, "Ag", body.clone(), palette.faint);
-    let line_center = pos.y + barehand_ui::widgets::midline_center(&body_probe);
+    let scale = body_probe.pixels_per_point;
+    let line_center = (pos.y + widgets::midline_center(&body_probe)).round_to_pixels(scale);
+    let mut key_baseline = None;
+    let mut words = painter.clone();
+    words.multiply_opacity(opacity);
     let mut x = pos.x;
     for (index, part) in parts.iter().enumerate() {
         if index > 0 {
             x += HINT_CHIP_GAP;
         }
         if part.code {
-            let width = barehand_ui::widgets::paint_inline_code(
-                painter,
-                x,
-                line_center,
-                &part.text,
-                code.clone(),
-                palette.soft,
-                palette.fill_strong,
-            );
-            x += width;
+            // Every variant starts with Enter. Its cap height sets one baseline so that
+            // adding Ctrl or Shift never moves the same letters to a different pixel row.
+            let galley = line(ctx, part.text, code.clone(), palette.soft);
+            let baseline = *key_baseline.get_or_insert_with(|| {
+                line_center
+                    + (widgets::galley_baseline(&galley) - widgets::label_body_center(&galley)).round_to_pixels(scale)
+            });
+            x += widgets::paint_inline_code(&words, x, line_center, baseline, galley, palette.fill_strong);
         } else {
-            let galley = line(ctx, &part.text, body.clone(), palette.faint);
-            barehand_ui::widgets::paint_galley_midline_centered(painter, x, line_center, galley.clone());
+            let galley = line(ctx, part.text, body.clone(), palette.faint);
+            // On a half-pixel tie, keep Latin ascenders on the same side of the axis as
+            // the key legends. Fallback faces and separators use their own visible body.
+            let origin = if part.text.is_ascii() {
+                Pos2::new(
+                    x,
+                    line_center - widgets::label_body_center(&galley).round_to_pixels(scale),
+                )
+            } else {
+                widgets::label_body_top(&galley, x, line_center)
+            };
             x += galley.size().x;
+            paint_galley(&words, origin, galley);
         }
     }
+}
+
+/// The row being replaced by a later hint state or width variant, and when it started leaving.
+#[derive(Clone)]
+struct OutgoingHint {
+    parts: HintRow,
+    started: f64,
+    /// The opacity the row was painted at when it started leaving. An entrance that is
+    /// interrupted continues from there instead of flashing back to full strength.
+    from: f32,
+}
+
+/// Remembers which hint row and state the composer last painted, plus the outgoing row while it
+/// is fading out, so a variant (full/compact) or state (running, side-chat) change crossfades.
+#[derive(Clone)]
+struct HintState {
+    row: Id,
+    state: (bool, u8, bool),
+    parts: HintRow,
+    /// Every row still leaving, oldest first, so an interrupted crossfade keeps each of them.
+    outgoing: Vec<OutgoingHint>,
+}
+
+/// Move outgoing rows through the transition. A second change during a fade
+/// starts at the current opacity, not at full strength.
+fn paint_composer_hint(ctx: &Context, painter: &egui::Painter, pos: Pos2, parts: HintRow, palette: Palette, row: Id) {
+    let id = Id::unique("composer-hint-state");
+    if !motion::enabled(ctx) {
+        ctx.data_mut(|data| data.remove::<Option<HintState>>(id));
+        paint_hint_parts_faded(ctx, painter, pos, parts, palette, 1.0);
+        return;
+    }
+    let now = ctx.input(|input| input.time);
+    let state = (parts.running, parts.side as u8, parts.language == Language::Chinese);
+    let previous = ctx.data_mut(|data| data.get_temp_mut_or_default::<Option<HintState>>(id).take());
+    let mut outgoing = Vec::new();
+    if let Some(shown) = previous {
+        outgoing = shown.outgoing;
+        if shown.row != row || shown.parts != parts {
+            let from = motion::Entrance::swift(shown.row.with(("hint-state", shown.state))).opacity(ctx);
+            outgoing.push(OutgoingHint {
+                parts: shown.parts,
+                started: now,
+                from,
+            });
+        }
+    }
+    let entering = motion::Entrance::swift(row.with(("hint-state", state))).opacity(ctx);
+    let mut leaving = false;
+    for row in &outgoing {
+        let out = row.from
+            * (1.0 - motion::ease(((now - row.started) / f64::from(motion::ENTER_SECONDS)).clamp(0.0, 1.0) as f32));
+        if out > 0.0 {
+            paint_hint_parts_faded(ctx, painter, pos, row.parts, palette, out);
+            leaving = true;
+        }
+    }
+    paint_hint_parts_faded(ctx, painter, pos, parts, palette, entering);
+    if leaving || entering < 1.0 {
+        ctx.request_repaint();
+    }
+    outgoing.retain(|row| now - row.started < f64::from(motion::ENTER_SECONDS));
+    ctx.data_mut(|data| {
+        *data.get_temp_mut_or_default::<Option<HintState>>(id) = Some(HintState {
+            row,
+            state,
+            parts,
+            outgoing,
+        });
+    });
 }
 
 fn sidebar_session_height(density: Density) -> f32 {
@@ -12165,11 +9434,17 @@ fn apply_history_delta(
     delta: conversation::JournalDelta,
 ) {
     for persisted in &delta.appended {
-        if let ConvItem::User { text, images, ts, .. } = persisted
+        if let ConvItem::User {
+            text,
+            images,
+            audio,
+            ts,
+            ..
+        } = persisted
             && let Some(index) = optimistic.iter().position(|item| {
                 matches!(item,
-                ConvItem::User { text: pending, images: pending_images, ts: sent, .. }
-                    if pending == text && pending_images == images && ts >= sent)
+                ConvItem::User { text: pending, images: pending_images, audio: pending_audio, ts: sent, .. }
+                    if pending == text && pending_images == images && pending_audio == audio && ts >= sent)
             })
         {
             optimistic.remove(index);
@@ -12198,34 +9473,6 @@ fn refresh_find_snapshot(find: &mut find::State, source: &mut Weak<Vec<ConvItem>
     find.refresh_budgeted(items, FIND_ROWS_PER_FRAME)
 }
 
-fn update_session_index(sessions: &mut Vec<SessionMeta>, meta: SessionMeta) {
-    sessions.retain(|session| session.id != meta.id);
-    if !meta.archived {
-        sessions.push(meta);
-    }
-    sessions.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| b.updated.total_cmp(&a.updated)));
-}
-
-fn sort_sidebar_sessions(rows: &mut [SidebarSession]) {
-    rows.sort_by(|a, b| {
-        let rank = |row: &SidebarSession| {
-            if row.busy {
-                0
-            } else if row.unread {
-                1
-            } else if row.draft {
-                2
-            } else {
-                3
-            }
-        };
-        rank(a)
-            .cmp(&rank(b))
-            .then_with(|| b.pinned.cmp(&a.pinned))
-            .then_with(|| b.updated.total_cmp(&a.updated))
-    });
-}
-
 fn sidebar_page_key(kind: PageKind) -> &'static str {
     match kind {
         PageKind::Conversations => "conversations",
@@ -12246,47 +9493,56 @@ fn sidebar_session_row_id(id: &str) -> Id {
     Id::unique(("session-row", id))
 }
 
-/// Resolve the full group behind a history page. Search runs before the 60-row render slice, so a
-/// title on a page that has not been appended yet still matches. Projects and conversations use
-/// the same non-pinned groups the compact sidebar draws.
+/// Search the full group before slicing a history page.
 fn sidebar_history_matches(
     rows: &SidebarRows,
     kind: PageKind,
     project: Option<&str>,
     query: &str,
-) -> Option<(Vec<String>, usize)> {
-    match kind {
-        PageKind::Conversations => Some((
-            sidebar_history::filter_history_ids_iter(
-                rows.loose.iter().map(|row| (row.id.as_str(), row.title.as_str())),
-                query,
-            ),
-            rows.loose.len(),
-        )),
-        PageKind::Sessions => {
-            let index = rows
-                .projects
+    labels: &crate::ui_state::UiState,
+) -> Option<(Vec<usize>, usize)> {
+    if kind == PageKind::Projects {
+        let needle = query.trim().to_lowercase();
+        return Some((
+            rows.projects
                 .iter()
-                .position(|candidate| Some(candidate.path.as_str()) == project)?;
-            let group = &rows.project_rows[index];
-            Some((
-                sidebar_history::filter_history_ids_iter(
-                    group.iter().map(|row| (row.id.as_str(), row.title.as_str())),
-                    query,
-                ),
-                group.len(),
-            ))
-        }
-        PageKind::Projects => Some((
-            sidebar_history::filter_history_ids_iter(
-                rows.projects
-                    .iter()
-                    .map(|project| (project.path.as_str(), project.name.as_str())),
-                query,
-            ),
+                .enumerate()
+                .filter_map(|(i, p)| labels.matches_project(p, &needle).then_some(i))
+                .collect(),
             rows.projects.len(),
-        )),
+        ));
     }
+    let group = rows.history_sessions(kind, project)?;
+    Some((
+        sidebar_history::filter_indices(group.iter().map(|row| row.title.as_str()), query),
+        group.len(),
+    ))
+}
+
+fn first_history_match(
+    rows: &SidebarRows,
+    kind: PageKind,
+    project: Option<&str>,
+    query: &str,
+    labels: &crate::ui_state::UiState,
+) -> HistoryRowActions {
+    let query = query.trim().to_lowercase();
+    let mut actions = HistoryRowActions::default();
+    if kind == PageKind::Projects {
+        if let Some(project) = rows.projects.iter().find(|p| labels.matches_project(p, &query)) {
+            actions.browse = Some((
+                PageKind::Sessions,
+                Some(project.path.clone()),
+                FocusToken::Project(project.path.clone()),
+            ));
+        }
+    } else if let Some(group) = rows.history_sessions(kind, project) {
+        actions.open = group
+            .iter()
+            .find(|row| super::search::contains_lower(&row.title, &query))
+            .map(|row| row.id.clone());
+    }
+    actions
 }
 
 fn sidebar_view_all_label(language: Language, kind: PageKind) -> &'static str {
@@ -12317,28 +9573,8 @@ fn sidebar_history_period_label(language: Language, period: sidebar_history::His
     }
 }
 
-/// The latest IME preedit event decides whether Escape belongs to the IME or to the history page.
-fn sidebar_ime_preedit(ctx: &Context) -> Option<bool> {
-    ctx.input(|input| {
-        input.events.iter().rev().find_map(|event| match event {
-            egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => Some(!text.is_empty()),
-            egui::Event::Ime(egui::ImeEvent::Commit(_) | egui::ImeEvent::DeleteSurrounding { .. }) => Some(false),
-            _ => None,
-        })
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn paint_history_period(
-    ui: &Ui,
-    ctx: &Context,
-    painter: &egui::Painter,
-    x: f32,
-    width: f32,
-    y: &mut f32,
-    text: &str,
-    palette: Palette,
-) {
+fn paint_history_period(canvas: &SidebarCanvas<'_>, y: &mut f32, text: &str, palette: Palette) {
+    let (ui, ctx, painter, x, width) = (&*canvas.ui, canvas.ctx, canvas.painter, canvas.x, canvas.width);
     let line_h = 11.5 * BODY_LINE;
     let head = Rect::from_min_size(Pos2::new(x, *y), Vec2::new(width, SIDEBAR_HISTORY_PERIOD_HEIGHT));
     if ui.is_rect_visible(head) {
@@ -12366,18 +9602,20 @@ fn conversations_activity(rows: &[SidebarSession]) -> (usize, usize) {
     (working, fresh)
 }
 
-fn relative_when(age: f64) -> String {
-    if age < 60.0 {
-        "now".into()
-    } else if age < 3600.0 {
-        format!("{}m", (age / 60.0).floor() as u64)
-    } else if age < 86_400.0 {
-        format!("{}h", (age / 3600.0).floor() as u64)
-    } else if age < 604_800.0 {
-        format!("{}d", (age / 86_400.0).floor() as u64)
-    } else {
-        format!("{}w", (age / 604_800.0).floor() as u64)
+fn relative_when(age: f64, language: Language) -> std::borrow::Cow<'static, str> {
+    if age < 60.0 || !age.is_finite() {
+        return t(language, "now", "刚刚").into();
     }
+    let (unit, suffix) = if age < 3600.0 {
+        (60.0, t(language, "m", "分钟"))
+    } else if age < 86_400.0 {
+        (3600.0, t(language, "h", "小时"))
+    } else if age < 604_800.0 {
+        (86_400.0, t(language, "d", "天"))
+    } else {
+        (604_800.0, t(language, "w", "周"))
+    };
+    format!("{}{suffix}", (age / unit) as u64).into()
 }
 
 pub(super) fn ellipsize_font(ctx: &Context, text: &str, font: FontId, width: f32) -> String {
@@ -12394,11 +9632,6 @@ pub(super) fn ellipsize_font(ctx: &Context, text: &str, font: FontId, width: f32
         .collect()
 }
 
-fn normalized_effort(value: String) -> Option<String> {
-    let value = value.trim().to_owned();
-    if value.is_empty() { None } else { Some(value) }
-}
-
 /// The byte offset of character `index`, clamped to the end of the string.
 fn char_offset(text: &str, index: usize) -> Option<usize> {
     text.char_indices()
@@ -12407,35 +9640,42 @@ fn char_offset(text: &str, index: usize) -> Option<usize> {
         .nth(index)
 }
 
-/// Pick the closest effort a new model still takes, preferring a higher level on a tie.
-fn fit_effort(current: Option<String>, offered: &[String]) -> Option<String> {
-    barehand_core::models::fit_effort_choice(current.as_deref(), offered)
+/// The undo point egui's own undoer is fed for `text`: the selection and the text.
+fn editor_undo_point(state: &egui::text_edit::TextEditState, text: &str) -> (egui::text::CCursorRange, String) {
+    let range = state
+        .cursor
+        .char_range()
+        .unwrap_or_else(|| egui::text::CCursorRange::one(egui::text::CCursor::new(text.chars().count())));
+    (range, text.to_owned())
 }
 
-const MODEL_CHIP_ANIM_SECONDS: f32 = 0.44;
-const MODEL_CHIP_FALL_SPAN: f32 = 0.62;
-const MODEL_CHIP_ICON_START: f32 = 0.0;
-const MODEL_CHIP_NAME_START: f32 = 0.14;
-
-/// One element's normalized progress in the chip's open/close choreography. The staggered starts
-/// make the icon and name leave the pill in sequence instead of as one block. The effort label
-/// stays put and becomes `Hide` in place.
-fn model_chip_stage(progress: f32, start: f32) -> f32 {
-    ((progress.clamp(0.0, 1.0) - start) / MODEL_CHIP_FALL_SPAN).clamp(0.0, 1.0)
+/// Whether the text edit `id` has an undo or a redo step to take.
+fn editor_history(ctx: &Context, id: Id, text: &str) -> (bool, bool) {
+    let Some(state) = egui::text_edit::TextEditState::load(ctx, id) else {
+        return (false, false);
+    };
+    let point = editor_undo_point(&state, text);
+    let undoer = state.undoer();
+    (undoer.has_undo(&point), undoer.has_redo(&point))
 }
 
-fn model_chip_drop(progress: f32, start: f32, power: f32) -> f32 {
-    model_chip_stage(progress, start).powf(power)
-}
-
-/// A small sideways bow while an element falls, returning to its column when it reaches the edge.
-fn model_chip_swing(progress: f32, start: f32, amount: f32) -> f32 {
-    amount * (std::f32::consts::PI * model_chip_stage(progress, start)).sin()
-}
-
-/// Closed is `up`; opening turns the icon half a rotation counter-clockwise until it is `down`.
-fn model_chip_chevron(progress: f32) -> f32 {
-    -std::f32::consts::PI * progress.clamp(0.0, 1.0)
+/// Take one step through the text edit's own history — the same one Ctrl+Z and Ctrl+Y take — and
+/// answer whether the text changed.
+fn editor_history_step(ctx: &Context, id: Id, text: &mut String, redo: bool) -> bool {
+    let Some(mut state) = egui::text_edit::TextEditState::load(ctx, id) else {
+        return false;
+    };
+    let point = editor_undo_point(&state, text);
+    let mut undoer = state.undoer();
+    let next = if redo { undoer.redo(&point) } else { undoer.undo(&point) }.cloned();
+    let Some((range, restored)) = next else {
+        return false;
+    };
+    *text = restored;
+    state.cursor.set_char_range(Some(range));
+    state.set_undoer(undoer);
+    state.store(ctx, id);
+    true
 }
 
 /// The tail label: the reasoning effort while closed, `Hide` while the picker is open. The name
@@ -12449,9 +9689,6 @@ fn model_chip_color(base: Color32, accent: Color32, emphasis: f32) -> Color32 {
     base.lerp_to_gamma(accent, emphasis.clamp(0.0, 1.0))
 }
 
-/// The clickable part of the composer chip. Once the picker is open the mark and name have
-/// fallen away, so only the still-present tail (`Hide` and the chevron) is part of the chip.
-/// The full rectangle is restored as soon as the picker closes.
 fn model_chip_hit_rect(chip_rect: Rect, tail_x: f32, compact: bool, picker_open: bool) -> Rect {
     if picker_open && !compact {
         let left = tail_x.clamp(chip_rect.left(), chip_rect.right());
@@ -12459,16 +9696,6 @@ fn model_chip_hit_rect(chip_rect: Rect, tail_x: f32, compact: bool, picker_open:
     } else {
         chip_rect
     }
-}
-
-/// Model, custom-id and effort picks are staged until the menu is dismissed.
-fn picker_choice_is_staged(choice: &model_picker::PickerChoice) -> bool {
-    matches!(
-        choice,
-        model_picker::PickerChoice::Model(_)
-            | model_picker::PickerChoice::Custom(_)
-            | model_picker::PickerChoice::Effort(_)
-    )
 }
 
 fn reading_family(choice: FontChoice) -> egui::FontFamily {
@@ -12479,31 +9706,29 @@ fn reading_family(choice: FontChoice) -> egui::FontFamily {
     }
 }
 
-/// A service's brand mark and the ink it should be drawn in, where a single-colour asset exists.
-fn service_mark(service_id: &str, palette: &Palette) -> Option<(&'static str, Color32)> {
-    let mark = match service_id {
-        "chatgpt" | "openai" => ("openai", palette.ink),
-        "copilot" => ("githubcopilot", palette.ink),
-        "anthropic" => ("claude", palette.ink),
-        "openrouter" => ("openrouter", palette.ink),
-        "gemini" => ("gemini", palette.ink),
-        "deepseek" => ("deepseek", palette.ink),
-        "moonshot" | "moonshot-cn" | "kimi" | "kimi-cn" => ("moonshot", palette.ink),
-        "qwen" | "qwen-cn" => ("qwen", palette.ink),
-        "zai" => ("zai", palette.ink),
-        "zhipu" => ("zhipu", palette.ink),
-        "minimax" | "minimax-cn" => ("minimax", palette.ink),
-        "xai" => ("xai", palette.ink),
-        "groq" => ("groq", palette.ink),
-        "mistral" => ("mistral", palette.ink),
-        "bedrock" | "bedrock-openai" => ("bedrock", palette.ink),
-        "azure-openai" => ("azure", palette.ink),
-        "azure-claude" | "vertex-claude" => ("claude", palette.ink),
-        "vertex" => ("vertexai", palette.ink),
-        "ollama" => ("ollama", palette.ink),
+/// Resolve a service id, not a user-assigned connection name.
+fn service_mark(service_id: &str) -> Option<&'static str> {
+    Some(match service_id {
+        "chatgpt" | "openai" => "openai",
+        "copilot" => "githubcopilot",
+        "anthropic" | "azure-claude" | "vertex-claude" => "claude",
+        "openrouter" => "openrouter",
+        "gemini" => "gemini",
+        "deepseek" => "deepseek",
+        "moonshot" | "moonshot-cn" | "kimi" | "kimi-cn" => "moonshot",
+        "qwen" | "qwen-cn" => "qwen",
+        "zai" => "zai",
+        "zhipu" => "zhipu",
+        "minimax" | "minimax-cn" => "minimax",
+        "xai" => "xai",
+        "groq" => "groq",
+        "mistral" => "mistral",
+        "bedrock" | "bedrock-openai" => "bedrock",
+        "azure-openai" => "azure",
+        "vertex" => "vertexai",
+        "ollama" => "ollama",
         _ => return None,
-    };
-    Some(mark)
+    })
 }
 
 fn effort_label(effort: &str, offered: &[String]) -> String {
@@ -12543,6 +9768,11 @@ fn back_to_latest_is_a_flight(remaining: f32, viewport_height: f32) -> bool {
     viewport_height > 0.0 && remaining > viewport_height
 }
 
+/// Only the portion of the drawer overlapping the main column fades its header.
+fn header_tool_opacity(overlap: f32) -> f32 {
+    1.0 - ((overlap - CAPTION_WIDTH) / 98.0).clamp(0.0, 1.0)
+}
+
 /// One vertical budget shared by welcome/session, attachment measurement and editor painting.
 fn composer_budget(height: f32, header: f32, outbox: f32, tray: f32, line: f32, expanded: bool) -> (f32, f32) {
     let available = (height - header - outbox - 114.0).max(line);
@@ -12559,13 +9789,7 @@ fn composer_budget(height: f32, header: f32, outbox: f32, tray: f32, line: f32, 
     )
 }
 
-/// The `(chat, list)` glyph weights for an animated scope amount.
-///
-/// `progress` is the eased amount toward "search every journal event", so the weights follow the
-/// animation alone and never the direction the toggle is heading: `chat` (the person's messages
-/// and the final replies) owns the bar at `0` and `list` owns it at `1`, and a settled bar paints
-/// exactly one glyph. Deriving them from the *target* instead made both settled states paint
-/// `list`, so the bar read "search all" by default and never showed the narrow scope.
+/// Derive both glyph weights from eased progress, not the target direction.
 fn find_scope_weights(progress: f32) -> (f32, f32) {
     let progress = progress.clamp(0.0, 1.0);
     (1.0 - progress, progress)
@@ -12739,18 +9963,18 @@ fn welcome_art_regions(body: Rect, brand_width: f32, tagline_width: f32) -> (Opt
 
 /// The editor grows inside a real scroll viewport, never into the control bar. The gutter is
 /// reserved even before overflow, so measurement and editing use the same wrap width.
-#[allow(clippy::too_many_arguments)]
 fn composer_editor(
     ui: &mut Ui,
     rect: Rect,
     input_id: Id,
     draft: &str,
     text: &mut String,
-    font: FontId,
-    color: Color32,
-    line_height: f32,
+    style: egui::TextFormat,
     clip_bottom: f32,
 ) -> egui::scroll_area::ScrollAreaOutput<egui::text_edit::TextEditOutput> {
+    let font = style.font_id;
+    let color = style.color;
+    let line_height = font.size * BODY_LINE;
     let scroll_rect = Rect::from_min_max(rect.min, rect.max + Vec2::new(COMPOSER_SCROLL_GUTTER, 0.0));
     let mut child = ui.new_child(
         egui::UiBuilder::new()
@@ -12782,6 +10006,7 @@ fn composer_editor(
             };
             let edit = egui::TextEdit::multiline(text)
                 .id(input_id)
+                .event_filter(barehand_ui::widgets::escape_owning_filter())
                 .frame(egui::Frame::NONE)
                 .font(font.clone())
                 .text_color(color)
@@ -12809,17 +10034,73 @@ fn composer_editor(
                         .galley
                         .pos_from_cursor(cursor.primary)
                         .translate(edit.galley_pos.to_vec2());
-                    ui.scroll_to_rect(caret, None);
+                    // Keeping the caret in view is a reveal, not travel: no scroll clock.
+                    ui.scroll_to_rect_animation(caret, None, egui::style::ScrollAnimation::none());
                 }
             }
             edit
         })
 }
 
+/// Consume the entire batch. Down + Enter in one frame accepts the moved selection;
+/// neither Enter nor a repeat may escape to the send handler underneath the menu.
+fn completion_keys(input: &mut egui::InputState) -> (isize, Option<egui::Key>) {
+    use egui::Key;
+    let mut step = 0;
+    let mut action = None;
+    input.events.retain(|event| {
+        let egui::Event::Key {
+            key,
+            modifiers,
+            pressed: true,
+            ..
+        } = event
+        else {
+            return true;
+        };
+        if !modifiers.matches_exact(egui::Modifiers::NONE) {
+            return true;
+        }
+        match key {
+            Key::ArrowUp | Key::ArrowDown => {
+                if action.is_none() {
+                    step += if *key == Key::ArrowUp { -1 } else { 1 };
+                }
+            }
+            Key::Escape | Key::Tab | Key::Enter => {
+                action.get_or_insert(*key);
+            }
+            _ => return true,
+        }
+        false
+    });
+    (step, action)
+}
+
+/// Match modifiers exactly. egui's logical match would also consume Shift+Enter
+/// or Alt+Enter when confirming a completion with plain Enter.
+fn consume_key_exact(input: &mut egui::InputState, modifiers: egui::Modifiers, key: egui::Key) -> bool {
+    let mut consumed = false;
+    input.events.retain(|event| {
+        let hit = matches!(
+            event,
+            egui::Event::Key {
+                key: event_key,
+                modifiers: event_modifiers,
+                pressed: true,
+                ..
+            } if *event_key == key && event_modifiers.matches_exact(modifiers)
+        );
+        consumed |= hit;
+        !hit
+    });
+    consumed
+}
+
 fn composer_shadow(rect: Rect, focus: f32) -> egui::epaint::RectShape {
     egui::epaint::RectShape::filled(
         rect.translate(Vec2::new(0.0, 3.0)),
-        16.0,
+        COMPOSER_RADIUS,
         Color32::from_black_alpha((9.0 + 6.0 * focus).round() as u8),
     )
     .with_blur_width(14.0 + 4.0 * focus)
@@ -12870,120 +10151,70 @@ fn layout_text_tracking(
     ctx.fonts_mut(|fonts| fonts.layout_job(job))
 }
 
-fn filtered_sidebar_projects(projects: &[Project], query: &str) -> Vec<Project> {
+fn filtered_sidebar_projects(projects: &[Project], query: &str, labels: &crate::ui_state::UiState) -> Vec<Project> {
     let query = query.trim().to_lowercase();
     if query.is_empty() {
         return Vec::new();
     }
     projects
         .iter()
-        .filter(|project| project.name.to_lowercase().contains(&query) || project.path.to_lowercase().contains(&query))
+        .filter(|project| {
+            labels.matches_project(project, &query) || super::search::contains_lower(&project.path, &query)
+        })
         .cloned()
         .collect()
 }
 
-fn filter_sidebar_sessions(
-    sessions: &[SessionMeta],
-    projects: &[Project],
-    hits: &[ContentHit],
-    query: &str,
-) -> Vec<SidebarFilterSession> {
-    let query = query.trim().to_lowercase();
-    if query.is_empty() {
-        return Vec::new();
-    }
-    let hit_lines: HashMap<&str, &str> = hits
-        .iter()
-        .map(|hit| (hit.session_id.as_str(), hit.line.as_str()))
-        .collect();
-    let mut sessions: Vec<&SessionMeta> = sessions.iter().collect();
-    sessions.sort_by(|a, b| b.updated.total_cmp(&a.updated));
-    let mut rows = Vec::new();
-    for session in sessions {
-        let project = session
-            .project
-            .clone()
-            .or_else(|| project_name_for_folder(projects, &session.cwd));
-        let title_matches = !session.title.trim().is_empty() && session.title.to_lowercase().contains(&query);
-        let project_matches = project
-            .as_deref()
-            .is_some_and(|name| name.to_lowercase().contains(&query));
-        let hit = hit_lines.get(session.id.as_str()).copied();
-        if !title_matches && !project_matches && hit.is_none() {
-            continue;
-        }
-        let title = if session.title.trim().is_empty() {
-            "(no title)".to_owned()
-        } else {
-            session.title.clone()
-        };
-        let detail = if let Some(line) = hit {
-            if session.archived {
-                format!("archived \u{b7} {line}")
-            } else {
-                line.to_owned()
-            }
-        } else {
-            let project = project.unwrap_or_else(|| "No project".to_owned());
-            if session.archived {
-                format!("{project} \u{b7} archived")
-            } else {
-                project
-            }
-        };
-        rows.push(SidebarFilterSession {
-            id: session.id.clone(),
-            title,
-            detail,
-            archived: session.archived,
-        });
-        if rows.len() >= 60 {
-            break;
-        }
-    }
-    rows
+fn queued_outgoing_text(message: &outbox::WaitingMessage, supports_audio: bool) -> String {
+    let mut text = message.text.clone();
+    append_queued_attachments(&mut text, message, supports_audio);
+    text
 }
 
-fn queued_outgoing_text(message: &outbox::WaitingMessage, supports_audio: bool) -> String {
-    let mut parts = Vec::new();
-    if !message.text.is_empty() {
-        parts.push(message.text.clone());
-    }
+fn append_queued_attachments(text: &mut String, message: &outbox::WaitingMessage, supports_audio: bool) {
     for attachment in &message.attachments {
         if let outbox::WaitingAttachment::File(file) = attachment {
-            match &file.content {
-                outbox::QueuedFileContent::Text(text) => {
-                    parts.push(attachments::file_block(&file.name, text));
-                }
-                outbox::QueuedFileContent::Path(path) => {
-                    if supports_audio && attachments::is_audio_path(path) {
-                        continue;
-                    }
-                    parts.push(attachments::quote_path(path));
-                }
+            file.append_to(text);
+        }
+    }
+    if !supports_audio {
+        for attachment in &message.attachments {
+            if let outbox::WaitingAttachment::Audio(audio) = attachment {
+                attachments::append_path(text, &audio.path);
             }
         }
     }
-    parts.join("\n\n")
 }
 
-/// The model and effort a turn on `choice` runs with: the conversation's own effort, else the
-/// connection's default, else the application default, fitted to what the model offers on this
-/// connection's wire API (`persistent` survives only where the connection offers it).
+/// Fit session, connection and app defaults to the efforts offered by the wire API.
 fn fitted_session_effort(
     meta: &SessionMeta,
     connection: &ResolvedConnection,
     choice: &ModelChoice,
     config: &Config,
 ) -> Option<String> {
+    fitted_effort(meta.effort.as_deref(), connection, choice, config).1
+}
+
+/// The chip, direct sends, side chat and queued follow-ups use the same fitted value.
+fn fitted_effort(
+    saved: Option<&str>,
+    connection: &ResolvedConnection,
+    choice: &ModelChoice,
+    config: &Config,
+) -> (Vec<String>, Option<String>) {
     let offered = barehand_core::models::efforts_for_model(connection.style, &choice.model.efforts);
-    let effort = meta
-        .effort
-        .clone()
-        .or_else(|| connection_default_effort(connection, &choice.reference.model))
-        .or_else(|| config.default_effort.clone())
-        .and_then(normalized_effort);
-    fit_effort(effort, &offered)
+    let preferred = saved
+        .is_none()
+        .then(|| connection_default_effort(connection, &choice.reference.model))
+        .flatten();
+    let requested = saved
+        .or(preferred.as_deref())
+        .or(config.default_effort.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let effort = barehand_core::models::fit_effort_choice(requested, &offered);
+    (offered, effort)
 }
 
 /// Resolve the model a conversation's next turn will use. A saved model that no longer resolves
@@ -13005,7 +10236,12 @@ fn validate_turnable_choice(
     choice: &ModelChoice,
     engine_available: bool,
 ) -> Result<(), String> {
-    let Some(connection) = connections.get(choice.connection_index) else {
+    // A profile can be deleted or reordered while media is being prepared. Never dispatch
+    // the saved choice through the unrelated connection that now occupies its old slot.
+    let Some(connection) = connections
+        .get(choice.connection_index)
+        .filter(|connection| connection.id == choice.reference.provider)
+    else {
         return Err("The selected model is no longer available.".into());
     };
     if !connection.connected {
@@ -13043,7 +10279,6 @@ fn validate_turnable_choice(
 struct PreparedNextTurn {
     meta: SessionMeta,
     choice: ModelChoice,
-    effort: Option<String>,
 }
 
 /// Why a queued follow-up cannot become a turn now.
@@ -13067,9 +10302,7 @@ impl std::fmt::Display for PrepareNextError {
     }
 }
 
-/// Resolve and validate the target of a queued follow-up before it is taken from the queue: the
-/// conversation's chosen model and connection must still be usable, and its effort is fitted to
-/// what that model offers. On error nothing is sent and the caller returns the message unsent.
+/// Resolve the queued message's target before removing it from the outbox.
 fn prepare_next_waiting(
     mut meta: SessionMeta,
     connections: &[ResolvedConnection],
@@ -13084,51 +10317,151 @@ fn prepare_next_waiting(
     let effort = fitted_session_effort(&meta, connection, &choice, config);
     meta.provider = Some(choice.reference.provider.clone());
     meta.model = Some(choice.reference.model.clone());
-    meta.effort = effort.clone();
+    meta.effort = effort;
     capture_connection(&mut meta, connection);
     meta.updated = now_unix();
     meta.interactive = true;
-    Ok(PreparedNextTurn { meta, choice, effort })
+    Ok(PreparedNextTurn { meta, choice })
 }
 
+/// Display grouping is lexical: never canonicalize a possibly offline share from paint.
+/// Trust checks and workspace operations still resolve real filesystem paths on their own.
 fn session_belongs_to_project(session: &SessionMeta, name: &str, path: &str) -> bool {
-    session.project.as_deref() == Some(name)
-        || (!session.cwd.is_empty() && crate::same_file_path(Path::new(&session.cwd), Path::new(path)))
+    let cwd = session.cwd.trim();
+    if cwd.is_empty() {
+        return session.project.as_deref() == Some(name);
+    }
+    let project = path.trim();
+    let mut parts = Path::new(cwd).components();
+    !project.is_empty()
+        && Path::new(project).components().all(|expected| {
+            parts
+                .next()
+                .is_some_and(|actual| expected.as_os_str().eq_ignore_ascii_case(actual.as_os_str()))
+        })
+        && !parts.any(|part| part == std::path::Component::ParentDir)
 }
 
-fn project_name_for_folder(projects: &[Project], folder: &str) -> Option<String> {
-    let path = PathBuf::from(folder);
+fn display_project_index(session: &SessionMeta, projects: &[Project]) -> Option<usize> {
     projects
         .iter()
-        .find(|project| Path::new(&project.path).is_dir() && crate::same_file_path(Path::new(&project.path), &path))
-        .map(|project| project.name.clone())
+        .enumerate()
+        .filter(|(_, p)| session_belongs_to_project(session, &p.name, &p.path))
+        .max_by_key(|(_, p)| p.path.trim_end_matches(['/', '\\']).len())
+        .map(|(index, _)| index)
 }
 
-/// The durable part of a composer: text plus file attachments (images stay in memory).
+/// A lower-cased, separator-normalized spelling of a path for comparing metadata without touching
+/// the disk. Trailing separators are dropped; a non-RootDir empty result means "no path".
+fn normalized_path_key(path: &str) -> Option<String> {
+    let mut key: String = path
+        .trim()
+        .chars()
+        .filter(|character| !character.is_control())
+        .map(|character| match character {
+            '\\' => '/',
+            other => other.to_ascii_lowercase(),
+        })
+        .collect();
+    while key.len() > 3 && key.ends_with('/') {
+        key.pop();
+    }
+    (!key.is_empty()).then_some(key)
+}
+
+fn filter_sidebar_sessions(
+    sessions: &[SessionMeta],
+    projects: &[Project],
+    hits: &[ContentHit],
+    query: &str,
+    labels: &crate::ui_state::UiState,
+) -> Vec<SidebarFilterSession> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let projects = projects::SearchNames::new(projects, labels);
+    let hit_lines: HashMap<&str, &str> = hits
+        .iter()
+        .map(|hit| (hit.session_id.as_str(), hit.line.as_str()))
+        .collect();
+    let mut rows = Vec::new();
+    for session in super::search::newest_first(sessions) {
+        let (project, project_matches) = projects.session(session, &query);
+        let title_matches = super::search::contains_lower(&session.title, &query);
+        let hit = hit_lines.get(session.id.as_str()).copied();
+        if !title_matches && !project_matches && hit.is_none() {
+            continue;
+        }
+        let title = if session.title.trim().is_empty() {
+            "(no title)".to_owned()
+        } else {
+            session.title.clone()
+        };
+        let detail = if let Some(line) = hit {
+            if session.archived {
+                format!("archived \u{b7} {line}")
+            } else {
+                line.to_owned()
+            }
+        } else {
+            let project = project.unwrap_or("No project");
+            if session.archived {
+                format!("{project} \u{b7} archived")
+            } else {
+                project.to_owned()
+            }
+        };
+        rows.push(SidebarFilterSession {
+            id: session.id.clone(),
+            title,
+            detail,
+            archived: session.archived,
+        });
+        if rows.len() >= 60 {
+            break;
+        }
+    }
+    rows
+}
+
+/// Record an unexpected turn failure in the journal, unless the turn already wrote its end.
+fn persist_unexpected_failure(files: &barehand_core::session::SessionFiles, summary: &str) {
+    let mut ended = false;
+    barehand_core::session::visit_journal(files, |event| {
+        ended = matches!(event, barehand_core::session::JournalEvent::TurnEnd { .. });
+    });
+    if ended {
+        return;
+    }
+    let _ = barehand_core::session::append_journal(
+        files,
+        &barehand_core::session::JournalEvent::TurnEnd {
+            status: "error".to_owned(),
+            summary: summary.to_owned(),
+            ts: now_unix(),
+        },
+    );
+}
+
+/// Fresh image pastes stay in memory. Returned images already have a session-local name.
 fn store_draft(text: &str, attachments: &[attachments::PendingAttachment]) -> Option<crate::drafts::StoredDraft> {
-    let files: Vec<crate::drafts::StoredFile> = attachments
+    let files: Vec<_> = attachments
         .iter()
         .filter_map(|attachment| {
-            if let attachments::PendingKind::Image(image) = &attachment.kind {
-                return Some(crate::drafts::StoredFile::ReturnedImage {
-                    name: image.name.clone(),
+            Some(match &attachment.kind {
+                attachments::PendingKind::ReturnedImage { name, stored, .. } => {
+                    crate::drafts::StoredFile::ReturnedImage {
+                        stored: stored.clone(),
+                        name: name.clone(),
+                    }
+                }
+                attachments::PendingKind::Image(image) => crate::drafts::StoredFile::ReturnedImage {
                     stored: image.returned_file.clone()?,
-                });
-            }
-            let attachments::PendingKind::File(file) = &attachment.kind else {
-                return None;
-            };
-            Some(match &file.content {
-                attachments::PendingFileContent::Text(content) => crate::drafts::StoredFile::Text {
-                    name: file.name.clone(),
-                    size: file.size,
-                    content: content.clone(),
+                    name: image.name.clone(),
                 },
-                attachments::PendingFileContent::Path(path) => crate::drafts::StoredFile::Path {
-                    name: file.name.clone(),
-                    size: file.size,
-                    path: path.to_string_lossy().into_owned(),
-                },
+                attachments::PendingKind::Audio(audio) => audio.stored(),
+                attachments::PendingKind::File(file) => file.stored(),
             })
         })
         .collect();
@@ -13142,6 +10475,31 @@ fn store_draft(text: &str, attachments: &[attachments::PendingAttachment]) -> Op
     }
 }
 
+/// Keep media in its stored form when merging unsent input on shutdown.
+fn append_waiting_stored(draft: &mut crate::drafts::StoredDraft, message: outbox::WaitingMessage) {
+    append_draft_text(&mut draft.text, message.text);
+    draft
+        .files
+        .extend(message.attachments.into_iter().map(|attachment| match attachment {
+            outbox::WaitingAttachment::File(file) => file.stored(),
+            outbox::WaitingAttachment::Image { name, stored } => {
+                crate::drafts::StoredFile::ReturnedImage { name, stored }
+            }
+            outbox::WaitingAttachment::Audio(audio) => audio.stored(),
+        }));
+}
+
+fn append_draft_text(text: &mut String, more: String) {
+    if text.is_empty() {
+        *text = more;
+    } else if !more.is_empty() {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&more);
+    }
+}
+
 fn returned_image(
     ctx: &Context,
     id: u64,
@@ -13150,8 +10508,7 @@ fn returned_image(
     stored: String,
 ) -> Result<attachments::PendingAttachment, String> {
     let path = dir.join(&stored);
-    if stored.contains([':', '/', '\\'])
-        || Path::new(&stored).file_name().is_none()
+    if !barehand_core::paths::is_safe_component(&stored)
         || !path.symlink_metadata().is_ok_and(|m| m.file_type().is_file())
     {
         return Err(name);
@@ -13169,29 +10526,66 @@ fn restore_stored_draft(
     next_id: &mut u64,
     images: Option<(&Context, &Path)>,
 ) -> Option<ComposerDraft> {
-    let mut attachments = Vec::new();
+    let mut attachments = Vec::with_capacity(stored.files.len());
     for file in stored.files {
-        let (name, size, content) = match file {
-            crate::drafts::StoredFile::ReturnedImage { name, stored } => {
-                if let Some((ctx, dir)) = images
-                    && let Ok(attachment) = returned_image(ctx, *next_id, dir, name, stored)
-                {
-                    attachments.push(attachment);
-                    *next_id = next_id.wrapping_add(1);
-                }
-                continue;
-            }
-            crate::drafts::StoredFile::Text { name, size, content } => {
-                (name, size, attachments::PendingFileContent::Text(content))
-            }
-            crate::drafts::StoredFile::Path { name, size, path } => {
-                let path = PathBuf::from(path);
-                if !path.is_file() {
+        let (name, size, content) =
+            match file {
+                crate::drafts::StoredFile::ReturnedImage { name, stored } => {
+                    if let Some((ctx, dir)) = images
+                        && barehand_core::paths::is_safe_component(&stored)
+                    {
+                        let attachment = returned_image(ctx, *next_id, dir, name.clone(), stored.clone())
+                            .unwrap_or_else(|_| attachments::PendingAttachment {
+                                id: *next_id,
+                                kind: attachments::PendingKind::ReturnedImage {
+                                    name,
+                                    stored,
+                                    missing: true,
+                                },
+                            });
+                        attachments.push(attachment);
+                        *next_id = next_id.wrapping_add(1);
+                    }
                     continue;
                 }
-                (name, size, attachments::PendingFileContent::Path(path))
-            }
-        };
+                crate::drafts::StoredFile::Text { name, size, content } => {
+                    (name, size, attachments::PendingFileContent::Text(content))
+                }
+                crate::drafts::StoredFile::Path { name, size, path } => {
+                    let path = PathBuf::from(path);
+                    if !path.is_file() {
+                        continue;
+                    }
+                    (name, size, attachments::PendingFileContent::Path(path))
+                }
+                crate::drafts::StoredFile::Audio {
+                    name,
+                    size,
+                    extension,
+                    format,
+                    mime,
+                    path,
+                } => {
+                    let path = PathBuf::from(path);
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let id = *next_id;
+                    *next_id = next_id.wrapping_add(1);
+                    attachments.push(attachments::PendingAttachment {
+                        id,
+                        kind: attachments::PendingKind::Audio(attachments::PendingAudio {
+                            name,
+                            size,
+                            extension,
+                            format,
+                            mime,
+                            path,
+                        }),
+                    });
+                    continue;
+                }
+            };
         let id = *next_id;
         *next_id = next_id.wrapping_add(1);
         attachments.push(attachments::PendingAttachment {
@@ -13293,6 +10687,7 @@ fn branch_session(store: &SessionStore, meta: &SessionMeta, request: &BranchRequ
                 &request.text,
             )?;
             transcript::save(&new_files.transcript(), &doc)?;
+            super::reply_images::copy_prefix(&source_files.dir, &new_files.dir, request.assistant);
             for (from, to) in [
                 (source_files.images(), new_files.images()),
                 (source_files.audio(), new_files.audio()),
@@ -13350,2975 +10745,30 @@ fn copy_session_files(from: &Path, to: &Path) -> barehand_core::Result<()> {
     Ok(())
 }
 
-fn turn_done_text(title: &str, outcome: &TurnOutcome) -> String {
-    let Some(label) = (match outcome.status {
-        TurnStatus::Replied => None,
-        TurnStatus::Error => Some("failed"),
-        TurnStatus::Interrupted => Some("was stopped"),
-        TurnStatus::ContextFull => Some("ran out of context"),
-        TurnStatus::Refused => Some("was refused"),
-    }) else {
-        return format!("“{title}” is done");
+fn turn_done_text(language: Language, title: &str, outcome: &TurnOutcome) -> String {
+    let label = match outcome.status {
+        TurnStatus::Replied => t(language, " is done", "已完成"),
+        TurnStatus::Error => t(language, " failed", "失败"),
+        TurnStatus::Interrupted => t(language, " was stopped", "已停止"),
+        TurnStatus::ContextFull => t(language, " ran out of context", "上下文已满"),
+        TurnStatus::Refused => t(language, " was refused", "已被拒绝"),
     };
-    let summary = outcome.summary.split_whitespace().collect::<Vec<_>>().join(" ");
-    if summary.is_empty() {
-        return format!("“{title}” {label}");
+    let mut text = format!("“{title}”{label}");
+    if outcome.status == TurnStatus::Replied {
+        return text;
     }
-    let mut chars = summary.chars();
-    let short: String = chars.by_ref().take(160).collect();
-    let suffix = if chars.next().is_some() { "…" } else { "" };
-    format!("“{title}” {label}: {short}{suffix}")
+    let mut chars = crate::compact_chars(&outcome.summary);
+    if let Some(first) = chars.next() {
+        text.push_str(t(language, ": ", "："));
+        text.push(first);
+        text.extend(chars.by_ref().take(159));
+        if chars.next().is_some() {
+            text.push('…');
+        }
+    }
+    text
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use barehand_core::paths::Paths;
-    use barehand_core::session::{append_journal, read_journal};
-
-    #[test]
-    fn label_drag_distinguishes_cross_paragraph_selection_from_dragging_existing_text() {
-        use egui::{Event, Modifiers, PointerButton};
-        let ctx = Context::default();
-        fonts::install(&ctx);
-        let mut drag = LabelDrag::Idle;
-        let mut time = 0.0;
-        let mut frame = |events, retry| {
-            time += 0.016;
-            let mut points = Vec::new();
-            let input = egui::RawInput {
-                time: Some(time),
-                events,
-                ..Default::default()
-            };
-            let mut output = ctx.run_ui(input, |ui| {
-                drag.before_layout(&ctx, false);
-                points.clear();
-                for line in ["before alpha", "middle", "omega after"] {
-                    let galley = ui
-                        .painter()
-                        .layout_no_wrap(line.into(), FontId::proportional(16.0), Color32::WHITE);
-                    let (rect, _) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
-                    for index in 0..=line.len() {
-                        points.push(
-                            rect.min
-                                + galley
-                                    .pos_from_cursor(egui::text::CCursor::new(index))
-                                    .center()
-                                    .to_vec2(),
-                        );
-                    }
-                    crate::gui::selectable::galley(ui, rect, galley);
-                }
-                drag.after_layout(&ctx);
-                if retry && ctx.current_pass_index() == 0 {
-                    ctx.request_discard("test layout replay");
-                }
-            });
-            output.textures_delta.clear();
-            let copied = output.platform_output.commands.iter().find_map(|c| match c {
-                egui::OutputCommand::CopyText(s) => Some(s.clone()),
-                _ => None,
-            });
-            (points, copied)
-        };
-        let button = |pos, pressed| Event::PointerButton {
-            pos,
-            pressed,
-            button: PointerButton::Primary,
-            modifiers: Modifiers::NONE,
-        };
-        let (points, _) = frame(vec![], false);
-        let (a, b) = (points[7], points[25]);
-        for (from, to) in [(b, a), (a, b)] {
-            frame(
-                vec![button(from, true), Event::PointerMoved(to), button(to, false)],
-                true,
-            );
-            let (_, text) = frame(vec![Event::Copy], false);
-            assert_eq!(
-                text.unwrap().split_whitespace().collect::<Vec<_>>(),
-                ["alpha", "middle", "omega"]
-            );
-            assert!(!egui::DragAndDrop::has_any_payload(&ctx));
-            ctx.plugin::<egui::text_selection::LabelSelectionState>()
-                .lock()
-                .clear_selection();
-        }
-        // A new drag can end over its own freshly painted highlight in pass 2.
-        frame(vec![button(a, true), Event::PointerMoved(b)], true);
-        assert!(!egui::DragAndDrop::has_any_payload(&ctx));
-        frame(vec![button(b, false)], false);
-        frame(vec![button(points[9], true), Event::PointerMoved(points[0])], false);
-        let payload = egui::DragAndDrop::payload::<egui::text_selection::DraggedText>(&ctx).unwrap();
-        assert_eq!(
-            payload.text.split_whitespace().collect::<Vec<_>>(),
-            ["alpha", "middle", "omega"]
-        );
-    }
-
-    fn history_note(text: &str) -> ConvItem {
-        ConvItem::Note {
-            text: text.to_owned(),
-            ts: 0.0,
-        }
-    }
-
-    #[test]
-    fn back_to_latest_only_animates_a_jump_when_the_destination_is_visible() {
-        assert!(back_to_latest_is_a_flight(801.0, 800.0));
-        assert!(back_to_latest_is_a_flight(1_000_000.0, 800.0));
-        assert!(!back_to_latest_is_a_flight(800.0, 800.0));
-        assert!(!back_to_latest_is_a_flight(20.0, 800.0));
-        assert!(!back_to_latest_is_a_flight(100.0, 0.0));
-    }
-
-    fn optimistic_user(text: &str, ts: f64, user_index: u32) -> ConvItem {
-        ConvItem::User {
-            text: text.into(),
-            images: Vec::new(),
-            audio: Vec::new(),
-            queued: false,
-            ts,
-            user_index,
-        }
-    }
-
-    #[test]
-    fn titlebar_regions_cover_every_pixel_that_is_not_a_control() {
-        let strip = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 64.0));
-        let controls = [
-            Rect::from_min_size(Pos2::new(27.0, 17.0), Vec2::new(28.0, 28.0)),
-            Rect::from_min_size(Pos2::new(210.0, 17.0), Vec2::new(30.0, 30.0)),
-            Rect::from_min_size(Pos2::new(1230.0, 20.0), Vec2::new(30.0, 30.0)),
-        ];
-        let regions = titlebar_regions(strip, &controls);
-        for pair in regions.windows(2) {
-            assert!(
-                pair[0].intersect(pair[1]).area() < 0.01,
-                "regions may touch but must not overlap: {:?}",
-                pair
-            );
-        }
-        for point in [
-            Pos2::new(10.0, 10.0),
-            Pos2::new(100.0, 62.0),
-            Pos2::new(195.0, 30.0),
-            Pos2::new(600.0, 12.0),
-            Pos2::new(1237.0, 62.0),
-        ] {
-            let index = regions.iter().find(|region| region.contains(point));
-            assert!(index.is_some(), "{point:?} should be caption");
-            assert!(
-                controls.iter().all(|control| !control.contains(point)),
-                "{point:?} is not a control"
-            );
-            assert_eq!(
-                regions.iter().filter(|region| region.contains(point)).count(),
-                1,
-                "{point:?} must belong to one region"
-            );
-        }
-        for point in [Pos2::new(40.0, 30.0), Pos2::new(225.0, 32.0), Pos2::new(1245.0, 35.0)] {
-            assert!(
-                regions.iter().all(|region| !region.contains(point)),
-                "{point:?} is a control, not caption"
-            );
-        }
-    }
-
-    #[test]
-    fn both_header_title_blocks_are_bottom_anchored_on_one_type_scale() {
-        let (crumb, title) = header_title_positions(24.0, HEADER_HEIGHT, 16.0);
-        assert_eq!(crumb.x, 24.0);
-        assert_eq!(title.x, 24.0);
-        assert_eq!(title.y - crumb.y, 16.0);
-        let safe_bottom = HEADER_HEIGHT - HEADER_FADE - 2.0;
-        assert!((title.y + HEADER_TITLE_LINE - safe_bottom).abs() < 0.001);
-        assert_eq!(HEADER_CRUMB_SIZE, 11.0);
-        assert_eq!(HEADER_TITLE_SIZE, 14.0);
-    }
-
-    #[test]
-    fn close_waits_for_a_second_request_only_while_work_is_running() {
-        let now = Instant::now();
-        let armed = now + CLOSE_ARM_WINDOW;
-        assert!(!close_should_wait(false, None, now));
-        assert!(close_should_wait(true, None, now));
-        assert!(!close_should_wait(true, Some(armed), armed - Duration::from_millis(1)));
-        assert!(close_should_wait(true, Some(armed), armed));
-        assert!(!close_should_wait(false, Some(armed), armed - Duration::from_millis(1)));
-    }
-
-    fn history_batch(reset: bool, base_len: usize, users: u32, appended: Vec<ConvItem>) -> conversation::JournalDelta {
-        let mut delta = conversation::JournalDelta::default();
-        delta.reset = reset;
-        delta.base_len = base_len;
-        delta.users = users;
-        delta.appended = appended;
-        delta
-    }
-
-    #[test]
-    fn foreground_composer_receives_wheel_before_the_log_behind_it() {
-        let ctx = Context::default();
-        fonts::install(&ctx);
-        motion::set_enabled(&ctx, false);
-        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 640.0));
-        let dock = Rect::from_min_size(Pos2::new(20.0, 360.0), Vec2::new(380.0, 240.0));
-        let editor = Rect::from_min_size(dock.min + Vec2::splat(16.0), Vec2::new(338.0, 150.0));
-        let mut text = "long editable line\n".repeat(80);
-        let mut frame = |time, pointer: Pos2, wheel: f32| {
-            let mut offsets = (0.0, 0.0);
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(screen),
-                    time: Some(time),
-                    events: vec![egui::Event::PointerMoved(pointer)],
-                    ..Default::default()
-                },
-                |ui| {
-                    ui.input_mut(|input| input.smooth_scroll_delta = Vec2::new(0.0, wheel));
-                    let mut log = ui.new_child(egui::UiBuilder::new().max_rect(screen));
-                    let history = egui::ScrollArea::vertical()
-                        .id_salt("wheel-log")
-                        .scroll_source(conversation_scroll_source(dock, Some(pointer)))
-                        .auto_shrink([false, false])
-                        .scroll_bar_visibility(barehand_ui::widgets::scroll_bar_visibility(ui.ctx()))
-                        .show(&mut log, |ui| {
-                            ui.allocate_space(Vec2::new(300.0, 5000.0));
-                        });
-                    let edit = composer_editor(
-                        ui,
-                        editor,
-                        Id::unique("wheel-editor"),
-                        "a",
-                        &mut text,
-                        FontId::new(14.0, fonts::regular()),
-                        Color32::WHITE,
-                        21.7,
-                        editor.bottom(),
-                    );
-                    offsets = (history.state.clamped_offset().y, edit.state.clamped_offset().y);
-                },
-            );
-            output.textures_delta.clear();
-            offsets
-        };
-        frame(0.0, editor.center(), 0.0);
-        frame(0.02, editor.center(), 0.0);
-        let (log, composer) = frame(0.04, editor.center(), -80.0);
-        assert_eq!(log, 0.0, "a painted-behind log cannot consume the dock's wheel input");
-        assert!(composer > 0.0, "the foreground editor must scroll");
-        let (log, unchanged) = frame(0.06, Pos2::new(160.0, 150.0), -80.0);
-        assert!(log > 0.0);
-        assert_eq!(unchanged, composer);
-    }
-
-    #[test]
-    fn compact_welcome_keeps_complete_artwork_above_the_project_picker() {
-        for height in [60.0, 110.0, 140.0, 200.0, 300.0] {
-            let body = Rect::from_min_size(Pos2::new(30.0, 64.0), Vec2::new(400.0, height));
-            let (brand, tagline, chip) = welcome_art_regions(body, 280.0, 360.0);
-            for art in [brand, tagline].into_iter().flatten() {
-                assert!(body.contains_rect(art));
-                assert!(art.bottom() <= chip - 20.0);
-            }
-            assert!(chip >= body.top());
-            assert!(chip + 34.5 <= body.bottom());
-        }
-    }
-
-    #[test]
-    fn composer_budget_keeps_queue_attachments_editor_and_controls_on_screen() {
-        for height in [320.0, 480.0, 640.0, 900.0] {
-            for line in [21.7, 31.0] {
-                for queued in [false, true] {
-                    let outbox = if queued { height * 0.30 + 8.0 } else { 0.0 };
-                    for tray in [0.0, 76.0, 4000.0] {
-                        for expanded in [false, true] {
-                            let (tray_view, text) = composer_budget(height, 64.0, outbox, tray, line, expanded);
-                            let attachments = if tray_view > 0.0 { tray_view + 10.0 } else { 0.0 };
-                            assert!(tray_view <= tray);
-                            assert!(text >= line);
-                            assert!(64.0 + outbox + 114.0 + attachments + text <= height + 0.01);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn effort_slider_keeps_fixed_level_labels_and_uses_infinity_for_persistent() {
-        let offered = ["low", "medium", "high", "xhigh", "max", "persistent"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        assert_eq!(effort_label("low", &offered), "Low");
-        assert_eq!(effort_label("medium", &offered), "Medium");
-        assert_eq!(effort_label("high", &offered), "High");
-        assert_eq!(effort_label("xhigh", &offered), "Xhigh");
-        assert_eq!(effort_label("max", &offered), "Max");
-        assert_eq!(effort_label("persistent", &offered), "\u{221e}");
-    }
-
-    #[test]
-    fn find_bar_columns_fit_narrow_panes_on_one_axis() {
-        for width in [220.0, 280.0, 380.0, 720.0] {
-            let row = Rect::from_min_size(Pos2::new(24.0, 70.0), Vec2::new(width, 32.0));
-            let (field, count, buttons, scope) = find_bar_regions(row, 40.0);
-            let columns = [scope, field, count, buttons[0], buttons[1], buttons[2]];
-            for column in columns {
-                assert!(row.contains_rect(column));
-                assert_eq!(column.center().y, row.center().y);
-            }
-            assert!(columns.windows(2).all(|pair| pair[0].right() < pair[1].left()));
-        }
-    }
-
-    #[test]
-    fn history_recall_only_visits_the_requested_prefix() {
-        let global = (0..20_001).map(|n| format!("message {n}")).collect::<Vec<_>>();
-        let mut visited = 0;
-        let mut nav = None;
-        let mut composer = "draft".to_owned();
-        assert!(history_step(
-            sent_history_entries(&[], &global).inspect(|_| visited += 1),
-            &mut nav,
-            &mut composer,
-            true
-        ));
-        assert_eq!(visited, 1);
-        assert_eq!(composer, "message 20000");
-        assert!(history_step(
-            sent_history_entries(&[], &global).inspect(|_| visited += 1),
-            &mut nav,
-            &mut composer,
-            false
-        ));
-        assert_eq!(visited, 1);
-        assert_eq!(composer, "draft");
-    }
-
-    #[test]
-    fn service_choices_fit_before_artwork_on_a_minimum_size_window() {
-        for rows in [1.0, 2.0] {
-            let measured = 30.0 + 26.0 * BODY_LINE + (rows - 1.0) * 10.0;
-            for available in 258..600 {
-                let layout = setup_layout(available as f32, 392.0, measured, rows);
-                assert!(layout.height <= available as f32 + 0.01);
-                assert!(layout.tile_height >= 26.0 * BODY_LINE + 18.0);
-                assert!(layout.brand_height == 0.0 || layout.brand_height >= 28.0);
-            }
-            let full = setup_layout(800.0, 720.0, measured, rows);
-            assert!((full.brand_height * LOCKUP_ASPECT - 300.0).abs() < 0.01);
-            assert_eq!(full.tile_height, 72.3);
-        }
-    }
-
-    #[test]
-    fn welcome_dock_stays_on_screen_while_short_body_scrolls() {
-        for origin in [Pos2::ZERO, Pos2::new(60.0, 90.0)] {
-            for height in [320.0, 480.0, 640.0, 1080.0] {
-                let main = Rect::from_min_size(origin, Vec2::new(420.0, height));
-                let dock = height * 0.4 + 114.0;
-                let (body, composer) = welcome_regions(main, 64.0, 300.0, dock);
-                assert!(main.contains_rect(body));
-                assert_eq!(composer, body.bottom());
-                assert!(composer + dock <= main.bottom() + 0.01);
-                assert!(body.top() >= main.top() + 64.0);
-                if height >= 1080.0 {
-                    assert_eq!(body.height(), 300.0);
-                    assert!(((body.top() - main.top() - 64.0) - (main.bottom() - composer - dock)).abs() < 0.01);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn composer_viewport_clips_long_drafts_and_follows_keyboard_caret() {
-        let ctx = Context::default();
-        fonts::install(&ctx);
-        motion::set_enabled(&ctx, false);
-        let id = Id::unique("bounded-composer-test");
-        let rect = Rect::from_min_size(Pos2::new(40.0, 80.0), Vec2::new(280.0, 110.0));
-        let font = FontId::new(14.0, fonts::regular());
-        let mut text = (0..80)
-            .map(|n| format!("{n:02} a wrapped line for the editing viewport\n"))
-            .collect::<String>();
-        let original = text.clone();
-        let mut frame = |time: f64, draft: &str, events: Vec<egui::Event>| {
-            let mut observed = None;
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))),
-                    time: Some(time),
-                    events,
-                    ..Default::default()
-                },
-                |ui| {
-                    let edit = composer_editor(
-                        ui,
-                        rect,
-                        id,
-                        draft,
-                        &mut text,
-                        font.clone(),
-                        Color32::WHITE,
-                        21.7,
-                        rect.bottom(),
-                    );
-                    assert!((edit.inner.galley.job.wrap.max_width - rect.width()).abs() < 0.01);
-                    assert!(edit.inner_rect.bottom() <= rect.bottom() + 0.01);
-                    assert!(edit.content_size.y > rect.height() * 5.0);
-                    let cursor = edit.inner.cursor_range.map(|cursor| {
-                        edit.inner
-                            .galley
-                            .pos_from_cursor(cursor.primary)
-                            .translate(edit.inner.galley_pos.to_vec2())
-                    });
-                    observed = Some((edit.state.clamped_offset().y, cursor));
-                },
-            );
-            for shape in &output.shapes {
-                if let egui::Shape::Text(_) = &shape.shape {
-                    assert!(shape.clip_rect.top() >= rect.top());
-                    assert!(
-                        shape.clip_rect.bottom() <= rect.bottom(),
-                        "text clip {:?} exceeds composer rect {:?}",
-                        shape.clip_rect,
-                        rect
-                    );
-                }
-            }
-            output.textures_delta.clear();
-            observed.unwrap()
-        };
-        frame(0.0, "a", vec![]);
-        ctx.memory_mut(|memory| memory.request_focus(id));
-        let mut state = egui::text_edit::TextEditState::load(&ctx, id).unwrap();
-        state
-            .cursor
-            .set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(0))));
-        state.store(&ctx, id);
-        let key = |key| egui::Event::Key {
-            key,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::CTRL,
-        };
-        frame(0.1, "a", vec![key(egui::Key::End)]);
-        let (offset, caret) = frame(0.2, "a", vec![]);
-        assert!(offset > 500.0, "keyboard End must scroll inside the composer: {offset}");
-        assert!(caret.unwrap().center().y <= rect.bottom() + 1.0);
-        let mut state = egui::text_edit::TextEditState::load(&ctx, id).unwrap();
-        state
-            .cursor
-            .set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(0))));
-        state.store(&ctx, id);
-        frame(0.3, "a", vec![]);
-        assert_eq!(frame(0.4, "a", vec![]).0, 0.0);
-        frame(0.5, "a", vec![key(egui::Key::End)]);
-        frame(0.6, "a", vec![]);
-        ctx.memory_mut(|memory| memory.surrender_focus(id));
-        assert_eq!(
-            frame(0.7, "b", vec![]).0,
-            0.0,
-            "another draft must not inherit this scroll"
-        );
-        assert_eq!(text, original);
-    }
-
-    #[test]
-    fn composer_editor_rubber_bands_past_its_bottom_edge_with_trackpad_input() {
-        let ctx = Context::default();
-        fonts::install(&ctx);
-        motion::set_enabled(&ctx, false);
-        let id = Id::unique("bounce-composer-test");
-        let rect = Rect::from_min_size(Pos2::new(40.0, 80.0), Vec2::new(280.0, 110.0));
-        let font = FontId::new(14.0, fonts::regular());
-        let draft = "long draft";
-        let mut text = (0..80)
-            .map(|n| format!("{n:02} a wrapped line for the editing viewport\n"))
-            .collect::<String>();
-        let frame = |time: f64, events: Vec<egui::Event>, text: &mut String| {
-            let mut observed = None;
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))),
-                    time: Some(time),
-                    events,
-                    ..Default::default()
-                },
-                |ui| {
-                    let edit = composer_editor(
-                        ui,
-                        rect,
-                        id,
-                        draft,
-                        text,
-                        font.clone(),
-                        Color32::WHITE,
-                        21.7,
-                        rect.bottom(),
-                    );
-                    observed = Some((
-                        edit.state.unclamped_offset().y,
-                        edit.state.clamped_offset().y,
-                        (edit.content_size.y - edit.inner_rect.height()).max(0.0),
-                    ));
-                },
-            );
-            output.textures_delta.clear();
-            observed.unwrap()
-        };
-
-        let _ = frame(0.0, Vec::new(), &mut text);
-        let _ = frame(0.1, vec![egui::Event::PointerMoved(rect.center())], &mut text);
-        let wheel = egui::Event::MouseWheel {
-            time: None,
-            unit: egui::MouseWheelUnit::Point,
-            delta: Vec2::new(0.0, -4000.0),
-            phase: egui::TouchPhase::Move,
-            source: egui::MouseWheelSource::Trackpad,
-            modifiers: egui::Modifiers::NONE,
-        };
-        let (raw, clamped, max) = frame(0.2, vec![wheel], &mut text);
-        assert!(
-            raw > clamped + 0.1,
-            "a trackpad push past the composer's bottom must overscroll: raw={raw} clamped={clamped} max={max}"
-        );
-    }
-
-    #[test]
-    fn composer_history_borrows_twenty_thousand_payloads() {
-        let global = (0..20_001)
-            .map(|n| format!("message {n}: {}", "payload ".repeat(64)))
-            .collect::<Vec<_>>();
-        let history = sent_history_entries(&[], &global).collect::<Vec<_>>();
-        assert_eq!(history.len(), global.len());
-        for (entry, source) in history.iter().zip(global.iter().rev()) {
-            assert_eq!(entry.as_ptr(), source.as_ptr());
-        }
-    }
-
-    #[test]
-    fn composer_placeholder_measures_every_wrapped_row_before_the_button_bar() {
-        let ctx = Context::default();
-        fonts::install(&ctx);
-        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {
-            for language in [Language::English, Language::Chinese] {
-                let text = t(
-                    language,
-                    "Send a message or create a task, / for commands, @ for files or conversations",
-                    "发消息或创建任务，/ 调用指令，@ 文件或对话",
-                );
-                for size in [14.0, 18.0] {
-                    let line_h = size * BODY_LINE;
-                    let narrow = side_chat::placeholder_galley(
-                        &ctx,
-                        text,
-                        Color32::WHITE,
-                        FontChoice::System,
-                        size,
-                        200.0,
-                        line_h,
-                    );
-                    let wide = side_chat::placeholder_galley(
-                        &ctx,
-                        text,
-                        Color32::WHITE,
-                        FontChoice::System,
-                        size,
-                        720.0,
-                        line_h,
-                    );
-                    assert!(narrow.rows.len() > 1);
-                    assert!(narrow.size().y > line_h);
-                    assert!(narrow.size().y >= wide.size().y);
-                    for row in &narrow.rows {
-                        assert!(row.pos.y + row.size.y <= narrow.size().y + 0.01);
-                    }
-                }
-            }
-        });
-        output.textures_delta.clear();
-    }
-
-    #[test]
-    fn composer_uses_one_continuous_blurred_shadow() {
-        let rect = Rect::from_min_size(Pos2::new(30.0, 40.0), Vec2::new(400.0, 120.0));
-        let quiet = composer_shadow(rect, 0.0);
-        let mid = composer_shadow(rect, 0.5);
-        let focused = composer_shadow(rect, 1.0);
-        assert_eq!(quiet.rect, focused.rect);
-        assert_eq!(quiet.rect, rect.translate(Vec2::new(0.0, 3.0)));
-        assert!(quiet.blur_width < mid.blur_width && mid.blur_width < focused.blur_width);
-        assert!(quiet.fill.a() < mid.fill.a() && mid.fill.a() < focused.fill.a());
-    }
-
-    #[test]
-    fn character_offsets_cover_utf8_and_exact_end_without_extra_scans() {
-        let text = "A\u{4e2d}\u{1f642}";
-        assert_eq!(
-            (0..=4).map(|i| char_offset(text, i)).collect::<Vec<_>>(),
-            vec![Some(0), Some(1), Some(4), Some(8), None]
-        );
-        assert_eq!(char_offset("", 0), Some(0));
-        assert_eq!(char_offset("", 1), None);
-    }
-
-    #[test]
-    fn incremental_cold_load_preserves_optimistic_user_then_acknowledges_exactly_once() {
-        let mut items = Arc::new(vec![optimistic_user("repeat", 100.0, 0)]);
-        let mut optimistic = items.as_ref().clone();
-        let mut rows = 0;
-        // An identical historical user is not acknowledgement of a newly sent user.
-        apply_history_delta(
-            &mut items,
-            &mut rows,
-            &mut optimistic,
-            history_batch(
-                true,
-                0,
-                1,
-                vec![optimistic_user("repeat", 1.0, 0), history_note("old answer")],
-            ),
-        );
-        assert_eq!(items.len(), 3);
-        assert_eq!(optimistic.len(), 1);
-        assert!(matches!(&items[2], ConvItem::User { user_index: 1, .. }));
-        apply_history_delta(
-            &mut items,
-            &mut rows,
-            &mut optimistic,
-            history_batch(false, 2, 2, vec![optimistic_user("repeat", 100.5, 1)]),
-        );
-        assert!(optimistic.is_empty());
-        assert_eq!(rows, 3);
-        assert_eq!(
-            items.len(),
-            3,
-            "journal replaces, rather than duplicates, optimistic row"
-        );
-        // Sending while a cached snapshot is revalidated works the same way with reset batches.
-        optimistic.push(optimistic_user("second", 200.0, 2));
-        Arc::make_mut(&mut items).push(optimistic[0].clone());
-        apply_history_delta(
-            &mut items,
-            &mut rows,
-            &mut optimistic,
-            history_batch(
-                true,
-                0,
-                3,
-                vec![
-                    optimistic_user("repeat", 1.0, 0),
-                    optimistic_user("repeat", 100.5, 1),
-                    optimistic_user("second", 200.5, 2),
-                ],
-            ),
-        );
-        assert_eq!(items.len(), 3);
-        assert!(optimistic.is_empty());
-    }
-
-    #[test]
-    fn incremental_loader_coalesces_refreshes_and_discards_switch_and_rewind_completions() {
-        let mut state = HistoryLoading {
-            session: Some("a".into()),
-            dirty: true,
-            ..Default::default()
-        };
-        let (generation_a, cursor_a) = state.begin().unwrap();
-        for _ in 0..1000 {
-            state.dirty = true;
-            assert!(state.begin().is_none(), "only one in-flight job even under tool bursts");
-        }
-        state.session = Some("b".into());
-        state.generation += 1;
-        assert!(
-            state
-                .complete(HistoryLoaded {
-                    generation: generation_a,
-                    cursor: cursor_a,
-                    result: Ok(history_batch(true, 0, 0, vec![history_note("stale a")]))
-                })
-                .is_none()
-        );
-        assert!(state.cursor.is_none(), "stale a cursor must not become b cursor");
-        let (generation_b, cursor_b) = state.begin().unwrap();
-        assert!(!state.dirty);
-        // Rewinding and immediately retrying also invalidates an in-flight result.
-        state.generation += 1;
-        state.dirty = true;
-        assert!(
-            state
-                .complete(HistoryLoaded {
-                    generation: generation_b,
-                    cursor: cursor_b,
-                    result: Ok(history_batch(true, 0, 0, vec![history_note("before rewind")]))
-                })
-                .is_none()
-        );
-        let (generation, cursor) = state.begin().unwrap();
-        assert!(
-            state
-                .complete(HistoryLoaded {
-                    generation,
-                    cursor,
-                    result: Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "locked"))
-                })
-                .unwrap()
-                .is_err(),
-            "I/O failure is returned without publishing any rows"
-        );
-        assert!(!state.busy);
-        assert!(state.begin().is_none(), "no retry spin after permanent error");
-        state.dirty = true;
-        let (generation, cursor) = state.begin().unwrap();
-        state.dirty = true;
-        assert!(
-            state
-                .complete(HistoryLoaded {
-                    generation,
-                    cursor,
-                    result: Ok(history_batch(true, 0, 0, vec![history_note("current")]))
-                })
-                .is_some()
-        );
-        assert!(
-            state.begin().is_some(),
-            "exactly one coalesced follow-up after completion"
-        );
-    }
-
-    #[test]
-    fn incremental_spawn_failure_keeps_optimistic_rows_and_next_job_resets() {
-        let mut state = HistoryLoading {
-            session: Some("a".into()),
-            dirty: true,
-            ..Default::default()
-        };
-        let (_, cursor) = state.begin().unwrap();
-        drop(cursor); // failed spawn drops closure/cursor without publishing a batch
-        state.busy = false;
-        state.dirty = true;
-        let (_, fresh) = state.begin().unwrap();
-        assert_eq!(fresh.source_len(), 0);
-        let mut items = Arc::new(vec![history_note("cached"), optimistic_user("pending", 100.0, 1)]);
-        let mut rows = 1;
-        let mut pending = vec![items[1].clone()];
-        apply_history_delta(
-            &mut items,
-            &mut rows,
-            &mut pending,
-            history_batch(true, 0, 1, vec![optimistic_user("persisted", 1.0, 0)]),
-        );
-        assert_eq!(items.len(), 2);
-        assert_eq!(pending.len(), 1);
-        assert!(matches!(&items[1], ConvItem::User { user_index: 1, .. }));
-    }
-
-    #[test]
-    fn incremental_apply_invalidates_find_and_timeline_without_cloning_20k_payloads() {
-        let mut items = Arc::new(
-            (0..20_001)
-                .map(|_| history_note("retained payload"))
-                .collect::<Vec<_>>(),
-        );
-        let address = match &items[0] {
-            ConvItem::Note { text, .. } => text.as_ptr(),
-            _ => unreachable!(),
-        };
-        let mut source = Arc::downgrade(&items);
-        let mut timeline = TimelineCache::default();
-        timeline.prepare(&items, 500.0);
-        let mut find = find::State {
-            query: "needle".into(),
-            include_work: true,
-            ..find::State::default()
-        };
-        let mut rows = items.len();
-        apply_history_delta(
-            &mut items,
-            &mut rows,
-            &mut Vec::new(),
-            history_batch(false, 20_001, 0, vec![history_note("needle")]),
-        );
-        assert!(source.upgrade().is_none());
-        assert!(timeline.source.upgrade().is_none());
-        let mut frames = 1;
-        while refresh_find_snapshot(&mut find, &mut source, &items) {
-            assert_eq!(find.hit(), None);
-            frames += 1;
-        }
-        assert_eq!(frames, items.len().div_ceil(FIND_ROWS_PER_FRAME));
-        assert_eq!(find.hit(), Some((20_001, 0)));
-        assert_eq!(
-            address,
-            match &items[0] {
-                ConvItem::Note { text, .. } => text.as_ptr(),
-                _ => unreachable!(),
-            }
-        );
-    }
-
-    #[test]
-    fn history_cache_transfers_shared_rows_once_for_background_validation() {
-        let mut cache = ConversationCache::default();
-        let items = Arc::new(vec![history_note("retained")]);
-        cache.insert("session", 100, Arc::clone(&items));
-        let hit = cache.remove("session").unwrap();
-        assert!(Arc::ptr_eq(&items, &hit.items), "switches must not deep-copy history");
-        assert_eq!(hit.bytes, 100);
-        assert!(
-            cache.remove("session").is_none(),
-            "active history is not retained twice"
-        );
-    }
-
-    #[test]
-    fn history_cache_keeps_recent_switches_within_count_and_source_byte_budgets() {
-        let mut cache = ConversationCache::default();
-        for index in 0..CONVERSATION_CACHE_ENTRIES {
-            cache.insert(&index.to_string(), 1, Arc::default());
-        }
-        let hit = cache.remove("0").unwrap();
-        cache.insert("0", hit.bytes, hit.items);
-        cache.insert("new", 1, Arc::default());
-        assert!(cache.entries.iter().any(|entry| entry.id == "0"));
-        assert!(!cache.entries.iter().any(|entry| entry.id == "1"));
-        assert_eq!(cache.entries.len(), CONVERSATION_CACHE_ENTRIES);
-        let large = CONVERSATION_CACHE_BYTES / 2 + 1;
-        cache.insert("large-a", large, Arc::default());
-        cache.insert("large-b", large, Arc::default());
-        assert_eq!(cache.entries.len(), 1);
-        assert_eq!(cache.entries[0].id, "large-b");
-        cache.insert("large-b", CONVERSATION_CACHE_BYTES + 1, Arc::default());
-        assert!(
-            cache.entries.is_empty(),
-            "oversized journals may be viewed, not retained"
-        );
-    }
-
-    #[test]
-    fn optimistic_append_moves_the_vec_without_cloning_its_history() {
-        let mut cache = ConversationCache::default();
-        let mut items = Arc::new(vec![history_note("large payload")]);
-        let text_address = match &items[0] {
-            ConvItem::Note { text, .. } => text.as_ptr(),
-            _ => unreachable!(),
-        };
-        cache.insert("session", 100, Arc::clone(&items));
-        let mut timeline = TimelineCache::default();
-        timeline.prepare(&items, 500.0);
-        cache.remove("session");
-        Arc::make_mut(&mut items).push(history_note("new"));
-        let after = match &items[0] {
-            ConvItem::Note { text, .. } => text.as_ptr(),
-            _ => unreachable!(),
-        };
-        assert_eq!(
-            after, text_address,
-            "only the Vec owner may move; payloads must not clone"
-        );
-        assert!(
-            timeline.source.upgrade().is_none(),
-            "make_mut disassociates the old weak identity"
-        );
-        timeline.prepare(&items, 500.0);
-        assert!(timeline.source.upgrade().is_some());
-    }
-
-    #[test]
-    fn twenty_thousand_turn_timeline_is_cached_and_pixel_bounded() {
-        let mut source = Vec::new();
-        for user_index in 0..20_000 {
-            source.push(ConvItem::User {
-                text: String::new(),
-                images: Vec::new(),
-                audio: Vec::new(),
-                queued: false,
-                ts: 0.0,
-                user_index,
-            });
-            source.push(ConvItem::Assistant {
-                text: String::new(),
-                ts: 0.0,
-                final_reply: true,
-            });
-        }
-        let mut items = Arc::new(source);
-        let mut cache = TimelineCache::default();
-        let ticks = cache.prepare(&items, 620.0);
-        assert_eq!(ticks.len(), 51);
-        assert_eq!(ticks.first().unwrap().index, 0);
-        assert_eq!(ticks.first().unwrap().ordinal, 1);
-        assert_eq!(ticks.last().unwrap().index, 39_999);
-        assert_eq!(ticks.last().unwrap().ordinal, 20_000, "the last final output is #20000");
-        assert!(ticks.windows(2).all(|pair| pair[0].index < pair[1].index));
-        let tick_allocation = ticks.as_ptr();
-        assert_eq!(cache.prepare(&items, 620.0).as_ptr(), tick_allocation);
-        assert_eq!(cache.all.len(), 40_000);
-        Arc::make_mut(&mut items).push(ConvItem::User {
-            text: String::new(),
-            images: Vec::new(),
-            audio: Vec::new(),
-            queued: false,
-            ts: 0.0,
-            user_index: 20_000,
-        });
-        let last = cache.prepare(&items, 620.0).last().unwrap();
-        assert_eq!(last.index, 40_000);
-        assert_eq!(last.ordinal, 20_001, "user messages have their own one-based ordinal");
-        assert!(cache.prepare(&items, f32::INFINITY).len() <= 2048);
-        let empty = Arc::default();
-        assert!(cache.prepare(&empty, 620.0).is_empty());
-    }
-
-    #[test]
-    fn sidebar_cache_reuses_titles_but_refreshes_status_order_and_project_grouping() {
-        let projects = vec![Project {
-            name: "Project".into(),
-            path: "C:/work".into(),
-        }];
-        let mut sessions = vec![
-            SessionMeta {
-                id: "older".into(),
-                title: "Older".into(),
-                updated: 1.0,
-                ..SessionMeta::default()
-            },
-            SessionMeta {
-                id: "newer".into(),
-                title: "Newer".into(),
-                updated: 2.0,
-                ..SessionMeta::default()
-            },
-            SessionMeta {
-                id: "project".into(),
-                cwd: "C:/work".into(),
-                ..SessionMeta::default()
-            },
-            SessionMeta {
-                id: "pinned".into(),
-                pinned: true,
-                ..SessionMeta::default()
-            },
-        ];
-        let mut rows = SidebarRows::default();
-        let idle: HashMap<&str, RowStatus> = HashMap::new();
-        rows.prepare(&sessions, &projects, &idle);
-        assert_eq!(rows.loose[0].id, "newer");
-        assert_eq!(rows.project_rows[0][0].id, "project");
-        assert_eq!(rows.pinned[0].id, "pinned");
-        let title = rows.loose[1].title.as_ptr();
-        let busy = HashMap::from([(
-            "older",
-            RowStatus {
-                busy: true,
-                failed: true,
-                ..RowStatus::default()
-            },
-        )]);
-        rows.prepare(&sessions, &projects, &busy);
-        assert_eq!(rows.loose[0].id, "older");
-        assert_eq!(
-            rows.loose[0].title.as_ptr(),
-            title,
-            "badges must not rebuild title copies"
-        );
-        assert!(rows.loose[0].failed && rows.loose[0].busy && !rows.loose[1].busy);
-        sessions[0].title = "Renamed".into();
-        rows.valid = false;
-        rows.prepare(&sessions, &projects, &idle);
-        assert_eq!(rows.loose[1].title, "Renamed");
-        assert!(!rows.loose[1].busy, "a quiet frame clears the badge");
-        rows.prepare(&sessions, &[], &idle);
-        assert!(rows.project_rows.is_empty());
-        assert_eq!(rows.loose.len(), 3);
-    }
-
-    #[test]
-    fn history_pages_search_the_whole_group_before_the_sixty_row_slice() {
-        let projects = vec![
-            Project {
-                name: "Work".into(),
-                path: "C:/work".into(),
-            },
-            Project {
-                name: "Elsewhere".into(),
-                path: "C:/elsewhere".into(),
-            },
-        ];
-        let mut sessions = Vec::new();
-        for index in 0..70 {
-            sessions.push(SessionMeta {
-                id: format!("loose-{index}"),
-                title: format!("Loose {index}"),
-                updated: index as f64,
-                ..SessionMeta::default()
-            });
-        }
-        for index in 0..65 {
-            sessions.push(SessionMeta {
-                id: format!("project-{index}"),
-                title: format!("Project {index}"),
-                cwd: "C:/work".into(),
-                updated: index as f64,
-                ..SessionMeta::default()
-            });
-        }
-        sessions.push(SessionMeta {
-            id: "pinned".into(),
-            title: "Pinned result".into(),
-            pinned: true,
-            ..SessionMeta::default()
-        });
-        let mut rows = SidebarRows::default();
-        rows.prepare(&sessions, &projects, &HashMap::new());
-
-        let (matches, total) = sidebar_history_matches(&rows, PageKind::Conversations, None, "loose 63").unwrap();
-        assert_eq!(matches, vec!["loose-63"]);
-        assert_eq!(total, 70, "pinned rows stay out of the conversations page");
-        assert_eq!(sidebar_history::HISTORY_PAGE_ROWS, 60);
-
-        let (matches, total) =
-            sidebar_history_matches(&rows, PageKind::Sessions, Some("C:/work"), "PROJECT 64").unwrap();
-        assert_eq!(matches, vec!["project-64"], "page two is searchable before it renders");
-        assert_eq!(total, 65);
-
-        let (matches, total) = sidebar_history_matches(&rows, PageKind::Projects, None, "  work ").unwrap();
-        assert_eq!(matches, vec!["C:/work"]);
-        assert_eq!(total, 2);
-    }
-
-    #[test]
-    fn single_session_index_refresh_orders_replaces_and_removes_archived_rows() {
-        let mut sessions = vec![
-            SessionMeta {
-                id: "old".into(),
-                updated: 1.0,
-                ..SessionMeta::default()
-            },
-            SessionMeta {
-                id: "pin".into(),
-                updated: 0.0,
-                pinned: true,
-                ..SessionMeta::default()
-            },
-        ];
-        update_session_index(
-            &mut sessions,
-            SessionMeta {
-                id: "new".into(),
-                updated: 2.0,
-                ..SessionMeta::default()
-            },
-        );
-        assert_eq!(
-            sessions.iter().map(|meta| meta.id.as_str()).collect::<Vec<_>>(),
-            ["pin", "new", "old"]
-        );
-        update_session_index(
-            &mut sessions,
-            SessionMeta {
-                id: "old".into(),
-                title: "Changed".into(),
-                updated: 3.0,
-                ..SessionMeta::default()
-            },
-        );
-        assert_eq!(sessions.len(), 3);
-        assert_eq!(sessions[1].title, "Changed");
-        update_session_index(
-            &mut sessions,
-            SessionMeta {
-                id: "old".into(),
-                archived: true,
-                ..SessionMeta::default()
-            },
-        );
-        assert_eq!(sessions.len(), 2);
-        assert!(!sessions.iter().any(|meta| meta.id == "old"));
-    }
-
-    #[test]
-    fn model_call_start_preserves_the_live_lane_for_subsequent_deltas() {
-        let mut live = HashMap::from([(
-            "one".to_owned(),
-            LiveTurn {
-                started: 2.0,
-                ..Default::default()
-            },
-        )]);
-        for model_call in 1..=2 {
-            apply_live_event(&mut live, "one", &AgentEvent::TurnStarted { model_call });
-            apply_live_event(&mut live, "one", &AgentEvent::ReasoningDelta { text: "step".into() });
-            apply_live_event(&mut live, "one", &AgentEvent::TextDelta { text: "stream".into() });
-            assert_eq!(live["one"].assistant_text, "stream");
-            assert_eq!(live["one"].reasoning_text, "step");
-            assert_eq!(live["one"].model_call, model_call);
-            assert_eq!(live["one"].started, 2.0);
-        }
-        apply_live_event(&mut live, "retired", &AgentEvent::TextDelta { text: "stale".into() });
-        assert_eq!(live.len(), 1);
-    }
-
-    #[test]
-    fn worker_wake_is_coalesced_across_threads_and_rearmed_before_drain() {
-        let wake = Arc::new(WorkerWake::default());
-        let workers: Vec<_> = (0..32)
-            .map(|_| {
-                let wake = Arc::clone(&wake);
-                thread::spawn(move || usize::from(wake.claim()))
-            })
-            .collect();
-        assert_eq!(
-            workers.into_iter().map(|worker| worker.join().unwrap()).sum::<usize>(),
-            1
-        );
-        wake.begin_drain();
-        assert!(
-            wake.claim(),
-            "a producer after begin_drain must leave a wake, even at the final receive"
-        );
-        assert!(!wake.claim());
-    }
-
-    #[test]
-    fn bounded_worker_delivery_preserves_fifo_and_disconnect_unblocks_senders() {
-        let (tx, rx) = mpsc::sync_channel(WORKER_QUEUE_LIMIT);
-        let worker = thread::spawn(move || {
-            for index in 0..WORKER_QUEUE_LIMIT * 2 {
-                if tx.send(index).is_err() {
-                    return;
-                }
-            }
-        });
-        for index in 0..WORKER_QUEUE_LIMIT + 1 {
-            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), index);
-        }
-        drop(rx);
-        worker.join().unwrap();
-    }
-
-    #[test]
-    fn ellipsis_is_single_line_utf8_safe_and_fits_the_available_width() {
-        let ctx = Context::default();
-        barehand_ui::install(&ctx, true);
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let font = FontId::new(13.0, fonts::regular());
-            let text = "Unicode \u{4e16}\u{754c} and a very long session title";
-            let result = ellipsize_font(ui.ctx(), text, font.clone(), 90.0);
-            assert!(result.ends_with('\u{2026}'));
-            assert!(line(ui.ctx(), &result, font.clone(), Color32::BLACK).size().x <= 91.0);
-            assert!(text.starts_with(result.trim_end_matches('\u{2026}')));
-            assert_eq!(ellipsize_font(ui.ctx(), "short", font.clone(), 500.0), "short");
-            assert_eq!(ellipsize_font(ui.ctx(), "", font, 0.0), "");
-        });
-        output.textures_delta.clear();
-    }
-
-    #[test]
-    fn find_snapshot_cache_invalidates_equal_length_replacements_and_append() {
-        let mut find = find::State {
-            query: "needle".into(),
-            include_work: true,
-            ..find::State::default()
-        };
-        let mut source = Weak::new();
-        let mut items = Arc::new(vec![history_note("needle")]);
-        refresh_find_snapshot(&mut find, &mut source, &items);
-        assert_eq!(find.hit(), Some((0, 0)));
-        let allocation = find.matches.as_ptr();
-        refresh_find_snapshot(&mut find, &mut source, &items);
-        assert_eq!(find.matches.as_ptr(), allocation);
-        items = Arc::new(vec![history_note("different")]);
-        refresh_find_snapshot(&mut find, &mut source, &items);
-        assert!(find.matches.is_empty());
-        Arc::make_mut(&mut items).push(history_note("needle"));
-        refresh_find_snapshot(&mut find, &mut source, &items);
-        assert_eq!(find.hit(), Some((1, 0)));
-        find.query = "different".into();
-        find.refresh_budgeted(&items, usize::MAX);
-        assert_eq!(find.hit(), Some((0, 0)));
-    }
-
-    #[test]
-    fn notice_details_join_with_the_languages_punctuation() {
-        assert_eq!(
-            detail_text(
-                Language::English,
-                "The model could not be saved",
-                "无法保存模型",
-                &"boom"
-            ),
-            "The model could not be saved: boom"
-        );
-        assert_eq!(
-            detail_text(
-                Language::Chinese,
-                "The model could not be saved",
-                "无法保存模型",
-                &"boom"
-            ),
-            "无法保存模型：boom"
-        );
-    }
-
-    #[test]
-    fn tray_file_chips_bottom_align_inside_their_row() {
-        let mut files = vec![
-            TrayFileItem {
-                id: 1,
-                rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 32.0)),
-                name: "notes.md".to_owned(),
-                small: String::new(),
-                card: false,
-                preview: None,
-            },
-            TrayFileItem {
-                id: 2,
-                rect: Rect::from_min_size(Pos2::new(108.0, 0.0), Vec2::new(232.0, 158.0)),
-                name: "preview.png".to_owned(),
-                small: String::new(),
-                card: true,
-                preview: None,
-            },
-            TrayFileItem {
-                id: 3,
-                rect: Rect::from_min_size(Pos2::new(0.0, 166.0), Vec2::new(100.0, 32.0)),
-                name: "data.csv".to_owned(),
-                small: String::new(),
-                card: false,
-                preview: None,
-            },
-        ];
-        align_tray_file_chips(&mut files, &[]);
-        assert_eq!(files[0].rect.top(), 126.0);
-        assert_eq!(files[0].rect.bottom(), 158.0);
-        assert_eq!(files[1].rect.top(), 0.0);
-        assert_eq!(files[2].rect.top(), 166.0);
-    }
-
-    fn event_user(text: &str) -> barehand_core::session::JournalEvent {
-        barehand_core::session::JournalEvent::User {
-            text: text.to_owned(),
-            images: Vec::new(),
-            audio: Vec::new(),
-            queued: false,
-            ts: 0.0,
-        }
-    }
-
-    fn event_assistant(text: &str) -> barehand_core::session::JournalEvent {
-        barehand_core::session::JournalEvent::Assistant {
-            text: text.to_owned(),
-            ts: 0.0,
-        }
-    }
-
-    fn event_end() -> barehand_core::session::JournalEvent {
-        barehand_core::session::JournalEvent::TurnEnd {
-            status: "replied".to_owned(),
-            summary: String::new(),
-            ts: 0.0,
-        }
-    }
-
-    #[test]
-    fn branching_copies_the_prefix_meta_files_and_snapshot_history() {
-        let root = std::env::temp_dir().join(format!("barehand-branch-session-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let store = SessionStore::new(Paths::rooted(&root));
-        let mut meta = store.create("C:\\work").unwrap();
-        let files = store.files(&meta.id).unwrap();
-        let doc = transcript::TranscriptDocument::new(vec![
-            transcript::system_message("system"),
-            transcript::user_message("first", &[]),
-            transcript::assistant_message("one"),
-            transcript::developer_note("meter"),
-            transcript::user_message("second", &[]),
-            transcript::assistant_message("two"),
-            transcript::developer_note("meter"),
-            transcript::user_message("third", &[]),
-            transcript::assistant_message("three"),
-        ]);
-        transcript::save(&files.transcript(), &doc).unwrap();
-        for event in [
-            event_user("first"),
-            event_assistant("one"),
-            event_end(),
-            event_user("second"),
-            event_assistant("two"),
-            event_end(),
-            event_user("third"),
-            event_assistant("three"),
-            event_end(),
-        ] {
-            append_journal(&files, &event).unwrap();
-        }
-        std::fs::write(files.images().join("0001.png"), b"image").unwrap();
-        std::fs::create_dir_all(files.audio()).unwrap();
-        std::fs::write(files.audio().join("0001.wav"), b"audio").unwrap();
-        std::fs::write(files.outputs().join("out.txt"), b"output").unwrap();
-        std::fs::write(files.dir.join("snapshots.json"), b"{\"version\":1,\"entries\":[]}\n").unwrap();
-        std::fs::write(files.state_meta(), b"{\"turns\":3}\n").unwrap();
-        meta.title = "Original".into();
-        meta.project = Some("QA".into());
-        meta.provider = Some("provider".into());
-        meta.model = Some("model".into());
-        meta.effort = Some("high".into());
-        meta.connection = Some(barehand_core::session::SessionConnection {
-            id: "provider".into(),
-            base_url: "https://frozen.invalid/v1".into(),
-            ..Default::default()
-        });
-        meta.pinned = true;
-        store.save_meta(&meta).unwrap();
-        let request = BranchRequest {
-            assistant: 2,
-            text: "two".into(),
-        };
-        let id = branch_session(&store, &meta, &request).unwrap().id;
-        assert_ne!(id, meta.id);
-        let new_meta = store.load(&id).unwrap();
-        assert_eq!(new_meta.title, "Original (branch)");
-        assert!(!new_meta.title_auto);
-        assert_eq!(new_meta.project.as_deref(), Some("QA"));
-        assert_eq!(new_meta.provider.as_deref(), Some("provider"));
-        assert_eq!(new_meta.model.as_deref(), Some("model"));
-        assert_eq!(new_meta.effort.as_deref(), Some("high"));
-        assert_eq!(new_meta.connection, meta.connection);
-        assert!(!new_meta.pinned);
-        let new_files = store.files(&id).unwrap();
-        let new_doc = transcript::load(&new_files.transcript()).unwrap();
-        assert_eq!(new_doc.items.len(), 7);
-        assert_eq!(transcript::text_of(&new_doc.items[5]), "two");
-        let events = read_journal(&new_files);
-        assert_eq!(events.len(), 6);
-        assert!(matches!(
-            events[5],
-            barehand_core::session::JournalEvent::TurnEnd { .. }
-        ));
-        assert_eq!(read_journal(&files).len(), 9);
-        assert_eq!(std::fs::read(new_files.images().join("0001.png")).unwrap(), b"image");
-        assert_eq!(std::fs::read(new_files.audio().join("0001.wav")).unwrap(), b"audio");
-        assert_eq!(std::fs::read(new_files.outputs().join("out.txt")).unwrap(), b"output");
-        assert_eq!(
-            std::fs::read(new_files.dir.join("snapshots.json")).unwrap(),
-            b"{\"version\":1,\"entries\":[]}\n"
-        );
-        assert_eq!(std::fs::read(new_files.state_meta()).unwrap(), b"{\"turns\":3}\n");
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn a_stale_reply_does_not_create_a_branch() {
-        let root = std::env::temp_dir().join(format!("barehand-branch-stale-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let store = SessionStore::new(Paths::rooted(&root));
-        let meta = store.create("C:\\work").unwrap();
-        let files = store.files(&meta.id).unwrap();
-        transcript::save(
-            &files.transcript(),
-            &transcript::TranscriptDocument::new(vec![
-                transcript::user_message("first", &[]),
-                transcript::assistant_message("one"),
-            ]),
-        )
-        .unwrap();
-        append_journal(&files, &event_user("first")).unwrap();
-        append_journal(&files, &event_assistant("one")).unwrap();
-        append_journal(&files, &event_end()).unwrap();
-        let request = BranchRequest {
-            assistant: 1,
-            text: "other".into(),
-        };
-        assert!(branch_session(&store, &meta, &request).is_err());
-        assert_eq!(store.list().len(), 1);
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn export_file_names_strip_reserved_characters() {
-        assert_eq!(export_file_name("A/B: C?", "s_1", "md"), "barehand-A-B-C.md");
-        assert_eq!(export_file_name("  .  ", "s_1", "html"), "barehand-s_1.html");
-    }
-
-    #[test]
-    fn sent_history_walks_and_restores_the_draft() {
-        let history = ["newest", "older"];
-        let mut nav: Option<HistoryNav> = None;
-        let mut composer = "half typed".to_owned();
-        assert!(history_step(history.iter().copied(), &mut nav, &mut composer, true));
-        assert_eq!(composer, "newest");
-        assert_eq!(nav.as_ref().map(|nav| nav.index), Some(0));
-        assert!(history_step(history.iter().copied(), &mut nav, &mut composer, true));
-        assert_eq!(composer, "older");
-        assert!(!history_step(history.iter().copied(), &mut nav, &mut composer, true));
-        assert!(history_step(history.iter().copied(), &mut nav, &mut composer, false));
-        assert_eq!(composer, "newest");
-        assert!(history_step(history.iter().copied(), &mut nav, &mut composer, false));
-        assert_eq!(composer, "half typed");
-        assert!(nav.is_none());
-        assert!(!history_step(history.iter().copied(), &mut nav, &mut composer, false));
-        assert!(!history_step(std::iter::empty(), &mut nav, &mut composer, true));
-    }
-
-    #[test]
-    fn sent_history_puts_this_conversation_before_other_sent_texts() {
-        let user = |text: &str, queued: bool| ConvItem::User {
-            text: text.to_owned(),
-            images: Vec::new(),
-            audio: Vec::new(),
-            queued,
-            ts: 0.0,
-            user_index: 0,
-        };
-        let items = vec![
-            user("first", false),
-            user("second", false),
-            user("queued", true),
-            user("first", false),
-        ];
-        let global = vec!["second".to_owned(), "third".to_owned()];
-        assert_eq!(
-            sent_history_entries(&items, &global).collect::<Vec<_>>(),
-            vec!["first", "second", "third"]
-        );
-    }
-
-    #[test]
-    fn returned_image_survives_reload_without_embedding_pixels_or_following_paths() {
-        let ctx = Context::default();
-        let session = crate::test_support::TempSession::new();
-        let dir = session.files.images();
-        image::RgbaImage::new(2, 2).save(dir.join("1.png")).unwrap();
-        let mut draft = ComposerDraft::default();
-        let mut next = 10;
-        let message = outbox::WaitingMessage {
-            id: 1,
-            text: String::new(),
-            mode: outbox::WaitingMode::Queue,
-            attachments: vec![outbox::WaitingAttachment::Image {
-                name: "screen.png".into(),
-                stored: "1.png".into(),
-            }],
-        };
-        assert!(draft.append_waiting(&ctx, message, Some(&dir), &mut next).is_empty());
-        let mut saved = store_draft(&draft.text, &draft.attachments).unwrap();
-        saved.files.push(crate::drafts::StoredFile::ReturnedImage {
-            name: "outside".into(),
-            stored: "../images/1.png".into(),
-        });
-        let restored = restore_stored_draft(saved, &mut next, Some((&ctx, &dir))).unwrap();
-        assert_eq!(restored.attachments.len(), 1);
-        assert_eq!(restored.attachments[0].display_name(), "screen.png");
-        assert_eq!(next, 12);
-    }
-
-    #[test]
-    fn unsent_followups_preserve_existing_text_order_and_files() {
-        let ctx = Context::default();
-        let mut draft = ComposerDraft {
-            text: "still typing".into(),
-            ..Default::default()
-        };
-        let mut next = 42;
-        for (id, mode) in [outbox::WaitingMode::Steer, outbox::WaitingMode::Queue]
-            .into_iter()
-            .enumerate()
-        {
-            let message = outbox::WaitingMessage {
-                id: id as u64,
-                text: format!("follow-up {id}"),
-                mode,
-                attachments: vec![outbox::WaitingAttachment::File(Arc::new(outbox::QueuedFile {
-                    name: format!("{id}.txt"),
-                    size: 1,
-                    content: outbox::QueuedFileContent::Text(id.to_string()),
-                }))],
-            };
-            assert!(draft.append_waiting(&ctx, message, None, &mut next).is_empty());
-        }
-        assert_eq!(draft.text, "still typing\nfollow-up 0\nfollow-up 1");
-        assert_eq!(next, 44);
-        let saved = store_draft(&draft.text, &draft.attachments).unwrap();
-        let restored = restore_stored_draft(saved, &mut next, None).unwrap();
-        assert_eq!(restored.attachments[0].display_name(), "0.txt");
-        assert_eq!(restored.attachments[1].display_name(), "1.txt");
-    }
-
-    #[test]
-    fn draft_snapshots_keep_text_and_files_only() {
-        let file = attachments::PendingAttachment {
-            id: 1,
-            kind: attachments::PendingKind::File(attachments::PendingFile {
-                name: "notes.md".to_owned(),
-                size: 4,
-                content: attachments::PendingFileContent::Text("text".to_owned()),
-            }),
-        };
-        let snapshot = store_draft("hello", &[file]).unwrap();
-        assert_eq!(snapshot.text, "hello");
-        assert_eq!(snapshot.files.len(), 1);
-        let mut next_id = 7;
-        let draft = restore_stored_draft(snapshot, &mut next_id, None).unwrap();
-        assert_eq!(draft.text, "hello");
-        assert_eq!(draft.attachments.len(), 1);
-        assert_eq!(next_id, 8);
-        let attachments::PendingKind::File(restored) = &draft.attachments[0].kind else {
-            panic!("expected a file");
-        };
-        assert_eq!(restored.name, "notes.md");
-        assert!(matches!(
-            restored.content,
-            attachments::PendingFileContent::Text(ref text) if text == "text"
-        ));
-        assert!(store_draft("", &[]).is_none());
-        let missing = crate::drafts::StoredDraft {
-            text: "kept".to_owned(),
-            files: vec![crate::drafts::StoredFile::Path {
-                name: "gone.csv".to_owned(),
-                size: 1,
-                path: "C:\\barehand\\a-file-that-does-not-exist.csv".to_owned(),
-            }],
-        };
-        let restored = restore_stored_draft(missing, &mut next_id, None).unwrap();
-        assert_eq!(restored.text, "kept");
-        assert!(restored.attachments.is_empty());
-    }
-
-    #[test]
-    fn sidebar_ranks_drafts_between_unread_and_the_rest() {
-        let row = |id: &str, busy, unread, draft, updated| SidebarSession {
-            id: id.to_owned(),
-            title: id.to_owned(),
-            updated,
-            busy,
-            unread,
-            failed: false,
-            draft,
-            pinned: false,
-        };
-        let mut rows = vec![
-            row("rest", false, false, false, 100.0),
-            row("draft", false, false, true, 1.0),
-            row("unread", false, true, false, 1.0),
-            row("busy", true, false, false, 1.0),
-        ];
-        sort_sidebar_sessions(&mut rows);
-        let order: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
-        assert_eq!(order, ["busy", "unread", "draft", "rest"]);
-    }
-
-    #[test]
-    fn folded_conversations_prioritize_working_over_unread() {
-        let row = |id: &str, busy, unread| SidebarSession {
-            id: id.to_owned(),
-            title: id.to_owned(),
-            updated: 1.0,
-            busy,
-            unread,
-            failed: false,
-            draft: false,
-            pinned: false,
-        };
-        let rows = vec![
-            row("working", true, false),
-            row("finished", false, true),
-            row("rest", false, false),
-        ];
-        assert_eq!(conversations_activity(&rows), (1, 1));
-        let rows = vec![row("finished", false, true), row("also", false, true)];
-        assert_eq!(conversations_activity(&rows), (0, 2));
-    }
-
-    #[test]
-    fn last_folder_matches_only_an_existing_configured_project() {
-        let root = std::env::temp_dir().join(format!("barehand-last-folder-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let projects = vec![Project {
-            name: "work".to_owned(),
-            path: root.to_string_lossy().into_owned(),
-        }];
-        assert_eq!(
-            project_name_for_folder(&projects, &root.to_string_lossy()),
-            Some("work".to_owned())
-        );
-        assert_eq!(project_name_for_folder(&projects, "C:\\barehand\\missing-folder"), None);
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn archived_session_belongs_by_project_name_or_folder() {
-        let by_name = SessionMeta {
-            id: "named".to_owned(),
-            cwd: "C:\\somewhere\\else".to_owned(),
-            project: Some("Work".to_owned()),
-            ..SessionMeta::default()
-        };
-        assert!(session_belongs_to_project(&by_name, "Work", "C:\\work\\project"));
-        let by_folder = SessionMeta {
-            id: "folder".to_owned(),
-            cwd: "C:\\work\\project".to_owned(),
-            project: None,
-            ..SessionMeta::default()
-        };
-        assert!(session_belongs_to_project(&by_folder, "Renamed", "C:\\work\\project"));
-        assert!(!session_belongs_to_project(&by_folder, "Work", "C:\\work\\other"));
-    }
-
-    #[test]
-    fn composer_highlights_only_for_drags_over_its_own_surface() {
-        assert!(composer_drop_highlight(true, false));
-        assert!(!composer_drop_highlight(false, false));
-        assert!(!composer_drop_highlight(true, true));
-    }
-
-    #[test]
-    fn queued_file_attachments_become_part_of_the_next_prompt() {
-        let message = outbox::WaitingMessage {
-            id: 7,
-            text: "look".to_owned(),
-            mode: outbox::WaitingMode::Queue,
-            attachments: vec![
-                outbox::WaitingAttachment::Image {
-                    name: "photo.png".to_owned(),
-                    stored: "0001.png".to_owned(),
-                },
-                outbox::WaitingAttachment::File(Arc::new(outbox::QueuedFile {
-                    name: "notes.md".to_owned(),
-                    size: 2,
-                    content: outbox::QueuedFileContent::Text("hi".to_owned()),
-                })),
-                outbox::WaitingAttachment::File(Arc::new(outbox::QueuedFile {
-                    name: "report.pdf".to_owned(),
-                    size: 0,
-                    content: outbox::QueuedFileContent::Path(PathBuf::from(r"C:\work\report.pdf")),
-                })),
-            ],
-        };
-        let expected = format!(
-            "look\n\n{}\n\n{}",
-            attachments::file_block("notes.md", "hi"),
-            attachments::quote_path(Path::new(r"C:\work\report.pdf"))
-        );
-        assert_eq!(queued_outgoing_text(&message, false), expected);
-        let image_only = outbox::WaitingMessage {
-            id: 8,
-            text: String::new(),
-            mode: outbox::WaitingMode::Queue,
-            attachments: vec![outbox::WaitingAttachment::Image {
-                name: "photo.png".to_owned(),
-                stored: "0001.png".to_owned(),
-            }],
-        };
-        assert_eq!(queued_outgoing_text(&image_only, false), "");
-    }
-
-    #[test]
-    fn sidebar_filter_matches_titles_projects_and_archived_content() {
-        let root = std::env::temp_dir().join(format!(
-            "barehand-sidebar-filter-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let work = root.join("Work");
-        std::fs::create_dir_all(&work).unwrap();
-        let projects = vec![Project {
-            name: "Work".to_owned(),
-            path: work.to_string_lossy().into_owned(),
-        }];
-        let sessions = vec![
-            SessionMeta {
-                id: "1".to_owned(),
-                title: "Fix login".to_owned(),
-                project: Some("Work".to_owned()),
-                updated: 3.0,
-                ..SessionMeta::default()
-            },
-            SessionMeta {
-                id: "2".to_owned(),
-                title: "Other".to_owned(),
-                project: Some("Site".to_owned()),
-                archived: true,
-                updated: 2.0,
-                ..SessionMeta::default()
-            },
-            SessionMeta {
-                id: "3".to_owned(),
-                title: "Notes".to_owned(),
-                archived: true,
-                updated: 1.0,
-                ..SessionMeta::default()
-            },
-        ];
-        let hits = vec![ContentHit {
-            session_id: "3".to_owned(),
-            line: "the needle appears".to_owned(),
-        }];
-        let titles = |query: &str| -> Vec<String> {
-            filter_sidebar_sessions(&sessions, &projects, if query == "needle" { &hits } else { &[] }, query)
-                .into_iter()
-                .map(|row| row.id)
-                .collect()
-        };
-        assert_eq!(titles("login"), vec!["1"]);
-        assert_eq!(titles("work"), vec!["1"]);
-        assert_eq!(titles("site"), vec!["2"]);
-        assert_eq!(titles("needle"), vec!["3"]);
-        assert!(titles("missing").is_empty());
-        let archived = filter_sidebar_sessions(&sessions, &projects, &hits, "needle");
-        assert!(archived[0].detail.contains("archived"));
-        assert!(archived[0].detail.contains("the needle appears"));
-        let clipped = [ContentHit {
-            session_id: "3".into(),
-            line: "a clipped preview…".into(),
-        }];
-        assert_eq!(
-            filter_sidebar_sessions(&sessions, &projects, &clipped, "a very long search query")[0].id,
-            "3"
-        );
-        assert_eq!(
-            filtered_sidebar_projects(&projects, "work")
-                .iter()
-                .map(|project| project.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["Work"]
-        );
-        assert!(filtered_sidebar_projects(&projects, "gone").is_empty());
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn narrow_navigation_never_consumes_the_reading_column() {
-        for width in [420.0, 720.0, 760.0] {
-            for preferred in [false, true] {
-                for drawer in [false, true] {
-                    assert!(!dock_sidebar(width, preferred, drawer));
-                }
-            }
-        }
-        assert!(dock_sidebar(1120.0, true, false));
-        assert!(!dock_sidebar(1120.0, true, true));
-        assert!(dock_sidebar(1600.0, true, true));
-        assert!(!dock_sidebar(1600.0, false, false));
-    }
-
-    #[test]
-    fn workbench_opening_does_not_rewrap_the_log_while_the_sidebar_slides() {
-        use crate::gui::conversation::log_column;
-
-        let sidebar = 264.0;
-        let drawer_preferred = 420.0;
-        for width in [1280.0, 1320.0, 1600.0] {
-            // Closed Workbench: the sidebar is docked (for these widths).
-            let sidebar_before = if dock_sidebar(width, true, false) { sidebar } else { 0.0 };
-            let (_, main_before) = main_drawer_widths(width, 0.0, sidebar_before);
-            let before = log_column(main_before, main_before);
-            assert_eq!(
-                before.content_width, 760.0,
-                "the test widths start with a capped log column ({width})"
-            );
-
-            // Open Workbench at or below 1320: the sidebar leaves as an overlay. Above it, the
-            // sidebar stays docked. Either way the settled column is still at its 760 px cap.
-            let sidebar_after = if dock_sidebar(width, true, true) { sidebar } else { 0.0 };
-            let (_, main_after) = main_drawer_widths(
-                width,
-                drawer_settled_width(width, sidebar_after, drawer_preferred),
-                sidebar_after,
-            );
-            let after = log_column(main_after, main_after);
-            assert_eq!(
-                after.content_width, 760.0,
-                "opening the Workbench must not move a capped column below its cap ({width})"
-            );
-
-            // Walk the sidebar animation, including the frame where the drawer has already
-            // taken its width but the departing sidebar still narrows the page. The wrap width
-            // must stay at the settled value on every frame.
-            let sidebar_stays = dock_sidebar(width, true, true);
-            for progress in [1.0, 0.75, 0.5, 0.25, 0.0] {
-                let sidebar_layout = if sidebar_stays {
-                    sidebar_after
-                } else {
-                    sidebar_before * progress
-                };
-                let visible = (main_after + sidebar_after - sidebar_layout).max(0.0);
-                let column = log_column(main_after, visible);
-                assert_eq!(
-                    column.content_width, after.content_width,
-                    "the log rewrapped mid-slide at window width {width}, sidebar progress {progress}"
-                );
-            }
-        }
-
-        // A narrower window settles below the cap. That is one reflow when the drawer opens, but
-        // the in-between frames keep the settled wrap width instead of following the sidebar.
-        let settled = main_drawer_widths(1120.0, drawer_settled_width(1120.0, 0.0, drawer_preferred), 0.0).1;
-        let column = log_column(settled, settled);
-        assert!(column.content_width < 760.0);
-        for visible in [settled - 264.0, settled - 132.0, settled] {
-            assert_eq!(
-                log_column(settled, visible).content_width,
-                column.content_width,
-                "a below-cap column rewrapped mid-slide"
-            );
-        }
-    }
-
-    #[test]
-    fn workbench_slide_moves_log_and_composer_without_a_jump_or_rewrap() {
-        let window_right = 1440.0;
-        let target_width = 420.0;
-        let sidebar = 264.0;
-        let measure_dock_w = 700.0;
-        for progress in [0.0, 0.05, 0.2, 0.4, 0.6, 0.8, 0.95, 1.0] {
-            let (main_right, translate_x) = workbench_slide_geometry(window_right, target_width, progress, false);
-            let drawer_left_on_screen = window_right - target_width + translate_x;
-            assert!(
-                (main_right - drawer_left_on_screen).abs() < 1e-4,
-                "page right edge and drawer left edge must meet at progress {progress}"
-            );
-            let main_rect = Rect::from_min_max(Pos2::new(sidebar, 0.0), Pos2::new(main_right, 800.0));
-            let (dock_x, dock_w) = session_slide_dock(main_rect, measure_dock_w, true);
-            assert_eq!(dock_w, measure_dock_w, "Composer never rewraps mid-slide");
-            assert!(
-                dock_x >= main_rect.left(),
-                "the Composer never slides under the sidebar"
-            );
-            // At rest the box is clamped to the page instead of being covered by the drawer.
-            let (_, rest_w) = session_slide_dock(main_rect, measure_dock_w, false);
-            assert!(rest_w <= main_rect.width().max(1.0));
-        }
-        // Endpoints coincide exactly with the settled layout on both sides.
-        let (closed_right, closed_dx) = workbench_slide_geometry(window_right, target_width, 0.0, false);
-        assert_eq!(closed_right, window_right);
-        assert_eq!(closed_dx, target_width);
-        let (open_right, open_dx) = workbench_slide_geometry(window_right, target_width, 1.0, false);
-        assert_eq!(open_right, window_right - target_width);
-        assert_eq!(open_dx, 0.0);
-
-        // Narrow screens keep the page in place and overlay-slide the drawer instead.
-        for progress in [0.0, 0.5, 1.0] {
-            let (main_right, dx) = workbench_slide_geometry(420.0, 420.0, progress, true);
-            assert_eq!(main_right, 420.0);
-            assert!((420.0 - 420.0 + dx - (420.0 - 420.0 * progress)).abs() < 1e-4);
-        }
-
-        // The exit slide keeps the width the drawer settled at. Sizing it from the closed layout
-        // (which has no drawer) collapses it to zero on the click frame, and the page jumps back
-        // with no animation at all.
-        let settled = drawer_settled_width(window_right, sidebar, target_width);
-        assert!(settled > 0.0);
-        let (_, open_main) = main_drawer_widths(window_right, settled, sidebar);
-        let (_, closed_main) = main_drawer_widths(window_right, 0.0, sidebar);
-        assert!(closed_main > open_main, "closing the drawer widens the page");
-        for progress in [1.0, 0.75, 0.5, 0.25, 0.0] {
-            let (main_right, translate_x) = workbench_slide_geometry(window_right, settled, progress, false);
-            let expected = window_right - settled * progress;
-            assert!(
-                (main_right - expected).abs() < 1e-3,
-                "exit keeps the settled width at {progress}"
-            );
-            assert!((translate_x - settled * (1.0 - progress)).abs() < 1e-3);
-        }
-    }
-
-    #[test]
-    fn workbench_slide_clock_is_nonlinear_and_reversible() {
-        let ctx = Context::default();
-        barehand_ui::motion::set_enabled(&ctx, true);
-        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
-        let tick = |t: f64, target: f32| {
-            let mut value = 0.0;
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    time: Some(t),
-                    predicted_dt: 1.0 / 60.0,
-                    screen_rect: Some(screen),
-                    ..Default::default()
-                },
-                |ui| {
-                    value = barehand_ui::motion::fraction_with(
-                        ui.ctx(),
-                        Id::unique("wb-clock-test"),
-                        target,
-                        barehand_ui::motion::CALM_SECONDS,
-                    );
-                },
-            );
-            output.textures_delta.clear();
-            value
-        };
-        // First use primes at the initial target (closed = 0).
-        assert_eq!(tick(1.0, 0.0), 0.0);
-        // Opening samples at equal 20 ms steps on CALM_SECONDS (0.26 s).
-        let samples: Vec<f32> = (1..=8).map(|i| tick(1.0 + f64::from(i) * 0.02, 1.0)).collect();
-        assert!(
-            samples[1] > 0.3,
-            "expected non-linear deceleration, got {:?}",
-            samples[1]
-        );
-        assert!(samples[0] < samples[1] && samples[1] < samples[7]);
-        assert!(samples[1] - samples[0] > samples[6] - samples[5]);
-        // Reversing mid-flight starts from the current value and moves downwards from the next step.
-        let mid = tick(1.2, 0.0);
-        let next = tick(1.22, 0.0);
-        assert!(
-            next < mid && mid < 1.0,
-            "reversal heads down from current value: next {next}, mid {mid}"
-        );
-        assert_eq!(tick(2.5, 0.0), 0.0);
-    }
-
-    #[test]
-    fn foreground_overlays_own_pointer_input_over_the_main_page() {
-        let ctx = Context::default();
-        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0));
-        for _ in 0..2 {
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(screen),
-                    events: vec![egui::Event::PointerMoved(Pos2::new(50.0, 50.0))],
-                    ..Default::default()
-                },
-                |ui| {
-                    ui.allocate_rect(screen, Sense::hover());
-                    egui::Area::new(Id::unique("overlay-input-test"))
-                        .order(egui::Order::Foreground)
-                        .fixed_pos(Pos2::ZERO)
-                        .show(&ctx, |ui| {
-                            let _ = ui.allocate_exact_size(Vec2::new(100.0, 100.0), Sense::click());
-                        });
-                },
-            );
-            output.textures_delta.clear();
-        }
-
-        // The overlay was registered on the previous pass, exactly as Settings is when the log
-        // draws underneath it. A wheel there must not cancel the log's reading anchor or pin its
-        // offset; a wheel on the page outside the overlay still belongs to the page.
-        assert!(!pointer_owns_main_layer(&ctx, Pos2::new(50.0, 50.0)));
-        assert!(pointer_owns_main_layer(&ctx, Pos2::new(200.0, 200.0)));
-    }
-
-    #[test]
-    fn toast_motion_sleeps_on_the_readable_plateau_and_respects_reduced_motion() {
-        let started = Instant::now();
-        let toast = Toast {
-            text: "saved".into(),
-            started,
-            until: started + Duration::from_secs(4),
-            mark: None,
-            session: None,
-        };
-        assert_eq!(toast_frame(&toast, started, true), (0.0, Duration::ZERO));
-        let (alpha, delay) = toast_frame(&toast, started + Duration::from_millis(80), true);
-        assert!(alpha > 0.0 && alpha < 1.0);
-        assert_eq!(delay, Duration::ZERO);
-        let (alpha, delay) = toast_frame(&toast, started + Duration::from_secs(1), true);
-        assert_eq!(alpha, 1.0);
-        assert!(delay > Duration::from_secs(2));
-        let (alpha, delay) = toast_frame(&toast, toast.until - Duration::from_millis(80), true);
-        assert!(alpha > 0.0 && alpha < 1.0);
-        assert_eq!(delay, Duration::ZERO);
-        assert_eq!(toast_frame(&toast, started, false), (1.0, Duration::from_secs(4)));
-        assert_eq!(toast_frame(&toast, toast.until, true).0, 0.0);
-    }
-
-    #[test]
-    fn finished_turn_text_names_success_and_outcome_detail() {
-        let outcome = |status: TurnStatus, summary: &str| TurnOutcome {
-            status,
-            summary: summary.to_owned(),
-            final_text: String::new(),
-            model_calls: 0,
-        };
-        assert_eq!(
-            turn_done_text("Plan", &outcome(TurnStatus::Replied, "")),
-            "“Plan” is done"
-        );
-        assert_eq!(
-            turn_done_text("Plan", &outcome(TurnStatus::Error, "rate limited\nretry later")),
-            "“Plan” failed: rate limited retry later"
-        );
-        assert_eq!(
-            turn_done_text("Plan", &outcome(TurnStatus::Interrupted, "")),
-            "“Plan” was stopped"
-        );
-        let long = turn_done_text("Plan", &outcome(TurnStatus::Error, &"word ".repeat(60)));
-        assert!(long.ends_with('…'));
-    }
-
-    #[test]
-    fn composer_hints_capitalize_actions_and_mark_keys_as_code() {
-        let parts = composer_hint_parts(Language::English, false, false, true, false);
-        let text: String = parts.iter().map(|part| part.text.as_str()).collect();
-        assert_eq!(text, "EnterSend·Ctrl+EnterSide Send·Shift+EnterNew Line");
-        assert!(
-            parts
-                .iter()
-                .filter(|part| part.code)
-                .map(|part| part.text.as_str())
-                .eq(["Enter", "Ctrl+Enter", "Shift+Enter"])
-        );
-        let running = composer_hint_parts(Language::English, true, false, true, true);
-        let text: String = running.iter().map(|part| part.text.as_str()).collect();
-        assert_eq!(text, "EnterQueue·EscStop");
-        let chinese_stop = composer_hint_parts(Language::Chinese, false, true, true, false);
-        assert!(chinese_stop.iter().any(|part| part.text == "停止过问"));
-        let chinese_running = composer_hint_parts(Language::Chinese, false, true, false, false);
-        assert!(chinese_running.iter().any(|part| part.text == "过问运行中"));
-        let side_send = composer_hint_parts(Language::Chinese, false, false, true, false);
-        assert!(side_send.iter().any(|part| part.text == "过问"));
-    }
-
-    #[test]
-    fn every_picker_selection_is_staged_until_the_menu_closes() {
-        assert!(picker_choice_is_staged(&model_picker::PickerChoice::Effort(
-            "high".into()
-        )));
-        assert!(picker_choice_is_staged(&model_picker::PickerChoice::Model(0)));
-        assert!(picker_choice_is_staged(&model_picker::PickerChoice::Custom(
-            "model".into()
-        )));
-        assert!(!picker_choice_is_staged(&model_picker::PickerChoice::ToggleFavorite(0)));
-    }
-
-    #[test]
-    fn model_chip_falls_only_the_icon_and_name_before_it_returns() {
-        assert_eq!(model_chip_chevron(0.0), 0.0);
-        assert!((model_chip_chevron(1.0) + std::f32::consts::PI).abs() < 1e-5);
-        assert!(model_chip_chevron(0.5) < model_chip_chevron(0.25));
-
-        let early = 0.25;
-        let icon = model_chip_drop(early, MODEL_CHIP_ICON_START, 2.0);
-        let name = model_chip_drop(early, MODEL_CHIP_NAME_START, 2.3);
-        assert!(icon > name);
-        assert!(model_chip_swing(0.25, MODEL_CHIP_NAME_START, -4.0) < 0.0);
-
-        let later = 0.5;
-        let icon = model_chip_drop(later, MODEL_CHIP_ICON_START, 2.0);
-        let name = model_chip_drop(later, MODEL_CHIP_NAME_START, 2.3);
-        assert!(icon > name && name > 0.0);
-        assert_eq!(model_chip_drop(1.0, MODEL_CHIP_ICON_START, 2.0), 1.0);
-        assert_eq!(model_chip_drop(1.0, MODEL_CHIP_NAME_START, 2.3), 1.0);
-        assert!(model_chip_swing(1.0, MODEL_CHIP_NAME_START, -4.0).abs() < 1e-4);
-    }
-
-    #[test]
-    fn model_chip_effort_becomes_hide_and_hover_is_a_highlight() {
-        assert_eq!(model_chip_tail_label(false, Some("High"), "Hide"), "High");
-        assert_eq!(model_chip_tail_label(true, Some("High"), "Hide"), "Hide");
-        assert_eq!(model_chip_tail_label(true, None, "Hide"), "Hide");
-        assert_eq!(model_chip_tail_label(false, None, "Hide"), "");
-
-        let ink = Color32::from_rgb(0x18, 0x18, 0x1b);
-        let accent = Color32::from_rgb(0x2f, 0x6f, 0xed);
-        assert_eq!(model_chip_color(ink, accent, 0.0), ink);
-        assert_eq!(model_chip_color(ink, accent, 1.0), accent);
-        assert_ne!(model_chip_color(ink, accent, 0.5), ink);
-    }
-
-    #[test]
-    fn model_chip_hit_area_shrinks_to_the_tail_while_the_picker_is_open() {
-        let chip = Rect::from_min_size(Pos2::new(100.0, 200.0), Vec2::new(200.0, 28.0));
-        let tail_x = 245.0;
-        let open = model_chip_hit_rect(chip, tail_x, false, true);
-        assert_eq!(open.left(), tail_x);
-        assert_eq!(open.max, chip.max);
-        assert!(!open.contains(Pos2::new(110.0, 214.0)), "the mark has fallen");
-        assert!(!open.contains(Pos2::new(220.0, 214.0)), "the name has fallen");
-        assert!(open.contains(Pos2::new(260.0, 214.0)));
-        assert_eq!(model_chip_hit_rect(chip, tail_x, false, false), chip);
-        assert_eq!(model_chip_hit_rect(chip, tail_x, true, true), chip);
-    }
-
-    fn assistant_reply(text: &str, final_reply: bool, ts: f64) -> ConvItem {
-        ConvItem::Assistant {
-            text: text.to_owned(),
-            ts,
-            final_reply,
-        }
-    }
-
-    #[test]
-    fn the_finished_reply_anchor_uses_the_reply_after_the_latest_user() {
-        let mut items = vec![
-            optimistic_user("first", 0.0, 0),
-            assistant_reply("done", true, 1.0),
-            optimistic_user("second", 2.0, 1),
-        ];
-        assert_eq!(
-            final_reply_after_last_user(&items, "done"),
-            None,
-            "an older reply with the same text is before the newest user message"
-        );
-        assert_eq!(last_final_reply_index(&items, "done"), Some(1));
-        items.push(assistant_reply("done", true, 3.0));
-        assert_eq!(final_reply_after_last_user(&items, "done"), Some(3));
-        assert_eq!(persisted_final_replies(&items, 3, "done"), 1);
-        assert_eq!(persisted_final_replies(&items, 2, "done"), 1);
-        assert_eq!(persisted_final_replies(&items, 1, "done"), 0);
-    }
-
-    #[test]
-    fn an_optimistic_final_is_removed_from_the_tail_when_history_acknowledges_it() {
-        let persisted = [history_note("persisted")];
-        let mut optimistic = vec![assistant_reply("done", true, 2.0), optimistic_user("next", 3.0, 1)];
-        let mut items = Arc::new(
-            persisted
-                .iter()
-                .cloned()
-                .chain(optimistic.iter().cloned())
-                .collect::<Vec<_>>(),
-        );
-        assert!(remove_optimistic_final(&mut items, 1, &mut optimistic, "done"));
-        assert_eq!(optimistic.len(), 1);
-        assert!(matches!(&optimistic[0], ConvItem::User { text, .. } if text == "next"));
-        assert_eq!(items.len(), 2);
-        assert!(matches!(&items[1], ConvItem::User { text, .. } if text == "next"));
-        assert!(!remove_optimistic_final(&mut items, 1, &mut optimistic, "done"));
-    }
-
-    fn test_connection(id: &str, service_id: &str, connected: bool, models: Vec<ModelEntry>) -> ResolvedConnection {
-        let service = barehand_core::models::SERVICES
-            .iter()
-            .find(|service| service.id == service_id)
-            .expect("a built-in service");
-        ResolvedConnection {
-            id: id.to_owned(),
-            label: id.to_owned(),
-            service,
-            config: None,
-            base_url: format!("https://{id}.invalid/v1"),
-            style: service.api_style,
-            api_key: connected.then(|| "sk-test".to_owned()),
-            key_error: None,
-            key_env: None,
-            connected,
-            models,
-            default_model: None,
-        }
-    }
-
-    fn test_model(id: &str, context_window: Option<u32>, efforts: &[&str]) -> ModelEntry {
-        ModelEntry {
-            id: id.to_owned(),
-            label: id.to_owned(),
-            context_window,
-            efforts: efforts.iter().map(|effort| (*effort).to_owned()).collect(),
-            reasoning: !efforts.is_empty(),
-            ..ModelEntry::default()
-        }
-    }
-
-    fn test_meta(provider: &str, model: &str, effort: Option<&str>) -> SessionMeta {
-        SessionMeta {
-            id: "session-1".into(),
-            provider: Some(provider.into()),
-            model: Some(model.into()),
-            effort: effort.map(str::to_owned),
-            ..SessionMeta::default()
-        }
-    }
-
-    /// The two connections a mid-turn switch moves between: `first` (old) and `second` (new).
-    fn switch_connections(second_connected: bool) -> Vec<ResolvedConnection> {
-        vec![
-            test_connection(
-                "first",
-                "deepseek",
-                true,
-                vec![test_model("old-model", Some(1_000_000), &["low", "high"])],
-            ),
-            test_connection(
-                "second",
-                "deepseek",
-                second_connected,
-                vec![test_model("new-model", Some(1_000_000), &["low", "medium", "high"])],
-            ),
-        ]
-    }
-
-    #[test]
-    fn a_queued_turn_uses_the_model_and_effort_chosen_mid_turn() {
-        let connections = switch_connections(true);
-        let config = Config::default();
-        // The turn ended on `first`, then the person switched to `second/new-model` with `high`
-        // while it ran; the saved metadata carries the new choice.
-        let mut meta = test_meta("second", "new-model", Some("high"));
-        meta.connection = Some(barehand_core::session::SessionConnection {
-            id: "first".into(),
-            service: "deepseek".into(),
-            base_url: "https://first.invalid/v1".into(),
-            style: barehand_core::models::ApiStyle::Chat,
-            ..Default::default()
-        });
-        let prepared = prepare_next_waiting(meta, &connections, &config, true).expect("the queued turn prepares");
-        assert_eq!(prepared.meta.provider.as_deref(), Some("second"));
-        assert_eq!(prepared.meta.model.as_deref(), Some("new-model"));
-        assert_eq!(prepared.meta.effort.as_deref(), Some("high"));
-        assert_eq!(prepared.effort.as_deref(), Some("high"));
-        assert_eq!(prepared.choice.reference.provider, "second");
-        assert_eq!(prepared.choice.reference.model, "new-model");
-        // The stale snapshot of the old connection is replaced by the new one.
-        let snapshot = prepared.meta.connection.as_ref().expect("a connection snapshot");
-        assert_eq!(snapshot.id, "second");
-        assert_eq!(snapshot.base_url, "https://second.invalid/v1");
-    }
-
-    #[test]
-    fn a_queued_turn_routes_to_the_new_connection_not_the_old_one() {
-        let connections = switch_connections(true);
-        let config = Config::default();
-        let meta = test_meta("second", "new-model", None);
-        let prepared = prepare_next_waiting(meta, &connections, &config, true).expect("the queued turn prepares");
-        let connection = connections
-            .get(prepared.choice.connection_index)
-            .expect("the new connection");
-        let (style, base_url, _) = turn_wire(prepared.meta.connection.as_ref(), connection);
-        assert_eq!(style, barehand_core::models::ApiStyle::Chat);
-        assert_eq!(base_url, "https://second.invalid/v1");
-    }
-
-    #[test]
-    fn a_failed_model_connection_switch_is_reported_instead_of_falling_back_to_the_old_connection() {
-        let config = Config::default();
-        // The person picked `second/new-model` while the first turn ran on `first`; `second` is no
-        // longer connected. The queued message must not fall back to `first/old-model`.
-        let meta = test_meta("second", "new-model", None);
-        let error = prepare_next_waiting(meta.clone(), &switch_connections(false), &config, true)
-            .expect_err("the unconnected switch must fail");
-        assert!(
-            matches!(
-                error,
-                PrepareNextError::Unresolved(ModelResolveError::NotConnected { .. })
-            ),
-            "{error:?}"
-        );
-        // The same switch prepares normally once `second` is connected again.
-        let prepared = prepare_next_waiting(meta.clone(), &switch_connections(true), &config, true)
-            .expect("the connected switch prepares");
-        assert_eq!(prepared.choice.reference.provider, "second");
-        // A connection that no longer exists at all is an error too, not a fallback.
-        let removed = test_meta("gone", "new-model", None);
-        let error = prepare_next_waiting(removed, &switch_connections(true), &config, true)
-            .expect_err("the missing connection must fail");
-        assert!(
-            matches!(
-                error,
-                PrepareNextError::Unresolved(ModelResolveError::UnknownConnection(_))
-            ),
-            "{error:?}"
-        );
-    }
-
-    #[test]
-    fn a_connected_connection_without_a_key_or_context_window_fails_with_a_typed_error() {
-        let config = Config::default();
-        let mut connections = switch_connections(true);
-        connections[1].connected = true;
-        connections[1].api_key = None;
-        // resolve_model refuses an unconnected connection; a connected one missing its key is
-        // caught by the turnable check.
-        let error = prepare_next_waiting(test_meta("second", "new-model", None), &connections, &config, true)
-            .expect_err("a missing API key must fail");
-        assert!(matches!(error, PrepareNextError::Unusable(_)), "{error:?}");
-        assert!(error.to_string().contains("API key"), "{error}");
-
-        let connections = vec![
-            test_connection(
-                "first",
-                "deepseek",
-                true,
-                vec![test_model("old-model", Some(1_000_000), &[])],
-            ),
-            test_connection("second", "deepseek", true, vec![test_model("no-window", None, &[])]),
-        ];
-        let error = prepare_next_waiting(test_meta("second", "no-window", None), &connections, &config, true)
-            .expect_err("a missing context window must fail");
-        assert!(matches!(error, PrepareNextError::Unusable(_)), "{error:?}");
-        assert!(error.to_string().contains("context window"), "{error}");
-    }
-
-    #[test]
-    fn a_queued_turn_without_a_saved_model_uses_the_default_and_without_any_is_typed() {
-        let connections = switch_connections(true);
-        let mut config = Config::default();
-        let unsaved = || SessionMeta {
-            id: "session-1".into(),
-            ..SessionMeta::default()
-        };
-        // No saved model and no usable connection: nothing can be sent.
-        let error = prepare_next_waiting(unsaved(), &[], &config, true).expect_err("no model means no turn");
-        assert_eq!(error, PrepareNextError::NoModel);
-        // A saved model is never replaced by the default when its own connection is gone.
-        config.default_model = Some("first/old-model".into());
-        let error = prepare_next_waiting(test_meta("gone", "new-model", None), &connections, &config, true)
-            .expect_err("the saved model must not fall back to the default");
-        assert!(matches!(error, PrepareNextError::Unresolved(_)), "{error:?}");
-        // With no saved model at all the default is used.
-        let defaulted =
-            prepare_next_waiting(unsaved(), &connections, &config, true).expect("the default model prepares");
-        assert_eq!(defaulted.choice.reference.provider, "first");
-        assert_eq!(defaulted.choice.reference.model, "old-model");
-    }
-
-    #[test]
-    fn a_queued_turn_fits_a_stale_effort_to_the_new_model_and_keeps_persistent_only_on_responses() {
-        let config = Config::default();
-        // `second` has a Responses connection; it is built with the Responses service style.
-        let chat_connections = vec![test_connection(
-            "second",
-            "deepseek",
-            true,
-            vec![test_model("new-model", Some(1_000_000), &["low", "medium", "high"])],
-        )];
-        let mut meta = test_meta("second", "new-model", Some("xhigh"));
-        let prepared = prepare_next_waiting(meta.clone(), &chat_connections, &config, true).expect("prepared");
-        assert_eq!(
-            prepared.effort.as_deref(),
-            Some("high"),
-            "xhigh is fitted to the closest offered level"
-        );
-        assert_eq!(prepared.meta.effort.as_deref(), Some("high"));
-
-        // A model with no effort list keeps the chosen level; the turnable check passes too.
-        meta.effort = Some("high".into());
-        let mut connections = vec![test_connection(
-            "second",
-            "deepseek",
-            true,
-            vec![test_model("new-model", Some(1_000_000), &[])],
-        )];
-        let prepared = prepare_next_waiting(meta.clone(), &connections, &config, true).expect("prepared");
-        assert_eq!(prepared.effort.as_deref(), Some("high"));
-
-        // `persistent` is offered only on a Responses connection listing it, and falls back
-        // otherwise.
-        let persistent_model = test_model("resp-model", Some(1_000_000), &["low", "high", "persistent"]);
-        let mut responses = test_connection("second", "deepseek", true, vec![persistent_model.clone()]);
-        responses.style = barehand_core::models::ApiStyle::Responses;
-        let prepared = prepare_next_waiting(
-            test_meta("second", "resp-model", Some("persistent")),
-            &[responses.clone()],
-            &config,
-            true,
-        )
-        .expect("prepared");
-        assert_eq!(prepared.effort.as_deref(), Some("persistent"));
-        responses.style = barehand_core::models::ApiStyle::Chat;
-        let prepared = prepare_next_waiting(
-            test_meta("second", "resp-model", Some("persistent")),
-            &[responses],
-            &config,
-            true,
-        )
-        .expect("prepared");
-        assert_eq!(
-            prepared.effort.as_deref(),
-            Some("high"),
-            "Chat keeps persistent out of its levels"
-        );
-
-        // A conversation effort that the model still offers is kept as chosen.
-        connections[0].models[0].efforts = vec!["low".into(), "high".into()];
-        meta.effort = Some("high".into());
-        let prepared = prepare_next_waiting(meta, &connections, &config, true).expect("prepared");
-        assert_eq!(prepared.effort.as_deref(), Some("high"));
-    }
-
-    #[test]
-    fn a_queued_turn_needs_the_powershell_engine() {
-        let connections = switch_connections(true);
-        let error = prepare_next_waiting(
-            test_meta("second", "new-model", None),
-            &connections,
-            &Config::default(),
-            false,
-        )
-        .expect_err("no engine means no turn");
-        assert!(matches!(error, PrepareNextError::Unusable(_)), "{error:?}");
-        assert!(error.to_string().contains("PowerShell"), "{error}");
-    }
-
-    #[cfg(windows)]
-    fn shared_test_event_proxy() -> winit::event_loop::EventLoopProxy<crate::gui::UserEvent> {
-        static PROXY: std::sync::OnceLock<winit::event_loop::EventLoopProxy<crate::gui::UserEvent>> =
-            std::sync::OnceLock::new();
-        PROXY
-            .get_or_init(|| {
-                use winit::platform::windows::EventLoopBuilderExtWindows;
-                let (tx, rx) = mpsc::channel();
-                thread::Builder::new()
-                    .name("barehand-test-event-loop".into())
-                    .spawn(move || {
-                        let event_loop = winit::event_loop::EventLoop::<crate::gui::UserEvent>::with_user_event()
-                            .with_any_thread(true)
-                            .build()
-                            .expect("one test event loop for the process");
-                        tx.send(event_loop.create_proxy())
-                            .expect("receiver waiting for the proxy");
-                        // Keep the EventLoop alive (and never dropped) while tests hold proxies
-                        // to it. Tests never pump this loop or create windows on it.
-                        loop {
-                            thread::park();
-                        }
-                    })
-                    .expect("spawn event loop thread");
-                rx.recv().expect("event loop proxy delivered")
-            })
-            .clone()
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn ctrl_f_scope_toggle_end_to_end_finds_unfolds_and_scrolls_to_work_matches() {
-        let root = std::env::temp_dir().join(format!(
-            "barehand-find-e2e-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let paths = Paths::rooted(&root);
-        let ctx = Context::default();
-        barehand_ui::install(&ctx, false);
-        fonts::install(&ctx);
-        barehand_ui::motion::set_enabled(&ctx, false);
-        let mut app = App::new(&ctx, paths, Config::default(), false, shared_test_event_proxy(), None);
-        app.splash = None;
-        app.splash_considered = true;
-
-        let tool_symbol = super::conversation::test_symbol("find-tool");
-        let items = vec![
-            ConvItem::User {
-                text: "release plan".into(),
-                images: Vec::new(),
-                audio: Vec::new(),
-                queued: false,
-                user_index: 0,
-                ts: 0.0,
-            },
-            ConvItem::Assistant {
-                text: "Working on it.".into(),
-                ts: 1.0,
-                final_reply: false,
-            },
-            ConvItem::Tool {
-                id: tool_symbol,
-                name: "run_command".into(),
-                args: serde_json::json!({"command": "echo toolneedleunique"}),
-                result: Some(conversation::ToolResultInfo {
-                    exit_code: Some(0),
-                    killed: false,
-                    cancelled: false,
-                    result: "output has toolneedleunique".into(),
-                }),
-                ts: 2.0,
-            },
-            ConvItem::Assistant {
-                text: "Release is ready.".into(),
-                ts: 4.0,
-                final_reply: true,
-            },
-            ConvItem::TurnEnd {
-                status: "completed".into(),
-                summary: "done".into(),
-                ts: 4.1,
-            },
-        ];
-        app.view_session = Some("find-e2e-session".to_owned());
-        app.view_new = false;
-        app.replace_view_items(Arc::new(items));
-        app.conversation_scroll_to_bottom = false;
-        app.find.close();
-
-        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1120.0, 760.0));
-        let mut now = 10.0_f64;
-        let mut step = |app: &mut App, events: Vec<egui::Event>| {
-            now += 0.05;
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    time: Some(now),
-                    predicted_dt: 0.05,
-                    screen_rect: Some(screen),
-                    events,
-                    ..Default::default()
-                },
-                |ui| app.ui(ui),
-            );
-            output.textures_delta.clear();
-        };
-        let click = |pos: Pos2| {
-            vec![
-                egui::Event::PointerMoved(pos),
-                egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed: true,
-                    modifiers: egui::Modifiers::NONE,
-                },
-                egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed: false,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ]
-        };
-
-        for _ in 0..5 {
-            step(&mut app, Vec::new());
-        }
-        let key_ctrl = |key, pressed| egui::Event::Key {
-            key,
-            physical_key: None,
-            pressed,
-            repeat: false,
-            modifiers: egui::Modifiers::CTRL,
-        };
-        step(
-            &mut app,
-            vec![key_ctrl(egui::Key::F, true), key_ctrl(egui::Key::F, false)],
-        );
-        assert!(app.find.open, "Ctrl+F opens the find bar");
-        step(&mut app, Vec::new());
-        assert!(
-            ctx.memory(|m| m.has_focus(Id::unique("conversation-find-query"))),
-            "the query field receives keyboard focus"
-        );
-        step(&mut app, vec![egui::Event::Text("toolneedleunique".into())]);
-        assert_eq!(app.find.query, "toolneedleunique");
-        for _ in 0..3 {
-            step(&mut app, Vec::new());
-        }
-        assert_eq!(app.find.counter(), "0/0", "default scope hides tool output");
-        assert!(app.find.scope_matches_work(&app.view_items));
-        assert!(!app.conversation_ui.open_tools.contains(&tool_symbol));
-
-        let scope_rect = ctx
-            .read_response(Id::unique("find-scope-toggle"))
-            .expect("scope toggle painted")
-            .rect;
-        let scope_center = scope_rect.center();
-        step(&mut app, click(scope_center));
-        for _ in 0..30 {
-            step(&mut app, Vec::new());
-        }
-        assert!(app.find.include_work, "clicking scope icon enables work history");
-        assert_ne!(app.find.counter(), "0/0", "work match becomes visible");
-        assert_eq!(
-            app.find.hit().map(|(item, _)| item),
-            Some(2),
-            "the first match is on the tool item"
-        );
-        assert!(
-            app.conversation_ui.open_tools.contains(&tool_symbol),
-            "reveal_find_target opened the tool card"
-        );
-        let exact = app
-            .conversation_ui
-            .find_target_rect
-            .expect("the matched text rectangle is computed after unfolding");
-        let viewport = app.conversation_viewport.expect("log viewport exists");
-        assert!(
-            (exact.center().y - viewport.center().y).abs() < 30.0,
-            "the match is scrolled near the viewport centre: target {exact:?}, viewport {viewport:?}"
-        );
-
-        // Turning scope back off returns to conversation-only matches (none for this query).
-        step(&mut app, click(scope_center));
-        for _ in 0..10 {
-            step(&mut app, Vec::new());
-        }
-        assert!(!app.find.include_work);
-        assert_eq!(app.find.counter(), "0/0");
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn find_scope_weights_follow_the_animation_and_show_one_glyph_at_rest() {
-        assert_eq!(
-            find_scope_weights(0.0),
-            (1.0, 0.0),
-            "default scope is messages and final replies"
-        );
-        assert_eq!(
-            find_scope_weights(1.0),
-            (0.0, 1.0),
-            "widened scope is every journal event"
-        );
-        let (chat, list) = find_scope_weights(0.4);
-        assert!((chat - 0.6).abs() < 1e-6 && (list - 0.4).abs() < 1e-6);
-        assert!((chat + list - 1.0).abs() < 1e-6, "the two glyphs cross-fade, they never both vanish");
-        // Out-of-range input cannot hide both glyphs.
-        assert_eq!(find_scope_weights(-3.0), (1.0, 0.0));
-        assert_eq!(find_scope_weights(7.0), (0.0, 1.0));
-    }
-
-    #[test]
-    fn find_scope_glyph_paints_chat_by_default_and_list_only_when_widened() {
-        let ctx = Context::default();
-        barehand_ui::install(&ctx, false);
-        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 120.0));
-        let center = Pos2::new(60.0, 60.0);
-        let color = Color32::from_rgb(20, 20, 20);
-        let size = 15.0;
-
-        // Learn which atlas uv belongs to which glyph by painting each one on its own.
-        let mut icons = IconCache::new();
-        let mut reference: Vec<(Pos2, &'static str)> = Vec::new();
-        for name in ["chat", "list"] {
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(screen),
-                    ..Default::default()
-                },
-                |ui| {
-                    let painter = ui.painter().clone();
-                    icons.paint(
-                        &ctx,
-                        &painter,
-                        name,
-                        Rect::from_center_size(center, Vec2::splat(size)),
-                        color,
-                    );
-                },
-            );
-            output.textures_delta.clear();
-            let uv = output
-                .shapes
-                .iter()
-                .find_map(|shape| match &shape.shape {
-                    egui::Shape::Mesh(mesh) => mesh.vertices.first().map(|vertex| vertex.uv),
-                    _ => None,
-                })
-                .unwrap_or_else(|| panic!("the {name} glyph painted no mesh"));
-            reference.push((uv, name));
-        }
-        assert_eq!(reference.len(), 2, "chat and list occupy different atlas regions");
-        assert!(
-            reference[0].0 != reference[1].0,
-            "chat and list must not share an atlas region"
-        );
-
-        let painted = |icons: &mut IconCache, progress: f32| -> Vec<(String, u8)> {
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(screen),
-                    ..Default::default()
-                },
-                |ui| {
-                    let painter = ui.painter().clone();
-                    paint_find_scope_glyph(&ctx, &painter, icons, center, size, color, progress);
-                },
-            );
-            output.textures_delta.clear();
-            output
-                .shapes
-                .iter()
-                .filter_map(|shape| match &shape.shape {
-                    egui::Shape::Mesh(mesh) => {
-                        let uv = mesh.vertices.first()?.uv;
-                        let name = reference
-                            .iter()
-                            .find(|(candidate, _)| *candidate == uv)
-                            .map_or("unknown", |(_, name)| *name);
-                        Some((name.to_owned(), mesh.vertices.first()?.color.a()))
-                    }
-                    _ => None,
-                })
-                .collect()
-        };
-
-        assert_eq!(
-            painted(&mut icons, 0.0),
-            vec![("chat".to_owned(), 255)],
-            "the default scope shows the conversation glyph at full strength"
-        );
-        assert_eq!(
-            painted(&mut icons, 1.0),
-            vec![("list".to_owned(), 255)],
-            "the widened scope shows the all-events glyph at full strength"
-        );
-        let mid = painted(&mut icons, 0.5);
-        assert_eq!(mid.len(), 2, "mid-slide both glyphs are on screen: {mid:?}");
-        assert!(mid.iter().all(|(_, alpha)| *alpha > 0 && *alpha < 255), "{mid:?}");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn workbench_slide_animates_both_ways_and_never_rewraps_while_it_travels() {
-        // 1600 keeps the sidebar docked, so only the drawer moves. 1120 is the reported case: the
-        // page is narrow enough that opening the drawer would rewrap the transcript.
-        for window_width in [1600.0_f32, 1120.0_f32] {
-            let root = std::env::temp_dir().join(format!(
-                "barehand-slide-{window_width}-{}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
-            ));
-            let ctx = Context::default();
-            barehand_ui::install(&ctx, false);
-            fonts::install(&ctx);
-            barehand_ui::motion::set_enabled(&ctx, true);
-            let mut app = App::new(
-                &ctx,
-                Paths::rooted(&root),
-                Config::default(),
-                false,
-                shared_test_event_proxy(),
-                None,
-            );
-            app.splash = None;
-            app.splash_considered = true;
-            app.cfg.window.sidebar_visible = true;
-            app.cfg.window.drawer_width = 500.0;
-            app.view_session = Some("slide-session".to_owned());
-            app.view_new = false;
-            app.replace_view_items(Arc::new(vec![
-                ConvItem::User {
-                    text: "a question long enough to wrap across more than one line of the log column".into(),
-                    images: Vec::new(),
-                    audio: Vec::new(),
-                    queued: false,
-                    user_index: 0,
-                    ts: 0.0,
-                },
-                ConvItem::Assistant {
-                    text: "an answer long enough to wrap across more than one line of the log column".into(),
-                    ts: 1.0,
-                    final_reply: true,
-                },
-                ConvItem::TurnEnd {
-                    status: "completed".into(),
-                    summary: String::new(),
-                    ts: 1.1,
-                },
-            ]));
-            app.conversation_scroll_to_bottom = false;
-
-            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(window_width, 900.0));
-            let mut now = 100.0_f64;
-            let mut step = |app: &mut App| {
-                now += 1.0 / 60.0;
-                let mut output = ctx.run_ui(
-                    egui::RawInput {
-                        time: Some(now),
-                        predicted_dt: 1.0 / 60.0,
-                        screen_rect: Some(screen),
-                        ..Default::default()
-                    },
-                    |ui| app.ui(ui),
-                );
-                output.textures_delta.clear();
-            };
-            let sample = |app: &App| {
-                (
-                    app.conversation_viewport.expect("log viewport").right(),
-                    app.conversation_ui.last_layout_width().expect("log layout width"),
-                )
-            };
-
-            for _ in 0..8 {
-                step(&mut app);
-            }
-            let (closed_right, closed_layout) = sample(&app);
-            assert!(!app.workbench.open);
-
-            let drawer_width = drawer_settled_width(
-                window_width,
-                if dock_sidebar(window_width, true, true) {
-                    264.0
-                } else {
-                    0.0
-                },
-                500.0,
-            );
-            assert!(drawer_width > 0.0);
-
-            // --- open ---
-            app.workbench.open = true;
-            let mut opening = Vec::new();
-            for _ in 0..45 {
-                step(&mut app);
-                opening.push(sample(&app));
-            }
-            let (open_right, open_layout) = *opening.last().expect("frames");
-            assert!(
-                (opening[0].0 - closed_right).abs() < 2.0,
-                "the page jumped on the first frame of the opening slide: {} -> {}",
-                closed_right,
-                opening[0].0
-            );
-            let settled_at = opening
-                .iter()
-                .position(|(right, _)| (right - open_right).abs() < 0.5)
-                .expect("the slide settles");
-            assert!(
-                settled_at > 3,
-                "the opening slide must travel over several frames, not snap"
-            );
-            for (index, (right, layout)) in opening.iter().enumerate() {
-                if index > 0 {
-                    assert!(
-                        *right <= opening[index - 1].0 + 1.0,
-                        "the page moved back while opening at frame {index}: {:?}",
-                        &opening[index - 3..=index]
-                    );
-                }
-                if index < settled_at {
-                    assert!(
-                        (*layout - closed_layout).abs() < 0.01,
-                        "the transcript rewrapped while the drawer was still sliding (frame {index}): {layout} != {closed_layout}"
-                    );
-                }
-            }
-            assert!(
-                ((closed_right - open_right) - drawer_width).abs() < 40.0,
-                "the page gave up {} px for a {drawer_width} px drawer",
-                closed_right - open_right
-            );
-            assert!(
-                (open_layout - closed_layout).abs() < 0.01 || open_layout < closed_layout,
-                "an opened drawer may only narrow the settled column"
-            );
-
-            // --- close ---
-            app.workbench.open = false;
-            let mut closing = Vec::new();
-            for _ in 0..45 {
-                step(&mut app);
-                closing.push(sample(&app));
-            }
-            let (reclosed_right, reclosed_layout) = *closing.last().expect("frames");
-            assert!(
-                (closing[0].0 - open_right).abs() < 2.0,
-                "the page jumped on the first frame of the closing slide: {} -> {}",
-                open_right,
-                closing[0].0
-            );
-            let closed_at = closing
-                .iter()
-                .position(|(right, _)| (right - reclosed_right).abs() < 0.5)
-                .expect("the slide settles");
-            assert!(
-                closed_at > 3,
-                "the closing slide must travel over several frames, not snap"
-            );
-            for (index, (right, layout)) in closing.iter().enumerate() {
-                if index > 0 {
-                    assert!(
-                        *right >= closing[index - 1].0 - 1.0,
-                        "the page moved forward while closing at frame {index}: {:?}",
-                        &closing[index - 3..=index]
-                    );
-                }
-                if index < closed_at {
-                    assert!(
-                        (*layout - open_layout).abs() < 0.01,
-                        "the transcript rewrapped while the drawer was sliding away (frame {index}): {layout} != {open_layout}"
-                    );
-                }
-            }
-            assert!(
-                (reclosed_right - closed_right).abs() < 2.0,
-                "closing must restore the page edge: {reclosed_right} vs {closed_right}"
-            );
-            assert!(
-                (reclosed_layout - closed_layout).abs() < 0.01,
-                "closing must restore the settled column: {reclosed_layout} vs {closed_layout}"
-            );
-            let _ = std::fs::remove_dir_all(root);
-        }
-    }
-
-    #[test]
-    fn automatic_titles_use_the_default_model_at_its_lowest_effort() {
-        let connections = vec![
-            test_connection(
-                "first",
-                "deepseek",
-                true,
-                vec![test_model("old-model", Some(1_000_000), &["low", "high"])],
-            ),
-            test_connection(
-                "second",
-                "deepseek",
-                true,
-                vec![test_model("new-model", Some(1_000_000), &["medium", "high", "xhigh"])],
-            ),
-        ];
-        let config = Config {
-            default_model: Some("second/new-model".into()),
-            ..Config::default()
-        };
-        let target = auto_title_target(&connections, &config).expect("a default model");
-        assert_eq!(target.connection_index, 1, "the default provider's connection");
-        assert_eq!(target.model, "new-model");
-        assert_eq!(target.effort.as_deref(), Some("medium"), "the lowest level it offers");
-
-        // A model that can switch reasoning off is named with it off, not with a level above it.
-        let switchable = vec![test_connection(
-            "switchable",
-            "deepseek",
-            true,
-            vec![test_model("switch-model", Some(1_000_000), &["high", "none", "low"])],
-        )];
-        let config = Config {
-            default_model: Some("switchable/switch-model".into()),
-            ..Config::default()
-        };
-        assert_eq!(
-            auto_title_target(&switchable, &config).and_then(|target| target.effort),
-            Some("none".to_owned())
-        );
-
-        // A model that lists no levels leaves the effort to the provider.
-        let plain = vec![test_connection(
-            "plain",
-            "deepseek",
-            true,
-            vec![test_model("plain-model", Some(1_000_000), &[])],
-        )];
-        let config = Config {
-            default_model: Some("plain/plain-model".into()),
-            ..Config::default()
-        };
-        assert_eq!(
-            auto_title_target(&plain, &config).expect("a default model").effort,
-            None
-        );
-
-        // No configured default falls back to the first connected connection's default model.
-        let fallback = auto_title_target(&connections, &Config::default()).expect("a fallback model");
-        assert_eq!(fallback.model, "old-model");
-        assert_eq!(fallback.effort.as_deref(), Some("low"));
-
-        // Nothing usable means no title request at all, never a guessed model or effort.
-        assert!(auto_title_target(&[], &Config::default()).is_none());
-        let unconnected = vec![test_connection(
-            "first",
-            "deepseek",
-            false,
-            vec![test_model("old-model", None, &["low"])],
-        )];
-        assert!(auto_title_target(&unconnected, &Config::default()).is_none());
-    }
-}
+#[path = "app_tests.rs"]
+mod tests;

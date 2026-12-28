@@ -70,16 +70,16 @@ pub fn is_retryable_status(status: u16) -> bool {
 }
 
 /// Parse a `Retry-After` header: either whole seconds or an HTTP-date. Returns `None` for a missing,
-/// malformed, overflowing or past value.
+/// malformed or past value. Valid delays saturate at one year.
 pub fn parse_retry_after(value: &str, now_unix: u64) -> Option<Duration> {
     let value = value.trim();
     if value.is_empty() {
         return None;
     }
     if value.bytes().all(|b| b.is_ascii_digit()) {
-        // Limit the numeric text length before parsing so a megabyte-long number cannot cost.
-        let clipped = if value.len() > 12 { "999999999999" } else { value };
-        let seconds: u64 = clipped.parse().ok()?;
+        // Decimal overflow is necessarily above the cap, but leading zeroes don't
+        // change a short delay (or turn a zero into the maximum backoff).
+        let seconds = value.parse::<u64>().unwrap_or(u64::MAX);
         return Some(Duration::from_secs(seconds.min(86_400 * 365)));
     }
     if value.len() > 64 {
@@ -201,6 +201,11 @@ mod tests {
     fn retry_after_seconds_are_bounded() {
         assert_eq!(parse_retry_after("17", 0), Some(Duration::from_secs(17)));
         assert_eq!(parse_retry_after("0", 0), Some(Duration::from_secs(0)));
+        assert_eq!(
+            parse_retry_after("0000000000000000000000017", 0),
+            Some(Duration::from_secs(17))
+        );
+        assert_eq!(parse_retry_after("00000000000000000", 0), Some(Duration::ZERO));
         assert_eq!(parse_retry_after("1e21", 0), None);
         assert_eq!(parse_retry_after("-4", 0), None);
         assert_eq!(

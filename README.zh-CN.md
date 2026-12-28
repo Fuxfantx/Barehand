@@ -81,7 +81,11 @@ cargo build --locked --release -p barehand-app
 .\target\release\barehand.exe
 ```
 
-仓库已固定 Rust 工具链版本，Cargo 默认按本机工具链架构构建。交叉编译和本地测试请参阅[开发与测试](docs/development.md)。另见[架构](docs/architecture.md)、[参与贡献](CONTRIBUTING.md)和[安全问题报告](SECURITY.md)。
+仓库已固定 Rust 工具链版本，Cargo 默认按本机工具链架构构建。交叉编译和本地测试请参阅[开发与测试](docs/development.md)。想了解代码结构，可以先看[架构导览](docs/architecture.md)。
+
+## 问题反馈
+
+本仓库不再接受外部 Pull Request。如果你发现了 Bug，欢迎在 [GitHub Issues](https://github.com/Fuxfantx/Barehand/issues) 里说明[复现步骤](CONTRIBUTING.md#reporting-a-bug)。涉及安全漏洞时，请[私下报告](SECURITY.md)。
 
 ## 许可与致谢
 

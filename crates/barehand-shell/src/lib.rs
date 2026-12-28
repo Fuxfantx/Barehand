@@ -80,6 +80,12 @@ pub struct ShellResult {
 /// terminal is visible: the command enters that terminal, the person can type while it runs, and the
 /// captured output (including what they type) is the tool result.
 pub trait SharedShell: Send + Sync {
+    /// Called on the tool worker before the first write. A deferred terminal can
+    /// decline here if launch failed; never retry a command after `run` starts.
+    fn prepare(&self) -> bool {
+        true
+    }
+
     /// Run one command in the shared terminal and copy its output to `on_chunk`.
     fn run(
         &self,

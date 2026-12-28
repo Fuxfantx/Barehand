@@ -1,30 +1,13 @@
-# Rust build output, including nested vendored crates built standalone.
+# Local builds and signing material, including nested workspaces.
 target/
-/dist/
-/build/
+signing/
+dist/
 
-# Local signing identities and temporary certificate files.
-/signing/
-/barehand-leaf.*
-/barehand-signing.*
-*.crt
-*.cer
-*.csr
-*.srl
-*.pass
-*.pfx
-*.p12
-*.key
-*.pem
-
-# Local session data, scratch work and logs.
+# Local profiles and environment overrides.
 /.barehand/
 .env
 .env.*
 !.env.example
-/.scratch/
-/test-output/
-*.log
 
 # Editor and OS noise.
 .vs/

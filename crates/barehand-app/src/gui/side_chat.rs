@@ -6,7 +6,7 @@
 //! transcript; only its progress and final reply, painted in that composer's placeholder, are
 //! visible.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -65,95 +65,80 @@ pub enum Tone {
     Error,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Phase {
-    Idle,
-    Working,
-    Replied,
-    Failed,
-    Stopped,
-}
-
-/// The last Side Chat message output for one composer.
+/// The UI owns text and cancellation, not the files the worker is still using.
+#[derive(Default)]
 pub struct Chat {
-    /// Temporary folder of the running message, removed when that worker ends.
-    pub temp_dir: Option<PathBuf>,
-    pub cancel: Option<CancelToken>,
-    pub running: bool,
-    /// Top of the final-reply viewport in the placeholder, in points.
     pub scroll: f32,
     phase: Phase,
-    progress: String,
-    final_text: String,
-    error: String,
+}
+
+#[derive(Default)]
+enum Phase {
+    #[default]
+    Idle,
+    Working {
+        progress: String,
+        cancel: CancelToken,
+        unconfirmed: String,
+    },
+    Finished(String, Tone),
 }
 
 impl Chat {
-    pub fn new() -> Self {
-        Self {
-            temp_dir: None,
-            cancel: None,
-            running: false,
-            scroll: 0.0,
-            phase: Phase::Idle,
-            progress: String::new(),
-            final_text: String::new(),
-            error: String::new(),
-        }
-    }
-
-    /// Begin one Side Chat message. The previous progress and final reply are cleared.
-    pub fn begin_turn(&mut self, temp_dir: PathBuf) {
-        self.running = true;
-        self.phase = Phase::Working;
-        self.progress.clear();
-        self.final_text.clear();
-        self.error.clear();
+    pub fn begin_turn(&mut self, cancel: CancelToken, unconfirmed: String) {
         self.scroll = 0.0;
-        self.cancel = None;
-        self.temp_dir = Some(temp_dir);
+        self.phase = Phase::Working {
+            progress: String::new(),
+            cancel,
+            unconfirmed,
+        };
     }
 
-    /// Fold one agent event into the live placeholder text.
-    ///
-    /// Upstream reasoning and reasoning summaries are streamed verbatim. A shell call contributes
-    /// only its model-provided `description` (`Running: <description>`); the command, its output, answer
-    /// text and local progress phrases never enter the placeholder.
     pub fn apply_event(&mut self, event: AgentEvent) {
-        if !self.running {
+        let Phase::Working {
+            progress, unconfirmed, ..
+        } = &mut self.phase
+        else {
             return;
-        }
+        };
         match event {
-            AgentEvent::ReasoningDelta { text } => self.progress.push_str(&text),
+            AgentEvent::InputAccepted => *unconfirmed = String::new(),
+            AgentEvent::ReasoningDelta { text } => progress.push_str(&text),
             AgentEvent::ToolCall { name, args, .. } => {
-                if !self.progress.is_empty() && !self.progress.ends_with('\n') {
-                    self.progress.push('\n');
+                if !progress.is_empty() && !progress.ends_with('\n') {
+                    progress.push('\n');
                 }
-                self.progress.push_str("Running: ");
-                self.progress.push_str(&description(&name, &args));
-                self.progress.push('\n');
+                progress.push_str("Running: ");
+                progress.push_str(&crate::tool_description(&name, &args));
+                progress.push('\n');
             }
-            AgentEvent::Retrying { .. } => self.progress.clear(),
+            AgentEvent::Retrying { .. } => progress.clear(),
             _ => {}
         }
     }
 
-    pub fn finish(&mut self, outcome: TurnOutcome) {
-        self.running = false;
-        self.cancel = None;
+    /// Local setup failed before the agent accepted the message: return the original draft.
+    pub fn finish(&mut self, outcome: TurnOutcome) -> Option<String> {
         self.scroll = 0.0;
-        match outcome.status {
-            TurnStatus::Replied => {
-                self.phase = Phase::Replied;
-                self.final_text = outcome.final_text;
-            }
-            TurnStatus::Interrupted => {
-                self.phase = Phase::Stopped;
-                self.final_text = outcome.final_text;
-            }
+        let (text, tone) = match outcome.status {
+            TurnStatus::Replied => (
+                if outcome.final_text.is_empty() {
+                    "The side chat finished without a reply.".into()
+                } else {
+                    outcome.final_text
+                },
+                Tone::Reply,
+            ),
+            TurnStatus::Interrupted => (
+                if outcome.final_text.is_empty() {
+                    "The side chat stopped.".into()
+                } else {
+                    outcome.final_text
+                },
+                Tone::Progress,
+            ),
             TurnStatus::Error | TurnStatus::ContextFull | TurnStatus::Refused => {
-                self.phase = Phase::Failed;
-                self.error = if outcome.summary.trim().is_empty() {
+                let error = if outcome.summary.trim().is_empty() {
                     match outcome.status {
                         TurnStatus::ContextFull => "The side chat ran out of context.".to_owned(),
                         TurnStatus::Refused => "The model refused this side chat.".to_owned(),
@@ -162,91 +147,107 @@ impl Chat {
                 } else {
                     outcome.summary
                 };
+                (error, Tone::Error)
             }
+        };
+        let previous = std::mem::replace(&mut self.phase, Phase::Finished(text, tone));
+        if let Phase::Working { unconfirmed, .. } = previous
+            && !unconfirmed.is_empty()
+            && matches!(outcome.status, TurnStatus::Error | TurnStatus::Interrupted)
+        {
+            Some(unconfirmed)
+        } else {
+            None
         }
-        // Only the outcome the placeholder shows is kept; streamed reasoning can be much larger.
-        self.progress.clear();
-    }
-
-    /// Drop the output of a finished Side Chat whose composer is no longer visible. A running
-    /// chat keeps everything; an inactive finished lane returns to the normal placeholder.
-    pub fn release_finished(&mut self) {
-        if self.running {
-            return;
-        }
-        self.phase = Phase::Idle;
-        self.progress.clear();
-        self.final_text.clear();
-        self.error.clear();
-        self.scroll = 0.0;
     }
 
     pub fn cancel(&self) {
-        if let Some(cancel) = &self.cancel {
+        if let Phase::Working { cancel, .. } = &self.phase {
             cancel.cancel();
         }
     }
 
     pub fn is_running(&self) -> bool {
-        self.running
+        matches!(self.phase, Phase::Working { .. })
     }
 
-    /// A finished (replied, failed or stopped) side turn whose output should be shown in full.
+    pub fn awaiting_input(&self) -> bool {
+        matches!(&self.phase, Phase::Working { unconfirmed, .. } if !unconfirmed.is_empty())
+    }
+
     pub fn is_final(&self) -> bool {
-        matches!(self.phase, Phase::Replied | Phase::Failed | Phase::Stopped)
+        matches!(self.phase, Phase::Finished(..))
     }
 
-    /// Take the temporary folder for removal once the worker has ended.
-    pub fn take_temp_dir(&mut self) -> Option<PathBuf> {
-        self.temp_dir.take()
-    }
-
-    /// The text currently replacing the composer placeholder.
     pub fn display(&self) -> Option<(&str, Tone)> {
-        match self.phase {
+        match &self.phase {
             Phase::Idle => None,
-            Phase::Working => {
-                let progress = self.progress.trim_end_matches(['\r', '\n']);
-                if progress.is_empty() {
-                    Some((START_TEXT, Tone::Progress))
-                } else {
-                    Some((progress, Tone::Progress))
-                }
+            Phase::Working { progress, .. } => {
+                let progress = progress.trim_end_matches(['\r', '\n']);
+                Some((if progress.is_empty() { START_TEXT } else { progress }, Tone::Progress))
             }
-            Phase::Replied => Some((
-                if self.final_text.is_empty() {
-                    "The side chat finished without a reply."
-                } else {
-                    self.final_text.as_str()
-                },
-                Tone::Reply,
-            )),
-            Phase::Failed => Some((
-                if self.error.is_empty() {
-                    "The side chat failed."
-                } else {
-                    self.error.as_str()
-                },
-                Tone::Error,
-            )),
-            Phase::Stopped => Some((
-                if self.final_text.is_empty() {
-                    "The side chat stopped."
-                } else {
-                    self.final_text.as_str()
-                },
-                Tone::Progress,
-            )),
+            Phase::Finished(text, tone) => Some((text, *tone)),
         }
     }
 }
 
-fn description(name: &str, args: &Value) -> String {
-    args.get("description")
-        .and_then(Value::as_str)
-        .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|text| !text.is_empty())
-        .unwrap_or_else(|| name.to_owned())
+/// Other windows can be using this profile. Never remove the whole side-chat
+/// tree, follow a junction, or infer that an inaccessible process is dead.
+pub(super) fn clean_abandoned(parent: &Path) {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    let regular_dir =
+        |meta: &std::fs::Metadata| meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0;
+    if !parent.symlink_metadata().is_ok_and(|meta| regular_dir(&meta)) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(parent) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some((pid, worker)) = name.to_str().and_then(|name| name.split_once('-')) else {
+            continue;
+        };
+        let (Ok(pid), Ok(_)) = (pid.parse::<u32>(), worker.parse::<u64>()) else {
+            continue;
+        };
+        let Ok(meta) = entry.metadata() else { continue };
+        if regular_dir(&meta) && barehand_platform::instance_cap::temporary_owner_gone(pid) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// The directory belongs to a single worker, including while it unwinds or loses its UI.
+pub(super) struct Workspace(PathBuf);
+
+impl Workspace {
+    pub(super) fn create(dir: PathBuf) -> std::io::Result<Self> {
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::create_dir(&dir)?;
+        Ok(Self(dir))
+    }
+
+    pub(super) fn resolve_cwd(&self, desired: PathBuf) -> std::io::Result<PathBuf> {
+        // Only a blank, project-less conversation has no working folder. Running the tool in
+        // throwaway storage when an explicit project is offline would silently lose its edits.
+        if !desired.as_os_str().is_empty() {
+            if !desired.metadata()?.is_dir() {
+                return Err(std::io::ErrorKind::NotADirectory.into());
+            }
+            return Ok(desired);
+        }
+        let fallback = self.0.join("workspace");
+        std::fs::create_dir(&fallback)?;
+        Ok(fallback)
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// Wrap one user block for a Side Chat. The tag is what tells the model which messages belong to
@@ -258,48 +259,50 @@ pub fn wrap_user_input(text: &str) -> String {
 /// Copy the main transcript into a temporary Side Chat transcript, dropping unmatched tool calls
 /// and outputs so a Side Chat can start while the main turn is between a model call and its tools.
 pub fn seed_context(source: &Path, target: &Path) -> Result<bool, String> {
-    if source != target && target.exists() {
-        std::fs::remove_file(target).map_err(|error| error.to_string())?;
+    if source == target {
+        return Err("The side chat needs its own transcript.".into());
     }
-    if !source.exists() {
-        return Ok(false);
-    }
-    let mut document = transcript::load(source).map_err(|error| error.to_string())?;
-    let calls: HashSet<String> = document
-        .items
-        .iter()
-        .filter_map(|item| item_call_id(item, "function_call"))
-        .collect();
-    let outputs: HashSet<String> = document
-        .items
-        .iter()
-        .filter_map(|item| item_call_id(item, "function_call_output"))
-        .collect();
-    document.items.retain(|item| match item_type(item) {
-        Some("function_call") => item_call_id(item, "function_call").is_some_and(|id| outputs.contains(&id)),
-        Some("function_call_output") => {
-            item_call_id(item, "function_call_output").is_some_and(|id| calls.contains(&id))
+    let mut document = match transcript::load(source) {
+        Ok(document) => document,
+        Err(barehand_core::Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::remove_file(target) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.to_string()),
+            }
+            return Ok(false);
         }
-        _ => true,
-    });
+        Err(error) => return Err(error.to_string()),
+    };
+    // Pair each result with one preceding call. A reused ID must not keep an unmatched
+    // later call, and a result preceding its call cannot make that call complete.
+    let mut keep = vec![true; document.items.len()];
+    let mut pending = HashMap::new();
+    for (index, item) in document.items.iter().enumerate() {
+        let kind = item.get("type").and_then(Value::as_str);
+        if !matches!(kind, Some("function_call" | "function_call_output")) {
+            continue;
+        }
+        keep[index] = false;
+        let Some(id) = item.get("call_id").and_then(Value::as_str).filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        if kind == Some("function_call") {
+            pending.entry(id).or_insert(index);
+        } else if let Some(call) = pending.remove(id) {
+            keep[call] = true;
+            keep[index] = true;
+        }
+    }
+    let mut keep = keep.into_iter();
+    document.items.retain(|_| keep.next().unwrap());
     transcript::save(target, &document).map_err(|error| error.to_string())?;
     Ok(true)
-}
-
-fn item_type(item: &Value) -> Option<&str> {
-    item.get("type").and_then(Value::as_str)
-}
-
-fn item_call_id(item: &Value, kind: &str) -> Option<String> {
-    (item_type(item) == Some(kind))
-        .then(|| item.get("call_id").and_then(Value::as_str).map(str::to_owned))
-        .flatten()
 }
 
 /// Lay out placeholder text with only bold, italic and inline-code Markdown active. The composer's
 /// real placeholder and Side Chat both use this function, so replacing the placeholder with a Side
 /// Chat lane never introduces a second style.
-#[allow(clippy::too_many_arguments)]
 pub fn placeholder_galley(
     ctx: &Context,
     text: &str,
@@ -638,8 +641,8 @@ mod tests {
 
     #[test]
     fn a_new_side_message_discards_the_previous_output_state() {
-        let mut chat = Chat::new();
-        chat.begin_turn(PathBuf::from("first"));
+        let mut chat = Chat::default();
+        chat.begin_turn(CancelToken::new(), String::new());
         chat.apply_event(AgentEvent::ReasoningDelta {
             text: "old reasoning".into(),
         });
@@ -650,16 +653,16 @@ mod tests {
             model_calls: 1,
         });
         assert_eq!(chat.display(), Some(("old answer", Tone::Reply)));
-        chat.begin_turn(PathBuf::from("second"));
+        chat.begin_turn(CancelToken::new(), String::new());
         assert_eq!(chat.display(), Some((START_TEXT, Tone::Progress)));
-        assert_eq!(chat.take_temp_dir(), Some(PathBuf::from("second")));
+        assert!(chat.is_running());
     }
 
     #[test]
     fn the_placeholder_streams_reasoning_and_tool_descriptions_only() {
-        let mut chat = Chat::new();
+        let mut chat = Chat::default();
         assert!(chat.display().is_none());
-        chat.begin_turn(PathBuf::from("side-temp"));
+        chat.begin_turn(CancelToken::new(), String::new());
         assert_eq!(chat.display(), Some((START_TEXT, Tone::Progress)));
         chat.apply_event(AgentEvent::ReasoningDelta {
             text: "looks useful".into(),
@@ -688,37 +691,58 @@ mod tests {
     }
 
     #[test]
-    fn releasing_an_inactive_finished_chat_leaves_a_running_one_alone() {
-        let mut chat = Chat::new();
-        chat.begin_turn(PathBuf::from("side-temp"));
-        chat.apply_event(AgentEvent::ReasoningDelta {
-            text: "still working".into(),
-        });
-        chat.release_finished();
-        assert_eq!(chat.display(), Some(("still working", Tone::Progress)));
-        chat.finish(TurnOutcome {
-            status: TurnStatus::Replied,
-            summary: String::new(),
-            final_text: "answer".into(),
-            model_calls: 1,
-        });
-        assert_eq!(chat.display(), Some(("answer", Tone::Reply)));
-        chat.release_finished();
-        assert_eq!(chat.display(), None);
-        assert!(!chat.is_running());
+    fn failed_setup_returns_only_unaccepted_input_and_cancellation_reaches_the_worker() {
+        let mut chat = Chat::default();
+        let error = || TurnOutcome {
+            status: TurnStatus::Error,
+            summary: "bad source".into(),
+            final_text: String::new(),
+            model_calls: 0,
+        };
+        let cancel = CancelToken::new();
+        chat.begin_turn(cancel.clone(), "keep me".into());
+        chat.cancel();
+        assert!(cancel.is_cancelled());
+        assert_eq!(chat.finish(error()).as_deref(), Some("keep me"));
+        chat.begin_turn(CancelToken::new(), "sent".into());
+        chat.apply_event(AgentEvent::InputAccepted);
+        assert_eq!(chat.finish(error()), None);
+        assert_eq!(chat.display(), Some(("bad source", Tone::Error)));
+    }
+
+    #[test]
+    fn startup_cleanup_leaves_live_and_unrecognized_workspaces_alone() {
+        let session = crate::test_support::TempSession::new();
+        let parent = &session.files.dir;
+        let live = parent.join(format!("{}-1", std::process::id()));
+        let unknown = parent.join("unrecognized");
+        let gone = parent.join("4294967295-12");
+        for path in [&live, &unknown, &gone] {
+            std::fs::create_dir(path).unwrap();
+        }
+        clean_abandoned(parent);
+        assert!(live.is_dir() && unknown.is_dir());
+        assert!(!gone.exists());
+    }
+
+    #[test]
+    fn workspace_cleanup_is_scoped_to_its_owner() {
+        let session = crate::test_support::TempSession::new();
+        let root = &session.files.dir;
+        let dir = root.join("side-chat").join("worker");
+        let workspace = Workspace::create(dir.clone()).unwrap();
+        assert!(Workspace::create(dir.clone()).is_err());
+        assert_eq!(workspace.resolve_cwd(root.clone()).unwrap(), *root);
+        assert!(workspace.resolve_cwd(root.join("missing")).is_err());
+        assert!(!root.join("missing").exists());
+        assert!(workspace.resolve_cwd(PathBuf::new()).unwrap().is_dir());
+        drop(workspace);
+        assert!(!dir.exists() && root.exists());
     }
 
     #[test]
     fn context_copy_drops_incomplete_tool_calls() {
-        let root = std::env::temp_dir().join(format!(
-            "barehand-side-chat-seed-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = crate::test_support::temp_dir("side-chat-seed");
         let source = root.join("main.json");
         let target = root.join("side.json");
         let document = TranscriptDocument::new(vec![
@@ -728,8 +752,11 @@ mod tests {
             json!({"type": "function_call_output", "call_id": "done", "output": "ok"}),
             json!({"type": "function_call", "call_id": "pending", "name": "shell", "arguments": "{}"}),
             json!({"type": "function_call_output", "call_id": "orphan", "output": "lost"}),
+            json!({"type": "function_call", "call_id": "orphan"}),
+            json!({"type": "function_call", "call_id": "done"}),
         ]);
         transcript::save(&source, &document).unwrap();
+        assert!(seed_context(&source, &source).is_err());
         assert!(seed_context(&source, &target).unwrap());
         let seeded = transcript::load(&target).unwrap();
         assert_eq!(seeded.items.len(), 4);
@@ -776,7 +803,9 @@ mod tests {
         let custom = custom_message("  Remember the release checklist.  ", Language::Chinese);
         assert!(custom.starts_with("Remember the release checklist.\n\n"));
         assert!(custom.ends_with("请用简体中文写出这五行。"));
-        assert!(custom_message("Remember the release checklist.", Language::English)
-            .ends_with("Write the five lines in English."));
+        assert!(
+            custom_message("Remember the release checklist.", Language::English)
+                .ends_with("Write the five lines in English.")
+        );
     }
 }

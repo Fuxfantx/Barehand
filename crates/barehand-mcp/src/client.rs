@@ -84,9 +84,8 @@ impl Client {
         let version = result
             .get("protocolVersion")
             .and_then(Value::as_str)
-            .unwrap_or(PROTOCOL)
-            .to_owned();
-        self.transport.set_protocol_version(&version);
+            .unwrap_or(PROTOCOL);
+        self.transport.set_protocol_version(version);
         self.transport.set_send_timeout(self.timeout);
         self.transport.send(&json!({
             "jsonrpc": "2.0",
@@ -107,11 +106,16 @@ impl Client {
             message["params"] = params;
         }
         let started = Instant::now();
-        self.transport.set_send_timeout(remaining_time(started, self.timeout)?);
+        let remaining = self.remaining_time(started)?;
+        self.transport.set_send_timeout(remaining);
         self.transport.send(&message)?;
+        drop(message);
         loop {
-            let remaining = remaining_time(started, self.timeout)?;
+            let remaining = self.remaining_time(started)?;
             let message = self.transport.receive(remaining)?;
+            // A queued reply can win recv_timeout even when the deadline
+            // passed while this thread was suspended. Check before using it.
+            self.remaining_time(started)?;
             if let Some(server_method) = message.get("method").and_then(Value::as_str) {
                 if let Some(server_id) = message.get("id") {
                     let reply = if server_method == "ping" {
@@ -123,12 +127,13 @@ impl Client {
                             "error": {"code": -32601, "message": "not supported by this client"}
                         })
                     };
-                    self.transport.set_send_timeout(remaining_time(started, self.timeout)?);
+                    let remaining = self.remaining_time(started)?;
+                    self.transport.set_send_timeout(remaining);
                     self.transport.send(&reply)?;
                 }
                 continue;
             }
-            if message.get("id") != Some(&json!(id)) {
+            if message.get("id").and_then(Value::as_u64) != Some(id) {
                 continue;
             }
             if message.get("result").is_some() == message.get("error").is_some() {
@@ -147,6 +152,20 @@ impl Client {
         }
     }
 
+    fn remaining_time(&mut self, started: Instant) -> Result<Duration, McpError> {
+        let remaining = self.timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            // Expiry between notifications or while answering a ping does not
+            // enter receive's timeout path. Don't leave its transaction running.
+            self.transport.close();
+            return Err(McpError::new(format!(
+                "no answer from the server in {} seconds",
+                self.timeout.as_secs_f64()
+            )));
+        }
+        Ok(remaining)
+    }
+
     /// Every tool the server offers, following `nextCursor`.
     pub fn tools(&mut self) -> Result<Vec<Value>, McpError> {
         let mut found: Vec<Value> = Vec::new();
@@ -155,20 +174,22 @@ impl Client {
         for _ in 0..50 {
             let params = cursor.as_ref().map(|cursor| json!({"cursor": cursor}));
             let mut page = self.request("tools/list", params)?;
-            if let Some(Value::Array(tools)) = page.get_mut("tools").map(Value::take) {
-                for tool in tools
-                    .into_iter()
-                    .filter(|tool| tool.get("name").and_then(Value::as_str).is_some())
-                {
-                    if found.len() >= 10_000 {
-                        return Err(McpError::new("the server's tool list exceeds 10000 tools"));
-                    }
-                    found.push(tool);
+            let Some(Value::Array(tools)) = page.get_mut("tools").map(Value::take) else {
+                return Err(McpError::new("the server's tools/list page has no tools array"));
+            };
+            for tool in tools {
+                if tool.get("name").and_then(Value::as_str).is_none_or(str::is_empty) {
+                    return Err(McpError::new("the server's tools/list page contains an unnamed tool"));
                 }
+                if found.len() >= 10_000 {
+                    return Err(McpError::new("the server's tool list exceeds 10000 tools"));
+                }
+                found.push(tool);
             }
-            let next = page.get("nextCursor").and_then(Value::as_str).map(str::to_owned);
-            let Some(next) = next else {
-                return Ok(found);
+            let next = match page.get_mut("nextCursor").map(Value::take) {
+                Some(Value::String(next)) => next,
+                None | Some(Value::Null) => return Ok(found),
+                _ => return Err(McpError::new("the server returned an invalid tools/list cursor")),
             };
             if !cursors.insert(next.clone()) {
                 return Err(McpError::new("the server returned a repeated tools/list cursor"));
@@ -182,19 +203,9 @@ impl Client {
 
     /// Call one tool.
     pub fn call(&mut self, tool: &str, arguments: Value) -> Result<Value, McpError> {
-        self.request("tools/call", Some(json!({"name": tool, "arguments": arguments})))
-    }
-}
-
-fn remaining_time(started: Instant, timeout: Duration) -> Result<Duration, McpError> {
-    let remaining = timeout.saturating_sub(started.elapsed());
-    if remaining.is_zero() {
-        Err(McpError::new(format!(
-            "no answer from the server in {} seconds",
-            timeout.as_secs_f64()
-        )))
-    } else {
-        Ok(remaining)
+        let mut params = json!({"name": tool});
+        params["arguments"] = arguments;
+        self.request("tools/call", Some(params))
     }
 }
 
@@ -249,6 +260,48 @@ mod tests {
         fn receive(&mut self, _timeout: Duration) -> Result<Value, McpError> {
             self.replies.pop_front().ok_or_else(|| McpError::new("no reply"))
         }
+    }
+
+    #[test]
+    fn malformed_second_pages_do_not_publish_incomplete_catalogues() {
+        for page in [
+            json!({}),
+            json!({"tools":{}}),
+            json!({"tools":[{}]}),
+            json!({"tools":[],"nextCursor":42}),
+        ] {
+            let mut mock = Mock::new();
+            mock.replies
+                .push_back(json!({"id": 1, "result": {"tools":[{"name":"first"}], "nextCursor":"next"}}));
+            mock.replies.push_back(json!({"id": 2, "result": page}));
+            let mut client = Client::with_transport(Box::new(mock), Duration::from_secs(2));
+            assert!(client.tools().unwrap_err().0.contains("tools/list"));
+        }
+    }
+
+    #[test]
+    fn expiring_between_messages_closes_the_live_transport() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        struct Open(Arc<AtomicBool>);
+        impl Transport for Open {
+            fn send(&mut self, _: &Value) -> Result<(), McpError> {
+                Ok(())
+            }
+            fn receive(&mut self, _: Duration) -> Result<Value, McpError> {
+                unreachable!()
+            }
+            fn close(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let active = Arc::new(AtomicBool::new(true));
+        let timeout = Duration::from_secs(1);
+        let mut client = Client::with_transport(Box::new(Open(active.clone())), timeout);
+        assert!(client.remaining_time(Instant::now() - timeout).is_err());
+        assert!(!active.load(Ordering::SeqCst));
     }
 
     #[test]

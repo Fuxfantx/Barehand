@@ -128,21 +128,21 @@ pub fn load_project_instructions(project_root: &Path) -> Option<ProjectInstructi
 }
 
 fn clamp(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
-        return text.to_owned();
+    match text.char_indices().nth(limit) {
+        None => text.to_owned(),
+        Some((end, _)) => {
+            let mut cut = String::with_capacity(end + 64);
+            cut.push_str(&text[..end]);
+            cut.push_str("\n…[truncated; full file: the AGENTS.md path above]");
+            cut
+        }
     }
-    let mut cut = text.chars().take(limit).collect::<String>();
-    cut.push_str("\n…[truncated; full file: the AGENTS.md path above]");
-    cut
 }
 
 /// The whole block, ready to prepend to the first user message. The project file's text is not
 /// included; only whether `AGENTS.md` was found. The environment is always present.
 pub fn render_context(env: &EnvInfo, project: Option<&ProjectInstructions>) -> String {
-    format!(
-        "<context>\n{}\n</context>",
-        env.render(project.is_some())
-    )
+    format!("<context>\n{}\n</context>", env.render(project.is_some()))
 }
 
 #[cfg(test)]
@@ -295,6 +295,13 @@ mod tests {
         let project = load_project_instructions(&root).unwrap();
         assert!(project.text.contains("truncated"));
         assert!(project.text.chars().count() < FILE_CLAMP + 200);
+        // Exact character limit boundary on multibyte text is preserved without splitting UTF-8.
+        let exact = "字".repeat(5);
+        assert_eq!(clamp(&exact, 5), exact);
+        assert_eq!(
+            clamp(&exact, 3),
+            format!("{}\n…[truncated; full file: the AGENTS.md path above]", "字".repeat(3))
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

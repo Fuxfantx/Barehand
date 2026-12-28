@@ -1,9 +1,8 @@
 use alloc::sync::Arc;
 
-use emath::Pos2;
+use emath::{Pos2, Vec2};
 use epaint::{
-    Stroke, WHITE_UV,
-    Vertex,
+    Mesh, Stroke, Vertex,
     text::{
         CharIndex,
         cursor::{CCursor, LayoutCursor},
@@ -204,58 +203,46 @@ pub(crate) fn pointer_row_fill(visuals: &Visuals) -> Color32 {
     Color32::from_rgba_unmultiplied(r, g, b, alpha)
 }
 
-/// The intersection of a closed selection outline with one row's horizontal slab. Splitting
-/// the continuous outline this way lets each row carry its own single fill while adjacent rows
-/// still share their seam exactly, so the rounded selection shape is preserved.
-fn clip_to_band(points: &[Pos2], top: f32, bottom: f32) -> Vec<Pos2> {
-    let clip = |points: &[Pos2], limit: f32, keep_above: bool| -> Vec<Pos2> {
-        if points.is_empty() {
-            return Vec::new();
-        }
-        let inside = |point: Pos2| {
-            if keep_above {
-                point.y >= limit - 0.01
-            } else {
-                point.y <= limit + 0.01
-            }
-        };
-        let mut out = Vec::with_capacity(points.len() + 2);
-        let mut previous = points[points.len() - 1];
-        let mut previous_inside = inside(previous);
-        for &current in points {
-            let current_inside = inside(current);
-            if current_inside != previous_inside {
-                let dy = current.y - previous.y;
-                let t = if dy.abs() > f32::EPSILON {
-                    (limit - previous.y) / dy
-                } else {
-                    0.0
-                };
-                out.push(pos2(previous.x + (current.x - previous.x) * t, limit));
-            }
-            if current_inside {
-                out.push(current);
-            }
-            previous = current;
-            previous_inside = current_inside;
-        }
-        out.dedup_by(|a, b| a.distance(*b) < 0.01);
-        if out.len() > 1 && out[0].distance(*out.last().unwrap()) < 0.01 {
-            out.pop();
-        }
-        out
-    };
-    let clipped = clip(points, top, true);
-    clip(&clipped, bottom, false)
-}
-
 /// Paint selection bands into the galley's last row mesh. Returns the painted row clips.
 pub(crate) fn paint_selection_bands(
     galley: &mut Arc<Galley>,
     visuals: &Visuals,
     bands: &[SelectionBand],
     pointer_row: Option<usize>,
-    mut new_vertex_indices: Option<&mut Vec<RowVertexIndices>>,
+    new_vertex_indices: Option<&mut Vec<RowVertexIndices>>,
+) -> Vec<Rect> {
+    if bands.is_empty() || galley.rows.is_empty() {
+        return Vec::new();
+    }
+    // The last row draws above all glyphs. The caller then repaints selected glyphs on top.
+    let galley = Arc::make_mut(galley);
+    let last = galley.rows.len() - 1;
+    let placed = &mut galley.rows[last];
+    let offset = -placed.pos.to_vec2();
+    let row = Arc::make_mut(&mut placed.row);
+    let mesh = &mut row.visuals.mesh;
+    let before = mesh.indices.len();
+    let clips = append_selection_mesh(mesh, offset, visuals, bands, pointer_row);
+    for clip in &clips {
+        row.visuals.mesh_bounds |= clip.translate(offset);
+    }
+    if before < mesh.indices.len() && let Some(indices) = new_vertex_indices {
+        indices.push(RowVertexIndices {
+            row: last,
+            vertex_indices: mesh.indices[before..].to_vec(),
+        });
+    }
+    clips
+}
+
+/// A clipped editor needs the same wash as a label, but in a separate mesh so the
+/// scissor for horizontally scrolling glyphs cannot slice through the end caps.
+pub(crate) fn append_selection_mesh(
+    mesh: &mut Mesh,
+    offset: Vec2,
+    visuals: &Visuals,
+    bands: &[SelectionBand],
+    pointer_row: Option<usize>,
 ) -> Vec<Rect> {
     let is_visible =
         |band: &SelectionBand| band.right - band.left > 0.01 && band.bottom - band.top > 0.5;
@@ -271,100 +258,18 @@ pub(crate) fn paint_selection_bands(
         return row_clips;
     }
 
-    // We need to modify the galley (add text selection painting to it),
-    // and so we need to clone it if it is shared:
-    let galley: &mut Galley = Arc::make_mut(galley);
-    let background_color = visuals.selection.bg_fill;
-    let pointer_color = pointer_row_fill(visuals);
-
-    // Put the highlight in the last row's mesh, after its glyphs, so every row's text stays
-    // underneath it. Selected glyphs are re-painted above the highlight by the label.
-    let start_row = galley.rows.len() - 1;
-    let origin = galley.rows[start_row].pos;
-    let mut polygons: Vec<(Vec<Pos2>, Rect, Color32)> = Vec::new();
+    let highlight = pointer_row.and_then(|row| {
+        let band = bands.iter().find(|band| band.row == row)?;
+        Some((band, pointer_row_fill(visuals)))
+    });
     for group in selection_band_groups(bands) {
-        let group_bands = &bands[group];
-        let outline = selection_outline(group_bands, 6.0);
-        if outline.len() < 3 {
-            continue;
-        }
-        let pointer_row = pointer_row.filter(|row| group_bands.iter().any(|band| band.row == *row));
-        if let Some(pointer_row) = pointer_row {
-            // Re-fill the rows of this outline one horizontal slab at a time: the pointer row
-            // gets its emphasis colour instead of the wash, with no second layer on top. The
-            // slabs share the seams of the rounded outline, so the continuous shape is kept.
-            for band in group_bands {
-                let slab = clip_to_band(&outline, band.top, band.bottom);
-                if slab.len() < 3 {
-                    continue;
-                }
-                let color = if band.row == pointer_row {
-                    pointer_color
-                } else {
-                    background_color
-                };
-                let bounds = points_bounds(&slab);
-                polygons.push((slab, bounds, color));
-            }
-        } else {
-            let bounds = points_bounds(&outline);
-            polygons.push((outline, bounds, background_color));
-        }
-    }
-    if polygons.is_empty() {
-        return row_clips;
-    }
-
-    let placed_row = &mut galley.rows[start_row];
-    let row = Arc::make_mut(&mut placed_row.row);
-    let indices_before = row.visuals.mesh.indices.len();
-    let first_vertex = row.visuals.mesh.vertices.len() as u32;
-
-    let mut all_points = Vec::new();
-    let mut all_colors = Vec::new();
-    let mut triangles = Vec::new();
-    let mut vertex_offset = 0u32;
-    let mut bounds_local = Rect::NOTHING;
-    for (outline, bounds, color) in &polygons {
-        for point in outline {
-            all_points.push(*point - origin.to_vec2());
-            all_colors.push(*color);
-        }
-        for triangle in triangulate(outline) {
-            triangles.push([
-                first_vertex + vertex_offset + triangle[0],
-                first_vertex + vertex_offset + triangle[1],
-                first_vertex + vertex_offset + triangle[2],
-            ]);
-        }
-        vertex_offset += outline.len() as u32;
-        bounds_local = bounds_local.union(bounds.translate(-origin.to_vec2()));
-    }
-    for (point, color) in all_points.into_iter().zip(all_colors) {
-        row.visuals.mesh.vertices.push(Vertex {
-            pos: point,
-            uv: WHITE_UV,
-            color,
-        });
-    }
-    let selection_indices = triangles
-        .iter()
-        .flat_map(|triangle| *triangle)
-        .collect::<Vec<u32>>();
-    let added = selection_indices.len();
-    let mut mesh_indices = Vec::with_capacity(indices_before + added);
-    mesh_indices.extend_from_slice(&row.visuals.mesh.indices[..indices_before]);
-    // Selection is drawn above every glyph. The selected glyphs are re-painted above it by
-    // `label_text_selection`, so unselected text stays underneath the highlight.
-    mesh_indices.extend_from_slice(&selection_indices);
-    row.visuals.mesh.indices = mesh_indices;
-    row.visuals.mesh_bounds = row.visuals.mesh_bounds.union(bounds_local);
-
-    if let Some(new_vertex_indices) = &mut new_vertex_indices {
-        new_vertex_indices.push(RowVertexIndices {
-            row: start_row,
-            vertex_indices: selection_indices,
-        });
+        fill_outline(
+            mesh,
+            offset,
+            selection_outline(group, 6.0),
+            visuals.selection.bg_fill,
+            highlight,
+        );
     }
     row_clips
 }
@@ -380,89 +285,36 @@ pub(crate) struct SelectionBand {
 
 /// Adjacent selected line boxes form one outline; a missing line or a real vertical gap
 /// starts a second, independently rounded outline.
-fn selection_band_groups(bands: &[SelectionBand]) -> Vec<std::ops::Range<usize>> {
-    let mut groups = Vec::new();
-    let mut start = 0usize;
-    for index in 1..=bands.len() {
-        let previous = &bands[index - 1];
-        let current = bands.get(index);
-        let horizontal_overlap = current
-            .map(|band| previous.right.min(band.right) - previous.left.max(band.left))
-            .unwrap_or(0.0);
-        if index == bands.len()
-            || bands[index].row != bands[index - 1].row + 1
-            || bands[index].top > bands[index - 1].bottom + 0.01
-            || horizontal_overlap <= 0.0
-        {
-            groups.push(start..index);
-            start = index;
-        }
-    }
-    groups
+fn selection_band_groups(bands: &[SelectionBand]) -> impl Iterator<Item = &[SelectionBand]> {
+    bands.chunk_by(|a, b| b.row == a.row + 1 && b.top <= a.bottom + 0.01 && a.right.min(b.right) > a.left.max(b.left))
 }
 
 /// The outer boundary of the union of a group of adjacent line boxes.
 fn selection_outline(bands: &[SelectionBand], radius: f32) -> Vec<Pos2> {
-    let mut points = Vec::new();
+    let mut points = Vec::with_capacity(4);
     points.push(pos2(bands[0].left, bands[0].top));
     points.push(pos2(bands[0].right, bands[0].top));
     for pair in bands.windows(2) {
-        let y = pair[1].top;
-        points.push(pos2(pair[0].right, y));
         if pair[0].right != pair[1].right {
-            points.push(pos2(pair[1].right, y));
+            points.push(pos2(pair[0].right, pair[1].top));
+            points.push(pos2(pair[1].right, pair[1].top));
         }
     }
     let last = bands.last().unwrap();
     points.push(pos2(last.right, last.bottom));
     points.push(pos2(last.left, last.bottom));
-    for index in (1..bands.len()).rev() {
-        let band = &bands[index];
-        let previous = &bands[index - 1];
-        points.push(pos2(band.left, band.top));
-        if band.left != previous.left {
-            points.push(pos2(previous.left, band.top));
+    for pair in bands.windows(2).rev() {
+        if pair[1].left != pair[0].left {
+            points.push(pos2(pair[1].left, pair[1].top));
+            points.push(pos2(pair[0].left, pair[1].top));
         }
     }
-    let simplified = simplify_outline(points);
-    let rounded = round_outline(&simplified, radius);
-    rounded
-}
-
-fn simplify_outline(mut points: Vec<Pos2>) -> Vec<Pos2> {
-    points.dedup_by(|a, b| a.distance(*b) < 0.01);
-    if points.len() > 1 && points.first().unwrap().distance(*points.last().unwrap()) < 0.01 {
-        points.pop();
-    }
-    let mut changed = true;
-    while changed && points.len() > 3 {
-        changed = false;
-        let mut simplified = Vec::with_capacity(points.len());
-        for index in 0..points.len() {
-            let previous = points[(index + points.len() - 1) % points.len()];
-            let point = points[index];
-            let next = points[(index + 1) % points.len()];
-            let before = point - previous;
-            let after = next - point;
-            if before.length_sq() > 0.0
-                && after.length_sq() > 0.0
-                && before.x * after.y - before.y * after.x > -0.01
-                && before.x * after.y - before.y * after.x < 0.01
-                && before.dot(after) > 0.0
-            {
-                changed = true;
-                continue;
-            }
-            simplified.push(point);
-        }
-        points = simplified;
-    }
-    points
+    round_outline(&points, radius)
 }
 
 fn round_outline(points: &[Pos2], radius: f32) -> Vec<Pos2> {
     const STEPS: usize = 5;
-    let mut out = Vec::with_capacity(points.len() * STEPS);
+    let mut out = Vec::with_capacity(points.len() * (STEPS + 1) + 1);
     for index in 0..points.len() {
         let previous = points[(index + points.len() - 1) % points.len()];
         let point = points[index];
@@ -471,14 +323,7 @@ fn round_outline(points: &[Pos2], radius: f32) -> Vec<Pos2> {
         let outgoing = next - point;
         let incoming_len = incoming.length();
         let outgoing_len = outgoing.length();
-        if incoming_len < 0.01 || outgoing_len < 0.01 {
-            out.push(point);
-            continue;
-        }
-        let corner_radius = radius
-            .min(incoming_len * 0.5)
-            .min(outgoing_len * 0.5)
-            .max(0.0);
+        let corner_radius = radius.min(incoming_len * 0.5).min(outgoing_len * 0.5).max(0.0);
         if corner_radius < 0.5 {
             out.push(point);
             continue;
@@ -488,14 +333,11 @@ fn round_outline(points: &[Pos2], radius: f32) -> Vec<Pos2> {
         // The quadratic control stays at the corner for both convex and concave turns: walking
         // the outline in order cuts a convex corner and fillets a concave one. Moving the
         // control to the opposite quadrant turns a concave step into a visible convex bump.
-        let control = point;
         for step in 0..=STEPS {
             let t = step as f32 / STEPS as f32;
             let inv = 1.0 - t;
-            out.push(pos2(
-                start.x * inv * inv + control.x * 2.0 * inv * t + end.x * t * t,
-                start.y * inv * inv + control.y * 2.0 * inv * t + end.y * t * t,
-            ));
+            // Local coordinates keep horizontal seams exact even far down a long galley.
+            out.push(point + (start - point) * (inv * inv) + (end - point) * (t * t));
         }
     }
     out.dedup_by(|a, b| a.distance(*b) < 0.01);
@@ -505,87 +347,179 @@ fn round_outline(points: &[Pos2], radius: f32) -> Vec<Pos2> {
     out
 }
 
-fn points_bounds(points: &[Pos2]) -> Rect {
-    let mut bounds = Rect::NOTHING;
-    for point in points {
-        bounds.extend_with(*point);
-    }
-    bounds
-}
-
-fn triangulate(points: &[Pos2]) -> Vec<[u32; 3]> {
+/// A connected selection has two monotone sides. Walk them once, splitting only at
+/// corners and colour boundaries. A horizontal ledge has no area; including it in
+/// the neighbouring row's polygon can bridge the blank part of a short line.
+fn fill_outline(
+    mesh: &mut Mesh,
+    offset: Vec2,
+    mut points: Vec<Pos2>,
+    base: Color32,
+    highlight: Option<(&SelectionBand, Color32)>,
+) {
     if points.len() < 3 {
-        return Vec::new();
+        return;
     }
-    let signed_area: f32 = (0..points.len())
-        .map(|index| {
-            let current = points[index];
-            let next = points[(index + 1) % points.len()];
-            current.x * next.y - next.x * current.y
-        })
-        .sum();
-    let mut order: Vec<usize> = (0..points.len()).collect();
-    if signed_area < 0.0 {
-        order.reverse();
-    }
-    let mut triangles = Vec::with_capacity(points.len() - 2);
-    while order.len() > 3 {
-        let mut found = false;
-        for index in 0..order.len() {
-            let previous = order[(index + order.len() - 1) % order.len()];
-            let current = order[index];
-            let next = order[(index + 1) % order.len()];
-            let a = points[previous];
-            let b = points[current];
-            let c = points[next];
-            let turn = (b - a).x * (c - b).y - (b - a).y * (c - b).x;
-            if turn <= 0.0001 {
-                continue;
-            }
-            if order.iter().copied().any(|candidate| {
-                candidate != previous
-                    && candidate != current
-                    && candidate != next
-                    && point_in_triangle(points[candidate], a, b, c)
-            }) {
-                continue;
-            }
-            triangles.push([previous as u32, current as u32, next as u32]);
-            order.remove(index);
-            found = true;
-            break;
+    let top = (0..points.len())
+        .min_by(|&a, &b| points[a].y.total_cmp(&points[b].y))
+        .expect("non-empty outline");
+    points.rotate_left(top);
+    points.push(points[0]);
+    let (mut left, mut right) = (points.len() - 1, 0);
+    let mut y = points[0].y;
+    let mut previous = None;
+    while right < left {
+        let (l, r) = (points[left - 1], points[right + 1]);
+        if l.y <= y {
+            left -= 1;
+            continue;
         }
-        if !found {
-            // A degenerate or self-touching outline should still tint the selection; fall back
-            // to a fan rather than dropping the highlight entirely.
-            for index in 1..order.len().saturating_sub(1) {
-                triangles.push([
-                    order[0] as u32,
-                    order[index] as u32,
-                    order[index + 1] as u32,
-                ]);
-            }
-            return triangles;
+        if r.y <= y {
+            right += 1;
+            continue;
         }
+        let mut end = l.y.min(r.y);
+        let mut color = base;
+        if let Some((band, emphasis)) = highlight {
+            if y < band.top {
+                end = end.min(band.top);
+            } else if y < band.bottom {
+                end = end.min(band.bottom);
+                color = emphasis;
+            }
+        }
+        let span = |at: f32| {
+            let edge = |a: Pos2, b: Pos2| {
+                let x = if at == b.y {
+                    b.x
+                } else {
+                    a.x + (b.x - a.x) * ((at - a.y) / (b.y - a.y))
+                };
+                pos2(x, at) + offset
+            };
+            [edge(points[left], l), edge(points[right], r)]
+        };
+        let start = span(y);
+        let finish = span(end);
+        if previous != Some((start, color)) {
+            mesh.vertices.extend(start.map(|p| Vertex::untextured(p, color)));
+        }
+        let i = mesh.vertices.len() as u32;
+        mesh.vertices.extend(finish.map(|p| Vertex::untextured(p, color)));
+        if start[0].x < start[1].x {
+            mesh.add_triangle(i - 2, i - 1, i);
+        }
+        if finish[0].x < finish[1].x {
+            mesh.add_triangle(i, i - 1, i + 1);
+        }
+        previous = Some((finish, color));
+        y = end;
     }
-    if order.len() == 3 {
-        triangles.push([order[0] as u32, order[1] as u32, order[2] as u32]);
-    }
-    triangles
-}
-
-fn point_in_triangle(point: Pos2, a: Pos2, b: Pos2, c: Pos2) -> bool {
-    let ab = (b.x - a.x) * (point.y - a.y) - (b.y - a.y) * (point.x - a.x);
-    let bc = (c.x - b.x) * (point.y - b.y) - (c.y - b.y) * (point.x - b.x);
-    let ca = (a.x - c.x) * (point.y - c.y) - (a.y - c.y) * (point.x - c.x);
-    let epsilon = 0.001;
-    (ab >= -epsilon && bc >= -epsilon && ca >= -epsilon)
-        || (ab <= epsilon && bc <= epsilon && ca <= epsilon)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn singleline_end_caps_use_field_padding_without_expanding_the_glyph_clip() {
+        use crate::{Context, Event, Frame, Id, Key, Modifiers, RawInput, Shape, TextEdit};
+
+        let ctx = Context::default();
+        let id = Id::unique("selected-end-cap");
+        let wash = Color32::from_rgb(17, 81, 199);
+        ctx.all_styles_mut(|style| style.visuals.selection.bg_fill = wash);
+        for (value, width, margin) in [
+            ("第七次尝试", 240.0, 8),
+            ("last character", 240.0, 8),
+            ("a long line, scrolled to its last two characters", 96.0, 8),
+            ("a long line with no padding", 96.0, 0),
+        ] {
+            let end = value.chars().count();
+            let mut text = value.to_owned();
+            let mut frame = |events| {
+                let mut field = Rect::NOTHING;
+                let mut slot = Rect::NOTHING;
+                let mut output = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| {
+                    let viewport = ui.clip_rect();
+                    let edit = TextEdit::singleline(&mut text)
+                        .id(id)
+                        .desired_width(width)
+                        .frame(Frame::NONE.inner_margin(margin))
+                        .show(ui);
+                    field = edit.response.rect.intersect(viewport);
+                    slot = edit.text_clip_rect.intersect(viewport);
+                    assert_eq!(ui.clip_rect(), viewport);
+                });
+                output.textures_delta.clear();
+                (output, field, slot)
+            };
+            frame(Vec::new());
+            for start in [end - 1, end - 2, 0] {
+                ctx.memory_mut(|memory| memory.request_focus(id));
+                let mut state = TextEdit::load_state(&ctx, id).unwrap();
+                state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(start))));
+                state.store(&ctx, id);
+                let (output, field, slot) = frame(vec![Event::Key {
+                    key: Key::End,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::SHIFT,
+                }]);
+                let mut washes = 0;
+                let mut glyphs = 0;
+                for clipped in output.shapes {
+                    match clipped.shape {
+                        Shape::Text(t) if t.galley.text() == value => {
+                            assert!(slot.contains_rect(clipped.clip_rect));
+                            glyphs += 1;
+                        }
+                        Shape::Mesh(mesh) if mesh.vertices.iter().any(|v| v.color == wash) => {
+                            washes += 1;
+                            let bounds = mesh.calc_bounds();
+                            assert!(field.contains_rect(clipped.clip_rect));
+                            assert!(bounds.right() <= clipped.clip_rect.right() + 0.01);
+                            if margin > 0 {
+                                assert!(bounds.right() > slot.right() + 1.0);
+                                assert!(bounds.top() >= clipped.clip_rect.top());
+                            }
+                            assert!(mesh.vertices.iter().all(|v| {
+                                v.pos.x < bounds.right() - 0.01
+                                    || (v.pos.y > bounds.top() && v.pos.y < bounds.bottom())
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!((washes, glyphs), (1, 2), "{value} at {start}");
+            }
+        }
+    }
+
+    // Check the area actually drawn, not a triangle count. Overlapping triangles
+    // contribute twice, even if they have opposite winding.
+    fn check_outline_fill(outline: Vec<Pos2>) -> f64 {
+        let expected = outline
+            .iter()
+            .zip(outline.iter().cycle().skip(1))
+            .map(|(p, q)| f64::from(p.x) * f64::from(q.y) - f64::from(p.y) * f64::from(q.x))
+            .sum::<f64>()
+            .abs()
+            * 0.5;
+        let mut mesh = Mesh::default();
+        fill_outline(&mut mesh, Vec2::ZERO, outline, Color32::WHITE, None);
+        assert!(mesh.is_valid());
+        let actual = mesh
+            .triangles()
+            .map(|tri| {
+                let [a, b, c] = tri.map(|i| mesh.vertices[i as usize].pos);
+                f64::from((b - a).rot90().dot(c - a).abs()) * 0.5
+            })
+            .sum::<f64>();
+        assert!((actual - expected).abs() < 0.05, "{actual} versus {expected}");
+        actual
+    }
 
     #[test]
     fn a_wrapped_selection_is_one_rounded_closed_outline() {
@@ -615,17 +549,7 @@ mod tests {
         let outline = selection_outline(&bands, 6.0);
         assert!(outline.len() >= 8);
         assert!(outline.iter().all(|point| point.x.is_finite() && point.y.is_finite()));
-        let triangles = triangulate(&outline);
-        assert_eq!(triangles.len(), outline.len() - 2, "ear clipping fell back");
-        let area: f32 = triangles
-            .iter()
-            .map(|[a, b, c]| {
-                let a = outline[*a as usize];
-                let b = outline[*b as usize];
-                let c = outline[*c as usize];
-                ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)).abs() * 0.5
-            })
-            .sum();
+        let area = check_outline_fill(outline);
         assert!(area > 33_000.0 && area < 34_100.0, "area={area}");
     }
 
@@ -686,13 +610,12 @@ mod tests {
                 bottom: 44.0,
             },
         ];
-        let groups = selection_band_groups(&bands);
+        let groups: Vec<_> = selection_band_groups(&bands).collect();
         assert_eq!(groups.len(), 2, "a real vertical gap must not be bridged");
         for group in groups {
-            let outline = selection_outline(&bands[group], 6.0);
+            let outline = selection_outline(group, 6.0);
             assert!(outline.len() >= 8);
-            let triangles = triangulate(&outline);
-            assert_eq!(triangles.len(), outline.len() - 2, "ear clipping fell back");
+            check_outline_fill(outline);
         }
     }
 
@@ -714,7 +637,7 @@ mod tests {
                 bottom: 40.0,
             },
         ];
-        assert_eq!(selection_band_groups(&bands).len(), 1);
+        assert_eq!(selection_band_groups(&bands).count(), 1);
     }
 
     #[test]
@@ -735,12 +658,12 @@ mod tests {
                 bottom: 40.0,
             },
         ];
-        let groups = selection_band_groups(&bands);
+        let groups: Vec<_> = selection_band_groups(&bands).collect();
         assert_eq!(groups.len(), 2);
         for group in groups {
-            let outline = selection_outline(&bands[group], 6.0);
+            let outline = selection_outline(group, 6.0);
             assert!(outline.len() >= 8);
-            assert_eq!(triangulate(&outline).len(), outline.len() - 2);
+            check_outline_fill(outline);
         }
     }
 
@@ -773,6 +696,54 @@ mod tests {
             })
             .sum();
         (mesh.vertices[before..].to_vec(), area, origin_y)
+    }
+
+    #[test]
+    fn dragging_across_blank_and_short_rows_never_fills_their_margins() {
+        // A notch between two long rows must remain empty while the primary button
+        // is held. Include a partial first row, a newline and a moving last endpoint.
+        let widths = [
+            728.0, 259.0, 15.0, 142.0, 358.0, 746.0, 752.0, 740.0, 747.0, 499.0, 655.0, 728.0, 353.0, 742.0, 753.0,
+            498.0, 15.0, 472.0,
+        ];
+        let visuals = Visuals::dark();
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let y = |i: usize| (i as f32 * 22.1 * scale).round() / scale;
+            let bands: Vec<_> = widths
+                .iter()
+                .enumerate()
+                .map(|(row, &right)| SelectionBand {
+                    row,
+                    left: if row == 0 { 20.0 } else { -2.0 },
+                    right,
+                    top: y(row),
+                    bottom: y(row + 1),
+                })
+                .collect();
+            let expected = check_outline_fill(selection_outline(&bands, 6.0));
+            for pointer in [None, Some(0), Some(2), Some(9), Some(17)] {
+                let mut mesh = Mesh::default();
+                append_selection_mesh(&mut mesh, Vec2::ZERO, &visuals, &bands, pointer);
+                assert!(mesh.is_valid());
+                let mut area = 0.0_f64;
+                for tri in mesh.triangles() {
+                    let [a, b, c] = tri.map(|i| mesh.vertices[i as usize].pos);
+                    let twice = (b - a).rot90().dot(c - a).abs();
+                    if twice == 0.0 {
+                        continue;
+                    }
+                    area += f64::from(twice) * 0.5;
+                    let p = a + ((b - a) + (c - a)) / 3.0;
+                    let row = bands.iter().find(|band| p.y >= band.top && p.y < band.bottom).unwrap();
+                    assert!(
+                        p.x >= row.left - 6.01 && p.x <= row.right + 6.01,
+                        "triangle escaped row {} at {scale}x, pointer {pointer:?}: {a:?} {b:?} {c:?}",
+                        row.row
+                    );
+                }
+                assert!((area - expected).abs() < 0.5, "{pointer:?}: {area} vs {expected}");
+            }
+        }
     }
 
     #[test]

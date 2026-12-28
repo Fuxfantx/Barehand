@@ -1,84 +1,29 @@
-//! The `git` runner: one place that decides how a `git` process is started.
+//! System Git for private checkpoints. Each path is one argument, never shell input.
 //!
-//! `std::process::Command` against the system `git` on `PATH` — no libgit2: the binary is already
-//! installed wherever this app is useful, and a C dependency is not welcome in a size-obsessed build.
+//! Even project discovery reads `.git/config`: pin `core.fsmonitor=false` so discovery cannot
+//! launch a project-supplied command. Strip inherited `GIT_*` names case-insensitively to prevent
+//! redirection to another index, repository or object store. Preserve file bytes and UTF-8 paths,
+//! pin the expected diff prefixes and disable interactive prompts. Options specific to diff, such
+//! as `--no-ext-diff` and `--no-color`, belong in [`crate::patch`], not in the global prefix.
 //!
-//! # argv, and what can be pinned *globally*
-//!
-//! Upstream builds its prefix at `_fh/FreeHand-main/src/freehand/snapshots.py:35`:
-//!
-//! ```python
-//! GIT = ("git", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false")
-//! ```
-//!
-//! **`-c core.fsmonitor=false` is a security pin, not a cosmetic one.** Finding the project's object store
-//! means running `git rev-parse --git-common-dir` *inside the user's folder* (`snapshots.py:202-203`), and
-//! that reads the project's own `.git/config`; a `core.fsmonitor` value there names a command git will
-//! execute (`snapshots.py:34` says exactly this). A folder cloned from anywhere would otherwise be able to
-//! run code as the user the moment a turn is checkpointed.
-//!
-//! `--no-color` and `--no-ext-diff` **cannot** go on every invocation. Measured against git
-//! 2.56.0.windows.4: `git commit --no-color` exits 129 with
-//! `error: unknown option 'no-color'`, and `git rev-parse --no-color HEAD` accepts the flag as a positional
-//! and prints `--no-color` back as if it were a revision. Both belong to the diff family, where they are
-//! applied — in [`crate::patch`], mirroring upstream's own argv at `snapshots.py:418`.
-//!
-//! Globally pinned instead, on every invocation:
-//!
-//! | pin | why |
-//! |---|---|
-//! | `-c core.fsmonitor=false` | the project's `.git/config` must not name a command (above) |
-//! | `-c core.quotepath=false` | paths arrive as UTF-8 (`说明.md`), not `"\350\257\264…"`, so a path can be turned back into a `PathBuf` (`snapshots.py:35`) |
-//! | `-c credential.interactive=false` | no credential prompt may block a background turn |
-//! | `-c core.autocrlf=false` | byte fidelity. A machine whose Git config sets `core.autocrlf=input` would otherwise store an LF-normalised copy of a CRLF file and make a restore rewrite every line ending in the tree |
-//! | `-c core.safecrlf=false` | `safecrlf` turns a round-trip surprise into a hard error; with autocrlf off this is a belt, and an error storm is worse |
-//! | `-c diff.noprefix=false` | unified diff parsing expects `a/`/`b/`; a user with `diff.noprefix=true` must not change the shape of the text |
-//! | `-c diff.relative=false` | `diff.relative` silently narrows a diff to the current directory; our paths are repo-relative |
-//! | `--no-pager` | a pager is the classic detached-process hang. Valid globally (measured: `git --no-pager rev-parse --is-inside-work-tree` → `true`, exit 0) |
-//!
-//! # environment
-//!
-//! The child block is built through [`crate::env::EnvBlock`] rather than a map keyed by exact name, because
-//! a Windows environment can carry both `NO_PROXY` and `no_proxy` (a case-sensitive map throws when building
-//! the process block and the child never starts). `EnvBlock` is case-insensitively keyed, so each name
-//! reaches git exactly once.
-//!
-//! Every `GIT_*` name is then stripped, **case-insensitively** — a hardening over upstream's
-//! `not k.startswith("GIT_")` (`snapshots.py:148`), which suffices on POSIX but not here: Windows names are
-//! case-insensitive, so a parent's `git_dir` or `git_alternate_object_directories` would otherwise choose
-//! which repository we snapshot and which object stores we read.
-//!
-//! # no shell, ever
-//!
-//! A user path is only ever one argv element. No `cmd /C`, no quoting, no interpretation: a file named
-//! `x && echo owned.txt` is a filename, and user-derived pathspecs use `:(literal)` magic so git does not
-//! glob characters such as `*` or `[`.
-//!
-//! # output goes to a file
-//!
-//! stdout and stderr are redirected to capture files, not pipes: no pipe-buffer deadlock when a diff
-//! exceeds the buffer, and no console to fight
-//! over. It also lets the timeout be a `try_wait` poll with no reader thread to join. Capture files live in
-//! **our** repository (`<git-dir>/bh-capture`) or the OS temp directory, never inside the project's `.git`:
-//! upstream's rule is that nothing is ever written to the project's own repository (`snapshots.py:8-9`).
+//! Output goes to delete-on-close files in the private store or OS temporary directory, never
+//! the project's `.git`. A large diff cannot fill a pipe while the parent waits for Git.
 
 use std::ffi::{OsStr, OsString};
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::env::EnvBlock;
+use barehand_platform::capture::{Capture, wait_bounded};
 
 use crate::error::{Error, Result, STDERR_CAP, clip};
 
-/// `CREATE_NO_WINDOW` (`barehand-app/src/exec.rs:36`, `barehand-core/src/env.rs:404`): a snapshot runs beside the UI,
-/// and a console flash per turn is both ugly and focus-stealing.
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Upstream's `TIMEOUT_S = 30` (`snapshots.py:27`).
+/// Per-command timeout.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The oldest `git` this crate will drive on the strength of its version string alone. `core.quotepath` is
@@ -95,7 +40,7 @@ pub const MIN_GIT: GitVersion = GitVersion {
 /// Comfortably above the 400 000 characters [`crate::patch`] keeps (`snapshots.py:401`).
 pub const STDOUT_CAP: u64 = 64 * 1024 * 1024;
 
-/// The global pins, in argv order. See the module comment for each one.
+/// Global Git options in argv order.
 pub const PINS: &[&str] = &[
     "-c",
     "core.fsmonitor=false",
@@ -119,12 +64,7 @@ pub const PINS: &[&str] = &[
 ];
 
 /// The environment names this runner sets itself, after stripping the inherited `GIT_*`.
-pub const ENV_PINS: &[&str] = &[
-    "GIT_TERMINAL_PROMPT",
-    "GIT_LITERAL_PATHSPECS",
-    "GIT_ATTR_NOSYSTEM",
-    "GIT_MERGE_AUTOEDIT",
-];
+pub const ENV_PINS: &[&str] = &["GIT_TERMINAL_PROMPT", "GIT_ATTR_NOSYSTEM", "GIT_MERGE_AUTOEDIT"];
 
 /// A parsed `git version A.B.C`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -189,16 +129,6 @@ pub enum Target<'a> {
 fn git_dir_of(repo: &Path) -> PathBuf {
     let dot = repo.join(".git");
     if dot.is_dir() { dot } else { repo.to_path_buf() }
-}
-
-impl Target<'_> {
-    fn capture_dir(self) -> PathBuf {
-        match self {
-            Self::Store { git_dir, .. } => git_dir.join("bh-capture"),
-            // Never inside the project's `.git` (see the module comment), so the OS temporary directory.
-            Self::Folder(_) | Self::Project(_) | Self::Bare => std::env::temp_dir().join("bh-snap-capture"),
-        }
-    }
 }
 
 /// One completed git run.
@@ -269,6 +199,8 @@ pub struct Cmd<'a> {
     /// as the exit code, and a conflict is not an error (`crate::restore` turns it into markers).
     allow: Vec<i32>,
     stdout_limit: u64,
+    stdin: Option<std::fs::File>,
+    index_file: Option<PathBuf>,
 }
 
 impl<'a> Cmd<'a> {
@@ -290,14 +222,8 @@ impl<'a> Cmd<'a> {
         self
     }
 
-    /// Pin the committer identity, so a snapshot commit needs no user config and never asks a GPG key for
-    /// one: upstream's `IDENTITY` (`snapshots.py:36`), which it likewise places **before** the subcommand
-    /// (`[*GIT, *case, --git-dir, --work-tree, *IDENTITY, *args]`).
-    ///
-    /// Position matters more than it looks. Appended after `commit`, a `-c` is not a global option at all:
-    /// `git commit -m x -c y=z` reads it as `-c/--reedit-message <commit>` and dies with
-    /// `fatal: options '-m' and '-c' cannot be used together` — the failure this avoids by going through
-    /// [`Cmd::global`].
+    /// Supply a local identity and disable signing. These `-c` settings must precede the
+    /// subcommand: `git commit -c` means re-editing an existing commit message.
     #[must_use]
     pub fn identity(self) -> Self {
         self.global([
@@ -322,6 +248,18 @@ impl<'a> Cmd<'a> {
         self
     }
 
+    /// File-backed input keeps bulk ref transactions off the command line and avoids pipe waits.
+    pub(crate) fn stdin(mut self, file: std::fs::File) -> Self {
+        self.stdin = Some(file);
+        self
+    }
+
+    /// A rewind captures just its own paths, never the shared working index.
+    pub(crate) fn index_file(mut self, path: &Path) -> Self {
+        self.index_file = Some(path.to_owned());
+        self
+    }
+
     /// Add one **global** `-c key=value` pin, i.e. before the subcommand.
     ///
     /// This exists because `git init -c foo=bar` is a usage error (measured: `git commit --no-color` answers
@@ -343,21 +281,21 @@ impl<'a> Cmd<'a> {
     /// The command line, lossy, for messages and `log::debug!`.
     #[must_use]
     pub fn display(&self) -> String {
-        let mut parts: Vec<String> = vec![self.git.program.to_string_lossy().into_owned()];
-        parts.extend(self.global.iter().map(|a| a.to_string_lossy().into_owned()));
-        parts.extend(self.args.iter().map(|a| a.to_string_lossy().into_owned()));
-        parts.join(" ")
+        let mut text = self.git.program.to_string_lossy().into_owned();
+        for arg in self.global.iter().chain(&self.args) {
+            text.push(' ');
+            text.push_str(&arg.to_string_lossy());
+        }
+        text
     }
 
     /// Run it. A non-zero exit becomes [`Error::Git`], carrying git's own stderr.
     ///
     /// # Errors
     /// [`Error::Git`], [`Error::GitTimeout`], [`Error::Spawn`], [`Error::Io`].
-    pub fn run(self) -> Result<Output> {
+    pub fn run(mut self) -> Result<Output> {
         let argv = self.display();
-        let out = self
-            .git
-            .spawn_and_wait(self.target, &self.global, &self.args, &argv, self.stdout_limit)?;
+        let out = self.git.spawn_and_wait(&mut self, &argv)?;
         if out.success() || out.code.is_some_and(|c| self.allow.contains(&c)) {
             return Ok(out);
         }
@@ -377,14 +315,34 @@ pub struct Git {
     timeout: Duration,
 }
 
-/// Monotonic counter for capture-file names, so two runs in one process never share a file.
 static CAPTURE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// A fresh number for a scratch filename. Used by this module and by [`crate::restore`]'s merge inputs, so
-/// nothing in the process ever writes the same temporary name twice.
 #[must_use]
 pub(crate) fn next_seq() -> u64 {
     CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Own only a directory created by this invocation. PID reuse must not turn cleanup into
+/// deletion of a different process's files.
+pub(crate) struct Scratch(pub PathBuf);
+
+impl Scratch {
+    pub fn new(parent: &Path, purpose: &str) -> Result<Self> {
+        loop {
+            let dir = parent.join(format!("bh-{purpose}-{}-{}", std::process::id(), next_seq()));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(Error::io(format!("create {}", dir.display()), &e)),
+            }
+        }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 impl Git {
@@ -487,6 +445,8 @@ impl Git {
             args: Vec::new(),
             allow: Vec::new(),
             stdout_limit: STDOUT_CAP,
+            stdin: None,
+            index_file: None,
         }
     }
 
@@ -511,24 +471,13 @@ impl Git {
 
     /// Run [`Git::verify_features`] in a temporary repository this crate creates and removes.
     fn probe_in_scratch(&self) -> Result<()> {
-        let key = std::env::temp_dir()
-            .join("bh-snap-probe")
-            .join(format!("{}-{}", std::process::id(), next_seq()));
-        // `git init` creates the repository it is given, down to the last component, but a directory that
-        // already exists and is empty makes it exit 0 *without writing a repository* (measured); the probes
-        // would then all answer "not a git repository", which reads exactly like an old git refusing the
-        // options. So the folder is handed over unborn.
-        let parent = key.parent().unwrap_or(&key).to_path_buf();
-        std::fs::create_dir_all(&parent).map_err(|e| Error::io("create probe directory", &e))?;
-        let _ = std::fs::remove_dir_all(&key);
-        let outcome = self
-            .cmd(Target::Bare)
+        let scratch = Scratch::new(&std::env::temp_dir(), "snap-probe")?;
+        let key = scratch.0.join("repo");
+        self.cmd(Target::Bare)
             .config("init.defaultBranch", crate::store::DEFAULT_BRANCH)
             .args([OsString::from("init"), OsString::from("-q"), key.as_os_str().to_owned()])
-            .run()
-            .and_then(|_| self.verify_features(&key, &key));
-        let _ = std::fs::remove_dir_all(&key);
-        outcome
+            .run()?;
+        self.verify_features(&key, &key)
     }
 
     /// Probe the constructs this crate parses against a repository we own, and name the first one the
@@ -592,48 +541,24 @@ impl Git {
         self.probe_merge_file(target, git_dir)
     }
 
-    /// Run `git merge-file --diff3 -p` on three files we wrote, and require the marker contract
-    /// [`crate::restore`] depends on: the exit code is the number of conflicts, and the output carries
-    /// `<<<<<<<`, `|||||||`, `=======`, `>>>>>>>`.
-    ///
-    /// This replaced a probe that passed `--help`, which for `merge-file` prints `usage: git merge-file …`
-    /// even on success — so the old probe reported every healthy git as too old and would have turned undo
-    /// off on affected Git installations. A probe must test the behaviour, not the help text.
+    /// Check actual conflict markers and exit status; `merge-file --help` cannot establish either.
     fn probe_merge_file(&self, target: Target<'_>, git_dir: &Path) -> Result<()> {
-        let dir = git_dir.join("bh-capture").join(format!("{}-probe", next_seq()));
-        std::fs::create_dir_all(&dir).map_err(|e| Error::io("create probe directory", &e))?;
+        let dir = Scratch::new(git_dir, "merge-probe")?;
         let sides: [(&str, &[u8]); 3] = [
             ("ours", b"line one\nours\nline three\n"),
             ("base", b"line one\nshared\nline three\n"),
             ("theirs", b"line one\ntheirs\nline three\n"),
         ];
-        let mut paths: Vec<PathBuf> = Vec::with_capacity(3);
+        let mut command = self.cmd(target).args(["merge-file", "--diff3", "-p"]);
+        for (role, _) in &sides {
+            command = command.args(["-L", *role]);
+        }
         for (role, body) in &sides {
-            let p = dir.join(role);
+            let p = dir.0.join(role);
             std::fs::write(&p, body).map_err(|e| Error::io("write probe file", &e))?;
-            paths.push(p);
+            command = command.arg(p);
         }
-        let mut args: Vec<OsString> = vec![
-            OsString::from("merge-file"),
-            OsString::from("--diff3"),
-            OsString::from("-p"),
-        ];
-        for role in ["ours", "base", "theirs"] {
-            args.push(OsString::from("-L"));
-            args.push(OsString::from(role));
-        }
-        for p in &paths {
-            args.push(p.as_os_str().to_os_string());
-        }
-        let out = self.cmd(target).args(args).allow(0..=129).run();
-        for p in &paths {
-            let _ = std::fs::remove_file(p);
-        }
-        let _ = std::fs::remove_dir(&dir);
-        if let Some(parent) = dir.parent() {
-            let _ = std::fs::remove_dir(parent);
-        }
-        let out = out?;
+        let out = command.allow(0..=129).run()?;
         let markers = ["<<<<<<<", "|||||||", "=======", ">>>>>>>"];
         let missing = markers
             .iter()
@@ -653,72 +578,37 @@ impl Git {
 
     /// The child's environment: this process's block, minus every `GIT_*`, plus this runner's own pins.
     ///
-    /// Built through [`EnvBlock`] so a `NO_PROXY`/`no_proxy` pair collapses to a single entry.
+    /// Windows environment names are deduplicated case-insensitively.
     #[must_use]
     pub fn child_env() -> EnvBlock {
-        let base = EnvBlock::from_process();
-        let mut env = EnvBlock::from_pairs(
-            base.iter()
-                // Case-insensitively: see the module comment. Here `git_dir` is as effective as `GIT_DIR`.
-                .filter(|(name, _)| !name.to_ascii_uppercase().starts_with("GIT_"))
-                .map(|(name, value)| (name.clone(), value.clone())),
-        );
-        // Never prompt on a terminal; the next pin hardens git's attribute handling.
-        // `GIT_ATTR_NOSYSTEM` keeps the *system* gitattributes out of the picture, which matters
-        // specifically on this install: `C:\Program Files\Git\etc\gitattributes` maps
-        // `*.docx diff=astextplain` (measured with `git check-attr -a -- a.docx`) and the system config
-        // gives that driver `textconv=astextplain`, so a plain `git diff` of an Office file would print a
-        // *converted* body instead of the file's bytes.
+        let mut env = EnvBlock::from_process();
+        env.strip_git();
+        // System attributes may attach text conversion drivers to binary documents.
         env.set("GIT_TERMINAL_PROMPT", "0");
         env.set("GIT_ATTR_NOSYSTEM", "1");
-        // Nothing may ask a question a background turn cannot answer.
         env.set("GIT_MERGE_AUTOEDIT", "no");
-        //
-        // **`GIT_LITERAL_PATHSPECS=1` is deliberately NOT set**: measured on git 2.56.0.windows.4,
-        // with that variable set, `git add -A -- . ":(exclude,literal)child"` exits 128 with
-        // `fatal: pathspec ':(exclude,literal)child' did not match any files` — the variable makes git
-        // treat the whole string as a filename, which also switches off the `:(…)` magic prefixes. Since
-        // skipping a nested repository *is* that magic (upstream `snapshots.py:194`), honouring the
-        // variable would make every checkpoint fail. The protection it was wanted for is kept in the form
-        // that composes: every path derived from user input is passed as `:(literal)<path>`, which is
-        // git's per-pathspec spelling of the same guarantee and is what upstream itself uses
-        // (`snapshots.py:194`, `:405`).
+        // Global GIT_LITERAL_PATHSPECS would disable :(exclude,literal) for nested repos.
+        // Use :(literal) on each user-supplied pathspec instead.
         env
     }
 
-    fn spawn_and_wait(
-        &self,
-        target: Target<'_>,
-        global: &[OsString],
-        args: &[OsString],
-        label: &str,
-        stdout_limit: u64,
-    ) -> Result<Output> {
-        let seq = CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let pid = u64::from(std::process::id());
-        // One directory per *run*, not one per process: a diff asked for on another thread while a turn is
-        // checkpointing (`snapshots.py:101` keeps a lock for exactly this) would otherwise have its
-        // capture files deleted by, or collide with, the run that shares its folder.
-        let capture = target.capture_dir().join(format!("{pid}-{seq}"));
-        std::fs::create_dir_all(&capture).map_err(|e| Error::io("create capture directory", &e))?;
-        // A guard, not inline deletes: the failure paths (`spawn` refused, a read error, a timeout) return
-        // before any trailing cleanup would run — measured as a `bh-snap-capture` folder left behind by
-        // `Git::with_program` on a name that cannot start.
-        let files = Capture { dir: capture };
-        let out_path = files.path("out.bin");
-        let err_path = files.path("err.txt");
-
+    fn spawn_and_wait(&self, request: &mut Cmd<'_>, label: &str) -> Result<Output> {
+        let target = request.target;
         let env = Self::child_env();
         let mut cmd = Command::new(&self.program);
-        cmd.args(global)
-            .args(args)
-            .stdin(Stdio::null())
-            // Files, not pipes: no buffer deadlock on a large diff, nothing to drain while we wait.
-            .stdout(open_capture(&out_path).map_err(|e| Error::io(format!("open {}", out_path.display()), &e))?)
-            .stderr(open_capture(&err_path).map_err(|e| Error::io(format!("open {}", err_path.display()), &e))?)
+        let files = match target {
+            Target::Store { git_dir, .. } => Capture::redirect(&mut cmd, git_dir),
+            _ => Capture::redirect(&mut cmd, &std::env::temp_dir()),
+        }
+        .map_err(|e| Error::io("redirect Git output", &e))?;
+        cmd.args(&request.global)
+            .args(&request.args)
+            .stdin(request.stdin.take().map_or_else(Stdio::null, Stdio::from))
             .env_clear()
-            // Keep each name's original spelling; the block already holds one entry per name.
-            .envs(env.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            .envs(env.iter());
+        if let Some(index) = &request.index_file {
+            cmd.env("GIT_INDEX_FILE", index);
+        }
         match target {
             Target::Store { work_dir, .. } | Target::Folder(work_dir) | Target::Project(work_dir) => {
                 cmd.current_dir(work_dir);
@@ -735,48 +625,25 @@ impl Git {
             argv: label.to_string(),
             detail: e.to_string(),
         })?;
-        let code = wait_bounded(&mut child, self.timeout, label)?;
-
-        let (stdout, over_limit) = read_bounded(&out_path, stdout_limit)
-            .map_err(|e| Error::io(format!("read capture {}", out_path.display()), &e))?;
-        let (err_bytes, _) = read_bounded(&err_path, 64 * 1024).unwrap_or_default();
-        drop(files);
+        drop(cmd);
+        let status = wait_bounded(&mut child, self.timeout)
+            .map_err(|e| Error::io("wait for git", &e))?
+            .ok_or_else(|| Error::GitTimeout {
+                argv: label.to_owned(),
+                seconds: self.timeout.as_secs().max(1),
+            })?;
+        let captured = files
+            .read(request.stdout_limit, 64 * 1024)
+            .map_err(|e| Error::io("read Git output", &e))?;
         Ok(Output {
-            code,
-            stdout,
+            code: status.code(),
+            stdout: captured.stdout,
             stderr: clip(
-                String::from_utf8_lossy(&err_bytes).trim_matches(['\r', '\n', '\t', ' ']),
+                String::from_utf8_lossy(&captured.stderr).trim_matches(['\r', '\n', '\t', ' ']),
                 STDERR_CAP,
             ),
-            over_limit,
+            over_limit: captured.truncated,
         })
-    }
-}
-
-/// One run's capture directory, and its removal.
-struct Capture {
-    dir: PathBuf,
-}
-
-impl Capture {
-    fn path(&self, name: &str) -> PathBuf {
-        self.dir.join(name)
-    }
-}
-
-impl Drop for Capture {
-    fn drop(&mut self) {
-        if let Ok(entries) = std::fs::read_dir(&self.dir) {
-            for entry in entries.flatten() {
-                remove_when_free(&entry.path());
-            }
-        }
-        // Only this run's directory, so a concurrent run's files are untouched; then the shared parent,
-        // when it has become empty, so a finished process leaves nothing in the temporary directory.
-        remove_when_free(&self.dir);
-        if let Some(parent) = self.dir.parent() {
-            remove_when_free(parent);
-        }
     }
 }
 
@@ -788,72 +655,6 @@ impl Drop for Capture {
 fn git_refused(stderr: &str) -> bool {
     let hay = stderr.to_ascii_lowercase();
     hay.contains("unknown option") || hay.contains("bad option") || hay.contains("unknown syntax")
-}
-
-fn open_capture(path: &Path) -> std::io::Result<Stdio> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)
-        .map(Stdio::from)
-}
-
-/// Remove a capture file or directory, retrying briefly.
-///
-/// On Windows a child's file handle is not always closed by the time `wait` returns, so the delete
-/// immediately after exit can fail with a sharing violation — measured here as a `bh-snap-capture` folder
-/// left in the temporary directory by the very first run of a process. A few retries clears it; failing
-/// after that is still only a leftover file, never a correctness problem, so nothing is reported.
-fn remove_when_free(path: &Path) {
-    for _ in 0..5 {
-        match std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path)) {
-            Ok(()) => return,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => return,
-            Err(_) => std::thread::sleep(Duration::from_millis(20)),
-        }
-    }
-}
-
-/// Wait for the child, killing it if the budget runs out. Polling `try_wait` suffices because neither
-/// stdout nor stderr is a pipe, so there is nothing to drain concurrently and nothing to deadlock on.
-fn wait_bounded(child: &mut Child, timeout: Duration, label: &str) -> Result<Option<i32>> {
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status.code()),
-            Ok(None) => {
-                if started.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(Error::GitTimeout {
-                        argv: label.to_string(),
-                        seconds: timeout.as_secs().max(1),
-                    });
-                }
-                std::thread::sleep(Duration::from_millis(4));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(Error::io("wait for git", &e));
-            }
-        }
-    }
-}
-
-/// Read at most `limit` bytes; the second field says the file was larger than that.
-fn read_bounded(path: &Path, limit: u64) -> std::io::Result<(Vec<u8>, bool)> {
-    let mut file = std::fs::File::open(path)?;
-    let size = file.metadata()?.len();
-    let mut buf = Vec::with_capacity(size.min(limit) as usize);
-    // Always use take: a descendant may still grow this file after the metadata check.
-    // Probe overflow separately, avoiding Vec growth/doubled capacity for a single sentinel byte.
-    file.by_ref().take(limit).read_to_end(&mut buf)?;
-    let mut extra = [0u8; 1];
-    let over = file.read(&mut extra)? != 0;
-    Ok((buf, over))
 }
 
 #[cfg(test)]
@@ -871,17 +672,6 @@ mod tests {
         assert!(output.require_complete(Path::new("repo")).is_err());
         output.over_limit = false;
         assert!(output.require_complete(Path::new("repo")).is_ok());
-    }
-
-    #[test]
-    fn readback_never_exceeds_the_requested_budget() {
-        let path = std::env::temp_dir().join(format!("bh-read-limit-{}-{}", std::process::id(), next_seq()));
-        std::fs::write(&path, b"abcdef").expect("fixture");
-        assert_eq!(read_bounded(&path, 0).unwrap(), (Vec::new(), true));
-        assert_eq!(read_bounded(&path, 3).unwrap(), (b"abc".to_vec(), true));
-        assert_eq!(read_bounded(&path, 6).unwrap(), (b"abcdef".to_vec(), false));
-        assert_eq!(read_bounded(&path, 9).unwrap(), (b"abcdef".to_vec(), false));
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

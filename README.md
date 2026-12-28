@@ -81,7 +81,11 @@ cargo build --locked --release -p barehand-app
 .\target\release\barehand.exe
 ```
 
-The repository pins the Rust toolchain. Cargo builds for the host architecture by default. See [development](docs/development.md) for cross-compilation and local tests, [architecture](docs/architecture.md) for a code overview and [contributing](CONTRIBUTING.md) for pull requests. For sensitive reports, read the [security policy](SECURITY.md).
+The repository pins the Rust toolchain. Cargo builds for the host architecture by default. The [development guide](docs/development.md) covers cross-compilation and local tests. See [architecture](docs/architecture.md) for a code overview.
+
+## Feedback
+
+Barehand no longer accepts external pull requests. To [report a bug](CONTRIBUTING.md#reporting-a-bug), open a [GitHub issue](https://github.com/Fuxfantx/Barehand/issues). Please [report security concerns privately](SECURITY.md).
 
 ## License and credits
 

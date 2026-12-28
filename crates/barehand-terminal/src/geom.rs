@@ -44,22 +44,9 @@ pub fn grid_size(avail: Vec2, cell: Vec2) -> (u16, u16) {
         if len == f32::INFINITY {
             return cap;
         }
-        let n = (len / unit).floor();
-        if n >= f64::from(u16::MAX) as f32 {
-            return cap;
-        }
-        #[allow(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "bounded above by u16::MAX and below by 1.0"
-        )]
-        let n = n as u16;
-        n.max(1).min(cap)
+        (len / unit).clamp(1.0, f32::from(cap)) as u16
     };
-    (
-        axis(avail.x, cell_w, MAX_COLS),
-        axis(avail.y, cell_h, MAX_ROWS),
-    )
+    (axis(avail.x, cell_w, MAX_COLS), axis(avail.y, cell_h, MAX_ROWS))
 }
 
 /// Clamp a requested scroll offset to what the screen can show. `max` is
@@ -112,15 +99,10 @@ impl Scroll {
         if !exact.is_finite() {
             return self;
         }
-        let whole = exact.trunc();
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "i64 holds any row count the grid can have"
-        )]
-        let moved = whole as i64;
+        let moved = exact as i64;
         Scroll {
-            top: clamp_scroll(i64::try_from(self.top).unwrap_or(i64::MAX) + moved, max),
-            rest: exact - whole,
+            top: clamp_scroll(i64::try_from(self.top).unwrap_or(i64::MAX).saturating_add(moved), max),
+            rest: exact.fract(),
         }
     }
 }
@@ -137,13 +119,7 @@ pub fn row_at(grid: &Grid, y: f32) -> Option<usize> {
     if !row.is_finite() {
         return None;
     }
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "floor of a non-negative fraction of a row count"
-    )]
-    let row = row.floor() as usize;
-    Some(row.min(usize::from(grid.rows.saturating_sub(1))))
+    Some((row as usize).min(usize::from(grid.rows.saturating_sub(1))))
 }
 
 /// The flat cell a point over the pane selects, `None` outside it. Thin delegation so the drag code has
@@ -155,53 +131,37 @@ pub fn cell_at(grid: &Grid, pos: Pos2) -> Option<FlatCell> {
 
 /// The first and last column (inclusive) of the word under `col`.
 ///
-/// A terminal's word is not a text editor's. `less` prints paths with slashes and a shell prints
-/// `C:\Users\x`; both are one thing the user means to copy, and both break on punctuation the way a prose
-/// editor would break them. So the class is "not whitespace, not a shell separator" — `-` and `.` stay
-/// inside the word, which is what makes `--force` and `main.rs` copy whole. Columns, not bytes: a wide
-/// glyph is two columns and one character, and a byte offset would put the end of the run in the wrong
-/// place (`barehand-terminal`'s notes; §"Grapheme clustering" is the same rule from the other side).
+/// Word characters exclude whitespace, quotes, brackets and path/shell separators such as `/` and `\`,
+/// while `-` and `.` stay inside so flags like `--force` and names like `main.rs` select whole. Columns,
+/// not bytes: a wide glyph is two columns and one character.
 #[must_use]
 pub fn word_range(text: &str, col: u16) -> (u16, u16) {
-    let cells = columns(text);
-    let chars: Vec<char> = text.chars().collect();
-    // Which character owns this column: the first whose run of columns reaches past it.
-    let Some(idx) = cells
-        .iter()
-        .position(|&(start, w)| usize::from(col) < usize::from(start) + usize::from(w))
-    else {
-        return (col, col);
-    };
-    if !is_word_char(chars.get(idx).copied().unwrap_or(' ')) {
-        return (col, col);
+    let mut start = 0;
+    let mut end = 0u16;
+    for c in text.chars() {
+        let width = char_width(c);
+        if width == 0 {
+            continue;
+        }
+        if !is_word_char(c) {
+            if end > col {
+                break;
+            }
+            start = end.saturating_add(width);
+            if start > col {
+                return (col, col);
+            }
+        }
+        end = end.saturating_add(width);
     }
-    // Walk out over the characters that are still part of the word.
-    let mut lo = idx;
-    while lo > 0 && is_word_char(chars.get(lo - 1).copied().unwrap_or(' ')) {
-        lo -= 1;
-    }
-    let mut hi = idx;
-    while hi + 1 < chars.len() && is_word_char(chars.get(hi + 1).copied().unwrap_or(' ')) {
-        hi += 1;
-    }
-    let start = cells.get(lo).map_or(col, |&(c, _)| c);
-    let end = cells
-        .get(hi)
-        .map_or(start, |&(c, w)| c.saturating_add(w).saturating_sub(1));
-    (start, end)
+    if end > col { (start, end - 1) } else { (col, col) }
 }
 
 /// The first and last column of a row's text, for a triple-click line selection.
 #[must_use]
 pub fn line_range(text: &str) -> (u16, u16) {
-    let cols = text
-        .chars()
-        .fold(0u16, |n, c| n.saturating_add(char_width(c).max(1)));
-    if cols == 0 {
-        (0, 0)
-    } else {
-        (0, cols.saturating_sub(1))
-    }
+    let cols = text.chars().fold(0u16, |n, c| n.saturating_add(char_width(c)));
+    if cols == 0 { (0, 0) } else { (0, cols.saturating_sub(1)) }
 }
 
 /// Grow a selection's head to the whole word it landed in.
@@ -209,14 +169,8 @@ pub fn line_range(text: &str) -> (u16, u16) {
 pub fn select_word(row_text: &str, head: FlatCell) -> Selection {
     let (a, b) = word_range(row_text, head.col);
     Selection {
-        anchor: FlatCell {
-            row: head.row,
-            col: a,
-        },
-        head: FlatCell {
-            row: head.row,
-            col: b,
-        },
+        anchor: FlatCell { row: head.row, col: a },
+        head: FlatCell { row: head.row, col: b },
     }
 }
 
@@ -237,15 +191,7 @@ pub fn is_non_empty(sel: &Selection) -> bool {
 #[must_use]
 pub fn thumb(top: usize, max: usize, rows: usize) -> (f32, f32) {
     let total = max.saturating_add(rows).max(1);
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "a row count, exact far past any pane height"
-    )]
     let shown = (rows.max(1) as f32 / total as f32).clamp(0.0, 1.0);
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "a row count, exact far past any pane height"
-    )]
     let travel = if max == 0 {
         0.0
     } else {
@@ -260,23 +206,7 @@ pub fn thumb_rect(track: Rect, top: usize, max: usize, rows: usize, width: f32) 
     let (travel, shown) = thumb(top, max, rows);
     let h = track.height() * shown;
     let y = track.min.y + (track.height() - h) * travel;
-    Rect::from_min_max(
-        Pos2::new(track.max.x - width, y),
-        Pos2::new(track.max.x, y + h),
-    )
-}
-
-/// Each character's first column and width, so a hit test never mixes bytes with columns.
-fn columns(text: &str) -> Vec<(u16, u16)> {
-    let mut col = 0u16;
-    text.chars()
-        .map(|c| {
-            let w = char_width(c).max(1);
-            let at = col;
-            col = col.saturating_add(w);
-            (at, w)
-        })
-        .collect()
+    Rect::from_min_max(Pos2::new(track.max.x - width, y), Pos2::new(track.max.x, y + h))
 }
 
 /// Whether a character belongs to a double-clicked word.
@@ -347,26 +277,17 @@ mod tests {
             (1, 10),
             "a NaN from a collapsed layout must not poison the grid"
         );
-        assert_eq!(
-            grid_size(Vec2::new(f32::INFINITY, 160.0), cell),
-            (MAX_COLS, 10)
-        );
+        assert_eq!(grid_size(Vec2::new(f32::INFINITY, 160.0), cell), (MAX_COLS, 10));
     }
 
     #[test]
     fn an_absurd_box_clamps_to_what_the_model_will_honour() {
         let cell = Vec2::new(1.0, 1.0);
-        assert_eq!(
-            grid_size(Vec2::new(1.0e9, 1.0e9), cell),
-            (MAX_COLS, MAX_ROWS)
-        );
+        assert_eq!(grid_size(Vec2::new(1.0e9, 1.0e9), cell), (MAX_COLS, MAX_ROWS));
         // And the clamp is the model's own bound, so a resize it receives is a resize it applies.
         let mut term = bh_shterm::Terminal::new(10, 4);
         term.resize(MAX_COLS, MAX_ROWS);
-        assert_eq!(
-            (term.screen().cols(), term.screen().rows()),
-            (MAX_COLS, MAX_ROWS)
-        );
+        assert_eq!((term.screen().cols(), term.screen().rows()), (MAX_COLS, MAX_ROWS));
     }
 
     #[test]
@@ -379,10 +300,7 @@ mod tests {
         assert_eq!(b.top, 11, "the carried 20 px crossed one row");
         assert!((b.rest - 0.25).abs() < 0.001, "remainder {}", b.rest);
         let c = b.tick(14.0, 16.0, 40);
-        assert_eq!(
-            c.top, 12,
-            "and the leftover quarter row still counts toward the next"
-        );
+        assert_eq!(c.top, 12, "and the leftover quarter row still counts toward the next");
     }
 
     #[test]
@@ -405,10 +323,7 @@ mod tests {
         for _ in 0..60 {
             s = s.tick(-160.0, 16.0, max);
         }
-        assert_eq!(
-            s.top, 0,
-            "and never negative, which on usize wraps to the cap"
-        );
+        assert_eq!(s.top, 0, "and never negative, which on usize wraps to the cap");
         assert_eq!(clamp_scroll(-500, max), 0);
         assert_eq!(clamp_scroll(i64::MIN, max), 0);
         assert_eq!(clamp_scroll(i64::MAX, max), max);
@@ -429,11 +344,7 @@ mod tests {
         assert_eq!(row_at(&g, 35.9), Some(0));
         assert_eq!(row_at(&g, 36.0), Some(1));
         assert_eq!(row_at(&g, 179.9), Some(9));
-        assert_eq!(
-            row_at(&g, 180.0),
-            None,
-            "one pixel past the pane is not in it"
-        );
+        assert_eq!(row_at(&g, 180.0), None, "one pixel past the pane is not in it");
         assert_eq!(row_at(&g, 0.0), None, "and above it is not either");
         assert_eq!(row_at(&g, f32::NAN), None);
 
@@ -465,11 +376,7 @@ mod tests {
             (5, 5),
             "the space between is nobody's word"
         );
-        assert_eq!(
-            word_range("a b", 2),
-            (2, 2),
-            "a one-letter word is one column"
-        );
+        assert_eq!(word_range("a b", 2), (2, 2), "a one-letter word is one column");
         assert_eq!(word_range("", 3), (3, 3), "an empty row selects nothing");
         assert_eq!(word_range("abc", 9), (9, 9), "past the end selects nothing");
         // The cases a shell user actually double-clicks.
@@ -478,11 +385,7 @@ mod tests {
             (11, 17),
             "`--amend` in one piece: a hyphen is part of a flag"
         );
-        assert_eq!(
-            word_range("cat main.rs", 8),
-            (4, 10),
-            "`main.rs` in one piece"
-        );
+        assert_eq!(word_range("cat main.rs", 8), (4, 10), "`main.rs` in one piece");
         assert_eq!(
             word_range("ls src/main.rs", 7),
             (7, 13),
@@ -498,20 +401,12 @@ mod tests {
     #[test]
     fn a_wide_glyph_counts_columns_not_bytes() {
         // `说` is three bytes and two columns. A byte rule would end the run at 3.
-        assert_eq!(
-            word_range("说 中文", 3),
-            (3, 6),
-            "two wide glyphs = four columns"
-        );
+        assert_eq!(word_range("说 中文", 3), (3, 6), "two wide glyphs = four columns");
         assert_eq!(word_range("说 中文", 0), (0, 1));
         assert_eq!(word_range("说 中文", 2), (2, 2), "the space between them");
         assert_eq!(line_range("说 中文"), (0, 6));
         assert_eq!(line_range(""), (0, 0));
-        assert_eq!(
-            line_range("abc"),
-            (0, 2),
-            "the last column, not one past it"
-        );
+        assert_eq!(line_range("abc"), (0, 2), "the last column, not one past it");
     }
 
     #[test]
@@ -549,11 +444,7 @@ mod tests {
         let (mid, _) = thumb(45, 90, 10);
         assert!((mid - 0.5).abs() < 0.001, "halfway {mid}");
         let (none, full) = thumb(0, 0, 10);
-        assert_eq!(
-            (none, full),
-            (0.0, 1.0),
-            "with no history the thumb fills the track"
-        );
+        assert_eq!((none, full), (0.0, 1.0), "with no history the thumb fills the track");
     }
 
     #[test]

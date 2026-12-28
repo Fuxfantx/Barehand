@@ -53,8 +53,13 @@ impl EnvBlock {
     }
 
     pub fn remove(&mut self, key: impl AsRef<str>) {
+        self.entries.retain(|(k, _)| !k.eq_ignore_ascii_case(key.as_ref()));
+    }
+
+    /// Drop inherited Git-specific entries without cloning the environment into a second block.
+    pub(crate) fn strip_git(&mut self) {
         self.entries
-            .retain(|(k, _)| !k.eq_ignore_ascii_case(key.as_ref()));
+            .retain(|(name, _)| !name.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("GIT_")));
     }
 
     #[must_use]
@@ -111,11 +116,7 @@ mod tests {
 
     #[test]
     fn case_duplicates_collapse() {
-        let block = EnvBlock::from_pairs([
-            ("PATH", "C:\\x"),
-            ("NO_PROXY", "localhost"),
-            ("no_proxy", "localhost"),
-        ]);
+        let block = EnvBlock::from_pairs([("PATH", "C:\\x"), ("NO_PROXY", "localhost"), ("no_proxy", "localhost")]);
         assert!(!block.has_case_duplicates());
         assert_eq!(block.len(), 2);
         assert_eq!(block.get("no_proxy"), Some("localhost"));

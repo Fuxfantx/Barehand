@@ -1,8 +1,5 @@
 //! The private repository: where a turn's files are kept, and how they get there.
 //!
-//! Layout is upstream's (`_fh/FreeHand-main/src/freehand/snapshots.py`), with one divergence this crate
-//! needs on Windows and several deliberate restrictions for v1.
-//!
 //! ```text
 //! <session dir>\snapshots.json      the session's checkpoint list (crate::index)
 //! <data root>\snapshots\<name>-<key>\  the repository shared by sessions in one folder
@@ -10,26 +7,12 @@
 //!   objects\info\alternates         the project's object store, when it has one (`:198-210`)
 //!   info\exclude                    node_modules/, the over-cap files, and nothing else of theirs
 //!   workdir                         the folder this repository is about (`:189`)
-//!   bh-capture\                     our git stdout/stderr capture files, deleted after each run
 //! ```
 //!
-//! The work tree is **the user's folder**, and the repository lives under the Barehand data root
-//! shared by every session in that folder. Nothing is ever
-//! written to the project's own `.git`, its index or its branches (`snapshots.py:8-9`), which is also why
-//! [`Store::discover_parent`] only ever runs `rev-parse`.
-//!
-//! # What this crate refuses to snapshot
-//!
-//! | rule | upstream | why it exists |
-//! |---|---|---|
-//! | a file over [`MAX_FILE_BYTES`] | `:31` (1 MiB) | "data, media, archives: rarely what a turn edits"; copying them cost seconds before the first model call and hundreds of megabytes per session (`:28-30`) |
-//! | `node_modules/`, `.venv/`, `venv/`, `__pycache__/`, `*.pyc`, `.mypy_cache/`, `.pytest_cache/`, ``.ruff_cache/`, `.tox/`, `.DS_Store` | `:32-33` | regenerable, enormous, never what a turn changed |
-//! | what the project's own ignore rules exclude | `--exclude-standard`, `:224` | "Files the project's `.gitignore` excludes are not snapshotted (and so not restored)" (`:9-10`) |
-//! | a nested repository | `:191-194`, restricted here | see [`Store::nested_repos`] — v1 excludes every one of them, born or unborn |
-//!
-//! A skip is never silent: [`Snapshot::skipped`][crate::Snapshot::skipped] carries the path and the reason,
-//! and it is persisted into `snapshots.json`, because a restore that quietly leaves a file behind reads as
-//! data loss.
+//! The work tree is the user's folder. Never write to the project's `.git`, index or branches.
+//! Oversize files and nested repositories are reported in the turn's skipped list. Ignore rules
+//! are different: record the ignored paths in a blob at the start of a turn. If a rule changes,
+//! an existing file that becomes visible must not be listed or undone as a new creation.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
@@ -75,7 +58,7 @@ pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
 ///
 /// Upstream inherits `init.defaultBranch` (`snapshots.py:184-190`); we pin it, because the branch name is
 /// ours rather than the project's and a machine configured for `master` must not change the shape of a
-/// session's repository. It is also the one git ref this crate creates, so [`Store::prepare`] sends it
+/// session's repository. It is the one branch this crate creates, so [`Store::prepare`] sends it
 /// through [`crate::refname::branch`] before `git init` sees it.
 pub const DEFAULT_BRANCH: &str = "barehand-snap";
 
@@ -111,7 +94,7 @@ impl Layout {
     #[must_use]
     pub fn for_session(session_dir: impl Into<PathBuf>, work_dir: &Path) -> Self {
         let session_dir = session_dir.into();
-        let repo_dir = shared_repo(&session_dir, work_dir);
+        let repo_dir = repo_for_workdir(&shared_root(&session_dir), work_dir);
         Self {
             repo_dir,
             index_path: session_dir.join("snapshots.json"),
@@ -123,16 +106,14 @@ impl Layout {
 /// The shared repository for the working folder: `<data root>/snapshots/<name>-<key>`, upstream's
 /// `store_for` (`snapshots.py:57-65`). The name is for a human; the key keeps two folders with the
 /// same name apart.
-fn shared_repo(session_dir: &Path, work_dir: &Path) -> PathBuf {
+pub(crate) fn repo_for_workdir(root: &Path, work_dir: &Path) -> PathBuf {
     let mut name = normalize(work_dir)
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "root".to_owned());
     name.make_ascii_lowercase();
-    shared_root(session_dir)
-        .join("snapshots")
-        .join(format!("{name}-{}", work_key(work_dir)))
+    root.join("snapshots").join(format!("{name}-{}", work_key(work_dir)))
 }
 
 /// The Barehand data root that holds a session directory: `<root>/sessions/<id>`. A directory that
@@ -236,14 +217,31 @@ impl Tree {
     }
 }
 
-/// A commit and the tree object it points at, kept so a folder that has not moved since the last
-/// checkpoint can answer with that commit instead of minting an identical one.
-#[derive(Clone, Debug)]
-struct Commit {
-    /// The commit itself.
-    id: SnapshotId,
-    /// Its root tree object, as `git log -1 --format=%T` prints it.
-    root: String,
+/// What a `before` checkpoint left out because of ignore rules, loaded from its [`Entry::ignored`]
+/// blob. Empty — and free of git calls — for checkpoints that recorded nothing or predate the record.
+#[derive(Clone, Debug, Default)]
+pub struct IgnoredPaths {
+    paths: BTreeSet<String>,
+}
+
+impl IgnoredPaths {
+    /// Whether `paths` holds nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+
+    /// Whether `path`, absent from the checkpoint's tree, may have existed then and been ignored:
+    /// either `path` itself is listed, or a `folder/` row names one of its ancestor folders (an
+    /// ignored folder is listed once as `dir/`, not once per file inside it). `dir/` never matches
+    /// a sibling such as `dir2/a.txt`.
+    #[must_use]
+    pub fn was_left_out(&self, path: &str) -> bool {
+        if self.paths.contains(path) {
+            return true;
+        }
+        path.match_indices('/').any(|(at, _)| self.paths.contains(&path[..=at]))
+    }
 }
 
 /// A file in a snapshot tree: its mode, object id and size, all three from one `ls-tree`.
@@ -341,7 +339,7 @@ impl Store {
         &mut self.manifest
     }
 
-    /// The runner, for [`crate::patch`] and [`crate::restore`].
+    /// The runner for [`crate::patch`] and [`mod@crate::restore`].
     #[must_use]
     pub fn git(&self) -> &Git {
         &self.git
@@ -462,19 +460,24 @@ impl Store {
         // Two records of which folder this repository belongs to: the marker `init` wrote, and the
         // manifest every session in it shares. Restoring against the wrong folder would delete files the
         // user never let us touch, so both must agree.
-        let marker = std::fs::read_to_string(self.layout.repo_dir.join("workdir")).ok();
-        let marker = marker.map(|s| s.trim_end_matches(['\r', '\n']).to_string());
-        let recorded = marker.as_deref().or(self.manifest.workdir.as_deref());
-        if let Some(recorded) = recorded
-            && !same_folder(recorded, &self.work_dir)
+        let marker = match std::fs::read_to_string(self.layout.repo_dir.join("workdir")) {
+            Ok(text) => Some(text.trim_end_matches(['\r', '\n']).to_owned()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(Error::io("read the workdir marker", &e)),
+        };
+        for recorded in [marker.as_deref(), self.manifest.workdir.as_deref()]
+            .into_iter()
+            .flatten()
         {
-            return Err(Error::Repo {
-                path: self.layout.repo_dir.display().to_string(),
-                detail: format!(
-                    "it snapshots {recorded:?}, not the folder it was handed ({})",
-                    self.work_dir.display()
-                ),
-            });
+            if !same_folder(recorded, &self.work_dir) {
+                return Err(Error::Repo {
+                    path: self.layout.repo_dir.display().to_string(),
+                    detail: format!(
+                        "it snapshots {recorded:?}, not the folder it was handed ({})",
+                        self.work_dir.display()
+                    ),
+                });
+            }
         }
         let alternates = read_alternates(&self.layout.repo_dir);
         Ok(Status {
@@ -587,8 +590,7 @@ impl Store {
         std::fs::create_dir_all(&info).map_err(|e| Error::io("create objects/info", &e))?;
         // Forward slashes: git reads either, and a backslash in that file is an escape character.
         let text = format!("{}\n", theirs.display().to_string().replace('\\', "/"));
-        std::fs::write(info.join("alternates"), text.clone())
-            .map_err(|e| Error::io("write objects/info/alternates", &e))?;
+        std::fs::write(info.join("alternates"), text).map_err(|e| Error::io("write objects/info/alternates", &e))?;
         log::debug!("bh-snap: borrowing objects from {}", theirs.display());
         Ok(Some(theirs))
     }
@@ -648,30 +650,31 @@ impl Store {
             .collect()
     }
 
-    /// Everything the folder holds right now, as one commit, with the pathspecs that keep the named
-    /// paths out of it. This is the one write sequence every checkpoint uses: `add -A` (which refreshes
-    /// the index in a single pass), then a commit allowed to be empty — a turn that changed nothing
-    /// must still have a boundary to merge against (`snapshots.py:194-195`).
-    ///
-    /// A commit whose recorded tree is the one the folder now holds is returned rather than minted again:
-    /// an idle session must not grow a commit per turn that says nothing. The commit is reused only when it
-    /// is what HEAD already is, so the history never refers to the same commit twice.
-    ///
-    /// `--no-status` keeps the commit from printing `status` for a folder of thousands of files, and
-    /// `--quiet` keeps it from printing the new commit's summary; the id is read with `rev-parse` anyway.
-    fn record_folder(&self, excluded: &[String], message: &str, known: &mut Option<Commit>) -> Result<SnapshotId> {
-        let mut args: Vec<String> = vec!["add".into(), "-A".into(), "--".into(), ".".into()];
-        args.extend(excluded.iter().cloned());
-        self.cmd(&args).run()?;
-        // The commit on record is handed back when it still names this tree and is still HEAD, so a turn
-        // that changed nothing never mints a second commit saying exactly what the first one said.
-        let root = self.root_tree()?;
-        if let Some(before) = known
-            && before.root == root
-            && before.id == self.head()?
+    /// Stage once and reuse an identical HEAD. With no explicit revision, `diff --cached`
+    /// compares an unborn branch to the empty tree. Never treat a fatal Git error as unborn.
+    fn record_folder(&self, excluded: &[String], message: &str) -> Result<SnapshotId> {
+        self.cmd(["add", "-A", "--", "."]).args(excluded).run()?;
+        if self
+            .cmd([
+                "diff",
+                "--cached",
+                "--quiet",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--",
+            ])
+            .allow([1])
+            .run()?
+            .success()
+            && let Some(head) = self.try_head()?
         {
-            return Ok(before.id.clone());
+            return Ok(head);
         }
+        self.commit_staged(message)
+    }
+
+    fn commit_staged(&self, message: &str) -> Result<SnapshotId> {
         self.cmd([
             "commit",
             "--quiet",
@@ -682,13 +685,10 @@ impl Store {
             message,
         ])
         .identity()
+        // Only manual Trim knows about ignored-path blobs referenced outside the Git graph.
+        .config("gc.auto", "0")
         .run()?;
-        let id = self.head()?;
-        *known = Some(Commit {
-            id: id.clone(),
-            root,
-        });
-        Ok(id)
+        self.head()
     }
 
     /// The commit at `HEAD`, in the form the caller gets back from [`Store::commit_workdir`]. A
@@ -699,31 +699,15 @@ impl Store {
     pub fn snapshot_at_head(&mut self, turn: u32) -> Result<Snapshot> {
         self.preflight()?;
         let id = self.head()?;
-        let tree = self.tree(&id)?;
+        let (files, bytes) = self.scan_tree(&id, &[], None)?;
         Ok(Snapshot {
             turn,
             id,
             skipped: Vec::new(),
             skipped_more: 0,
-            files: tree.len(),
-            bytes: tree.bytes,
+            files,
+            bytes,
         })
-    }
-
-    /// The tree object `HEAD` points at, or the empty tree's object id when there is no commit yet.
-    ///
-    /// A repository with no commit has exactly one tree: the empty one, whose object id is fixed by the
-    /// hash algorithm. Naming it costs nothing, so an unbalanced repository (one git has no index for) is
-    /// not reported as a git failure.
-    fn root_tree(&self) -> Result<String> {
-        let out = self
-            .cmd(["log", "-1", "--format=%T", "HEAD"])
-            .allow([128])
-            .run()?;
-        if !out.success() {
-            return Ok(EMPTY_TREE_SHA1.to_owned());
-        }
-        Ok(out.text().trim().to_owned())
     }
 
     /// Commit the folder as it is, before a turn, returning the commit id with the skip report attached
@@ -743,8 +727,22 @@ impl Store {
         // exclusion would cover neither case and would break checkpoints that work today.
         let excluded = exclude_pathspecs(&nested);
         let msg = format!("turn {turn} before: {}", clip_label(label));
-        let mut known = None;
-        let id = self.record_folder(&excluded, &msg, &mut known)?;
+        let mut id = self.record_folder(&excluded, &msg)?;
+        // Recorded after `add -A` has staged everything not ignored, so `status` reports only the
+        // `!! ` rows (plus staged/tracked rows we skip) without running a second staging pass.
+        let ignored = self.write_ignored_blob(&self.ignored_now()?)?;
+        // A turn can start with the same Git tree but a different set of pre-existing ignored
+        // files. Commit-only APIs (diff and selected-file restore) must not confuse the two.
+        if self
+            .manifest
+            .entries
+            .iter()
+            .rev()
+            .find(|entry| entry.commit == id)
+            .is_some_and(|entry| entry.ignored != ignored)
+        {
+            id = self.commit_staged(&msg)?;
+        }
 
         let mut skipped: Vec<Skip> = left_out
             .into_iter()
@@ -761,7 +759,7 @@ impl Store {
         // forward while the file is still on disk and still over the cap.
         if let Some(prior) = self.manifest.entries.last() {
             for s in &prior.skipped {
-                if skipped.iter().any(|k| k.path == s.path) {
+                if !safe_rel(&s.path) || skipped.iter().any(|k| k.path == s.path) || nested.contains(&s.path) {
                     continue;
                 }
                 let full = self.work_dir.join(&s.path);
@@ -784,14 +782,7 @@ impl Store {
                 bytes: None,
             });
         }
-        let tree = self.tree(&id)?;
-        // A name git printed that is not inside the folder means the repository is not ours to restore
-        // against; refuse loudly rather than keep an id we cannot honour.
-        for p in tree.files.keys() {
-            if !safe_rel(p) {
-                return Err(Error::PathOutside { path: p.to_string() });
-            }
-        }
+        let (files, bytes) = self.scan_tree(&id, &[], None)?;
         let skipped_more = skipped.len().saturating_sub(SKIP_CAP) as u32;
         skipped.truncate(SKIP_CAP);
 
@@ -806,6 +797,7 @@ impl Store {
             owner: Some(owner_of(&self.layout.session_dir)),
             skipped: skipped.clone(),
             skipped_more: (skipped_more > 0).then_some(skipped_more),
+            ignored,
             extra: serde_json::Map::new(),
         });
         self.save()?;
@@ -814,8 +806,8 @@ impl Store {
             id,
             skipped,
             skipped_more,
-            files: tree.len(),
-            bytes: tree.bytes,
+            files,
+            bytes,
         })
     }
 
@@ -835,8 +827,7 @@ impl Store {
         let _over_cap = self.left_out_over_cap_from(&untracked)?;
         let excluded = exclude_pathspecs(&Self::nested_repos(&untracked));
         let msg = format!("turn {turn} after");
-        let mut known = None;
-        let id = self.record_folder(&excluded, &msg, &mut known)?;
+        let id = self.record_folder(&excluded, &msg)?;
         self.manifest.finish(turn, id.clone(), now_unix());
         self.save()?;
         Ok(Some(id))
@@ -861,38 +852,114 @@ impl Store {
     /// Commit the folder *as it is right now*, for a diff against the working tree. Upstream does the same
     /// for `changes_since` and `diff` (`snapshots.py:396`, `:407`).
     ///
-    /// When `known` names the commit a caller already wants to compare against and the folder has not
-    /// moved since the last checkpoint, that commit comes back without an add or a commit.
+    /// Reuse `HEAD` whenever the staged tree matches. The optional previous id is accepted for
+    /// compatibility; it cannot prove what is currently staged.
     ///
     /// # Errors
     /// As [`Store::commit_workdir`].
-    pub fn commit_now(&mut self, why: &str, known: Option<&SnapshotId>) -> Result<SnapshotId> {
+    pub fn commit_now(&mut self, why: &str, _known: Option<&SnapshotId>) -> Result<SnapshotId> {
         self.preflight()?;
-        let known = match known {
-            Some(id) => Some(self.commit_at(id)?),
-            None => None,
-        };
-        if let Some(commit) = &known
-            && commit.id == self.head()?
-            && self.cmd(["update-index", "--refresh"]).allow([1]).run()?.success()
-        {
-            return Ok(commit.id.clone());
-        }
         let untracked = self.untracked()?;
         let _over_cap = self.left_out_over_cap_from(&untracked)?;
         let excluded = exclude_pathspecs(&Self::nested_repos(&untracked));
         let msg = format!("now: {why}");
-        let mut current = None;
-        self.record_folder(&excluded, &msg, &mut current)
+        self.record_folder(&excluded, &msg)
     }
 
-    /// The commit `id` itself with the root tree it points at.
-    fn commit_at(&self, id: &SnapshotId) -> Result<Commit> {
-        let out = self.cmd(["log", "-1", "--format=%T", id.as_str()]).run()?;
-        Ok(Commit {
-            id: id.clone(),
-            root: out.text().trim().to_owned(),
+    /// A preview must not update HEAD, the real index, the persistent size exclusions,
+    /// or even the shared object store. Borrow the checkpoint objects for comparisons.
+    pub(crate) fn with_preview_store<R>(&self, entry: &Entry, inspect: impl FnOnce(&Store) -> Result<R>) -> Result<R> {
+        let scratch = crate::git::Scratch::new(self.repo_dir(), "preview")?;
+        let mut layout = self.layout.clone();
+        layout.repo_dir = scratch.0.clone();
+        let mut view = Self::with_layout(layout, &self.work_dir, self.git.clone());
+        view.ignore_case = self.ignore_case;
+        view.manifest.entries.push(entry.clone());
+        let mut init = view.cmd(["init", "-q"]);
+        if entry.commit.as_str().len() == 64 {
+            init = init.arg("--object-format=sha256");
+        }
+        init.run()?;
+        let objects = normalize(&self.repo_dir().join("objects"));
+        std::fs::create_dir_all(scratch.0.join("objects/info"))?;
+        std::fs::write(
+            scratch.0.join("objects/info/alternates"),
+            format!("{}\n", objects.display().to_string().replace('\\', "/")),
+        )?;
+        std::fs::create_dir_all(scratch.0.join("info"))?;
+        view.write_attributes()?;
+        inspect(&view)
+    }
+
+    /// Only Force on an unfinished checkpoint needs a whole-folder comparison.
+    pub(crate) fn full_preview_tree(&self, original: &Store) -> Result<SnapshotId> {
+        std::fs::copy(
+            original.repo_dir().join("info/exclude"),
+            self.repo_dir().join("info/exclude"),
+        )?;
+        // The private index may differ from HEAD after a checkout. Preserve tracked/ignored status.
+        std::fs::copy(original.repo_dir().join("index"), self.repo_dir().join("index"))?;
+        let untracked = self.untracked()?;
+        self.left_out_over_cap_from(&untracked)?;
+        let excluded = exclude_pathspecs(&Self::nested_repos(&untracked));
+        self.cmd(["add", "-A", "--", "."]).args(&excluded).run()?;
+        self.object_id(self.cmd(["write-tree"]).run()?)
+    }
+
+    fn object_id(&self, output: Output) -> Result<SnapshotId> {
+        SnapshotId::parse(&output.text()).ok_or_else(|| Error::Repo {
+            path: self.repo_dir().display().to_string(),
+            detail: "Git did not return an object id".into(),
         })
+    }
+
+    /// The shared index decides which files are ignored. Build the tree with a fresh
+    /// index so no cached timestamp can hide a second edit. Both commands consume raw
+    /// NUL-separated names (no wildcard expansion or Windows argv limit).
+    pub(crate) fn rewind_tree(&self, original: &Store, paths: &[&str]) -> Result<SnapshotId> {
+        let scratch = crate::git::Scratch::new(self.repo_dir(), "rewind")?;
+        let index = scratch.0.join("index");
+        if !paths.is_empty() {
+            let names = scratch.0.join("paths");
+            let write_names = |ignored: &BTreeSet<String>| -> Result<()> {
+                let mut file = BufWriter::new(std::fs::File::create(&names)?);
+                for path in paths {
+                    if !ignored.contains(*path) {
+                        write!(file, "{path}\0")?;
+                    }
+                }
+                file.flush()?;
+                Ok(())
+            };
+            write_names(&BTreeSet::new())?;
+            let out = original
+                .cmd(["check-ignore", "--stdin", "-z"])
+                .stdin(std::fs::File::open(&names)?)
+                .allow([1])
+                .run()?;
+            out.require_complete(original.repo_dir())?;
+            if !out.stdout.is_empty() {
+                write_names(&split_z(&out.stdout).into_iter().collect())?;
+            }
+            self.cmd(["update-index", "--add", "-z", "--stdin"])
+                .index_file(&index)
+                .stdin(std::fs::File::open(names)?)
+                .run()?;
+        }
+        self.object_id(self.cmd(["write-tree"]).index_file(&index).run()?)
+    }
+
+    /// A partial recovery commit cannot be HEAD: the next turn expects a full snapshot there.
+    /// Keep it reachable under the same private refs that manual Trim knows how to retire.
+    pub(crate) fn save_recovery(&self, tree: &SnapshotId) -> Result<SnapshotId> {
+        let id = self.object_id(
+            self.cmd(["commit-tree", tree.as_str(), "-m", "before safe restore"])
+                .identity()
+                .run()?,
+        )?;
+        self.cmd(["update-ref", &format!("refs/barehand/{id}"), id.as_str()])
+            .run()?;
+        Ok(id)
     }
 
     /// `rev-parse HEAD`.
@@ -900,15 +967,22 @@ impl Store {
     /// # Errors
     /// Runner failures; an unborn branch answers as [`Error::Repo`].
     pub fn head(&self) -> Result<SnapshotId> {
-        let out = self.cmd(["rev-parse", "HEAD"]).run().map_err(|e| match e {
-            Error::Git { stderr, .. } if stderr.contains("ambiguous argument") => Error::Repo {
-                path: self.layout.repo_dir.display().to_string(),
-                detail: "no commit yet".to_string(),
-            },
-            other => other,
-        })?;
+        self.try_head()?.ok_or_else(|| Error::Repo {
+            path: self.layout.repo_dir.display().to_string(),
+            detail: "no commit yet".into(),
+        })
+    }
+
+    fn try_head(&self) -> Result<Option<SnapshotId>> {
+        let out = self
+            .cmd(["rev-parse", "--verify", "--quiet", "HEAD"])
+            .allow([1])
+            .run()?;
+        if !out.success() {
+            return Ok(None);
+        }
         let text = out.text();
-        SnapshotId::parse(text.trim()).ok_or_else(|| Error::Repo {
+        SnapshotId::parse(text.trim()).map(Some).ok_or_else(|| Error::Repo {
             path: self.layout.repo_dir.display().to_string(),
             detail: format!("HEAD is not an object id: {:?}", clip(&text, 40)),
         })
@@ -926,24 +1000,51 @@ impl Store {
     /// A single-file action only needs the selected entries, not three copies
     /// of the whole repository tree. Paths here are validated repo-relative names.
     pub(crate) fn tree_at(&self, commit: &SnapshotId, paths: &[String]) -> Result<Tree> {
+        let mut files = BTreeMap::new();
+        let (_, bytes) = self.scan_tree(commit, paths, Some(&mut files))?;
+        Ok(Tree { files, bytes })
+    }
+
+    /// Checkpoint statistics only need a single pass over the borrowed NUL records. Do not build
+    /// a temporary path map (or allocate an id, mode and path per file) just to count its entries.
+    fn scan_tree(
+        &self,
+        commit: &SnapshotId,
+        paths: &[String],
+        mut files: Option<&mut BTreeMap<String, Blob>>,
+    ) -> Result<(usize, u64)> {
         let mut args = vec!["ls-tree", "-r", "-l", "-z", "--full-tree", commit.as_str(), "--"];
-        args.extend(paths.iter().map(String::as_str));
+        // Long Windows command lines can fail before Git starts. For a broad selection issue one
+        // listing, filtering in-place rather than materialising a full map for every tree.
+        let selected: BTreeSet<&str> = paths.iter().map(String::as_str).collect();
+        if paths.iter().map(|p| p.len() + 3).sum::<usize>() <= 20_000 {
+            args.extend(paths.iter().map(String::as_str));
+        }
         let out = self.cmd(args).run()?;
         out.require_complete(self.repo_dir())?;
-        let mut files = BTreeMap::new();
+        let mut count = 0;
         let mut bytes = 0u64;
         for raw in out.stdout.split(|byte| *byte == 0).filter(|raw| !raw.is_empty()) {
-            let record = String::from_utf8_lossy(raw);
+            let record = std::str::from_utf8(raw).map_err(|_| Error::Repo {
+                path: self.repo_dir().display().to_string(),
+                detail: "ls-tree returned a path that cannot be represented as UTF-8".into(),
+            })?;
             // `100644 blob <oid> <size>\t<path>`; the tab is the only reliable split point because a
             // path may contain a space.
             let Some((meta, path)) = record.split_once('\t') else {
                 return Err(Error::Repo {
                     path: self.layout.repo_dir.display().to_string(),
-                    detail: format!("unexpected ls-tree record {:?}", clip(&record, 60)),
+                    detail: format!("unexpected ls-tree record {:?}", clip(record, 60)),
                 });
             };
-            let mut fields = meta.split_whitespace();
-            let mode = fields.next().unwrap_or_default().to_string();
+            if !selected.is_empty() && !selected.contains(path) {
+                continue;
+            }
+            if !safe_rel(path) {
+                return Err(Error::PathOutside { path: path.to_owned() });
+            }
+            let mut fields = meta.split_ascii_whitespace();
+            let mode = fields.next().unwrap_or_default();
             let kind = fields.next().unwrap_or_default();
             let oid_text = fields.next().unwrap_or_default();
             let size = fields.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
@@ -952,18 +1053,29 @@ impl Store {
             if kind != "blob" && kind != "commit" {
                 continue;
             }
-            let Some(oid) = SnapshotId::parse(oid_text) else {
-                return Err(Error::Repo {
-                    path: self.layout.repo_dir.display().to_string(),
-                    detail: format!("ls-tree gave a bad object id for {path:?}"),
-                });
+            let bad_oid = || Error::Repo {
+                path: self.repo_dir().display().to_string(),
+                detail: format!("ls-tree gave a bad object id for {path:?}"),
             };
+            if let Some(files) = files.as_deref_mut() {
+                let oid = SnapshotId::parse(oid_text).ok_or_else(bad_oid)?;
+                files.insert(
+                    path.to_owned(),
+                    Blob {
+                        mode: mode.to_owned(),
+                        oid,
+                        size,
+                    },
+                );
+            } else if !SnapshotId::valid(oid_text) {
+                return Err(bad_oid());
+            }
+            count += 1;
             if kind == "blob" {
                 bytes = bytes.saturating_add(size);
             }
-            files.insert(path.to_string(), Blob { mode, oid, size });
         }
-        Ok(Tree { files, bytes })
+        Ok((count, bytes))
     }
 
     /// A blob's bytes. Refuses to read anything over [`MAX_FILE_BYTES`] into memory: `ls-tree -l` already
@@ -1061,6 +1173,95 @@ impl Store {
             .map(|e| e.skipped.iter().map(|s| s.path.clone()).collect())
             .unwrap_or_default()
     }
+
+    /// What `commit` left out because of ignore rules, as recorded when that `before` checkpoint was
+    /// taken. An empty [`IgnoredPaths`] — and no git invocation — for a checkpoint that recorded none
+    /// or was written before [`Entry::ignored`] existed.
+    ///
+    /// # Errors
+    /// Runner failures, or [`Error::Repo`] when the blob capture was truncated by [`crate::git::STDOUT_CAP`].
+    pub fn ignored_at(&self, commit: &SnapshotId) -> Result<IgnoredPaths> {
+        let oid = self
+            .manifest
+            .entries
+            .iter()
+            .rev()
+            .find(|e| &e.commit == commit)
+            .and_then(|e| e.ignored.as_ref());
+        self.read_ignored(oid)
+    }
+
+    pub(crate) fn read_ignored(&self, oid: Option<&SnapshotId>) -> Result<IgnoredPaths> {
+        let Some(oid) = oid else {
+            return Ok(IgnoredPaths::default());
+        };
+        // Not `Store::blob`, which caps at `MAX_FILE_BYTES`: the list's ceiling is the capture limit
+        // it was written under, checked here so a truncated list never decides a restore.
+        let out = self.cmd(["cat-file", "blob", oid.as_str()]).run()?;
+        out.require_complete(self.repo_dir())?;
+        Ok(IgnoredPaths {
+            paths: split_z(&out.stdout).into_iter().collect(),
+        })
+    }
+
+    /// The `!! ` rows of `git status` against the private repository: individually ignored files, and
+    /// wholly ignored folders as one `name/` row. Unlike `ls-files --others --ignored`, a folder that
+    /// merely holds ignored files (among files a turn later adds there unignored) is not named whole.
+    /// Output is bounded by `STDOUT_CAP` and rejected if capped; parsing borrows each NUL record in
+    /// place and only allocates strings for `!! ` rows into a `BTreeSet` (`O(n log n)` overall).
+    fn ignored_now(&self) -> Result<BTreeSet<String>> {
+        let out = self
+            .cmd([
+                "status",
+                "--porcelain",
+                "-z",
+                "--no-renames",
+                "--untracked-files=all",
+                "--ignored=matching",
+                "--ignore-submodules=all",
+            ])
+            .run()?;
+        out.require_complete(self.repo_dir())?;
+        let mut paths = BTreeSet::new();
+        for row in out.stdout.split(|b| *b == 0) {
+            let Some(path) = row.strip_prefix(b"!! ") else {
+                continue;
+            };
+            let path = String::from_utf8_lossy(path).into_owned();
+            if !safe_rel(&path) {
+                return Err(Error::PathOutside { path });
+            }
+            paths.insert(path);
+        }
+        Ok(paths)
+    }
+
+    /// Write sorted, NUL-separated ignored paths as one blob in the private repository via a scratch
+    /// file (`hash-object -w` reads a file argument, so the runner needs no stdin pipe). Returns `None`
+    /// without writing anything when the set is empty; identical sets across turns produce the same
+    /// blob id and store one object.
+    fn write_ignored_blob(&self, paths: &BTreeSet<String>) -> Result<Option<SnapshotId>> {
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        let dir = crate::git::Scratch::new(&self.layout.repo_dir, "ignored")?;
+        let file_path = dir.0.join("paths.bin");
+        let write = || -> std::io::Result<()> {
+            let mut writer = BufWriter::new(std::fs::File::create_new(&file_path)?);
+            for path in paths {
+                writer.write_all(path.as_bytes())?;
+                writer.write_all(b"\0")?;
+            }
+            writer.flush()
+        };
+        write().map_err(|e| Error::io(format!("write {}", file_path.display()), &e))?;
+        let out = self.cmd(["hash-object", "-w", "--"]).arg(&file_path).run()?;
+        let text = out.text();
+        SnapshotId::parse(text.trim()).map(Some).ok_or_else(|| Error::Repo {
+            path: self.layout.repo_dir.display().to_string(),
+            detail: format!("hash-object did not print an object id: {:?}", clip(text.trim(), 40)),
+        })
+    }
 }
 
 /// A raw git run's text, for callers that only have an [`Output`] at hand.
@@ -1103,16 +1304,15 @@ fn clip_label(label: &str) -> String {
 
 /// Whether a repo-relative path is safe to write: no traversal, no absolute, no drive.
 pub(crate) fn safe_rel(path: &str) -> bool {
-    let p = path.replace('\\', "/");
-    if p.is_empty() || p.starts_with('/') || p.contains(':') {
+    if path.is_empty() || path.starts_with(['/', '\\']) || path.contains([':', '\0']) {
         return false;
     }
-    !p.split('/').any(|c| c == "..")
+    // `ignored_now` also validates directory rows ending in `/`.
+    let path = path.strip_suffix('/').unwrap_or(path);
+    !path
+        .split(['/', '\\'])
+        .any(|c| matches!(c, "" | "." | "..") || c.eq_ignore_ascii_case(".git"))
 }
-
-/// The empty tree's object id in a SHA-1 repository (what git prints for `git hash-object -t tree</dev/null`).
-/// A repository with no commits has nothing else.
-const EMPTY_TREE_SHA1: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 /// The Windows verbatim prefix, spelled as Rust source.
 const VERBATIM: &str = "\\\\?\\";
@@ -1139,15 +1339,26 @@ fn normalize(path: &Path) -> PathBuf {
     // Windows prints a local NT path as `NT AUTHORITY\?\C:\folder` (a legacy verbatim spelling),
     // and a verbatim UNC path as `\\?\UNC\server\share`; an ordinary UNC path is `\\server\share`
     // and keeps its two leading separators.
+    let unc;
     let plain = match text.strip_prefix(VERBATIM) {
-        Some(rest) => rest.strip_prefix("UNC\\").map_or(rest, |_| &text[..2]),
+        Some(rest) => match rest.strip_prefix("UNC\\") {
+            Some(share) => {
+                unc = format!("\\\\{share}");
+                &unc
+            }
+            None => rest,
+        },
         None => match text.strip_prefix(NT_VERBATIM) {
             Some(rest) => rest,
             None => &text,
         },
     };
     let trimmed = plain.trim_end_matches(['/', '\\']);
-    let p = Path::new(if trimmed.is_empty() { plain } else { trimmed });
+    let p = Path::new(if trimmed.is_empty() || trimmed.ends_with(':') {
+        plain
+    } else {
+        trimmed
+    });
     std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
@@ -1155,6 +1366,21 @@ fn normalize(path: &Path) -> PathBuf {
 /// literal so a folder named `a*b` is that folder and not a glob.
 fn exclude_pathspecs(nested: &[String]) -> Vec<String> {
     nested.iter().map(|n| format!(":(exclude,literal){n}")).collect()
+}
+
+/// Bound both file count and command length. UTF-8 byte length is an upper bound on UTF-16
+/// code units; leave headroom for `:(literal)`, quoting, Git's global arguments and the repo.
+pub(crate) fn path_batch_len<'a>(paths: impl Iterator<Item = &'a str>) -> usize {
+    let mut size = 0;
+    let mut count = 0;
+    for path in paths.take(200) {
+        size += path.len() + 16;
+        if count > 0 && size > 20_000 {
+            break;
+        }
+        count += 1;
+    }
+    count
 }
 
 /// The upstream probe (`snapshots.py:68-88`), simplified for a native Windows build: look for an entry
@@ -1248,6 +1474,9 @@ mod tests {
         store.prepare().unwrap();
         let before = store.commit_workdir(1, "edit").unwrap();
         let tree = store.tree(&before.id).unwrap();
+        assert_eq!((before.files, before.bytes), (tree.len(), tree.bytes));
+        let head = store.snapshot_at_head(1).unwrap();
+        assert_eq!((head.files, head.bytes), (tree.len(), tree.bytes));
         assert_eq!(
             store.blob(&tree.get("file.txt").unwrap().oid).unwrap().unwrap(),
             b"before\r\n"
@@ -1332,6 +1561,44 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_turns_and_no_op_restores_reuse_head_instead_of_minting_empty_commits() {
+        let root = std::env::temp_dir().join(format!(
+            "bh-store-no-empty-{}-{}",
+            std::process::id(),
+            crate::git::next_seq()
+        ));
+        let work = root.join("work");
+        let session = root.join("session");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("a.txt"), b"one\n").unwrap();
+        let git = Git::discover().expect("system git");
+        let layout = Layout::for_session(&session, &work);
+        let mut store = Store::with_layout(layout, &work, git);
+        store.prepare().unwrap();
+
+        // The very first commit is still created on an unborn HEAD.
+        let before = store.commit_workdir(1, "first").unwrap();
+        assert!(store.head().is_ok());
+
+        // A second turn that changed nothing reuses HEAD for both boundaries.
+        let idle = store.commit_workdir(2, "idle").unwrap();
+        assert_eq!(idle.id, before.id);
+        let end = store.finish_turn(2).unwrap().unwrap();
+        assert_eq!(end, before.id);
+        assert_eq!(store.head().unwrap(), before.id);
+
+        // Restoring that no-op turn reports no changes and leaves HEAD alone (no empty backup commit).
+        let head_before_restore = store.head().unwrap();
+        let restored = crate::restore::restore(&mut store, 2, crate::restore::Policy::Merge).unwrap();
+        assert!(restored.applied(), "{restored:?}");
+        assert!(restored.changes().is_empty(), "{restored:?}");
+        assert_eq!(restored.backup(), Some(&before.id));
+        assert_eq!(store.head().unwrap(), head_before_restore);
+        assert_eq!(std::fs::read(work.join("a.txt")).unwrap(), b"one\n");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn nested_repos_are_the_slash_terminated_entries_and_their_pathspecs_are_literal() {
         let u = vec!["child/".to_string(), "a.txt".to_string(), "deep/one/".to_string()];
         assert_eq!(
@@ -1358,6 +1625,32 @@ mod tests {
         assert!(!safe_rel("/absolute"));
         assert!(!safe_rel("C:/elsewhere"));
         assert!(!safe_rel(""));
+        assert!(!safe_rel("./file"));
+        assert!(!safe_rel("dir/.GIT/index"));
+        assert!(!safe_rel("dir//name"));
+        assert!(safe_rel("ignored-dir/"));
+    }
+
+    #[test]
+    fn verbatim_unc_normalisation_keeps_the_server_share_and_directory() {
+        assert_eq!(
+            normalize(Path::new(r"\\?\UNC\server\share\work")),
+            normalize(Path::new(r"\\server\share\work"))
+        );
+        assert_ne!(
+            normalize(Path::new(r"\\?\UNC\server\share\a")),
+            normalize(Path::new(r"\\?\UNC\server\share\b"))
+        );
+    }
+
+    #[test]
+    fn checkout_batches_bound_windows_command_length_and_make_progress() {
+        let path = "a".repeat(220);
+        let count = path_batch_len(std::iter::repeat_n(path.as_str(), 200));
+        assert!((1..200).contains(&count));
+        assert!(count * (path.len() + 16) <= 20_000);
+        assert_eq!(path_batch_len(std::iter::repeat_n("a", 400)), 200);
+        assert_eq!(path_batch_len(std::iter::once("a".repeat(21_000).as_str())), 1);
     }
 
     #[test]
@@ -1439,6 +1732,23 @@ mod tests {
         assert!(same_folder(&text, Path::new(&format!("{BV}{text}"))));
         assert!(!same_folder(&text, Path::new("C:\\definitely\\not\\it")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ignored_paths_matches_exact_rows_and_folder_rows_only() {
+        let ignored = IgnoredPaths {
+            paths: ["dir/".to_string(), "exact.txt".to_string(), "dir/sub/".to_string()]
+                .into_iter()
+                .collect(),
+        };
+        assert!(ignored.was_left_out("exact.txt"));
+        assert!(ignored.was_left_out("dir/a.txt"));
+        assert!(ignored.was_left_out("dir/sub/deep/b.txt"));
+        assert!(!ignored.was_left_out("other.txt"));
+        assert!(!ignored.was_left_out("dir2/a.txt"));
+        assert!(!ignored.was_left_out("dir"));
+        assert!(IgnoredPaths::default().is_empty());
+        assert!(!IgnoredPaths::default().was_left_out("anything"));
     }
 
     #[test]

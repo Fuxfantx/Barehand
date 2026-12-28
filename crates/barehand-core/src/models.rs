@@ -248,7 +248,7 @@ pub struct ServiceDef {
 }
 
 /// One connection override saved in `config.json`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ConnectionConfig {
     /// A person-facing name for this profile, when it has one.
@@ -280,13 +280,31 @@ pub struct ConnectionConfig {
     pub enabled: bool,
 }
 
+impl Default for ConnectionConfig {
+    fn default() -> Self {
+        Self {
+            label: None,
+            service: None,
+            api_base: None,
+            api_style: None,
+            api_key_env: None,
+            models: Vec::new(),
+            default_model: None,
+            default_effort: None,
+            extra_request: BTreeMap::new(),
+            cache_keepalive_s: None,
+            cache_keepalive_max: None,
+            // A profile written without an `enabled` key is an active override, not a
+            // disabled one: disabling is an explicit opt-out.
+            enabled: true,
+        }
+    }
+}
+
 impl ConnectionConfig {
     /// A fresh enabled override.
     pub fn enabled() -> Self {
-        Self {
-            enabled: true,
-            ..Self::default()
-        }
+        Self::default()
     }
 
     /// The service id this profile belongs to, given its key in the connections map.
@@ -312,7 +330,9 @@ impl ModelRef {
     /// Split at the first slash. Empty halves are refused.
     pub fn parse(text: &str) -> Option<Self> {
         let (provider, model) = text.trim().split_once('/')?;
-        if provider.trim().is_empty() || model.trim().is_empty() {
+        let provider = provider.trim();
+        let model = model.trim();
+        if provider.is_empty() || model.is_empty() {
             return None;
         }
         Some(Self {
@@ -1058,7 +1078,7 @@ pub fn efforts_for_model(style: ApiStyle, listed: &[String]) -> Vec<String> {
 /// Fit a chosen effort to the levels a model offers, shared by the window, ACP and delegate
 /// paths. The same rule as the window's old `fit_effort`, with the persistent level handled:
 ///
-/// * an empty offered list returns the choice unchanged;
+/// * an empty offered list keeps ordinary efforts, never persistent mode;
 /// * a choice the model offers is kept (including an explicit `persistent`);
 /// * a `persistent` choice the model no longer offers falls back to the closest fixed level
 ///   (as if `max` had been chosen);
@@ -1066,7 +1086,10 @@ pub fn efforts_for_model(style: ApiStyle, listed: &[String]) -> Vec<String> {
 ///   a tie; `none` is avoided unless it is the only offered level.
 pub fn fit_effort_choice(current: Option<&str>, offered: &[String]) -> Option<String> {
     let current = current?;
-    if offered.is_empty() || offered.iter().any(|effort| effort == current) {
+    if offered.is_empty() {
+        return (!current.trim().eq_ignore_ascii_case(EFFORT_PERSISTENT)).then(|| current.to_owned());
+    }
+    if offered.iter().any(|effort| effort == current) {
         return Some(current.to_owned());
     }
     let target = if current == EFFORT_PERSISTENT {
@@ -1076,51 +1099,27 @@ pub fn fit_effort_choice(current: Option<&str>, offered: &[String]) -> Option<St
     } else {
         "high"
     };
-    let target_index = FIXED_EFFORTS.iter().position(|level| *level == target).unwrap_or(5) as isize;
-    // `persistent` is never a fitting target; `none` is avoided while another level is offered.
-    let candidates: Vec<&String> = offered
+    let rank = |effort: &str| FIXED_EFFORTS.iter().position(|level| *level == effort);
+    let target = rank(target)?;
+    // A fallback can never opt the user into a long-running task.
+    offered
         .iter()
-        .filter(|effort| effort.as_str() != EFFORT_PERSISTENT)
-        .collect();
-    let candidates = if candidates.is_empty() {
-        offered.iter().collect()
-    } else {
-        candidates
-    };
-    let on: Vec<&String> = candidates
-        .iter()
-        .copied()
-        .filter(|effort| effort.as_str() != "none")
-        .collect();
-    let choices: Vec<&String> = if on.is_empty() { candidates } else { on };
-    let distance = |effort: &str| -> isize {
-        let index = FIXED_EFFORTS
-            .iter()
-            .position(|level| *level == effort)
-            .map(|index| index as isize)
-            .unwrap_or(-1000);
-        (index - target_index).abs()
-    };
-    choices
-        .into_iter()
-        .min_by(|a, b| {
-            distance(a.as_str()).cmp(&distance(b.as_str())).then_with(|| {
-                let left = FIXED_EFFORTS.iter().position(|level| *level == a.as_str()).unwrap_or(0);
-                let right = FIXED_EFFORTS.iter().position(|level| *level == b.as_str()).unwrap_or(0);
-                right.cmp(&left)
-            })
+        .filter(|effort| !effort.trim().eq_ignore_ascii_case(EFFORT_PERSISTENT))
+        .min_by_key(|effort| {
+            let level = rank(effort);
+            (
+                effort.as_str() == "none",
+                level.map_or(usize::MAX, |i| i.abs_diff(target)),
+                std::cmp::Reverse(level),
+            )
         })
         .cloned()
 }
 
 /// The lowest reasoning effort a model offers, or `None` when it offers no fixed level.
 ///
-/// Fixed levels are ranked by [`FIXED_EFFORTS`] (lowest first), so `none` wins over `minimal`,
-/// which wins over `low`. `persistent` (`∞`) is never a level to pick: an auxiliary call must not
-/// turn it on. A level the catalogue does not rank is only used when nothing else is offered, and
-/// then the first one the provider listed. This is the one rule every "cheapest call" path shares
-/// (automatic conversation titles today), so no caller has to hard-code a level a model may not
-/// even accept.
+/// Prefer `none` over `minimal` over `low`, and never use `persistent` for auxiliary calls.
+/// If no offered level is ranked, use the provider's first non-persistent choice.
 pub fn lowest_effort(offered: &[String]) -> Option<String> {
     let mut best: Option<(usize, &str)> = None;
     let mut unranked: Option<&str> = None;
@@ -1159,6 +1158,23 @@ mod tests {
         assert!(ModelRef::parse("nonslash").is_none());
         assert!(ModelRef::parse("/x").is_none());
         assert!(ModelRef::parse("x/").is_none());
+        assert!(ModelRef::parse("conn /   ").is_none());
+        let spaced = ModelRef::parse("  openrouter / openai/gpt-6.1-sol  ").unwrap();
+        assert_eq!(spaced.provider, "openrouter");
+        assert_eq!(spaced.model, "openai/gpt-6.1-sol");
+        assert_eq!(spaced.to_string(), "openrouter/openai/gpt-6.1-sol");
+    }
+
+    #[test]
+    fn a_connection_profile_is_enabled_unless_explicitly_disabled() {
+        assert!(ConnectionConfig::default().enabled);
+        assert!(ConnectionConfig::enabled().enabled);
+        let profile: ConnectionConfig = serde_json::from_str(r#"{"api_base":"http://127.0.0.1:11434/v1"}"#).unwrap();
+        assert!(profile.enabled, "an omitted enabled key must not disable a profile");
+        let off: ConnectionConfig = serde_json::from_str(r#"{"enabled":false}"#).unwrap();
+        assert!(!off.enabled);
+        let back: ConnectionConfig = serde_json::from_str(&serde_json::to_string(&profile).unwrap()).unwrap();
+        assert_eq!(back, profile);
     }
 
     #[test]
@@ -1221,16 +1237,10 @@ mod tests {
         // Nothing offered at all: the provider decides.
         assert_eq!(lowest_effort(&[]), None);
         // A level this build does not rank is only used when nothing else is offered.
-        assert_eq!(
-            lowest_effort(&strings(&["turbo", "low"])),
-            Some("low".to_owned())
-        );
+        assert_eq!(lowest_effort(&strings(&["turbo", "low"])), Some("low".to_owned()));
         assert_eq!(lowest_effort(&strings(&["turbo"])), Some("turbo".to_owned()));
         // Case and padding never change the ranking.
-        assert_eq!(
-            lowest_effort(&strings(&[" HIGH ", "Low"])),
-            Some("Low".to_owned())
-        );
+        assert_eq!(lowest_effort(&strings(&[" HIGH ", "Low"])), Some("Low".to_owned()));
         assert_eq!(lowest_effort(&strings(&["", "  "])), None);
     }
 
@@ -1253,6 +1263,8 @@ mod tests {
         // Valid choices stay; an empty offered list keeps the choice as typed.
         assert_eq!(fit_effort_choice(Some("high"), &fixed), Some("high".into()));
         assert_eq!(fit_effort_choice(Some("xhigh"), &[]), Some("xhigh".into()));
+        assert_eq!(fit_effort_choice(Some("persistent"), &[]), None);
+        assert_eq!(fit_effort_choice(Some("high"), &["persistent".into()]), None);
         // Closest fixed level, preferring the higher level on a tie.
         assert_eq!(
             fit_effort_choice(Some("medium"), &["low".into(), "high".into()]),

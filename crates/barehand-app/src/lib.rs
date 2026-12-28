@@ -28,6 +28,92 @@ use barehand_core::config::Config;
 use barehand_core::paths::Paths;
 use barehand_platform::console::{Console, install_cancel_handler};
 
+pub(crate) fn backtick_run(text: &str) -> usize {
+    let mut run = 0;
+    let mut max = 0;
+    for byte in text.bytes() {
+        run = if byte == b'`' { run + 1 } else { 0 };
+        max = max.max(run);
+    }
+    max
+}
+
+pub(crate) fn file_label(path: &str) -> &str {
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(path)
+}
+
+pub(crate) struct Elapsed(pub f64);
+
+impl std::fmt::Display for Elapsed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let seconds = self.0.round() as u64;
+        match seconds {
+            0..60 => write!(f, "{seconds}s"),
+            60..3600 => write!(f, "{}m {}s", seconds / 60, seconds % 60),
+            _ => write!(f, "{}h {}m", seconds / 3600, (seconds / 60) % 60),
+        }
+    }
+}
+
+pub(crate) fn format_count(value: u64) -> String {
+    use std::fmt::Write;
+    if value < 1_000 {
+        return value.to_string();
+    }
+    let digits = value.ilog10() as usize + 1;
+    let mut text = String::with_capacity(digits + (digits - 1) / 3);
+    write!(text, "{value}").unwrap();
+    for suffix in (3..digits).step_by(3) {
+        text.insert(digits - suffix, ',');
+    }
+    text
+}
+
+/// Collapse whitespace lazily so a short UI preview need not copy the whole response.
+pub(crate) fn compact_chars(text: &str) -> impl Iterator<Item = char> {
+    text.split_whitespace()
+        .enumerate()
+        .flat_map(|(index, word)| (index != 0).then_some(' ').into_iter().chain(word.chars()))
+}
+
+pub(crate) fn compact_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+pub(crate) fn tool_description(name: &str, args: &serde_json::Value) -> String {
+    args.get("description")
+        .and_then(serde_json::Value::as_str)
+        .map(compact_text)
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| name.to_owned())
+}
+
+/// A single tool header retains line boundaries without rendering a second line.
+pub(crate) fn single_line(text: &str) -> std::borrow::Cow<'_, str> {
+    let text = text.trim();
+    if !text.contains('\n') {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if !out.is_empty() {
+            out.push_str(" ⏎ ");
+        }
+        out.push_str(line);
+    }
+    out.into()
+}
+
 /// The trusted-folder gate shared by GUI turns and the delegate: a session is inside a configured
 /// project when its working folder is that project or a descendant of it.
 pub(crate) fn folder_is_inside_or_equal(project: &std::path::Path, folder: &std::path::Path) -> bool {
@@ -50,24 +136,35 @@ pub(crate) fn same_file_path(a: &std::path::Path, b: &std::path::Path) -> bool {
     }
 }
 
+pub(crate) fn file_size_text(bytes: u64) -> String {
+    if bytes < 1_000 {
+        format!("{bytes} B")
+    } else if bytes < 1_000_000 {
+        format!("{:.1} KB", bytes as f64 / 1_000.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+    }
+}
+
 /// Read a regular file through one handle. Recheck the actual byte count in case the file
 /// grows between metadata and EOF. Used by both GUI attachments and headless exports.
 pub(crate) fn read_bounded(path: &std::path::Path, limit: usize) -> Result<Vec<u8>, String> {
     use std::io::Read;
+    let too_large = || format!("Too large \u{b7} limit {}", file_size_text(limit as u64));
     let file = std::fs::File::open(path).map_err(|_| "Could not read this file")?;
     let metadata = file.metadata().map_err(|_| "Could not read this file")?;
     if !metadata.is_file() {
         return Err("That is not a file".into());
     }
     if metadata.len() > limit as u64 {
-        return Err("File exceeds the size limit".into());
+        return Err(too_large());
     }
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
     file.take((limit as u64).saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|_| "Could not read this file")?;
     if bytes.len() > limit {
-        return Err("File exceeds the size limit".into());
+        return Err(too_large());
     }
     Ok(bytes)
 }
@@ -78,8 +175,10 @@ pub fn run() {
         .skip(1)
         .map(|value| value.to_string_lossy().into_owned())
         .collect();
-    // One settings read answers both the usage language and the data folder, so no mode below
-    // resolves the home or parses config.json a second time.
+    // The GUI first acquires its single-instance guard, then loads and recovers the profile.
+    if args.is_empty() {
+        return gui::run();
+    }
     let paths = Paths::discover();
     let config = Config::load(&paths).unwrap_or_default();
     match cli::parse_with(&args, config.language) {
@@ -114,13 +213,7 @@ pub fn run() {
         cli::CliAction::UsageError(message) => {
             let mut console = Console::attach();
             console.ensure_output();
-            let short: String = message
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(300)
-                .collect();
+            let short: String = compact_chars(&message).take(300).collect();
             let _ = console.write_stderr(&format!("barehand: {short}\n"));
             let _ = console.write_stdout(&format!("{short}\n"));
             std::process::exit(delegate::EXIT_USAGE);
@@ -131,6 +224,19 @@ pub fn run() {
 #[cfg(test)]
 mod path_tests {
     use super::same_file_path;
+
+    #[test]
+    fn counts_group_digits_from_the_right() {
+        for (value, expected) in [
+            (0, "0"),
+            (999, "999"),
+            (1_000, "1,000"),
+            (123_456, "123,456"),
+            (u64::MAX, "18,446,744,073,709,551,615"),
+        ] {
+            assert_eq!(super::format_count(value), expected);
+        }
+    }
 
     #[test]
     fn forward_and_backward_worktree_spellings_are_the_same_project_path() {

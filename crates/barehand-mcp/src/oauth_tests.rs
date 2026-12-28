@@ -16,22 +16,28 @@ use super::*;
 /// One test at a time: `BAREHAND_MCP_AUTOLOGIN` and the stderr notice flag are process-wide.
 static SERIAL: Mutex<()> = Mutex::new(());
 
-struct TempStore {
-    path: PathBuf,
+pub(super) struct TempStore {
+    pub(super) path: PathBuf,
 }
 
 impl TempStore {
-    fn new(tag: &str) -> Self {
+    pub(super) fn new(tag: &str) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "barehand-mcp-oauth-{}-{tag}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, AtomicOrdering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self {
-            path: dir.join("mcp-oauth.json"),
+        loop {
+            let dir = std::env::temp_dir().join(format!(
+                "barehand-mcp-oauth-{}-{tag}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, AtomicOrdering::Relaxed)
+            ));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => {
+                    return Self {
+                        path: dir.join("mcp-oauth.json"),
+                    };
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("could not create temporary store: {e}"),
+            }
         }
     }
 
@@ -65,7 +71,30 @@ fn no_browser() -> LoginOptions {
     }
 }
 
-// ---- unit tests without a server -------------------------------------------------------------- //
+#[test]
+fn nested_file_guard_does_not_unregister_the_outer_lease() {
+    let store = TempStore::new("nested-lease");
+    let path = store.context().lock_path();
+    let owner = Locked::acquire(&path).unwrap();
+    for _ in 0..2 {
+        let nested = Locked::acquire(&path).unwrap();
+        assert!(nested.lease.is_none());
+        drop(nested);
+        assert!(HELD.with(|held| held.borrow().contains(&path)));
+        assert!(
+            barehand_platform::file_lock::FileLock::try_exclusive(&path)
+                .unwrap()
+                .is_none()
+        );
+    }
+    drop(owner);
+    assert!(!HELD.with(|held| held.borrow().contains(&path)));
+    assert!(
+        barehand_platform::file_lock::FileLock::try_exclusive(&path)
+            .unwrap()
+            .is_some()
+    );
+}
 
 #[test]
 fn sha256_matches_the_standard_vectors() {
@@ -161,7 +190,7 @@ fn a_full_sign_in_registers_a_client_does_pkce_and_saves_the_tokens() {
     let login_context = context.clone();
     let login_url = fake.url.clone();
     let handle = std::thread::spawn(move || {
-        login_in_context(&login_context, "docs", &spec(&login_url), no_browser(), &mut |text| {
+        login_in(&login_context, "docs", &spec(&login_url), no_browser(), &mut |text| {
             let _ = tx.send(text.to_owned());
         })
     });
@@ -235,8 +264,8 @@ fn a_full_sign_in_registers_a_client_does_pkce_and_saves_the_tokens() {
     assert_eq!(saved.token_endpoint, format!("{}/token", fake.base));
     assert!(entry_in(&data, "docs", &fake.url).is_some());
     assert!(entry_in(&data, "docs", &format!("{}/other", fake.url)).is_none());
-    assert!(forget_in_context(&context, "docs").unwrap());
-    assert!(!forget_in_context(&context, "docs").unwrap());
+    assert!(forget_in(&context, "docs").unwrap());
+    assert!(!forget_in(&context, "docs").unwrap());
 }
 
 // ---- the callback's state and error handling ------------------------------------------------ //
@@ -254,7 +283,7 @@ fn run_login(store: &TempStore, fake: &Fake, header: Option<String>) -> Result<L
         cancel: None,
     };
     let handle = std::thread::spawn(move || {
-        login_in_context(&login_context, "docs", &spec(&login_url), options, &mut |text| {
+        login_in(&login_context, "docs", &spec(&login_url), options, &mut |text| {
             let _ = tx.send(text.to_owned());
         })
     });
@@ -296,7 +325,7 @@ fn a_callback_with_the_wrong_state_is_refused_and_nothing_is_saved() {
     let login_context = context.clone();
     let login_url = fake.url.clone();
     let handle = std::thread::spawn(move || {
-        login_in_context(&login_context, "docs", &spec(&login_url), no_browser(), &mut |text| {
+        login_in(&login_context, "docs", &spec(&login_url), no_browser(), &mut |text| {
             let _ = tx.send(text.to_owned());
         })
     });
@@ -329,7 +358,7 @@ fn a_refused_sign_in_is_reported_with_the_servers_reason() {
     let login_context = context.clone();
     let login_url = fake.url.clone();
     let handle = std::thread::spawn(move || {
-        login_in_context(&login_context, "docs", &spec(&login_url), no_browser(), &mut |text| {
+        login_in(&login_context, "docs", &spec(&login_url), no_browser(), &mut |text| {
             let _ = tx.send(text.to_owned());
         })
     });
@@ -374,7 +403,7 @@ fn an_expired_token_is_renewed_and_the_refresh_token_is_rotated_or_kept() {
     save(&store.path, &data).unwrap();
     fake.change(|behavior| behavior.rotate_refresh = true);
 
-    let token = access_token_in_context(&context, "docs", &fake.url, &spec(&fake.url))
+    let token = access_token_in(&context, "docs", &fake.url, &spec(&fake.url))
         .unwrap()
         .expect("a renewed token");
     assert_eq!(token, "tok-r1");
@@ -386,7 +415,7 @@ fn an_expired_token_is_renewed_and_the_refresh_token_is_rotated_or_kept() {
     let mut data = load(&store.path);
     data.get_mut("docs").unwrap().expires_at = Some(context.now() + 1.0);
     save(&store.path, &data).unwrap();
-    let next = access_token_in_context(&context, "docs", &fake.url, &spec(&fake.url))
+    let next = access_token_in(&context, "docs", &fake.url, &spec(&fake.url))
         .unwrap()
         .expect("another renewed token");
     assert_eq!(next, "tok-r2");
@@ -401,7 +430,7 @@ fn an_expired_token_is_renewed_and_the_refresh_token_is_rotated_or_kept() {
     let mut data = load(&store.path);
     data.get_mut("docs").unwrap().expires_at = Some(context.now() + 1.0);
     save(&store.path, &data).unwrap();
-    let kept = access_token_in_context(&context, "docs", &fake.url, &spec(&fake.url))
+    let kept = access_token_in(&context, "docs", &fake.url, &spec(&fake.url))
         .unwrap()
         .expect("a third renewed token");
     assert_eq!(kept, "tok-r3");
@@ -427,7 +456,7 @@ fn a_failed_proactive_refresh_keeps_the_current_login_until_expiry() {
     let mut data = load(&store.path);
     data.get_mut("docs").unwrap().expires_at = Some(1_030.0);
     save(&store.path, &data).unwrap();
-    let still = access_token_in_context(&context, "docs", &fake.url, &spec(&fake.url))
+    let still = access_token_in(&context, "docs", &fake.url, &spec(&fake.url))
         .unwrap()
         .expect("the still-valid token is kept when renewal fails");
     assert_eq!(still, "tok-1");
@@ -437,7 +466,7 @@ fn a_failed_proactive_refresh_keeps_the_current_login_until_expiry() {
     let mut data = load(&store.path);
     data.get_mut("docs").unwrap().refresh_token = None;
     save(&store.path, &data).unwrap();
-    let still = access_token_in_context(&context, "docs", &fake.url, &spec(&fake.url))
+    let still = access_token_in(&context, "docs", &fake.url, &spec(&fake.url))
         .unwrap()
         .expect("a token with no refresh stays usable until it expires");
     assert_eq!(still, "tok-1");
@@ -446,7 +475,7 @@ fn a_failed_proactive_refresh_keeps_the_current_login_until_expiry() {
     // Once it has expired, there is nothing to return.
     now.store(1_030, AtomicOrdering::SeqCst);
     assert_eq!(
-        access_token_in_context(&context, "docs", &fake.url, &spec(&fake.url)).unwrap(),
+        access_token_in(&context, "docs", &fake.url, &spec(&fake.url)).unwrap(),
         None
     );
 }
@@ -459,9 +488,10 @@ fn a_token_another_call_just_saved_is_used_instead_of_a_second_refresh() {
     let context = store.context();
     run_login(&store, &fake, None).unwrap();
     // Another call's token is already newer than the stale one this caller sent.
-    let token = renew_in_context(
+    let token = renew_in(
         &context,
         "docs",
+        &fake.url,
         &spec(&fake.url),
         Some("an-older-token"),
         "",
@@ -479,9 +509,10 @@ fn a_token_another_call_just_saved_is_used_instead_of_a_second_refresh() {
     data.get_mut("docs").unwrap().refresh_token = Some("refused".into());
     save(&store.path, &data).unwrap();
     fake.change(|behavior| behavior.refresh_ok = false);
-    let none = renew_in_context(
+    let none = renew_in(
         &context,
         "docs",
+        &fake.url,
         &spec(&fake.url),
         None,
         "",
@@ -507,9 +538,10 @@ fn renew_with_auto_signin_logs_in_again_when_the_refresh_is_refused() {
     let renew_context = context.clone();
     let renew_url = fake.url.clone();
     let handle = std::thread::spawn(move || {
-        renew_in_context(
+        renew_in(
             &renew_context,
             "docs",
+            &renew_url,
             &spec(&renew_url),
             Some("tok-1"),
             &fake.challenge(),
@@ -551,9 +583,10 @@ fn two_threads_need_only_one_sign_in_when_both_find_no_login() {
         let url = fake.url.clone();
         let done = done_tx.clone();
         std::thread::spawn(move || {
-            let _ = renew_in_context(
+            let _ = renew_in(
                 &context,
                 "docs",
+                &url,
                 &spec(&url),
                 None,
                 "Bearer",

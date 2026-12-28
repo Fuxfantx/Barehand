@@ -405,7 +405,7 @@ impl Session {
 struct Prepared {
     url: ParsedUrl,
     method: String,
-    /// Header text as WinHTTP receives it, UTF-16 and NUL terminated.
+    /// WinHttpSendRequest takes a counted UTF-16 slice, without a trailing NUL.
     headers: Vec<u16>,
     follow_redirects: bool,
 }
@@ -424,15 +424,14 @@ impl Prepared {
                 "the HTTP method contains invalid characters",
             ));
         }
-        let mut headers = String::new();
+        let mut headers = Vec::with_capacity(request.headers.iter().map(|(n, v)| n.len() + v.len() + 4).sum());
         for (name, value) in &request.headers {
             validate_header(name, value)?;
-            headers.push_str(name);
-            headers.push_str(": ");
-            headers.push_str(value);
-            headers.push_str("\r\n");
+            headers.extend(name.encode_utf16());
+            headers.extend([b':' as u16, b' ' as u16]);
+            headers.extend(value.encode_utf16());
+            headers.extend([b'\r' as u16, b'\n' as u16]);
         }
-        let headers = wide(&headers);
         Ok(Self {
             url,
             method,
@@ -523,12 +522,7 @@ impl WinHttpTransport {
         unsafe {
             WinHttpSendRequest(
                 handle.get(),
-                Some(
-                    prepared
-                        .headers
-                        .strip_suffix(&[0])
-                        .unwrap_or(prepared.headers.as_slice()),
-                ),
+                Some(&prepared.headers),
                 body_pointer,
                 body.len() as u32,
                 body.len() as u32,
@@ -655,10 +649,12 @@ pub(crate) fn parse_url(url: &str) -> Result<ParsedUrl, HttpError> {
     let (scheme, rest) = url
         .split_once("://")
         .ok_or_else(|| invalid("the URL needs an http:// or https:// scheme"))?;
-    let secure = match scheme.to_ascii_lowercase().as_str() {
-        "https" => true,
-        "http" => false,
-        _ => return Err(invalid("only http:// and https:// URLs are supported")),
+    let secure = if scheme.eq_ignore_ascii_case("https") {
+        true
+    } else if scheme.eq_ignore_ascii_case("http") {
+        false
+    } else {
+        return Err(invalid("only http:// and https:// URLs are supported"));
     };
     let rest = rest.split('#').next().unwrap_or(rest);
     let (authority, target) = match rest.find(['/', '?']) {
@@ -853,6 +849,19 @@ fn body_length(method: &str, status: u16, headers: &[(String, String)]) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_headers_are_counted_utf16_with_no_terminating_nul() {
+        let mut request = HttpRequest::get("hTtPs://example.invalid").header("X-Test", "你好 🌎");
+        let prepared = Prepared::parse(&request).unwrap();
+        assert!(prepared.url.secure);
+        assert_eq!(
+            String::from_utf16(&prepared.headers).unwrap(),
+            "Accept: application/json\r\nX-Test: 你好 🌎\r\n"
+        );
+        request.headers.clear();
+        assert!(Prepared::parse(&request).unwrap().headers.is_empty());
+    }
 
     #[test]
     fn urls_split_into_connection_and_target() {

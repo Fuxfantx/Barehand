@@ -1,67 +1,57 @@
 //! Frameless-window styling for the custom title bar: resize frame, shadow and Windows 11 corners.
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of_val;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, ScreenToClient,
-};
-use windows::Win32::Graphics::Dwm::{
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+use windows::Win32::Foundation::{ERROR_SUCCESS, GetLastError, HWND, LPARAM, LRESULT, POINT, SetLastError, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent, VK_RBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, GWL_STYLE, GWLP_WNDPROC, GetClientRect, GetCursorPos,
-    GetWindowLongPtrW, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
-    HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
-    PostMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, SW_MAXIMIZE, SW_RESTORE, WNDPROC,
-    WM_CLOSE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
-    WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX,
-    WS_SYSMENU, WS_THICKFRAME, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    CallWindowProcW, DefWindowProcW, GWL_STYLE, GWLP_WNDPROC, GetClientRect, GetCursorPos, GetWindowLongPtrW,
+    GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT,
+    HTTOP, HTTOPLEFT, HTTOPRIGHT, PostMessageW, SW_MAXIMIZE, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST,
+    WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCRBUTTONDOWN,
+    WM_NCRBUTTONUP, WNDPROC, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_RBUTTON};
-use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 
 type CaptionRect = (i32, i32, i32, i32);
 
-static ORIGINAL_WNDPROC: AtomicIsize = AtomicIsize::new(0);
-static CAPTION_RECTS: OnceLock<Mutex<Vec<CaptionRect>>> = OnceLock::new();
-static MAXIMIZE_BUTTON: OnceLock<Mutex<Option<CaptionRect>>> = OnceLock::new();
-static MAXIMIZE_SNAP_BUTTON: OnceLock<Mutex<Option<CaptionRect>>> = OnceLock::new();
-static TITLEBAR_RIGHT_CLICKS: OnceLock<Mutex<Vec<(i32, i32)>>> = OnceLock::new();
-static MAXIMIZE_HOVER: AtomicBool = AtomicBool::new(false);
-
-fn cursor_over_maximize(hwnd: HWND) -> bool {
-    // SAFETY: the caller passes a live top-level HWND on its UI thread.
-    unsafe {
-        let mut point = POINT::default();
-        if GetCursorPos(&mut point).is_err() || !ScreenToClient(hwnd, &mut point).as_bool() {
-            return false;
-        }
-        MAXIMIZE_BUTTON
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-            .map(|rect| rect.is_some_and(|rect| point_in_maximize_rect(point, rect)))
-            .unwrap_or(false)
-    }
+// GWLP_WNDPROC is per HWND and callbacks run on its creating thread. Do not depend
+// on the named subclass helpers, which require a common-controls v6 manifest.
+thread_local! {
+    static ORIGINALS: RefCell<Vec<(HWND, WNDPROC)>> = const { RefCell::new(Vec::new()) };
 }
+
+static CAPTION_RECTS: Mutex<Vec<CaptionRect>> = Mutex::new(Vec::new());
+static MAXIMIZE_BUTTON: Mutex<Option<CaptionRect>> = Mutex::new(None);
+static MAXIMIZE_SNAP_BUTTON: Mutex<Option<CaptionRect>> = Mutex::new(None);
+static TITLEBAR_RIGHT_CLICKS: Mutex<Vec<(i32, i32)>> = Mutex::new(Vec::new());
+static MAXIMIZE_HOVER: AtomicBool = AtomicBool::new(false);
 
 /// Whether the client-relative point is inside the rectangle.
 fn inside(point: POINT, (left, top, right, bottom): CaptionRect) -> bool {
     point.x >= left && point.x < right && point.y >= top && point.y < bottom
 }
 
-fn point_in_maximize_rect(point: POINT, rect: CaptionRect) -> bool {
-    inside(point, rect)
+// As with GET_X_LPARAM/GET_Y_LPARAM, coordinates on monitors left of or above the
+// primary monitor are negative. Hit testing must use the event, not a newer cursor sample.
+fn screen_point(lparam: LPARAM) -> POINT {
+    POINT {
+        x: lparam.0 as i16 as i32,
+        y: (lparam.0 >> 16) as i16 as i32,
+    }
 }
 
-/// The upper part of the maximize button, where Windows opens its snap flyout.
 fn point_in_maximize(point: POINT) -> bool {
     MAXIMIZE_BUTTON
-        .get_or_init(|| Mutex::new(None))
         .lock()
         .map(|rect| rect.is_some_and(|rect| inside(point, rect)))
         .unwrap_or(false)
@@ -72,16 +62,11 @@ fn point_in_maximize(point: POINT) -> bool {
 /// every close path reaches winit's single `CloseRequested` gate instead of the app having to
 /// duplicate the confirmation policy per chrome button.
 pub fn request_close(hwnd: isize) -> bool {
-    // SAFETY: the caller passes a live top-level HWND; WM_CLOSE changes no pointers or buffers.
-    unsafe {
-        PostMessageW(
-            Some(HWND(hwnd as *mut c_void)),
-            WM_CLOSE,
-            WPARAM(0),
-            LPARAM(0),
-        )
-        .is_ok()
+    if hwnd == 0 {
+        return false;
     }
+    // SAFETY: the caller passes a live top-level HWND; WM_CLOSE changes no pointers or buffers.
+    unsafe { PostMessageW(Some(HWND(hwnd as *mut c_void)), WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok() }
 }
 
 /// Repaint once when the pointer enters or leaves the maximize button, so the title bar can
@@ -90,15 +75,20 @@ fn set_maximize_hover(hwnd: HWND, hover: bool) {
     if MAXIMIZE_HOVER.swap(hover, Ordering::Relaxed) == hover {
         return;
     }
-    // SAFETY: the caller passes its live window; the repaint uses no pointer outputs.
-    unsafe {
-        let _ = RedrawWindow(
-            Some(hwnd),
-            None,
-            None,
-            RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN,
-        );
+    if hover {
+        // winit tracks client leaves only. Request the matching non-client exit
+        // so moving straight from the snap target off the window clears its wash.
+        let mut tracking = TRACKMOUSEEVENT {
+            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_NONCLIENT | TME_LEAVE,
+            hwndTrack: hwnd,
+            ..Default::default()
+        };
+        let _ = unsafe { TrackMouseEvent(&mut tracking) };
     }
+    // Coalesce WM_PAINT instead of synchronously repainting the whole child tree
+    // (which can include a WebView2 controller on another STA) in a mouse handler.
+    let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
 }
 
 /// Keep a frameless window resizable, snappable and shadowed, with the contemporary rounded corners.
@@ -107,9 +97,18 @@ pub fn prepare_frameless(hwnd: isize) -> Result<(), String> {
     // SAFETY: the caller passes a live HWND on this thread; all buffers live for the calls.
     unsafe {
         let handle = HWND(hwnd as *mut c_void);
+        // Zero can also be a valid old style. Clear the thread error before each
+        // call so a stale error doesn't turn a successful operation into failure.
+        SetLastError(ERROR_SUCCESS);
         let style = GetWindowLongPtrW(handle, GWL_STYLE);
+        if style == 0 {
+            GetLastError().ok().map_err(|error| error.to_string())?;
+        }
         let extra = (WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0 | WS_SYSMENU.0) as isize;
-        SetWindowLongPtrW(handle, GWL_STYLE, style | extra);
+        SetLastError(ERROR_SUCCESS);
+        if SetWindowLongPtrW(handle, GWL_STYLE, style | extra) == 0 {
+            GetLastError().ok().map_err(|error| error.to_string())?;
+        }
         SetWindowPos(
             handle,
             None,
@@ -136,41 +135,40 @@ pub fn prepare_frameless(hwnd: isize) -> Result<(), String> {
 /// the client area draws its own title bar. Only the explicit title-bar blanks are `HTCAPTION`;
 /// everything else stays client area.
 pub fn install_custom_titlebar(hwnd: isize) -> Result<(), String> {
-    // SAFETY: the caller passes a live top-level HWND on its UI thread.
-    unsafe {
-        if ORIGINAL_WNDPROC.load(Ordering::Relaxed) != 0 {
-            return Ok(());
-        }
-        let handle = HWND(hwnd as *mut c_void);
-        let original = GetWindowLongPtrW(handle, GWLP_WNDPROC);
-        ORIGINAL_WNDPROC.store(original, Ordering::Relaxed);
-        SetWindowLongPtrW(
-            handle,
-            GWLP_WNDPROC,
-            barehand_wndproc as *const () as isize,
-        );
+    let handle = HWND(hwnd as *mut c_void);
+    if unsafe { GetWindowThreadProcessId(handle, None) != GetCurrentThreadId() } {
+        return Err("The custom title bar needs the window's UI thread.".into());
     }
+    if ORIGINALS.with_borrow(|entries| entries.iter().any(|(window, _)| *window == handle)) {
+        return Ok(());
+    }
+    unsafe { SetLastError(ERROR_SUCCESS) };
+    let previous = unsafe { SetWindowLongPtrW(handle, GWLP_WNDPROC, barehand_wndproc as *const () as isize) };
+    if previous == 0 {
+        return Err(format!(
+            "Windows could not install the title bar: {}",
+            windows_core::Error::from_thread().message()
+        ));
+    }
+    // SAFETY: only pass the previous procedure returned by Windows to CallWindowProcW.
+    let previous: WNDPROC = unsafe { std::mem::transmute(previous) };
+    ORIGINALS.with_borrow_mut(|entries| entries.push((handle, previous)));
     Ok(())
 }
 
 /// Replace the captions/drag strips for the current frame. Coordinates are physical client
 /// pixels; the app scales its logical layout before calling this.
-pub fn set_caption_rects(rects: Vec<(i32, i32, i32, i32)>) {
-    if let Ok(mut current) = CAPTION_RECTS
-        .get_or_init(|| Mutex::new(Vec::new()))
-        .lock()
-    {
-        *current = rects;
+pub fn set_caption_rects(rects: impl IntoIterator<Item = (i32, i32, i32, i32)>) {
+    if let Ok(mut current) = CAPTION_RECTS.lock() {
+        current.clear();
+        current.extend(rects);
     }
 }
 
 /// The physical client rect of the custom maximize/restore button. Windows uses
 /// `HTMAXBUTTON` here to open the Windows 11 snap-layout flyout on hover.
 pub fn set_maximize_button_rect(rect: Option<(i32, i32, i32, i32)>) {
-    if let Ok(mut current) = MAXIMIZE_BUTTON
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-    {
+    if let Ok(mut current) = MAXIMIZE_BUTTON.lock() {
         *current = rect;
     }
 }
@@ -178,10 +176,7 @@ pub fn set_maximize_button_rect(rect: Option<(i32, i32, i32, i32)>) {
 /// The upper part of the maximize button that Windows treats as `HTMAXBUTTON` and uses for
 /// the snap flyout. The rest stays a normal client button so its lower half remains clickable.
 pub fn set_maximize_snap_rect(rect: Option<(i32, i32, i32, i32)>) {
-    if let Ok(mut current) = MAXIMIZE_SNAP_BUTTON
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-    {
+    if let Ok(mut current) = MAXIMIZE_SNAP_BUTTON.lock() {
         *current = rect;
     }
 }
@@ -198,7 +193,6 @@ pub fn maximize_button_hovered() -> bool {
 /// pointer position that egui needs to place the menu.
 pub fn take_titlebar_right_clicks() -> Vec<(i32, i32)> {
     TITLEBAR_RIGHT_CLICKS
-        .get_or_init(|| Mutex::new(Vec::new()))
         .lock()
         .map(|mut clicks| std::mem::take(&mut *clicks))
         .unwrap_or_default()
@@ -219,39 +213,51 @@ pub fn client_cursor_position(hwnd: isize) -> Option<(f32, f32)> {
     }
 }
 
-unsafe extern "system" fn barehand_wndproc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    let original = ORIGINAL_WNDPROC.load(Ordering::Relaxed);
-    if original == 0 {
-        // SAFETY: forwarded from the original window procedure.
+unsafe extern "system" fn barehand_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // Release the borrow before any Win32 call that could re-enter this procedure.
+    let previous = ORIGINALS.try_with(|entries| {
+        let entries = entries.borrow();
+        entries.iter().find(|(window, _)| *window == hwnd).map(|entry| entry.1)
+    });
+    let Ok(Some(original)) = previous else {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
-    }
-    // SAFETY: the stored value came from `GetWindowLongPtrW(GWLP_WNDPROC)`.
-    let original: WNDPROC = unsafe { std::mem::transmute(original) };
-
+    };
     match msg {
+        WM_NCDESTROY => {
+            // Restore the original procedure before tearing down our state: DefWindowProc and
+            // window destruction can send re-entrant messages before the HWND stops being a
+            // window, and those must still reach winit's procedure rather than skipping it.
+            unsafe {
+                let original_addr = original.map_or(0, |proc| proc as *const () as isize);
+                SetWindowLongPtrW(hwnd, GWLP_WNDPROC, original_addr);
+            }
+            ORIGINALS.with_borrow_mut(|entries| entries.retain(|(window, _)| *window != hwnd));
+            MAXIMIZE_HOVER.store(false, Ordering::Relaxed);
+            set_caption_rects(Vec::new());
+            set_maximize_button_rect(None);
+            set_maximize_snap_rect(None);
+            let _ = take_titlebar_right_clicks();
+            return unsafe { CallWindowProcW(original, hwnd, msg, wparam, lparam) };
+        }
         WM_NCMOUSEMOVE => {
-            let mut point = POINT {
-                x: (lparam.0 as i32) & 0xffff,
-                y: ((lparam.0 as i32) >> 16) & 0xffff,
-            };
+            let mut point = screen_point(lparam);
             if unsafe { ScreenToClient(hwnd, &mut point).as_bool() } {
                 set_maximize_hover(hwnd, point_in_maximize(point));
             }
         }
-        WM_NCMOUSELEAVE => {
-            // When the snap flyout opens it can sit over the lower part of the maximize
-            // button and take the pointer away from this window. Keep the button's rounded
-            // hover wash while the cursor is still inside the button's rectangle.
-            set_maximize_hover(hwnd, cursor_over_maximize(hwnd));
+        WM_NCMOUSELEAVE if maximize_button_hovered() => {
+            // Leave tracking is one-shot. Once another window (including Snap) owns
+            // the pointer there may be no further events here. egui handles client hover.
+            set_maximize_hover(hwnd, false);
+        }
+        WM_MOUSEMOVE => {
+            // The maximize button's upper half is HTMAXBUTTON (non-client) and its lower half is
+            // client area. Moving between them sends WM_MOUSEMOVE whose lParam is already in
+            // client coordinates: keep the wash while still inside the full button rectangle.
+            set_maximize_hover(hwnd, point_in_maximize(screen_point(lparam)));
         }
         WM_NCLBUTTONDOWN if wparam.0 == HTMAXBUTTON as usize => {
-            let maximized =
-                unsafe { windows::Win32::UI::WindowsAndMessaging::IsZoomed(hwnd) }.as_bool();
+            let maximized = unsafe { windows::Win32::UI::WindowsAndMessaging::IsZoomed(hwnd) }.as_bool();
             // SAFETY: `hwnd` is a live top-level window; the maximize/restore command is the
             // same one Windows would apply to a native caption button.
             unsafe {
@@ -268,23 +274,17 @@ unsafe extern "system" fn barehand_wndproc(
         // title-bar menu instead of opening the (unavailable) native system menu. Keeping the
         // client position here is what lets the menu open exactly where the pointer is.
         WM_NCRBUTTONDOWN | WM_NCRBUTTONUP => {
-            let mut point = POINT {
-                x: (lparam.0 as i32) & 0xffff,
-                y: ((lparam.0 as i32) >> 16) & 0xffff,
-            };
+            let mut point = screen_point(lparam);
             if msg == WM_NCRBUTTONDOWN
                 && unsafe { ScreenToClient(hwnd, &mut point).as_bool() }
-                && let Ok(mut clicks) = TITLEBAR_RIGHT_CLICKS
-                    .get_or_init(|| Mutex::new(Vec::new()))
-                    .lock()
+                && let Ok(mut clicks) = TITLEBAR_RIGHT_CLICKS.lock()
             {
                 clicks.push((point.x, point.y));
             }
             return LRESULT(0);
         }
         WM_NCHITTEST => {
-            let mut point = POINT::default();
-            let _ = unsafe { GetCursorPos(&mut point) };
+            let mut point = screen_point(lparam);
             let ok = unsafe { ScreenToClient(hwnd, &mut point).as_bool() };
             if !ok {
                 return LRESULT(HTCLIENT as isize);
@@ -297,7 +297,9 @@ unsafe extern "system" fn barehand_wndproc(
             let maximized = unsafe { windows::Win32::UI::WindowsAndMessaging::IsZoomed(hwnd) }.as_bool();
             if !maximized {
                 let mut client = windows::Win32::Foundation::RECT::default();
-                let _ = unsafe { GetClientRect(hwnd, &mut client) };
+                if unsafe { GetClientRect(hwnd, &mut client) }.is_err() {
+                    return unsafe { CallWindowProcW(original, hwnd, msg, wparam, lparam) };
+                }
                 const BORDER: i32 = 7;
                 let left = point.x < BORDER;
                 let right = point.x >= client.right - BORDER;
@@ -319,7 +321,6 @@ unsafe extern "system" fn barehand_wndproc(
                 }
             }
             let snap = MAXIMIZE_SNAP_BUTTON
-                .get_or_init(|| Mutex::new(None))
                 .lock()
                 .map(|rect| rect.is_some_and(|rect| inside(point, rect)))
                 .unwrap_or(false);
@@ -327,7 +328,6 @@ unsafe extern "system" fn barehand_wndproc(
                 return LRESULT(HTMAXBUTTON as isize);
             }
             let captioned = CAPTION_RECTS
-                .get_or_init(|| Mutex::new(Vec::new()))
                 .lock()
                 .map(|rects| rects.iter().any(|rect| inside(point, *rect)))
                 .unwrap_or(false);
@@ -341,4 +341,101 @@ unsafe extern "system" fn barehand_wndproc(
     }
     // SAFETY: forwarding every other message preserves winit's own window procedure.
     unsafe { CallWindowProcW(original, hwnd, msg, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn titlebar_subclass_is_per_window_and_survives_recreation() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
+
+        // A hidden, message-only control never takes focus or appears on the desktop.
+        for _ in 0..2 {
+            unsafe {
+                let window = CreateWindowExW(
+                    Default::default(),
+                    windows_core::w!("STATIC"),
+                    windows_core::w!(""),
+                    Default::default(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(HWND_MESSAGE),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+                install_custom_titlebar(window.0 as isize).unwrap();
+                install_custom_titlebar(window.0 as isize).unwrap();
+                assert_eq!(
+                    GetWindowLongPtrW(window, GWLP_WNDPROC),
+                    barehand_wndproc as *const () as isize
+                );
+                assert_eq!(ORIGINALS.with_borrow(Vec::len), 1);
+                DestroyWindow(window).unwrap();
+                assert!(ORIGINALS.with_borrow(Vec::is_empty));
+            }
+        }
+    }
+
+    #[test]
+    fn nonclient_events_keep_signed_virtual_desktop_coordinates() {
+        for (x, y) in [(-1920i16, 0i16), (200, -900), (i16::MIN, i16::MAX), (-1, -1)] {
+            let point = screen_point(LPARAM((x as u16 as isize) | ((y as u16 as isize) << 16)));
+            assert_eq!((point.x, point.y), (x as i32, y as i32));
+        }
+    }
+
+    #[test]
+    fn nc_destroy_restores_the_base_procedure_before_forwarding() {
+        use std::sync::atomic::{AtomicIsize, Ordering};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, HWND_MESSAGE, RegisterClassW, WM_NCDESTROY, WNDCLASSW,
+        };
+
+        static SEEN_DURING_NC_DESTROY: AtomicIsize = AtomicIsize::new(0);
+        unsafe extern "system" fn base_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+            if msg == WM_NCDESTROY {
+                SEEN_DURING_NC_DESTROY.store(unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) }, Ordering::Relaxed);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        let class_name = windows_core::w!("BarehandWndprocRestoreTest");
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(base_proc),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = RegisterClassW(&class);
+            let window = CreateWindowExW(
+                Default::default(),
+                class_name,
+                windows_core::w!(""),
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let base = GetWindowLongPtrW(window, GWLP_WNDPROC);
+            install_custom_titlebar(window.0 as isize).unwrap();
+            assert_ne!(GetWindowLongPtrW(window, GWLP_WNDPROC), base);
+            SEEN_DURING_NC_DESTROY.store(0, Ordering::Relaxed);
+            DestroyWindow(window).unwrap();
+            assert_eq!(SEEN_DURING_NC_DESTROY.load(Ordering::Relaxed), base);
+            assert_eq!(GetWindowLongPtrW(window, GWLP_WNDPROC), 0); // HWND is gone
+            assert!(ORIGINALS.with_borrow(Vec::is_empty));
+        }
+    }
 }

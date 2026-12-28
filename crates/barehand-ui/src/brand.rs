@@ -3,18 +3,15 @@
 //! The upstream still mark's outline and its nine colour fields are mirrored together vertically so
 //! the large closed counter sits in the lower right, where a `b` bowl belongs. The fields keep their
 //! upstream radii, stop ramps, paint order and inks except for the two widened radii that are
-//! Barehand's; the centre `y` values follow the outline's mirror. The film mark is FreeHand's
-//! splash outline, used by the opening film. The Barehand wordmark is laid out in the same
+//! Barehand's; the centre `y` values follow the outline's mirror. The film uses FreeHand's pen
+//! path to reveal this same mark, not to replace its outline. The Barehand wordmark uses the same
 //! 904.75 x 259.78 lockup box as the upstream wordmark, so the surrounding page's geometry is
 //! unchanged; it is filled and stroked in the upstream logo ink.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use egui::{
-    Color32, ColorImage, Context, ImageData, Mesh, Painter, Pos2, Rect, Shape, TextureHandle, TextureOptions,
-    vec2,
-};
+use egui::{Color32, ColorImage, Context, Mesh, Painter, Pos2, Rect, Shape, TextureHandle, TextureOptions, pos2, vec2};
 use solidcraft_icon_svg::{Item, Paint, parse};
 use tiny_skia::{
     Color, FillRule, GradientStop, LineJoin, LinearGradient, Paint as SkPaint, PathSegment, Pixmap, Point,
@@ -23,6 +20,7 @@ use tiny_skia::{
 
 use crate::brand_anim;
 use crate::brand_data::{MARK_PATH, TAGLINE_PATH, WORDMARK_PATH};
+use crate::brand_motion::{SplashFrame, WORD_EDGE_FROM};
 
 /// The upstream logo box. Barehand's wordmark is authored in this space.
 const LOCKUP_LEFT: f32 = -3.25;
@@ -34,11 +32,8 @@ pub const LOCKUP_HEIGHT: f32 = 259.78;
 pub const FILM_CENTER_X: f32 = 89.925;
 pub const FILM_CENTER_Y: f32 = 119.6;
 pub const FILM_HEIGHT: f32 = 256.42;
-const FILM_MIRROR_Y: f32 = 119.6;
 /// `splash.js`'s `DY` for the opening mark; `DX` is derived from the lockup centre.
 pub const SPLASH_MARK_DY: f32 = 23.8;
-/// `splash.js`'s `GROW` for the mark while it stands alone.
-pub const SPLASH_MARK_GROW: f32 = 1.34;
 
 /// Width divided by height of a Barehand lockup in the shared box.
 pub const LOCKUP_ASPECT: f32 = LOCKUP_WIDTH / LOCKUP_HEIGHT;
@@ -282,7 +277,11 @@ fn paint_mark(pixmap: &mut Pixmap, mark: &tiny_skia::Path, transform: Transform,
         ) else {
             continue;
         };
-        pixmap.fill_path(mark, &shader_paint(shader), FillRule::Winding, transform, None);
+        // The base already owns the antialiased silhouette. Tint its pixels without
+        // accumulating coverage at the same edge for every successive bloom.
+        let mut paint = shader_paint(shader);
+        paint.blend_mode = tiny_skia::BlendMode::SourceAtop;
+        pixmap.fill_rect(mark.bounds(), &paint, transform, None);
     }
 }
 
@@ -296,85 +295,15 @@ pub fn film_mark_target(lockup: Rect) -> (Pos2, f32) {
     (centre, FILM_HEIGHT * scale)
 }
 
-/// Sample the Barehand bloom stack on the film mark, in the 900-unit logo space.
-fn film_colour(x: f32, y: f32, alpha: u8) -> Color32 {
-    let mut rgb = [f64::from(BASE_INK[0]), f64::from(BASE_INK[1]), f64::from(BASE_INK[2])];
-    for bloom in &BLOOMS {
-        let t = ((f64::from(x - bloom.cx)).powi(2) + (f64::from(y - (2.0 * FILM_MIRROR_Y - bloom.cy))).powi(2)).sqrt()
-            / f64::from(bloom.radius);
-        let a = if t <= 0.0 {
-            1.0
-        } else if t >= 1.0 {
-            0.0
-        } else if t <= 0.45 {
-            1.0 + (0.7 - 1.0) * (t / 0.45)
-        } else {
-            0.7 + (0.0 - 0.7) * ((t - 0.45) / 0.55)
-        };
-        for (out, ink) in rgb.iter_mut().zip(bloom.ink) {
-            *out = f64::from(ink) * a + *out * (1.0 - a);
-        }
-    }
-    Color32::from_rgba_unmultiplied(
-        rgb[0].round().clamp(0.0, 255.0) as u8,
-        rgb[1].round().clamp(0.0, 255.0) as u8,
-        rgb[2].round().clamp(0.0, 255.0) as u8,
-        alpha,
-    )
-}
-
-/// The 64-grid to points map for the pen film, with the film's colour space.
-#[derive(Clone, Copy)]
-struct FilmFit {
+/// An ordered cross-section of the reveal mask in logo units. The finished artwork supplies
+/// both the contour and the colour at every point, including during the initial stroke.
+struct Rung {
     centre: Pos2,
-    scale: f32,
+    side: egui::Vec2,
+    distance: f32,
 }
 
-impl FilmFit {
-    fn point(self, p: [f32; 2]) -> Pos2 {
-        self.centre + vec2((p[0] - 32.0) * self.scale, (p[1] - 32.0) * self.scale)
-    }
-
-    fn grid(self, p: Pos2) -> [f32; 2] {
-        [
-            32.0 + (p.x - self.centre.x) / self.scale,
-            32.0 + (p.y - self.centre.y) / self.scale,
-        ]
-    }
-
-    fn colour(self, p: Pos2, alpha: u8) -> Color32 {
-        let g = self.grid(p);
-        let x = FILM_CENTER_X + (g[0] - 32.0) * (FILM_HEIGHT / brand_anim::FIT);
-        let y = FILM_CENTER_Y + (g[1] - 32.0) * (FILM_HEIGHT / brand_anim::FIT);
-        film_colour(x, y, alpha)
-    }
-}
-
-/// The outline's two edges paired point by point, so the written stroke has the same varying width
-/// as the finished mark and grows along itself without a weight change at the hand-off.
-struct Ribbon {
-    a: Vec<[f32; 2]>,
-    b: Vec<[f32; 2]>,
-    steps: Vec<(usize, usize)>,
-    cum: Vec<f32>,
-    total: f32,
-}
-
-static FILM_RIBBON: OnceLock<Option<Ribbon>> = OnceLock::new();
-
-/// Paint the film mark's pen stroke at `centre` and `height`, with the completed seam closed at
-/// `pen >= 1`. The colour fields stay anchored to the film mark's reference box, so the pen's
-/// growth never drags the gradient with it.
-pub fn paint_film_mark(painter: &Painter, centre: Pos2, height: f32, pen: f32) {
-    let fit = FilmFit {
-        centre,
-        scale: height / brand_anim::FIT,
-    };
-    let Some(ribbon) = FILM_RIBBON.get_or_init(build_ribbon).as_ref() else {
-        return;
-    };
-    paint_ribbon(painter, fit, ribbon, pen);
-}
+static FILM_RIBBON: OnceLock<Option<Vec<Rung>>> = OnceLock::new();
 
 fn flatten_outline() -> Option<Vec<[f32; 2]>> {
     let path = parse_path(brand_anim::OUTLINE)?;
@@ -450,7 +379,7 @@ fn flatten_outline() -> Option<Vec<[f32; 2]>> {
     Some(sampled)
 }
 
-fn build_ribbon() -> Option<Ribbon> {
+fn build_ribbon() -> Option<Vec<Rung>> {
     let points = flatten_outline()?;
     let n = points.len();
     let left = points
@@ -463,74 +392,34 @@ fn build_ribbon() -> Option<Ribbon> {
         .enumerate()
         .max_by(|a, b| a.1[0].total_cmp(&b.1[0]))
         .map(|(i, _)| i)?;
-    let mut a = Vec::new();
-    let mut index = left;
-    loop {
-        a.push(points[index]);
-        if index == right {
-            break;
-        }
-        index = (index + 1) % n;
-    }
-    let mut b = Vec::new();
-    let mut index = left;
-    loop {
-        b.push(points[index]);
-        if index == right {
-            break;
-        }
-        index = (index + n - 1) % n;
-    }
-    let (a_len, b_len) = (a.len(), b.len());
-    let mut distance = vec![f32::INFINITY; a_len * b_len];
+    // Pair the two walks from the left tip to the right. Use the same indices for the
+    // guide (distances) and the exterior mask (geometry); no copies of either walk.
+    let a = |i: usize| (left + i) % n;
+    let b = |j: usize| (left + n - j) % n;
+    let a_len = (right + n - left) % n + 1;
+    let b_len = n + 2 - a_len;
+    let stride = b_len + 1;
+    let mut distance = vec![f32::INFINITY; (a_len + 1) * stride];
+    distance[0] = 0.0;
     for i in 0..a_len {
+        let p = points[a(i)];
         for j in 0..b_len {
-            let rung = (a[i][0] - b[j][0]).hypot(a[i][1] - b[j][1]);
-            let best = if i == 0 && j == 0 {
-                0.0
-            } else {
-                let up = if i > 0 {
-                    distance[(i - 1) * b_len + j]
-                } else {
-                    f32::INFINITY
-                };
-                let left = if j > 0 {
-                    distance[i * b_len + j - 1]
-                } else {
-                    f32::INFINITY
-                };
-                let diagonal = if i > 0 && j > 0 {
-                    distance[(i - 1) * b_len + j - 1]
-                } else {
-                    f32::INFINITY
-                };
-                up.min(left).min(diagonal)
-            };
-            distance[i * b_len + j] = rung + best;
+            let q = points[b(j)];
+            let rung = (p[0] - q[0]).hypot(p[1] - q[1]);
+            let d = i * stride + j;
+            let best = distance[d].min(distance[d + 1]).min(distance[d + stride]);
+            distance[d + stride + 1] = rung + best;
         }
     }
-    let mut steps = Vec::new();
+    let mut steps = Vec::with_capacity(n);
     let (mut i, mut j) = (a_len - 1, b_len - 1);
     loop {
-        steps.push((i, j));
+        steps.push((a(i), b(j)));
         if i == 0 && j == 0 {
             break;
         }
-        let up = if i > 0 {
-            distance[(i - 1) * b_len + j]
-        } else {
-            f32::INFINITY
-        };
-        let left = if j > 0 {
-            distance[i * b_len + j - 1]
-        } else {
-            f32::INFINITY
-        };
-        let diagonal = if i > 0 && j > 0 {
-            distance[(i - 1) * b_len + j - 1]
-        } else {
-            f32::INFINITY
-        };
+        let d = i * stride + j;
+        let (diagonal, up, left) = (distance[d], distance[d + 1], distance[d + stride]);
         if diagonal <= up && diagonal <= left {
             i -= 1;
             j -= 1;
@@ -540,145 +429,125 @@ fn build_ribbon() -> Option<Ribbon> {
             j -= 1;
         }
     }
-    steps.reverse();
-    let mut cum = vec![0.0f32];
-    for s in 1..steps.len() {
-        let (i0, j0) = steps[s - 1];
-        let (i1, j1) = steps[s];
-        let dx = (a[i1][0] + b[j1][0] - a[i0][0] - b[j0][0]) * 0.5;
-        let dy = (a[i1][1] + b[j1][1] - a[i0][1] - b[j0][1]) * 0.5;
-        cum.push(cum.last().copied().unwrap_or(0.0) + dx.hypot(dy));
+    // The single-contour guide is narrower than the final three-contour mark. Expand along
+    // its own normals, not along each rung: consecutive rungs often share a single endpoint.
+    // Mapping shared points once avoids folds (and repeated blending) along the curved edges.
+    const SCALE: f32 = FILM_HEIGHT / brand_anim::FIT;
+    let top = points.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+    let bottom = points.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+    let centre_y = (top + bottom) * 0.5;
+    // Match the outline's expansion in logo space. A whole extra grid unit reveals
+    // a visible step wherever the unfinished stroke crosses a later one.
+    let expansion = (LOCKUP_HEIGHT - (bottom - top) * SCALE) * 0.5;
+    let fitted: Vec<_> = points
+        .iter()
+        .enumerate()
+        .map(|(i, &[x, y])| {
+            let [x0, y0] = points[(i + n - 1) % n];
+            let [x1, y1] = points[(i + 1) % n];
+            let normal = vec2(x1 - x0, y1 - y0).rot90().normalized();
+            // The first and last rungs collapse to points, so their side pairs cannot
+            // cover the filtered tip. Let just those two points clear the outline.
+            let pad = if i == left || i == right { SCALE } else { expansion };
+            pos2(FILM_CENTER_X, LOCKUP_TOP + LOCKUP_HEIGHT * 0.5) + vec2(x - 32.0, y - centre_y) * SCALE + normal * pad
+        })
+        .collect();
+    let mut ribbon: Vec<Rung> = Vec::with_capacity(steps.len());
+    for (i, j) in steps.into_iter().rev() {
+        let (p, q) = (fitted[i], fitted[j]);
+        let centre = p.lerp(q, 0.5);
+        let side = (p - q) * 0.5;
+        let distance = ribbon
+            .last()
+            .map_or(0.0, |last| last.distance + last.centre.distance(centre));
+        ribbon.push(Rung { centre, side, distance });
     }
-    let total = *cum.last().unwrap_or(&0.0);
-    Some(Ribbon {
-        a,
-        b,
-        steps,
-        cum,
-        total,
-    })
+    Some(ribbon)
 }
 
-fn add_fringe_quad(mesh: &mut Mesh, fit: FilmFit, points: [Pos2; 4]) {
-    let base = mesh.vertices.len() as u32;
-    for (index, point) in points.into_iter().enumerate() {
-        let alpha = if index < 2 { 255 } else { 0 };
-        mesh.colored_vertex(point, fit.colour(point, alpha));
+/// Reveal the cached mark along the pen guide. Apply the same UV-to-screen transform as
+/// the whole lockup, including the moving tip, so the ink never changes scale at pen-up.
+fn append_stroke(mesh: &mut Mesh, rect: Rect, pen: f32, pixels_per_point: f32) {
+    let Some(ribbon) = FILM_RIBBON.get_or_init(build_ribbon).as_ref() else {
+        return;
+    };
+    let distance = pen * ribbon.last().expect("pen guide").distance;
+    let next = ribbon
+        .partition_point(|r| r.distance < distance)
+        .clamp(1, ribbon.len() - 1);
+    let (a, b) = (&ribbon[next - 1], &ribbon[next]);
+    let t = ((distance - a.distance) / (b.distance - a.distance).max(f32::EPSILON)).clamp(0.0, 1.0);
+    let head = Rung {
+        centre: a.centre.lerp(b.centre, t),
+        side: a.side + (b.side - a.side) * t,
+        distance,
+    };
+    let vertex = |p: Pos2| {
+        let uv = pos2(
+            ((p.x - LOCKUP_LEFT) / LOCKUP_WIDTH).clamp(0.0, 1.0),
+            ((p.y - LOCKUP_TOP) / LOCKUP_HEIGHT).clamp(0.0, 1.0),
+        );
+        egui::epaint::Vertex {
+            pos: rect.lerp_inside(uv.to_vec2()),
+            uv,
+            color: Color32::WHITE,
+        }
+    };
+    // The texture smooths the finished silhouette, but not the moving cut or the edges
+    // through self-intersections. Feather those in device pixels, not in logo units.
+    let pixel = LOCKUP_WIDTH / (rect.width() * pixels_per_point);
+    let radius = head.side.length();
+    let segments = ((radius / pixel).sqrt() * 4.0).ceil().clamp(8.0, 48.0) as usize;
+    mesh.reserve_vertices((next + 1) * 4 + segments * 2 + 1);
+    mesh.reserve_triangles(next * 6 + segments * 3);
+    let edge_pair = |mesh: &mut Mesh, edge: Pos2, outward: egui::Vec2| {
+        mesh.vertices.push(vertex(edge - outward));
+        mesh.vertices.push(egui::epaint::Vertex {
+            color: Color32::TRANSPARENT,
+            ..vertex(edge + outward)
+        });
+    };
+    let join = |mesh: &mut Mesh, a: u32, b: u32| {
+        mesh.add_triangle(a, a + 1, b);
+        mesh.add_triangle(b, a + 1, b + 1);
+    };
+    for rung in ribbon[..next].iter().chain([&head]) {
+        let i = mesh.vertices.len() as u32;
+        let feather = rung.side * (0.5 * pixel / rung.side.length().max(0.5 * pixel));
+        edge_pair(mesh, rung.centre + rung.side + feather, feather);
+        edge_pair(mesh, rung.centre - rung.side - feather, -feather);
+        if i > 0 {
+            join(mesh, i - 4, i);
+            join(mesh, i - 2, i + 2);
+            mesh.add_triangle(i - 4, i, i - 2);
+            mesh.add_triangle(i - 2, i, i + 2);
+        }
     }
-    mesh.add_triangle(base, base + 1, base + 2);
-    mesh.add_triangle(base, base + 2, base + 3);
-}
-
-fn paint_ribbon(painter: &Painter, fit: FilmFit, ribbon: &Ribbon, pen: f32) {
-    if pen <= 0.0 {
+    if radius <= f32::EPSILON {
         return;
     }
-    let target = pen * ribbon.total;
-    let mut head = 0;
-    while head + 1 < ribbon.steps.len() && ribbon.cum[head + 1] <= target {
-        head += 1;
-    }
-    let mut mesh = Mesh::default();
-    for s in 1..=head {
-        let (i0, j0) = ribbon.steps[s - 1];
-        let (i1, j1) = ribbon.steps[s];
-        let quad = [
-            fit.point(ribbon.a[i0]),
-            fit.point(ribbon.a[i1]),
-            fit.point(ribbon.b[j1]),
-            fit.point(ribbon.b[j0]),
-        ];
-        let base = mesh.vertices.len() as u32;
-        for point in quad {
-            mesh.colored_vertex(point, fit.colour(point, 255));
-        }
-        mesh.add_triangle(base, base + 1, base + 2);
-        mesh.add_triangle(base, base + 2, base + 3);
-    }
-    // A one-pixel feathered fringe along the outer edges softens the triangle seams into an
-    // anti-aliased edge; epaint's mesh fill has no feathering of its own.
-    let fringe = 1.5;
-    for s in 1..=head {
-        let (i0, j0) = ribbon.steps[s - 1];
-        let (i1, j1) = ribbon.steps[s];
-        let (a0, a1) = (fit.point(ribbon.a[i0]), fit.point(ribbon.a[i1]));
-        let (b0, b1) = (fit.point(ribbon.b[j0]), fit.point(ribbon.b[j1]));
-        let a_dir0 = vec2(a0.x - b0.x, a0.y - b0.y);
-        let a_dir1 = vec2(a1.x - b1.x, a1.y - b1.y);
-        let b_dir0 = vec2(b0.x - a0.x, b0.y - a0.y);
-        let b_dir1 = vec2(b1.x - a1.x, b1.y - a1.y);
-        if a_dir0.length() > 0.5 && a_dir1.length() > 0.5 {
-            add_fringe_quad(
-                &mut mesh,
-                fit,
-                [
-                    a0,
-                    a1,
-                    a1 + a_dir1.normalized() * fringe,
-                    a0 + a_dir0.normalized() * fringe,
-                ],
-            );
-        }
-        if b_dir0.length() > 0.5 && b_dir1.length() > 0.5 {
-            add_fringe_quad(
-                &mut mesh,
-                fit,
-                [
-                    b0,
-                    b1,
-                    b1 + b_dir1.normalized() * fringe,
-                    b0 + b_dir0.normalized() * fringe,
-                ],
-            );
-        }
-    }
-    if pen < 1.0 && head > 0 {
-        let (i, j) = ribbon.steps[head];
-        let a = fit.point(ribbon.a[i]);
-        let b = fit.point(ribbon.b[j]);
-        let centre = Pos2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
-        let radius = ((a.x - b.x).hypot(a.y - b.y)) * 0.5;
-        if radius > 0.1 {
-            let (i0, j0) = ribbon.steps[head - 1];
-            let previous = Pos2::new(
-                (fit.point(ribbon.a[i0]).x + fit.point(ribbon.b[j0]).x) * 0.5,
-                (fit.point(ribbon.a[i0]).y + fit.point(ribbon.b[j0]).y) * 0.5,
-            );
-            let forward = vec2(centre.x - previous.x, centre.y - previous.y).normalized();
-            let angle = (a.y - centre.y).atan2(a.x - centre.x);
-            let sign = if (angle + std::f32::consts::FRAC_PI_2).sin() * forward.y
-                + (angle + std::f32::consts::FRAC_PI_2).cos() * forward.x
-                > 0.0
-            {
-                1.0
-            } else {
-                -1.0
-            };
-            let base = mesh.vertices.len() as u32;
-            mesh.colored_vertex(centre, fit.colour(centre, 255));
-            let segments = 10;
-            let mut arc = Vec::with_capacity(segments + 1);
-            for step in 0..=segments {
-                let t = step as f32 / segments as f32;
-                let theta = angle + sign * std::f32::consts::PI * t;
-                let point = centre + vec2(theta.cos() * radius, theta.sin() * radius);
-                mesh.colored_vertex(point, fit.colour(point, 255));
-                arc.push(point);
-            }
-            for step in 0..segments {
-                mesh.add_triangle(base, base + 1 + step as u32, base + 2 + step as u32);
-            }
-            for step in 0..segments {
-                let inner0 = arc[step];
-                let inner1 = arc[step + 1];
-                let outer0 = centre + vec2(inner0.x - centre.x, inner0.y - centre.y).normalized() * (radius + fringe);
-                let outer1 = centre + vec2(inner1.x - centre.x, inner1.y - centre.y).normalized() * (radius + fringe);
-                add_fringe_quad(&mut mesh, fit, [inner0, inner1, outer1, outer0]);
-            }
-        }
-    }
-    if !mesh.is_empty() {
-        painter.add(Shape::mesh(mesh));
+    let centre = mesh.vertices.len() as u32;
+    mesh.vertices.push(vertex(head.centre));
+    let side = head.side / radius;
+    let forward = -side.rot90();
+    let reach = distance.min(radius);
+    let half = (pixel * 0.5).min(reach);
+    // Share both end pairs with the ribbon so no seam opens as the pen moves.
+    let mut previous = centre - 4;
+    for step in 1..=segments {
+        let index = if step == segments {
+            centre - 2
+        } else {
+            let (sin, cos) = (std::f32::consts::PI * step as f32 / segments as f32).sin_cos();
+            let edge = head.centre + head.side * cos + forward * (reach * sin);
+            let index = mesh.vertices.len() as u32;
+            let feather = (side * cos + forward * sin) * half;
+            edge_pair(mesh, edge + feather, feather);
+            index
+        };
+        mesh.add_triangle(centre, previous, index);
+        join(mesh, previous, index);
+        previous = index;
     }
 }
 
@@ -719,30 +588,6 @@ fn render_mark(height_px: u32) -> Option<(u32, u32, Pixmap)> {
     let transform = Transform::from_row(scale, 0.0, 0.0, scale, -bounds.left() * scale, -bounds.top() * scale);
     let mirror_y = (bounds.top() + bounds.bottom()) * 0.5;
     paint_mark(&mut pixmap, &shapes.mark, transform, mirror_y);
-    Some((width_px, height_px, pixmap))
-}
-
-/// Rasterise the completed film mark (the splash's one-contour outline) at a pixel height.
-fn render_film_mark(height_px: u32) -> Option<(u32, u32, Pixmap)> {
-    let source = parse_path(brand_anim::OUTLINE)?;
-    // The generated OUTLINE is the mirrored film mark fitted to the 64 grid. Map it back to the
-    // lockup's logo space so the same BLOOMS table and mirror line can colour it.
-    let to_logo = Transform::from_row(
-        1.0 / 0.2184,
-        0.0,
-        0.0,
-        1.0 / 0.2184,
-        -12.3611 / 0.2184,
-        -5.8804 / 0.2184,
-    );
-    let film = source.transform(to_logo)?;
-    let bounds = film.compute_tight_bounds()?;
-    let height_px = height_px.max(1);
-    let scale = height_px as f32 / bounds.height();
-    let width_px = (bounds.width() * scale).round().max(1.0) as u32;
-    let mut pixmap = Pixmap::new(width_px, height_px)?;
-    let transform = Transform::from_row(scale, 0.0, 0.0, scale, -bounds.left() * scale, -bounds.top() * scale);
-    paint_mark(&mut pixmap, &film, transform, FILM_MIRROR_Y);
     Some((width_px, height_px, pixmap))
 }
 
@@ -920,52 +765,7 @@ fn render_lockup(width_px: u32, ink: Color32) -> Option<(u32, u32, Pixmap)> {
     Some((width_px, height_px, pixmap))
 }
 
-/// The Barehand wordmark alone, with the splash's soft left-to-right wipe and slide.
-///
-/// `edge` is in the logo space (the reference runs it from 205 to 935); `slide` is the reference's
-/// 23-unit entry. The mask is applied in the lockup's own coordinates, so the wipe sweeps the
-/// wordmark while the whole group slides in.
-fn render_splash_wordmark(
-    width_px: u32,
-    ink: Color32,
-    edge: f32,
-    slide: f32,
-    opacity: f32,
-) -> Option<(u32, u32, Pixmap)> {
-    let shapes = shapes()?;
-    let width_px = width_px.max(1);
-    let scale = width_px as f32 / LOCKUP_WIDTH;
-    let height_px = (LOCKUP_HEIGHT * scale).round().max(1.0) as u32;
-    let mut pixmap = Pixmap::new(width_px, height_px)?;
-    let transform = Transform::from_row(
-        scale,
-        0.0,
-        0.0,
-        scale,
-        (slide - LOCKUP_LEFT) * scale,
-        -LOCKUP_TOP * scale,
-    );
-    paint_wordmark(&mut pixmap, &shapes.wordmark, transform, ink);
-    let opacity = opacity.clamp(0.0, 1.0);
-    for y in 0..height_px {
-        for x in 0..width_px {
-            let logo_x = x as f32 / scale + LOCKUP_LEFT;
-            let reveal = ((edge - logo_x) / 32.0).clamp(0.0, 1.0);
-            let factor = reveal * opacity;
-            let offset = ((y * width_px + x) * 4) as usize;
-            for channel in &mut pixmap.data_mut()[offset..offset + 4] {
-                *channel = (*channel as f32 * factor).round() as u8;
-            }
-        }
-    }
-    Some((width_px, height_px, pixmap))
-}
-
-/// A small most-recent cache. The splash animates the film mark's height and the wordmark's wipe
-/// edge and opacity every frame, so caching those textures without a bound would keep one
-/// full-size image per animation frame alive for the rest of the session (tens of MB on a
-/// high-DPI display). Keeping only the last few frames still avoids re-rasterising whenever a
-/// value repeats, while the oldest textures are released as the animation advances.
+/// A small most-recent cache keeps a resize from retaining every intermediate size.
 struct Recent<K, V> {
     entries: Vec<(K, V)>,
 }
@@ -1044,79 +844,13 @@ fn cached_art_is_stale(last_used_pass: u64, pass: u64) -> bool {
     pass.saturating_sub(last_used_pass) > RETAIN_PASSES
 }
 
-/// One reusable texture for art that changes every animation frame.
-///
-/// Allocating a new texture for each frame's wordmark/film image would keep several full-size
-/// images alive and churn GPU texture objects. The splash animation is monotonic (its wipe edge,
-/// slide, opacity and mark height only advance), so the current texture is updated in place
-/// whenever the value changes. A repeated value still hits the texture without rasterizing.
-struct Animated<K> {
-    key: Option<K>,
-    texture: Option<TextureHandle>,
-    last_used_pass: u64,
-}
-
-impl<K> Default for Animated<K> {
-    fn default() -> Self {
-        Self {
-            key: None,
-            texture: None,
-            last_used_pass: 0,
-        }
-    }
-}
-
-impl<K: PartialEq> Animated<K> {
-    fn has_texture(&self) -> bool {
-        self.texture.is_some()
-    }
-
-    fn touch(&mut self, key: &K, pass: u64) -> Option<TextureHandle> {
-        if self.key.as_ref() == Some(key) {
-            self.last_used_pass = pass;
-            self.texture.clone()
-        } else {
-            None
-        }
-    }
-
-    /// If a texture already exists, upload `image` into it and remember `key`.
-    fn reuse(&mut self, key: K, pass: u64, image: ImageData) -> Option<TextureHandle> {
-        let texture = self.texture.as_mut()?;
-        texture.set(image, TextureOptions::LINEAR);
-        self.key = Some(key);
-        self.last_used_pass = pass;
-        Some(texture.clone())
-    }
-
-    /// Store a freshly loaded texture, dropping any previous one.
-    fn adopt(&mut self, key: K, texture: TextureHandle, pass: u64) -> TextureHandle {
-        self.key = Some(key);
-        self.last_used_pass = pass;
-        self.texture = Some(texture.clone());
-        texture
-    }
-
-    fn is_stale(&self, pass: u64) -> bool {
-        self.texture.is_some() && cached_art_is_stale(self.last_used_pass, pass)
-    }
-
-    fn clear(&mut self) {
-        self.key = None;
-        self.texture = None;
-        self.last_used_pass = 0;
-    }
-}
-
 /// Rasterised brand images, cached for the current DPI and theme.
 #[derive(Default)]
 pub struct BrandCache {
     marks: HashMap<u32, Cached>,
-    films: Animated<u32>,
     icons: HashMap<u32, Cached>,
     taglines: Recent<u32, Cached>,
     lockups: Recent<(bool, u32), Cached>,
-    wordmarks: Animated<(bool, u32, u16, u8)>,
 }
 
 impl BrandCache {
@@ -1125,22 +859,14 @@ impl BrandCache {
         Self::default()
     }
 
-    /// Release brand textures that have not been requested for [`RETAIN_PASSES`] passes.
-    ///
-    /// The welcome lockup/tagline and the splash film/wordmark are large; a session that stays in
-    /// the conversation does not need them. Call once per UI pass after the page has been drawn.
+    /// Release stale brand textures after drawing the page. Recent passes are retained so that
+    /// a transient layout change does not force the splash art to be rasterized again.
     pub fn maintain(&mut self, ctx: &Context) {
         let pass = ctx.cumulative_pass_nr();
         self.marks.retain(|_, slot| !slot.is_stale(pass));
         self.icons.retain(|_, slot| !slot.is_stale(pass));
         self.taglines.retain(|slot| !slot.is_stale(pass));
         self.lockups.retain(|slot| !slot.is_stale(pass));
-        if self.films.is_stale(pass) {
-            self.films.clear();
-        }
-        if self.wordmarks.is_stale(pass) {
-            self.wordmarks.clear();
-        }
     }
 
     /// Drop stale art even if the application has not called [`Self::maintain`] yet.
@@ -1158,26 +884,8 @@ impl BrandCache {
         }
         let (width, height, pixmap) = render_mark(height_px)?;
         let texture = to_texture(ctx, width, height, &pixmap, format!("brand:mark:{width}x{height}"));
-        self.marks
-            .insert(height_px, Cached::new(texture.clone(), pass));
+        self.marks.insert(height_px, Cached::new(texture.clone(), pass));
         Some(texture)
-    }
-
-    /// The completed film mark at a logical height, for the splash's post-pen phase.
-    pub fn film_mark(&mut self, ctx: &Context, height_points: f32) -> Option<TextureHandle> {
-        self.prune(ctx);
-        let pass = ctx.cumulative_pass_nr();
-        let height_px = (height_points * ctx.pixels_per_point()).round().max(1.0) as u32;
-        if let Some(texture) = self.films.touch(&height_px, pass) {
-            return Some(texture);
-        }
-        let (width, height, pixmap) = render_film_mark(height_px)?;
-        let image = ColorImage::from_rgba_premultiplied([width as usize, height as usize], pixmap.data());
-        if self.films.has_texture() {
-            return self.films.reuse(height_px, pass, image.into());
-        }
-        let texture = ctx.load_texture(format!("brand:film:{width}x{height}"), image, TextureOptions::LINEAR);
-        Some(self.films.adopt(height_px, texture, pass))
     }
 
     /// The application icon (the rounded bloom plate) at a logical size.
@@ -1190,8 +898,7 @@ impl BrandCache {
         }
         let (width, height, pixmap) = render_icon(size_px)?;
         let texture = to_texture(ctx, width, height, &pixmap, format!("brand:icon:{width}x{height}"));
-        self.icons
-            .insert(size_px, Cached::new(texture.clone(), pass));
+        self.icons.insert(size_px, Cached::new(texture.clone(), pass));
         Some(texture)
     }
 
@@ -1205,8 +912,7 @@ impl BrandCache {
         }
         let (width, height, pixmap) = render_tagline(width_px)?;
         let texture = to_texture(ctx, width, height, &pixmap, format!("brand:tagline:{width}x{height}"));
-        self.taglines
-            .insert(width_px, Cached::new(texture.clone(), pass));
+        self.taglines.insert(width_px, Cached::new(texture.clone(), pass));
         Some(texture)
     }
 
@@ -1232,44 +938,81 @@ impl BrandCache {
         Some(texture)
     }
 
-    /// The splash wordmark at a logical width, masked to the wipe edge and opacity.
-    pub fn splash_wordmark(
-        &mut self,
-        ctx: &Context,
-        dark: bool,
-        width_points: f32,
-        edge: f32,
-        opacity: f32,
-    ) -> Option<TextureHandle> {
-        self.prune(ctx);
-        let pass = ctx.cumulative_pass_nr();
-        let width_px = (width_points * ctx.pixels_per_point()).round().max(1.0) as u32;
-        let edge = edge.clamp(205.0, 935.0);
-        let opacity = opacity.clamp(0.0, 1.0);
-        let edge_q = (edge * 4.0).round() as u16;
-        let opacity_q = (opacity * 255.0).round() as u8;
-        let key = (dark, width_px, edge_q, opacity_q);
-        if let Some(texture) = self.wordmarks.touch(&key, pass) {
-            return Some(texture);
+    /// Reveal, separate and fly the same cached lockup from the first stroke to the sidebar.
+    pub fn paint_splash(&mut self, painter: &Painter, dark: bool, rect: Rect, raster_width: f32, frame: SplashFrame) {
+        if frame.pen <= 0.0 {
+            return;
         }
-        let ink = if dark {
-            Color32::from_rgb(0xF5, 0xF5, 0xF2)
-        } else {
-            Color32::from_rgb(0x0B, 0x0B, 0x0C)
+        let Some(texture) = self.lockup(painter.ctx(), dark, raster_width) else {
+            return;
         };
-        let word_wipe = ((edge - 205.0) / 730.0).clamp(0.0, 1.0);
-        let slide = -23.0 * (1.0 - word_wipe);
-        let (width, height, pixmap) = render_splash_wordmark(width_px, ink, edge, slide, opacity)?;
-        let image = ColorImage::from_rgba_premultiplied([width as usize, height as usize], pixmap.data());
-        if self.wordmarks.has_texture() {
-            return self.wordmarks.reuse(key, pass, image.into());
+        if frame.word_wipe >= 1.0 {
+            painter.image(
+                texture.id(),
+                rect,
+                Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            return;
         }
-        let texture = ctx.load_texture(
-            format!("brand:splash-wordmark:{width}x{height}:{dark}:{edge_q}:{opacity_q}"),
-            image,
-            TextureOptions::LINEAR,
+        let (target, _) = film_mark_target(rect);
+        let offset = vec2(
+            rect.center().x - target.x,
+            SPLASH_MARK_DY * rect.height() / LOCKUP_HEIGHT,
+        ) * frame.shift;
+        let scaled = Rect::from_min_size(
+            target + offset + (rect.min - target) * frame.mark_scale,
+            rect.size() * frame.mark_scale,
         );
-        Some(self.wordmarks.adopt(key, texture, pass))
+        let mut mesh = Mesh::with_texture(texture.id());
+        if frame.pen < 1.0 {
+            append_stroke(&mut mesh, scaled, frame.pen, painter.ctx().pixels_per_point());
+            painter.add(Shape::mesh(mesh));
+            return;
+        }
+        mesh.reserve_vertices(10);
+        mesh.reserve_triangles(6);
+        // The wipe starts in the transparent gap between the mark and the first letter.
+        let split = (WORD_EDGE_FROM - LOCKUP_LEFT) / LOCKUP_WIDTH;
+        let mark = Rect::from_min_size(scaled.min, vec2(scaled.width() * split, scaled.height()));
+        mesh.add_rect_with_uv(mark, Rect::from_min_max(Pos2::ZERO, pos2(split, 1.0)), Color32::WHITE);
+        // Follow the moving mark's right edge, so the first letters cannot cross its tail.
+        let slide = 23.0 * (1.0 - frame.word_wipe) * rect.width() / LOCKUP_WIDTH;
+        let dx = mark.right() - rect.left() - split * rect.width() - slide;
+        append_wordmark(&mut mesh, rect.translate(vec2(dx, 0.0)), frame);
+        painter.add(Shape::mesh(mesh));
+    }
+}
+
+/// A solid strip and a 32-unit soft leading edge. There is no geometry beyond the wipe,
+/// so even at the first nonzero opacity a later letter cannot flash through unmasked.
+fn append_wordmark(mesh: &mut Mesh, rect: Rect, frame: SplashFrame) {
+    if frame.word_opacity <= 0.0 {
+        return;
+    }
+    const FEATHER: f32 = 32.0;
+    let end = frame.word_edge.min(LOCKUP_LEFT + LOCKUP_WIDTH);
+    let knee = frame.word_edge - FEATHER;
+    let first = mesh.vertices.len();
+    let mid = (WORD_EDGE_FROM < knee && knee < end).then_some(knee);
+    for x in [Some(WORD_EDGE_FROM), mid, Some(end)].into_iter().flatten() {
+        let u = (x - LOCKUP_LEFT) / LOCKUP_WIDTH;
+        let alpha = frame.word_opacity * ((frame.word_edge - x) / FEATHER).clamp(0.0, 1.0);
+        let color = Color32::from_white_alpha((alpha * 255.0).round() as u8);
+        let index = mesh.vertices.len();
+        for y in [0.0, 1.0] {
+            let uv = pos2(u, y);
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: rect.lerp_inside(uv.to_vec2()),
+                uv,
+                color,
+            });
+        }
+        if index > first {
+            let i = index as u32;
+            mesh.add_triangle(i - 2, i, i - 1);
+            mesh.add_triangle(i - 1, i, i + 1);
+        }
     }
 }
 
@@ -1309,34 +1052,139 @@ mod tests {
     }
 
     #[test]
-    fn the_film_pen_ribbon_keeps_the_outline_weight() {
-        let ribbon = build_ribbon().expect("the film outline");
-        assert!(ribbon.a.len() > 80 && ribbon.b.len() > 80);
-        assert!(ribbon.total > 50.0);
-        let mut narrowest = f32::MAX;
-        let mut widest = 0.0f32;
-        for (i, j) in ribbon.steps.iter().copied() {
-            let width = (ribbon.a[i][0] - ribbon.b[j][0]).hypot(ribbon.a[i][1] - ribbon.b[j][1]);
-            narrowest = narrowest.min(width);
-            widest = widest.max(width);
+    fn blooms_preserve_the_antialiased_silhouette() {
+        let art = shapes().unwrap();
+        let (w, h, tinted) = render_mark(256).unwrap();
+        let bounds = art.mark_rect;
+        let scale = h as f32 / bounds.height();
+        let transform = Transform::from_row(scale, 0.0, 0.0, scale, -bounds.left() * scale, -bounds.top() * scale);
+        let mut mask = Pixmap::new(w, h).unwrap();
+        mask.fill_path(
+            &art.mark,
+            &solid_paint(Color::WHITE),
+            FillRule::Winding,
+            transform,
+            None,
+        );
+        let mut edges = 0;
+        for (base, pixel) in mask.pixels().iter().zip(tinted.pixels()) {
+            if (1..255).contains(&base.alpha()) {
+                edges += 1;
+            }
+            assert!(
+                base.alpha().abs_diff(pixel.alpha()) <= 1,
+                "{} vs {}",
+                base.alpha(),
+                pixel.alpha()
+            );
         }
-        assert!(narrowest < 0.2, "narrowest {narrowest}");
-        assert!(widest > 2.0, "widest {widest}");
+        assert!(edges > 256);
     }
 
     #[test]
-    fn the_film_mark_rasterises_from_the_splash_outline() {
-        let (width, height, pixmap) = render_film_mark(128).unwrap();
-        assert_eq!(height, 128);
-        assert!(width > 50 && width < 128, "film mark width {width}");
-        let colored = pixmap
-            .data()
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .filter(|pixel| pixel[3] > 128)
-            .count();
-        assert!(colored > 2_000, "film mark colored pixels: {colored}");
+    fn moving_pen_tip_has_a_device_pixel_of_antialiasing() {
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 600.0 / LOCKUP_ASPECT));
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 3.0] {
+            for step in 1..100 {
+                let mut mesh = Mesh::default();
+                append_stroke(&mut mesh, rect, step as f32 / 100.0, scale);
+                assert!(mesh.is_valid());
+                let mut edge = 0;
+                // Only count the arc following the fan centre, not the two ribbon sides.
+                let tip = mesh
+                    .vertices
+                    .windows(2)
+                    .rposition(|pair| pair[0].color == Color32::WHITE && pair[1].color == Color32::WHITE)
+                    .unwrap();
+                for pair in mesh.vertices[tip + 1..].windows(2) {
+                    if pair[1].color != Color32::TRANSPARENT {
+                        continue;
+                    }
+                    assert_eq!(pair[0].color, Color32::WHITE);
+                    let width = pair[0].pos.distance(pair[1].pos) * scale;
+                    assert!(width <= 1.001);
+                    if width > 0.99 {
+                        edge += 1;
+                    }
+                }
+                assert!(edge >= 4, "missing antialiasing at {step}% on {scale}x");
+            }
+        }
+    }
+
+    #[test]
+    fn the_last_pen_frame_covers_the_same_ink_as_the_finished_mark() {
+        for width in [320, 900] {
+            let (w, h, pixels) = render_lockup(width, Color32::WHITE).unwrap();
+            let rect = Rect::from_min_size(Pos2::ZERO, vec2(w as f32, h as f32));
+            let mut mesh = Mesh::default();
+            append_stroke(&mut mesh, rect, 0.99999, 1.0);
+            let mut coverage = vec![0.0_f32; pixels.pixels().len()];
+            for triangle in mesh.triangles() {
+                let vertices = triangle.map(|i| mesh.vertices[i as usize]);
+                let [a, b, c] = vertices.map(|v| v.pos);
+                let [aa, ab, ac] = vertices.map(|v| f32::from(v.color.a()) / 255.0);
+                let area = (b - a).rot90().dot(c - a);
+                if area.abs() < f32::EPSILON {
+                    continue;
+                }
+                let bounds = Rect::from_two_pos(a, b).union(Rect::from_two_pos(a, c));
+                for y in bounds.top() as usize..bounds.bottom().ceil() as usize {
+                    for x in bounds.left() as usize..bounds.right().ceil() as usize {
+                        let p = pos2(x as f32 + 0.5, y as f32 + 0.5);
+                        let edges = [
+                            (b - a).rot90().dot(p - a),
+                            (c - b).rot90().dot(p - b),
+                            (a - c).rot90().dot(p - c),
+                        ];
+                        if edges.iter().all(|&d| d >= 0.0) || edges.iter().all(|&d| d <= 0.0) {
+                            let mask = (edges[1] * aa + edges[2] * ab + edges[0] * ac) / area;
+                            let i = y * w as usize + x;
+                            let alpha = f32::from(pixels.pixels()[i].alpha()) / 255.0;
+                            coverage[i] += (1.0 - coverage[i]) * mask * alpha;
+                        }
+                    }
+                }
+            }
+            let split = ((WORD_EDGE_FROM - LOCKUP_LEFT) / LOCKUP_WIDTH * w as f32) as usize;
+            // Count lost fringes and extra blending at the two crossings against the
+            // original alpha, not just the bounding box or the width of the mask.
+            let mut ink = 0.0;
+            let mut error = 0.0;
+            for (i, pixel) in pixels.pixels().iter().enumerate() {
+                if i % (w as usize) >= split {
+                    assert_eq!(coverage[i], 0.0, "the pen must not expose the lettering");
+                    continue;
+                }
+                let alpha = f32::from(pixel.alpha()) / 255.0;
+                if alpha > 0.5 {
+                    assert!(coverage[i] > 0.0, "{w}px at {},{}", i % w as usize, i / w as usize);
+                }
+                ink += alpha;
+                error += (coverage[i] - alpha).abs();
+            }
+            assert!(
+                error < ink * 0.005,
+                "pen-up changed {error} of {ink} covered pixels at {w}px"
+            );
+        }
+    }
+
+    #[test]
+    fn the_film_can_split_the_lockup_without_cutting_either_outline() {
+        let art = shapes().unwrap();
+        assert!(art.mark_rect.right() < WORD_EDGE_FROM);
+        assert!(art.wordmark.compute_tight_bounds().unwrap().left() > WORD_EDGE_FROM);
+        let (width, _, pixels) = render_lockup(320, Color32::WHITE).unwrap();
+        let gap = ((WORD_EDGE_FROM - LOCKUP_LEFT) / LOCKUP_WIDTH * width as f32) as usize;
+        assert!(
+            pixels
+                .pixels()
+                .iter()
+                .skip(gap)
+                .step_by(width as usize)
+                .all(|p| p.alpha() == 0)
+        );
     }
 
     #[test]
@@ -1394,7 +1242,10 @@ mod tests {
     fn the_tagline_renders_with_barehand_bloom_colours() {
         let (width, height, pixmap) = render_tagline(563).unwrap();
         assert_eq!(width, 563);
-        assert!(TAGLINE_ALT.contains("barehand"), "the slogan names barehand: {TAGLINE_ALT}");
+        assert!(
+            TAGLINE_ALT.contains("barehand"),
+            "the slogan names barehand: {TAGLINE_ALT}"
+        );
         assert!((height as i32 - 76).abs() <= 1, "tagline height {height}");
         let data = pixmap.data();
         let colored = data.as_chunks::<4>().0.iter().filter(|p| p[3] > 128).count();
@@ -1468,5 +1319,84 @@ mod tests {
         assert!(cached_art_is_stale(10, 11 + RETAIN_PASSES));
         // A clock that moved backwards never expires anything.
         assert!(!cached_art_is_stale(100, 1));
+    }
+
+    #[test]
+    fn mark_wipe_and_flight_reuse_one_lockup_without_texture_updates() {
+        let ctx = Context::default();
+        let mut cache = BrandCache::new();
+        let art = Rect::from_min_size(Pos2::ZERO, vec2(320.0, 320.0 / LOCKUP_ASPECT));
+        let mut texture = None;
+        for ms in [
+            0.0, 300.0, 800.0, 1590.0, 1600.0, 1650.0, 1710.0, 1850.0, 2200.0, 2700.0, 3300.0, 3700.0,
+        ] {
+            let frame = crate::brand_motion::splash_frame(ms);
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                cache.paint_splash(
+                    ui.painter(),
+                    false,
+                    art * (1.0 - 0.6 * frame.flight),
+                    art.width(),
+                    frame,
+                );
+            });
+            let reuploaded = output
+                .textures_delta
+                .set
+                .iter()
+                .any(|(changed, _)| Some(*changed) == texture);
+            output.textures_delta.clear();
+            assert!(!reuploaded);
+            let mesh = output.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Mesh(mesh) => Some(mesh),
+                _ => None,
+            });
+            if frame.pen == 0.0 {
+                assert!(mesh.is_none());
+                continue;
+            }
+            let mesh = mesh.expect("visible splash");
+            if let Some(id) = texture {
+                assert_eq!(mesh.texture_id, id);
+            }
+            texture = Some(mesh.texture_id);
+            if frame.pen < 1.0 {
+                assert!(mesh.is_valid() && mesh.vertices.len() > 10);
+                if ms == 300.0 {
+                    assert!(
+                        mesh.vertices.iter().all(|v| v.uv.x < 0.05),
+                        "only the left tip should be exposed"
+                    );
+                }
+            } else if frame.word_opacity == 0.0 || frame.word_wipe == 1.0 {
+                assert_eq!(mesh.vertices.len(), 4);
+            } else {
+                assert!(mesh.vertices.len() > 4 && mesh.vertices.len() <= 10);
+            }
+        }
+    }
+
+    #[test]
+    fn partially_revealed_words_have_no_ink_ahead_of_the_soft_edge() {
+        let rect = Rect::from_min_size(pos2(LOCKUP_LEFT, LOCKUP_TOP), vec2(LOCKUP_WIDTH, LOCKUP_HEIGHT));
+        for ms in [1700.0, 1705.0, 1750.0, 1850.0, 2100.0, 2400.0, 2700.0, 3000.0] {
+            let frame = crate::brand_motion::splash_frame(ms);
+            let mut mesh = Mesh::default();
+            append_wordmark(&mut mesh, rect, frame);
+            if frame.word_opacity == 0.0 {
+                assert!(mesh.is_empty());
+                continue;
+            }
+            assert!(mesh.is_valid() && !mesh.is_empty());
+            let last = mesh.vertices.last().unwrap();
+            assert!((last.pos.x - frame.word_edge.min(rect.right())).abs() < 0.001);
+            if frame.word_edge <= rect.right() {
+                assert_eq!(last.color, Color32::TRANSPARENT);
+            }
+            for v in &mesh.vertices {
+                let expected = frame.word_opacity * ((frame.word_edge - v.pos.x) / 32.0).clamp(0.0, 1.0);
+                assert!((v.color.a() as f32 - expected * 255.0).abs() <= 1.0);
+            }
+        }
     }
 }

@@ -22,6 +22,8 @@ pub enum ProviderErrorKind {
     Server,
     /// The conversation is larger than the model's window.
     ContextLength,
+    /// The serialized request exceeds the provider's byte limit, not its token window.
+    PayloadTooLarge,
     /// The safety system refused the turn.
     Refusal,
     /// A malformed request (wrong field, unsupported parameter, ...).
@@ -89,6 +91,38 @@ impl ProviderError {
         self.retryable
     }
 
+    /// Only a pre-stream validation failure specific to the instructions layout permits
+    /// resending with top-level instructions. Generic 400s may concern the history itself.
+    pub fn rejects_developer_prefix(&self) -> bool {
+        if self.kind != ProviderErrorKind::InvalidRequest || !matches!(self.status, Some(400 | 422)) {
+            return false;
+        }
+        let detail = self.message.to_ascii_lowercase().replace(['\'', '"', '`'], "");
+        [
+            "instructions are required",
+            "instructions is required",
+            "instructions required",
+            "instructions must be provided",
+            "instructions cannot be empty",
+            "instructions must not be empty",
+            "instructions must be a non-empty",
+            "required parameter: instructions",
+            "required field: instructions",
+            "missing instructions",
+            "missing required instructions",
+            "unsupported role: developer",
+            "invalid role: developer",
+            "role does not support developer",
+            "does not support developer role",
+            "developer role not supported",
+            "developer role is not supported",
+            "role developer is not supported",
+            "role developer is not allowed",
+        ]
+        .iter()
+        .any(|s| detail.contains(s))
+    }
+
     /// Convert a transport error.
     pub fn from_http(error: HttpError) -> Self {
         let kind = match error.kind {
@@ -128,11 +162,11 @@ impl std::fmt::Display for ProviderError {
 
 impl std::error::Error for ProviderError {}
 
-fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+pub(crate) fn retry_after(headers: &[(String, String)]) -> Option<Duration> {
     headers
         .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(name))
-        .map(|(_, value)| value.as_str())
+        .find(|(key, _)| key.eq_ignore_ascii_case("retry-after"))
+        .and_then(|(_, value)| parse_retry_after(value, now_secs()))
 }
 
 /// Error codes a retry cannot fix. The list follows the reference's non-retryable codes: a
@@ -169,8 +203,7 @@ fn is_terminal_code(code: &str) -> bool {
 }
 
 /// Classify a non-2xx HTTP response.
-pub(crate) fn from_http_status(status: u16, headers: &[(String, String)], body: &[u8]) -> ProviderError {
-    let retry_after = header_value(headers, "retry-after").and_then(|value| parse_retry_after(value, now_secs()));
+pub(crate) fn from_http_status(status: u16, retry_after: Option<Duration>, body: &[u8]) -> ProviderError {
     let (code, message) = extract_error(body);
     let combined = format!("{code} {message}").to_ascii_lowercase();
     let terminal = is_terminal_code(&code);
@@ -194,8 +227,8 @@ pub(crate) fn from_http_status(status: u16, headers: &[(String, String)], body: 
         ProviderErrorKind::NotFound
     } else if status >= 500 {
         ProviderErrorKind::Server
-    } else if context_overflow(&combined) {
-        ProviderErrorKind::ContextLength
+    } else if let Some(kind) = request_size_error(&combined, status == 413) {
+        kind
     } else if refusal_text(&combined) {
         ProviderErrorKind::Refusal
     } else if status == 400 || status == 422 {
@@ -250,8 +283,8 @@ pub(crate) fn from_stream_error(
         || combined.contains("permission")
     {
         ProviderErrorKind::Auth
-    } else if context_overflow(&combined) {
-        ProviderErrorKind::ContextLength
+    } else if let Some(kind) = request_size_error(&combined, false) {
+        kind
     } else if refusal_text(&combined) || combined.contains("content_policy") {
         ProviderErrorKind::Refusal
     } else if combined.contains("not_found") || combined.contains("not found") {
@@ -295,20 +328,40 @@ pub(crate) fn from_stream_error(
 
 use barehand_core::models::ApiStyle;
 
-pub(crate) fn context_overflow(combined_lowercase: &str) -> bool {
-    [
+/// A gateway may mention the context window merely to distinguish it from a byte cap.
+/// Only explicit token errors take precedence over HTTP 413 or a request-size code.
+fn request_size_error(detail: &str, http_413: bool) -> Option<ProviderErrorKind> {
+    let mentions = |terms: &[&str]| terms.iter().any(|term| detail.contains(term));
+    let payload = http_413 || mentions(&["request_too_large", "payload too large", "request entity too large"]);
+    let token_limit = mentions(&[
         "context_length_exceeded",
-        "context length",
-        "context window",
+        "context_window_exceeded",
         "maximum context",
         "too many tokens",
         "prompt is too long",
-        "input is too long",
-        "request_too_large",
-        "exceeds the model's maximum",
-    ]
-    .iter()
-    .any(|pattern| combined_lowercase.contains(pattern))
+        "prompt too long",
+        "maximum prompt length",
+        "prompt token limit exceeded",
+        "exceeded model token limit",
+        "reduce the length of the messages",
+        "exceeds the available context size",
+        "exceeded the model's context size",
+    ]) || detail
+        .split_once("input token count")
+        .is_some_and(|(_, tail)| tail.contains("exceeds"))
+        || ["context length", "context window"].iter().any(|term| {
+            detail.split_once(term).is_some_and(|(before, after)| {
+                !payload
+                    || after.contains("exceed")
+                    || before.ends_with("exceeds the ")
+                    || before.ends_with("exceeds the model's ")
+            })
+        })
+        || (!payload && mentions(&["input is too long", "exceeds the model's maximum"]));
+    if token_limit && !mentions(&["rate limit", "rate_limit", "too many requests", "throttl"]) {
+        return Some(ProviderErrorKind::ContextLength);
+    }
+    payload.then_some(ProviderErrorKind::PayloadTooLarge)
 }
 
 pub(crate) fn refusal_text(combined_lowercase: &str) -> bool {
@@ -339,7 +392,13 @@ pub(crate) fn image_input_error(combined_lowercase: &str) -> bool {
 
 fn extract_error(body: &[u8]) -> (String, String) {
     if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) {
-        let (code, message) = error_fields_from_value(&value);
+        let (code, mut message) = error_fields_from_value(&value);
+        if code == "missing_required_parameter"
+            && value.pointer("/error/param").and_then(|v| v.as_str()) == Some("instructions")
+            && !message.contains("instructions")
+        {
+            message = format!("Missing required parameter: instructions. {message}");
+        }
         if !message.trim().is_empty() || !code.trim().is_empty() {
             return (code, message);
         }
@@ -428,6 +487,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_layout_rejections_allow_responses_fallback() {
+        for status in [400, 422] {
+            for body in [
+                r#"{"detail":"Instructions are required"}"#,
+                r#"{"error":{"code":"missing_required_parameter","param":"instructions"}}"#,
+                r#"{"error":{"message":"input[0].role does not support 'developer'"}}"#,
+                "Unsupported role: 'developer'",
+                "Missing required parameter: 'instructions'.",
+            ] {
+                assert!(from_http_status(status, None, body.as_bytes()).rejects_developer_prefix());
+            }
+            for body in [
+                "invalid tool call",
+                "required parameter: model",
+                "invalid image",
+                "unsupported role: assistant",
+                "missing tool result; see tool instructions",
+                "invalid role: assistant; allowed roles: user, developer",
+            ] {
+                assert!(!from_http_status(status, None, body.as_bytes()).rejects_developer_prefix());
+            }
+        }
+        for status in [401, 403, 429, 500] {
+            assert!(!from_http_status(status, None, b"instructions required").rejects_developer_prefix());
+        }
+        assert!(
+            !ProviderError::new(ProviderErrorKind::InvalidRequest, "instructions required").rejects_developer_prefix()
+        );
+    }
+
+    #[test]
     fn transport_failures_map_to_the_right_provider_classification() {
         // kind -> (provider kind, retryable, connection failure)
         let cases = [
@@ -465,14 +555,14 @@ mod tests {
     fn classification_reads_openai_and_anthropic_error_shapes() {
         let e = from_http_status(
             400,
-            &[],
+            None,
             br#"{"error":{"message":"This model's maximum context length is 128000 tokens.","type":"invalid_request_error","code":"context_length_exceeded"}}"#,
         );
         assert_eq!(e.kind, ProviderErrorKind::ContextLength);
         assert!(!e.is_retryable());
         let e = from_http_status(
             429,
-            &[("retry-after".into(), "7".into())],
+            retry_after(&[("retry-after".into(), "7".into())]),
             br#"{"error":{"message":"slow down"}}"#,
         );
         assert_eq!(e.kind, ProviderErrorKind::RateLimit);
@@ -480,19 +570,50 @@ mod tests {
         assert!(e.is_retryable());
         let e = from_http_status(
             529,
-            &[],
+            None,
             br#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
         );
         assert_eq!(e.kind, ProviderErrorKind::Overloaded);
         assert!(e.is_retryable());
-        let e = from_http_status(401, &[], br#"{"error":{"message":"Incorrect API key provided"}}"#);
+        let e = from_http_status(401, None, br#"{"error":{"message":"Incorrect API key provided"}}"#);
         assert_eq!(e.kind, ProviderErrorKind::Auth);
         assert!(!e.is_retryable());
     }
 
     #[test]
+    fn payload_rejections_are_not_token_overflows_or_retryable_stream_errors() {
+        for body in [
+            "Request Entity Too Large",
+            "Payload too large (independent of context window)",
+            "Request exceeds 20 MB, independent of the context window limit",
+            r#"{"error":{"type":"request_too_large","message":"Request exceeds the model's maximum upload size"}}"#,
+            "Rate limit: too many tokens per minute",
+            "",
+        ] {
+            let error = from_http_status(413, Some(Duration::from_secs(1)), body.as_bytes());
+            assert_eq!(error.kind, ProviderErrorKind::PayloadTooLarge, "{body}");
+            assert!(!error.is_retryable());
+        }
+        for body in [
+            "Copilot prompt token limit exceeded (205,000 > 200,000 tokens).",
+            r#"{"error":{"code":"context_length_exceeded"}}"#,
+            "prompt is too long",
+            "Input token count (205000) exceeds 200000",
+            "Context window limit exceeded",
+        ] {
+            let error = from_http_status(413, None, body.as_bytes());
+            assert_eq!(error.kind, ProviderErrorKind::ContextLength, "{body}");
+            assert!(!error.is_retryable());
+        }
+        let payload = serde_json::json!({"error":{"code":"request_too_large"}});
+        let error = from_stream_error(ApiStyle::Responses, None, &payload);
+        assert_eq!(error.kind, ProviderErrorKind::PayloadTooLarge);
+        assert!(!error.is_retryable());
+    }
+
+    #[test]
     fn a_non_json_body_is_still_a_message() {
-        let e = from_http_status(502, &[], b"<html><body>Bad gateway\x1b[31m</body></html>");
+        let e = from_http_status(502, None, b"<html><body>Bad gateway\x1b[31m</body></html>");
         assert_eq!(e.kind, ProviderErrorKind::Server);
         assert!(e.message.contains("Bad gateway"));
         assert!(!e.message.contains('\x1b'));
@@ -501,7 +622,11 @@ mod tests {
     #[test]
     fn redirects_are_never_retried_or_followed() {
         for status in [301, 302, 303, 307, 308] {
-            let e = from_http_status(status, &[("location".into(), "https://elsewhere.invalid".into())], b"");
+            let e = from_http_status(
+                status,
+                retry_after(&[("location".into(), "https://elsewhere.invalid".into())]),
+                b"",
+            );
             assert_eq!(e.kind, ProviderErrorKind::InvalidRequest);
             assert!(!e.is_retryable());
             assert_eq!(e.status, Some(status));

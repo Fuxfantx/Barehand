@@ -1,5 +1,6 @@
 //! Transcript items to each provider's message shapes.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
@@ -97,14 +98,9 @@ pub(crate) fn parts_of_with(item: &Value, input_type: InputType) -> Vec<Part<'_>
     }
 }
 
-/// Join the text of a content array with `\n`; a string content is returned unchanged.
-pub(crate) fn text_only(item: &Value) -> String {
-    transcript::text_of(item)
-}
-
-fn output_text(value: &Value) -> String {
+fn output_text(value: &Value) -> Cow<'_, str> {
     match value {
-        Value::String(text) => text.clone(),
+        Value::String(text) => Cow::Borrowed(text),
         Value::Array(parts) => {
             let mut out = String::new();
             let mut first = true;
@@ -121,9 +117,9 @@ fn output_text(value: &Value) -> String {
                     out.push_str(text);
                 }
             }
-            out
+            Cow::Owned(out)
         }
-        other => other.to_string(),
+        other => Cow::Owned(other.to_string()),
     }
 }
 
@@ -138,46 +134,35 @@ fn parse_arguments(raw: &Value) -> Value {
     }
 }
 
-fn argument_string(raw: &Value) -> String {
+fn argument_string(raw: &Value) -> Cow<'_, str> {
     match raw {
-        Value::String(text) => text.clone(),
-        Value::Null => "{}".into(),
-        other => other.to_string(),
+        Value::String(text) => Cow::Borrowed(text),
+        Value::Null => Cow::Borrowed("{}"),
+        other => Cow::Owned(other.to_string()),
     }
 }
 
 /// Request-local short ids: the transcript keeps its own tool-call ids, but provider requests use
 /// `c1`, `c2`, ... Outputs find their short id through their own `call_id`; there is no positional
 /// pairing.
-fn tool_ids(items: &[Value]) -> Vec<Option<String>> {
-    let mut ids = vec![None; items.len()];
+fn tool_ids(items: &[Value]) -> HashMap<&str, String> {
     let mut short_ids: HashMap<&str, String> = HashMap::new();
-    let mut next = 1u64;
     for item in items {
         if item.get("type").and_then(Value::as_str) == Some("function_call")
             && let Some(call_id) = item.get("call_id").and_then(Value::as_str)
         {
-            short_ids.entry(call_id).or_insert_with(|| short_call_id(&mut next));
+            let next = short_ids.len() + 1;
+            short_ids.entry(call_id).or_insert_with(|| format!("c{next}"));
         }
     }
-    for (index, item) in items.iter().enumerate() {
-        if matches!(
-            item.get("type").and_then(Value::as_str),
-            Some("function_call" | "function_call_output")
-        ) {
-            ids[index] = item
-                .get("call_id")
-                .and_then(Value::as_str)
-                .and_then(|call_id| short_ids.get(call_id).cloned());
-        }
-    }
-    ids
+    short_ids
 }
 
-fn short_call_id(next: &mut u64) -> String {
-    let id = format!("c{}", *next);
-    *next = next.saturating_add(1);
-    id
+fn short_call_id<'a>(ids: &'a HashMap<&str, String>, item: &Value) -> &'a str {
+    item.get("call_id")
+        .and_then(Value::as_str)
+        .and_then(|id| ids.get(id))
+        .map_or("", String::as_str)
 }
 
 fn chat_user_content(parts: &[Part<'_>]) -> Value {
@@ -195,8 +180,12 @@ fn chat_user_content(parts: &[Part<'_>]) -> Value {
     for part in parts {
         match part {
             Part::Text(text) => content.push(json!({"type": "text", "text": text})),
-            Part::Image { url, .. } => {
-                content.push(json!({"type": "image_url", "image_url": {"url": url}}));
+            Part::Image { url, detail } => {
+                let detail = match *detail {
+                    "low" | "high" => *detail,
+                    _ => "auto",
+                };
+                content.push(json!({"type": "image_url", "image_url": {"url": url, "detail": detail}}));
             }
             Part::Audio {
                 url,
@@ -322,7 +311,7 @@ fn anthropic_parts(parts: &[Part<'_>]) -> Vec<Value> {
                 } else {
                     out.push(json!({
                         "type": "text",
-                        "text": "[harness] image not sent: only data: image URLs are supported"
+                        "text": format!("{} Image not sent: only data: image URLs are supported", transcript::NOTE_PREFIX)
                     }));
                 }
             }
@@ -337,7 +326,7 @@ fn anthropic_parts(parts: &[Part<'_>]) -> Vec<Value> {
     out
 }
 
-/// Chat Completions messages, excluding the main system prompt (which the builder prepends).
+/// Chat Completions messages, including the combined system prompt.
 ///
 /// The mapping follows FreeHand's wire behaviour: a developer/harness note becomes user text,
 /// function calls are grouped into the preceding assistant message, and tool outputs are `tool`
@@ -349,9 +338,14 @@ pub(crate) fn chat_messages(items: &[Value]) -> Vec<Value> {
 
 /// Chat Completions messages for a model with the given input tier.
 pub(crate) fn chat_messages_with(items: &[Value], input_type: InputType) -> Vec<Value> {
-    let mut out: Vec<Value> = Vec::new();
+    let mut out = Vec::with_capacity(items.len());
+    if let Some(system) = transcript::all_system_text(items) {
+        let mut message = json!({"role":"system"});
+        message["content"] = Value::String(system);
+        out.push(message);
+    }
     let ids = tool_ids(items);
-    for (index, item) in items.iter().enumerate() {
+    for item in items {
         let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
         match kind {
             "message" => {
@@ -359,7 +353,7 @@ pub(crate) fn chat_messages_with(items: &[Value], input_type: InputType) -> Vec<
                 match role {
                     "system" => {}
                     "developer" => {
-                        out.push(json!({"role": "user", "content": text_only(item)}));
+                        out.push(json!({"role": "user", "content": transcript::message_text(item)}));
                     }
                     "user" => {
                         let parts = parts_of_with(item, input_type);
@@ -368,7 +362,7 @@ pub(crate) fn chat_messages_with(items: &[Value], input_type: InputType) -> Vec<
                         out.push(message);
                     }
                     "assistant" => {
-                        let text = text_only(item);
+                        let text = transcript::message_text(item);
                         if !text.is_empty() {
                             out.push(json!({"role": "assistant", "content": text}));
                         }
@@ -378,7 +372,7 @@ pub(crate) fn chat_messages_with(items: &[Value], input_type: InputType) -> Vec<
             }
             "function_call" => {
                 let call = json!({
-                    "id": ids[index].as_deref().unwrap_or(""),
+                    "id": short_call_id(&ids, item),
                     "type": "function",
                     "function": {
                         "name": item.get("name").and_then(Value::as_str).unwrap_or("shell"),
@@ -405,7 +399,7 @@ pub(crate) fn chat_messages_with(items: &[Value], input_type: InputType) -> Vec<
             "function_call_output" => {
                 out.push(json!({
                     "role": "tool",
-                    "tool_call_id": ids[index].as_deref().unwrap_or(""),
+                    "tool_call_id": short_call_id(&ids, item),
                     "content": output_text(item.get("output").unwrap_or(&Value::Null)),
                 }));
             }
@@ -415,31 +409,27 @@ pub(crate) fn chat_messages_with(items: &[Value], input_type: InputType) -> Vec<
     out
 }
 
-/// Responses API `input` items. The main system prompt is passed as `instructions` and system items
-/// here are skipped; developer notes keep their developer role.
+/// Responses input without a fixed prefix.
 #[cfg(test)]
 pub(crate) fn responses_input(items: &[Value]) -> Vec<Value> {
-    responses_input_with(items, InputType::Full)
+    responses_input_with(items, InputType::Full, None)
 }
 
 /// Responses API `input` items for a model with the given input tier.
-pub(crate) fn responses_input_with(items: &[Value], input_type: InputType) -> Vec<Value> {
-    let mut out = Vec::new();
+pub(crate) fn responses_input_with(items: &[Value], input_type: InputType, prefix: Option<String>) -> Vec<Value> {
+    let mut out = Vec::with_capacity(items.len());
+    if let Some(text) = prefix {
+        out.push(transcript::developer_note(&text));
+    }
     let ids = tool_ids(items);
-    for (index, item) in items.iter().enumerate() {
+    for item in items {
         let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
         match kind {
             "message" => {
                 let role = item.get("role").and_then(Value::as_str).unwrap_or("");
                 match role {
                     "system" => {}
-                    "developer" => {
-                        out.push(json!({
-                            "type": "message",
-                            "role": "developer",
-                            "content": [{"type": "input_text", "text": text_only(item)}]
-                        }));
-                    }
+                    "developer" => out.push(transcript::developer_note(&transcript::message_text(item))),
                     "user" => {
                         let parts = responses_parts(&parts_of_with(item, input_type));
                         if !parts.is_empty() {
@@ -449,7 +439,7 @@ pub(crate) fn responses_input_with(items: &[Value], input_type: InputType) -> Ve
                         }
                     }
                     "assistant" => {
-                        let text = text_only(item);
+                        let text = transcript::message_text(item);
                         if !text.is_empty() {
                             let mut message = json!({
                                 "type": "message",
@@ -474,7 +464,7 @@ pub(crate) fn responses_input_with(items: &[Value], input_type: InputType) -> Ve
                 let name = item.get("name").and_then(Value::as_str).unwrap_or("shell");
                 let mut call = json!({
                     "type": "function_call",
-                    "call_id": ids[index].as_deref().unwrap_or(""),
+                    "call_id": short_call_id(&ids, item),
                     "name": name,
                     "arguments": argument_string(item.get("arguments").unwrap_or(&Value::Null)),
                 });
@@ -496,7 +486,7 @@ pub(crate) fn responses_input_with(items: &[Value], input_type: InputType) -> Ve
             "function_call_output" => {
                 out.push(json!({
                     "type": "function_call_output",
-                    "call_id": ids[index].as_deref().unwrap_or(""),
+                    "call_id": short_call_id(&ids, item),
                     "output": output_text(item.get("output").unwrap_or(&Value::Null)),
                 }));
             }
@@ -533,19 +523,21 @@ pub(crate) fn anthropic_messages(items: &[Value]) -> Vec<Value> {
 pub(crate) fn anthropic_messages_with(items: &[Value], input_type: InputType) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     let ids = tool_ids(items);
-    for (index, item) in items.iter().enumerate() {
+    for item in items {
         let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
         match kind {
             "message" => {
                 let role = item.get("role").and_then(Value::as_str).unwrap_or("");
                 match role {
                     "system" => {}
-                    "developer" => {
-                        push_message(&mut out, "user", vec![json!({"type": "text", "text": text_only(item)})])
-                    }
+                    "developer" => push_message(
+                        &mut out,
+                        "user",
+                        vec![json!({"type": "text", "text": transcript::message_text(item)})],
+                    ),
                     "user" => push_message(&mut out, "user", anthropic_parts(&parts_of_with(item, input_type))),
                     "assistant" => {
-                        let text = text_only(item);
+                        let text = transcript::message_text(item);
                         if !text.is_empty() {
                             push_message(&mut out, "assistant", vec![json!({"type": "text", "text": text})]);
                         }
@@ -554,18 +546,18 @@ pub(crate) fn anthropic_messages_with(items: &[Value], input_type: InputType) ->
                 }
             }
             "function_call" => {
-                let block = json!({
+                let mut block = json!({
                     "type": "tool_use",
-                    "id": ids[index].as_deref().unwrap_or(""),
+                    "id": short_call_id(&ids, item),
                     "name": item.get("name").and_then(Value::as_str).unwrap_or("shell"),
-                    "input": parse_arguments(item.get("arguments").unwrap_or(&Value::Null)),
                 });
+                block["input"] = parse_arguments(item.get("arguments").unwrap_or(&Value::Null));
                 push_message(&mut out, "assistant", vec![block]);
             }
             "function_call_output" => {
                 let block = json!({
                     "type": "tool_result",
-                    "tool_use_id": ids[index].as_deref().unwrap_or(""),
+                    "tool_use_id": short_call_id(&ids, item),
                     "content": output_text(item.get("output").unwrap_or(&Value::Null)),
                 });
                 push_message(&mut out, "user", vec![block]);
@@ -747,7 +739,7 @@ mod tests {
     #[test]
     fn chat_groups_tool_calls_into_the_assistant_message() {
         let items = vec![
-            transcript::developer_note("[harness] turn 1"),
+            transcript::developer_note("[BH] turn 1"),
             user_message("hi", &[]),
             assistant_message("checking"),
             function_call("server-call-1", "shell", r#"{"command":"echo hi"}"#),
@@ -756,7 +748,7 @@ mod tests {
             function_call_output("server-call-1", "hi"),
         ];
         let messages = chat_messages(&items);
-        assert_eq!(messages[0], json!({"role":"user","content":"[harness] turn 1"}));
+        assert_eq!(messages[0], json!({"role":"user","content":"[BH] turn 1"}));
         assert_eq!(messages[1]["role"], "user");
         assert_eq!(messages[2]["role"], "assistant");
         assert_eq!(messages[2]["tool_calls"].as_array().unwrap().len(), 2);
@@ -775,6 +767,7 @@ mod tests {
         let chat = chat_messages(&items);
         assert_eq!(chat[0]["content"][1]["type"], "image_url");
         assert_eq!(chat[0]["content"][1]["image_url"]["url"], url);
+        assert_eq!(chat[0]["content"][1]["image_url"]["detail"], "high");
         let responses = responses_input(&items);
         assert_eq!(responses[0]["content"][1]["detail"], "high");
         let anthropic = anthropic_messages(&items);
@@ -958,7 +951,7 @@ mod tests {
         ]);
         assert_eq!(output_text(&content), "\none\ntwo");
         let item = json!({"content": content});
-        assert_eq!(output_text(&item["content"]), text_only(&item));
+        assert_eq!(output_text(&item["content"]), transcript::message_text(&item));
     }
 
     #[test]
@@ -995,6 +988,6 @@ mod tests {
         let anthropic = anthropic_messages(&items);
         assert_eq!(anthropic.len(), 40_000);
         assert_eq!(anthropic[39_999]["content"][0]["text"], "answer 19999");
-        assert_eq!(text_only(&items[39_999]), "answer 19999");
+        assert_eq!(transcript::message_text(&items[39_999]), "answer 19999");
     }
 }

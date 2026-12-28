@@ -103,7 +103,10 @@ impl std::fmt::Display for LeaseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::CapReached { limit, active } => {
-                write!(f, "the headless instance limit is reached ({active} of {limit} running)")
+                write!(
+                    f,
+                    "the headless instance limit is reached ({active} of {limit} running)"
+                )
             }
             Self::State(message) => write!(f, "the headless instance registry is unavailable: {message}"),
             Self::Lock(message) => write!(f, "the headless instance lock is unavailable: {message}"),
@@ -132,7 +135,9 @@ impl DelegateLease {
     pub fn update_progress(&mut self, progress: DelegateProgress) -> Result<bool, LeaseError> {
         let progress = progress.bounded();
         if self.entry.progress.as_ref() == Some(&progress)
-            || self.last_progress_write.is_some_and(|last| last.elapsed() < Duration::from_millis(500))
+            || self
+                .last_progress_write
+                .is_some_and(|last| last.elapsed() < Duration::from_millis(500))
         {
             return Ok(false);
         }
@@ -158,6 +163,9 @@ impl Drop for DelegateLease {
         self.released = true;
         let _ = with_mutex(|| {
             let mut entries = read_entries(&self.registry);
+            if !entries.iter().any(|entry| entry.nonce == self.entry.nonce) {
+                return Ok(());
+            }
             entries.retain(|entry| entry.nonce != self.entry.nonce);
             write_entries(&self.registry, &entries)
         });
@@ -216,20 +224,35 @@ fn self_identity() -> Result<(u32, u64), LeaseError> {
     Ok((pid, created))
 }
 
-fn is_live(entry: &Entry) -> bool {
+fn process_state(pid: u32) -> Option<(bool, u64)> {
     // SAFETY: OpenProcess takes a PID and returns an owned handle or an error.
-    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, entry.pid) }) else {
-        return false;
+    let handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(handle) => handle,
+        Err(error) if error.code() == windows::Win32::Foundation::ERROR_INVALID_PARAMETER.to_hresult() => {
+            return Some((false, 0));
+        }
+        Err(_) => return None,
     };
     let mut code = 0u32;
     // SAFETY: handle is live and code is a valid out-parameter.
-    let active = unsafe { GetExitCodeProcess(handle, &mut code) }.is_ok() && code == 259;
+    let status = unsafe { GetExitCodeProcess(handle, &mut code) };
     let created = creation_time(handle);
     // SAFETY: the handle was opened by OpenProcess and is closed once here.
     unsafe {
         let _ = CloseHandle(handle);
     }
-    active && created == Some(entry.created)
+    status.ok()?;
+    Some((code == 259, created?))
+}
+
+fn is_live(entry: &Entry) -> bool {
+    process_state(entry.pid) == Some((true, entry.created))
+}
+
+/// A reused PID can delay cleanup. Never infer that a live worker is stale from a directory's
+/// creation time: Windows can preserve that timestamp when a name is reused.
+pub fn temporary_owner_gone(pid: u32) -> bool {
+    pid != 0 && matches!(process_state(pid), Some((false, _)))
 }
 
 fn registry_path(paths: &Paths) -> PathBuf {
@@ -238,11 +261,13 @@ fn registry_path(paths: &Paths) -> PathBuf {
 
 fn read_raw_entries(path: &Path) -> Vec<Entry> {
     // Hard bound even a corrupted/manually edited registry. Normal cap: at most 256 small rows.
-    let Ok(file) = std::fs::File::open(path) else { return Vec::new() };
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
     let mut bytes = Vec::new();
-    if file.take(4 * 1024 * 1024 + 1).read_to_end(&mut bytes).is_err()
-        || bytes.len() > 4 * 1024 * 1024
-    { return Vec::new(); }
+    if file.take(4 * 1024 * 1024 + 1).read_to_end(&mut bytes).is_err() || bytes.len() > 4 * 1024 * 1024 {
+        return Vec::new();
+    }
     serde_json::from_slice::<Vec<Entry>>(&bytes).unwrap_or_default()
 }
 
@@ -256,22 +281,32 @@ fn read_entries(path: &Path) -> Vec<Entry> {
 /// reused PIDs are removed on disk; a live process waiting on a congested network never expires.
 pub fn active_delegates(paths: &Paths) -> Result<Vec<ActiveDelegate>, LeaseError> {
     let registry = registry_path(paths);
-    if !registry.exists() { return Ok(Vec::new()); }
+    // An empty registry is `[]` with an optional newline. In the idle case
+    // avoid taking the cross-process mutex and reopening it once per second.
+    if !std::fs::metadata(&registry).is_ok_and(|info| info.len() > 3) {
+        return Ok(Vec::new());
+    }
     with_mutex(|| {
         let mut entries = read_raw_entries(&registry);
         let before = entries.len();
         entries.retain(is_live);
-        if entries.len() != before { write_entries(&registry, &entries)?; }
-        Ok(entries.into_iter().map(|entry| ActiveDelegate {
-            id: bounded_text(&entry.nonce, 160), pid: entry.pid, started: entry.started,
-            progress: entry.progress.unwrap_or_default().bounded(),
-        }).collect())
+        if entries.len() != before {
+            write_entries(&registry, &entries)?;
+        }
+        Ok(entries
+            .into_iter()
+            .map(|entry| ActiveDelegate {
+                id: bounded_text(&entry.nonce, 160),
+                pid: entry.pid,
+                started: entry.started,
+                progress: entry.progress.unwrap_or_default().bounded(),
+            })
+            .collect())
     })
 }
 
 fn write_entries(path: &Path, entries: &[Entry]) -> Result<(), LeaseError> {
-    let mut text = serde_json::to_string_pretty(entries)
-        .map_err(|error| LeaseError::State(error.to_string()))?;
+    let mut text = serde_json::to_string_pretty(entries).map_err(|error| LeaseError::State(error.to_string()))?;
     text.push('\n');
     atomic_write(path, text.as_bytes()).map_err(|error| LeaseError::State(error.to_string()))
 }
@@ -291,32 +326,28 @@ pub fn acquire(paths: &Paths, limit: u32) -> Result<DelegateLease, LeaseError> {
             return Err(LeaseError::CapReached { limit, active });
         }
         let (pid, created) = self_identity()?;
+        static NONCE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let counter = NONCE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nonce = format!(
-            "{}-{}-{}",
-            pid,
+            "{pid}-{}-{counter}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0),
-            barehand_core::time::now_unix() as u64
         );
-        entries.push(Entry {
+        let started = barehand_core::time::now_unix();
+        let entry = Entry {
             pid,
             created,
-            nonce: nonce.clone(),
-            started: barehand_core::time::now_unix(),
+            nonce,
+            started,
             progress: None,
-        });
+        };
+        entries.push(entry.clone());
         write_entries(&registry, &entries)?;
         Ok(DelegateLease {
             registry: registry.clone(),
-            entry: Entry {
-                pid,
-                created,
-                nonce,
-                started: 0.0,
-                progress: None,
-            },
+            entry,
             released: false,
             last_progress_write: None,
         })
@@ -342,8 +373,10 @@ mod tests {
         let paths = root();
         let mut lease = acquire(&paths, 2).unwrap();
         let progress = DelegateProgress {
-            transcript: "C:/external/transcript.json".into(), model: "provider/model".into(),
-            tool_description: "x\n".repeat(1000), phase: DelegatePhase::Tool,
+            transcript: "C:/external/transcript.json".into(),
+            model: "provider/model".into(),
+            tool_description: "x\n".repeat(1000),
+            phase: DelegatePhase::Tool,
             ..DelegateProgress::default()
         };
         assert!(lease.update_progress(progress.clone()).unwrap());
@@ -352,7 +385,11 @@ mod tests {
         assert_eq!(active[0].progress.tool_description.len(), 240);
         assert!(!active[0].progress.tool_description.contains('\n'));
         let before = std::fs::read(registry_path(&paths)).unwrap();
-        let retry = DelegateProgress { phase: DelegatePhase::Retrying, retry: 3, ..progress };
+        let retry = DelegateProgress {
+            phase: DelegatePhase::Retrying,
+            retry: 3,
+            ..progress
+        };
         assert!(!lease.update_progress(retry.clone()).unwrap());
         assert_eq!(std::fs::read(registry_path(&paths)).unwrap(), before);
         lease.last_progress_write = Some(Instant::now() - Duration::from_secs(1));
@@ -370,8 +407,20 @@ mod tests {
         std::fs::create_dir_all(paths.root()).unwrap();
         let (pid, created) = self_identity().unwrap();
         let entries = vec![
-            Entry { pid, created, nonce: "live".into(), started: 1.0, progress: None },
-            Entry { pid, created: created + 1, nonce: "reused".into(), started: 1.0, progress: None },
+            Entry {
+                pid,
+                created,
+                nonce: "live".into(),
+                started: 1.0,
+                progress: None,
+            },
+            Entry {
+                pid,
+                created: created + 1,
+                nonce: "reused".into(),
+                started: 1.0,
+                progress: None,
+            },
         ];
         write_entries(&registry_path(&paths), &entries).unwrap();
         let active = active_delegates(&paths).unwrap();

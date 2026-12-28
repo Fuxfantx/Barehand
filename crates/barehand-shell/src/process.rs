@@ -39,15 +39,7 @@ impl JobChild {
         limit: usize,
     ) -> io::Result<Output> {
         let start = Instant::now();
-        let remaining = || {
-            if cancel.is_cancelled() {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
-            }
-            timeout
-                .checked_sub(start.elapsed())
-                .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))
-        };
-        remaining()?;
+        remaining(start, timeout, cancel)?;
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -55,36 +47,15 @@ impl JobChild {
         let mut owner = Self::spawn(command)?;
         let out = owner.child.stdout.take().expect("piped stdout");
         let err = owner.child.stderr.take().expect("piped stderr");
-        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-        let mut scratch = [0; 4096];
-        let mut total = 0u64;
-        loop {
-            let wait = remaining()?;
-            let status = owner.child.try_wait()?;
-            let mut progress = false;
-            for (handle, bytes) in [(out.as_raw_handle(), &mut stdout), (err.as_raw_handle(), &mut stderr)] {
-                let (_, consumed) = super::run::drain_available(
-                    HANDLE(handle),
-                    &mut scratch,
-                    &mut |chunk| {
-                        if chunk.len() <= limit - bytes.len() {
-                            bytes.extend_from_slice(chunk);
-                        }
-                    },
-                    &mut total,
-                );
-                if total > limit as u64 {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "helper output too large"));
-                }
-                progress |= consumed;
-            }
-            if !progress {
-                if let Some(status) = status {
-                    return Ok(Output { status, stdout, stderr });
-                }
-                cancel.wait_timeout(wait.min(Duration::from_millis(25)));
-            }
-        }
+        drain_capture(
+            &mut owner.child,
+            HANDLE(out.as_raw_handle()),
+            HANDLE(err.as_raw_handle()),
+            cancel,
+            timeout,
+            limit,
+            start,
+        )
     }
 
     /// Start a hidden child with the supplied Command's arguments, environment and streams.
@@ -146,6 +117,69 @@ impl Drop for JobChild {
     }
 }
 
+fn remaining(start: Instant, timeout: Duration, cancel: &barehand_core::CancelToken) -> io::Result<Duration> {
+    if cancel.is_cancelled() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+    }
+    timeout
+        .checked_sub(start.elapsed())
+        .filter(|duration| !duration.is_zero())
+        .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))
+}
+
+fn drain_capture(
+    child: &mut Child,
+    out: HANDLE,
+    err: HANDLE,
+    cancel: &barehand_core::CancelToken,
+    timeout: Duration,
+    limit: usize,
+    start: Instant,
+) -> io::Result<Output> {
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let mut scratch = [0; 4096];
+    let mut total = 0u64;
+    let mut exit_status = None;
+    let mut budget_left = limit;
+    loop {
+        remaining(start, timeout, cancel)?;
+        if exit_status.is_none() {
+            exit_status = child.try_wait()?;
+        }
+        let mut progress = false;
+        let mut pipe_open = false;
+        for (handle, bytes) in [(out, &mut stdout), (err, &mut stderr)] {
+            let (open, consumed) = super::run::drain_available(
+                handle,
+                &mut scratch,
+                &mut |chunk| {
+                    let take = chunk.len().min(budget_left);
+                    bytes.extend_from_slice(&chunk[..take]);
+                    budget_left -= take;
+                },
+                &mut total,
+                || cancel.is_cancelled() || start.elapsed() >= timeout,
+            );
+            pipe_open |= open;
+            if total > limit as u64 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "helper output too large"));
+            }
+            progress |= consumed;
+        }
+        let wait = remaining(start, timeout, cancel)?;
+        // Collect all buffered root output, without waiting on a surviving writer.
+        // A deadline or byte limit during a drain must not return partial success.
+        if let Some(status) = exit_status
+            && (!progress || !pipe_open)
+        {
+            return Ok(Output { status, stdout, stderr });
+        }
+        if !progress {
+            cancel.wait_timeout(wait.min(Duration::from_millis(10)));
+        }
+    }
+}
+
 fn win32_error(error: windows::core::Error) -> io::Error {
     io::Error::from_raw_os_error((error.code().0 as u32 & 0xffff) as i32)
 }
@@ -154,6 +188,17 @@ fn win32_error(error: windows::core::Error) -> io::Error {
 mod tests {
     use super::*;
     use barehand_core::CancelToken;
+
+    #[test]
+    fn an_expired_or_cancelled_capture_never_attempts_to_spawn() {
+        let mut command = Command::new("barehand-missing-executable-fixture.exe");
+        let cancel = CancelToken::new();
+        let error = JobChild::capture(&mut command, &cancel, Duration::ZERO, 1).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        cancel.cancel();
+        let error = JobChild::capture(&mut command, &cancel, Duration::from_secs(1), 1).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    }
 
     #[test]
     fn bounded_helpers_stop_on_output_budget_deadline_or_cancellation() {
@@ -192,5 +237,51 @@ mod tests {
                 thread.join().unwrap();
             }
         }
+    }
+
+    #[test]
+    fn a_talking_descendant_after_root_exit_does_not_turn_success_into_timeout() {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/d", "/c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut owner = JobChild::spawn(&mut cmd).unwrap();
+        let out_pipe = owner.child_mut().stdout.take().unwrap();
+        let err_pipe = owner.child_mut().stderr.take().unwrap();
+        let (bg_reader, mut bg_writer) = std::io::pipe().unwrap();
+        drop(out_pipe);
+        std::io::Write::write_all(&mut bg_writer, b"descendant-noise\n").unwrap();
+        let writer = std::thread::spawn(move || {
+            use std::io::Write;
+            let until = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < until {
+                if bg_writer.write_all(b"descendant-noise\n").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let started = Instant::now();
+        let result = drain_capture(
+            &mut owner.child,
+            HANDLE(bg_reader.as_raw_handle()),
+            HANDLE(err_pipe.as_raw_handle()),
+            &CancelToken::new(),
+            Duration::from_millis(800),
+            64 * 1024,
+            started,
+        );
+        drop(bg_reader);
+        writer.join().unwrap();
+        let out = result.expect("completed root output must not be discarded because a descendant keeps the pipe open");
+        assert!(out.status.success());
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("descendant-noise"), "{text:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 }

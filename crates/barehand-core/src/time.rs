@@ -50,7 +50,19 @@ pub fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
 /// Parse the UTC form this module emits. Returns seconds since the Unix epoch.
 pub fn parse_rfc3339(text: &str) -> Option<u64> {
     let text = text.trim();
-    if text.len() < 20 || !text.ends_with('Z') {
+    let bytes = text.as_bytes();
+    if bytes.len() != 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || bytes[19] != b'Z'
+    {
+        return None;
+    }
+    let digits = |range: std::ops::Range<usize>| bytes[range].iter().all(u8::is_ascii_digit);
+    if !digits(0..4) || !digits(5..7) || !digits(8..10) || !digits(11..13) || !digits(14..16) || !digits(17..19) {
         return None;
     }
     let year: i64 = text.get(0..4)?.parse().ok()?;
@@ -59,7 +71,17 @@ pub fn parse_rfc3339(text: &str) -> Option<u64> {
     let hour: u64 = text.get(11..13)?.parse().ok()?;
     let minute: u64 = text.get(14..16)?.parse().ok()?;
     let second: u64 = text.get(17..19)?.parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let last_day = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if day == 0 || day > last_day {
         return None;
     }
     let days = days_from_civil(year, month, day);
@@ -107,5 +129,33 @@ mod tests {
     fn known_epoch_values() {
         assert_eq!(parse_rfc3339("1970-01-01T00:00:01Z"), Some(1));
         assert_eq!(parse_rfc3339("2000-01-01T00:00:00Z"), Some(946_684_800));
+    }
+
+    #[test]
+    fn rfc3339_parser_rejects_malformed_separators_and_impossible_dates() {
+        assert_eq!(parse_rfc3339(" 2024-02-29T23:59:59Z "), Some(1_709_251_199));
+        for bad in [
+            "",
+            "2024-02-29T23:59:59",
+            "2024-02-29T23:59:59Z\nextra",
+            "2024/02/29T23:59:59Z",
+            "2024-02-29 23:59:59Z",
+            "2024-02-29T23-59:59Z",
+            "+024-02-29T23:59:59Z",
+            "2024-02-29T2x:59:59Z",
+            "２０２４-02-29T23:59:59Z",
+            "2023-02-29T00:00:00Z",
+            "2024-02-30T00:00:00Z",
+            "2026-04-31T00:00:00Z",
+            "2026-13-01T00:00:00Z",
+            "2026-00-01T00:00:00Z",
+            "2026-01-00T00:00:00Z",
+            "2026-01-01T24:00:00Z",
+            "2026-01-01T00:60:00Z",
+            "2026-01-01T00:00:60Z",
+            "2026-01-01T00:00:00.123Z",
+        ] {
+            assert_eq!(parse_rfc3339(bad), None, "{bad:?} must be refused");
+        }
     }
 }

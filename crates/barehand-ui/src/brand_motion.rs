@@ -5,8 +5,20 @@
 //! move:[3300,4150] }`; the skip lands on `move[0]` and the hard cap is 9 s. The mark's growth
 //! (`GROW` 1.34) and vertical shift (`DY` 23.8) live with the drawing code; this module owns the
 //! clock, the easing, the word wipe edge and the veil.
+//!
+//! This schedule is the one named one-off surface class (the opening film) that deliberately keeps
+//! its own timing rather than a `motion` clock: its phase boundaries, skip landing and hard cap are
+//! pinned to upstream `splash.js` timestamps so the film mirrors FreeHand beat for beat, and its
+//! `io3`/`out3` curves are the reference's own JavaScript easings. It is not a reusable interface
+//! transition and must not be generalised. Where the film overlaps the app's own design language —
+//! the wordmark's opacity arrival — it samples `motion::ease` on the upstream start/end times, and
+//! the host drives it from egui's input time (`splash.rs`) rather than a wall-clock `Instant`.
 
-use crate::brand_anim::{DRAW_FROM_MS, DRAW_TO_MS, GROW, MOVE_MS, SHIFT_MS, WORD_MS};
+pub use crate::brand_anim::GROW;
+use crate::{
+    brand_anim::{DRAW_FROM_MS, DRAW_TO_MS, MOVE_MS, SHIFT_MS, WORD_MS},
+    motion,
+};
 
 /// The gradient/wipe span of the wordmark, in logo units (`splash.js` `lerp(205,935,kw)`).
 pub const WORD_EDGE_FROM: f32 = 205.0;
@@ -31,7 +43,7 @@ pub struct SplashFrame {
     pub shift: f32,
     /// The mark's scale: `lerp(1, 1.34, shift)`.
     pub mark_scale: f32,
-    /// The wordmark's plain opacity ramp (0..1).
+    /// The wordmark's opacity arrival, eased with `motion::ease` (0..1).
     pub word_opacity: f32,
     /// The wordmark's wipe progress (out3).
     pub word_wipe: f32,
@@ -65,14 +77,10 @@ fn out3(k: f32) -> f32 {
 
 /// The film's values at `t_ms` (milliseconds since the first visible frame).
 pub fn splash_frame(t_ms: f32) -> SplashFrame {
-    let t = if t_ms.is_finite() {
-        t_ms.clamp(0.0, CAP_MS)
-    } else {
-        0.0
-    };
+    let t = if t_ms.is_finite() { t_ms.clamp(0.0, CAP_MS) } else { 0.0 };
     let pen = io3(seg(t, DRAW_FROM_MS, DRAW_TO_MS));
     let shift = 1.0 - io3(seg(t, SHIFT_MS[0], SHIFT_MS[1]));
-    let word_opacity = seg(t, WORD_MS[0], WORD_MS[0] + WORD_FADE_MS);
+    let word_opacity = motion::ease(seg(t, WORD_MS[0], WORD_MS[0] + WORD_FADE_MS));
     let word_wipe = out3(seg(t, WORD_MS[0], WORD_MS[1]));
     SplashFrame {
         t,
@@ -141,5 +149,40 @@ mod tests {
         // Non-finite clocks fall back to the start rather than producing a poisoned frame.
         assert_eq!(splash_frame(f32::INFINITY).t, 0.0);
         assert!(splash_frame(-25.0).pen == 0.0);
+    }
+
+    #[test]
+    fn the_word_opacity_samples_motion_ease_and_the_film_is_monotone_and_ends() {
+        let start = WORD_MS[0];
+        for fraction in [0.0_f32, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0] {
+            let t = start + fraction * WORD_FADE_MS;
+            let frame = splash_frame(t);
+            let expected = motion::ease(fraction);
+            assert!(
+                (frame.word_opacity - expected).abs() < 1e-5,
+                "word_opacity at {fraction} was {}, expected motion::ease {expected}",
+                frame.word_opacity
+            );
+            assert!(!frame.word_opacity.is_nan());
+        }
+        let mid = splash_frame(start + 0.5 * WORD_FADE_MS).word_opacity;
+        assert!((mid - 0.5).abs() > 0.05, "mid fade must not stay linear: {mid}");
+
+        let mut prev = splash_frame(0.0);
+        let mut step_ms = 5.0;
+        while step_ms <= CAP_MS {
+            let frame = splash_frame(step_ms);
+            assert!(frame.word_opacity >= prev.word_opacity, "opacity dipped at {step_ms}");
+            assert!(frame.word_wipe >= prev.word_wipe, "wipe dipped at {step_ms}");
+            assert!(frame.pen >= prev.pen && frame.flight >= prev.flight);
+            assert!(frame.veil <= prev.veil, "veil rose at {step_ms}");
+            if step_ms >= MOVE_MS[1] {
+                assert!(frame.done && !frame.blocks_input);
+            }
+            prev = frame;
+            step_ms += 5.0;
+        }
+        assert!(prev.done);
+        assert_eq!(prev.t, CAP_MS);
     }
 }

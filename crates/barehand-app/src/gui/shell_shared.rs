@@ -7,9 +7,9 @@
 //! commands' output.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, OnceLock};
 use std::sync::{Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -20,13 +20,82 @@ use barehand_terminal::{Pty, PtySubscription};
 static NEXT_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// A unique, shell-safe token for one terminal's prompt marker.
-pub(crate) fn new_nonce() -> String {
+fn new_nonce() -> String {
     format!("{}-{}", std::process::id(), NEXT_NONCE.fetch_add(1, Ordering::Relaxed))
 }
 
-/// The shared handle handed to the agent's shell tool.
+/// One reservation shared by the first shell tool and the Shell tab. Neither
+/// sending a message nor polling this handle starts a PowerShell process.
+pub(crate) struct TerminalLaunch {
+    engine: PathBuf,
+    cwd: PathBuf,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    result: OnceLock<Result<Arc<SharedTerminal>, ShellError>>,
+}
+
+impl TerminalLaunch {
+    pub(crate) fn new(engine: &Path, cwd: &Path, wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
+        Self {
+            engine: engine.into(),
+            cwd: cwd.into(),
+            wake,
+            result: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn poll(&self) -> Option<&Result<Arc<SharedTerminal>, ShellError>> {
+        self.result.get()
+    }
+
+    // Worker only. The UI may race the first tool, but it only ever calls poll.
+    pub(crate) fn start(&self) -> &Result<Arc<SharedTerminal>, ShellError> {
+        if let Some(result) = self.poll() {
+            return result;
+        }
+        let result = self.result.get_or_init(|| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let bridge = SharedTerminal::launch(&self.engine, &self.cwd)?;
+                bridge.pty.set_output_waker(self.wake.clone());
+                Ok(Arc::new(bridge))
+            }))
+            .unwrap_or_else(|_| {
+                Err(ShellError::Spawn {
+                    path: self.engine.clone(),
+                    message: "The terminal worker stopped.".into(),
+                })
+            })
+        });
+        if let Some(wake) = &self.wake {
+            wake();
+        }
+        result
+    }
+}
+
+impl SharedShell for TerminalLaunch {
+    fn prepare(&self) -> bool {
+        self.start().is_ok()
+    }
+
+    fn run(
+        &self,
+        command: &str,
+        cancel: &CancelToken,
+        on_chunk: &mut dyn FnMut(&[u8]),
+    ) -> Result<ShellResult, ShellError> {
+        if cancel.is_cancelled() {
+            return Err(ShellError::Cancelled);
+        }
+        self.start()
+            .as_ref()
+            .map_err(Clone::clone)?
+            .run(command, cancel, on_chunk)
+    }
+}
+
 pub(crate) struct SharedTerminal {
-    pty: Arc<Pty>,
+    pub(crate) pty: Pty,
+    _setup: barehand_shell::TerminalSetup,
     rx: Mutex<PtySubscription>,
     nonce: String,
     ready: AtomicBool,
@@ -35,16 +104,28 @@ pub(crate) struct SharedTerminal {
 }
 
 impl SharedTerminal {
-    pub(crate) fn new(pty: Arc<Pty>, nonce: String) -> Self {
+    fn launch(engine: &Path, cwd: &Path) -> Result<Self, ShellError> {
+        let nonce = new_nonce();
+        let setup = barehand_shell::terminal_setup(std::env::current_exe().ok().as_deref(), &nonce);
+        let setup = barehand_shell::terminal_setup_file(&setup)?;
+        let args = barehand_shell::terminal_args(setup.path());
+        let env = barehand_terminal::envblock::EnvBlock::from_process();
+        let mut opts = barehand_terminal::PtyOpts::new(engine, &args, cwd, &env);
+        opts.kill_on_close = true;
+        let pty = Pty::spawn(&opts).map_err(|error| ShellError::Spawn {
+            path: engine.into(),
+            message: error.to_string(),
+        })?;
         let rx = pty.subscribe();
-        Self {
+        Ok(Self {
             pty,
+            _setup: setup,
             rx: Mutex::new(rx),
             nonce,
             ready: AtomicBool::new(false),
             user_input: Mutex::new(String::new()),
             run_lock: Mutex::new(()),
-        }
+        })
     }
 
     /// Note bytes typed into the visible terminal. The UI's terminal adapter calls this; the bridge's
@@ -157,7 +238,7 @@ impl SharedShell for SharedTerminal {
             message: "the terminal subscription lock was poisoned".to_owned(),
         })?;
         if !self.ready.load(Ordering::Acquire) {
-            wait_for_armed(&mut rx, &self.prefix(), cancel)?;
+            wait_for_armed(&mut rx, self.prefix(), cancel)?;
             self.ready.store(true, Ordering::Release);
         }
         // Drop bytes left over from the previous prompt. They are terminal noise, not output from
@@ -256,6 +337,7 @@ impl SharedShell for SharedTerminal {
 struct VtText {
     state: VtState,
     last_cr: bool,
+    clean: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -272,7 +354,9 @@ enum VtState {
 
 impl VtText {
     fn push(&mut self, raw: &[u8], on_chunk: &mut dyn FnMut(&[u8])) {
-        let mut clean = Vec::with_capacity(raw.len());
+        let clean = &mut self.clean;
+        clean.clear();
+        clean.reserve(raw.len());
         for byte in raw {
             match self.state {
                 VtState::Ground => match *byte {
@@ -340,15 +424,15 @@ impl VtText {
             }
         }
         if !clean.is_empty() {
-            on_chunk(&clean);
+            on_chunk(clean);
         }
     }
 }
 
 /// Discard the setup's output and wait for the first prompt marker emitted after the setup armed.
-fn wait_for_armed(rx: &mut PtySubscription, prefix: &[u8], cancel: &CancelToken) -> Result<(), ShellError> {
+fn wait_for_armed(rx: &mut PtySubscription, prefix: Vec<u8>, cancel: &CancelToken) -> Result<(), ShellError> {
     let started = Instant::now();
-    let mut buffer = Vec::new();
+    let mut filter = MarkerFilter::new(prefix);
     loop {
         if cancel.is_cancelled() {
             return Err(ShellError::Cancelled);
@@ -360,37 +444,17 @@ fn wait_for_armed(rx: &mut PtySubscription, prefix: &[u8], cancel: &CancelToken)
             });
         }
         match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(chunk) => buffer.extend_from_slice(&chunk),
+            Ok(chunk) => {
+                if filter.push_until(&chunk, &mut |_| {}, true).is_some() {
+                    return Ok(());
+                }
+            }
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => {
                 return Err(ShellError::Spawn {
                     path: PathBuf::from("<shared-terminal>"),
                     message: "the terminal closed before the shell became ready".to_owned(),
                 });
-            }
-        }
-        loop {
-            let Some(at) = find(&buffer, prefix) else {
-                let keep = longest_suffix_prefix(&buffer, prefix);
-                let drop = buffer.len().saturating_sub(keep);
-                buffer.drain(..drop);
-                break;
-            };
-            if at > 0 {
-                buffer.drain(..at);
-            }
-            let after = &buffer[prefix.len()..];
-            let Some(end) = after.iter().position(|byte| *byte == 0x07) else {
-                if after.len() > 128 {
-                    buffer.drain(..prefix.len());
-                    continue;
-                }
-                break;
-            };
-            let payload = String::from_utf8_lossy(&after[..end]).into_owned();
-            buffer.drain(..prefix.len() + end + 1);
-            if parse_payload(&payload).ready {
-                return Ok(());
             }
         }
     }
@@ -414,32 +478,47 @@ impl MarkerFilter {
 
     /// Feed a raw chunk. Returns the parsed marker when the prompt closes the run.
     fn push(&mut self, chunk: &[u8], on_chunk: &mut dyn FnMut(&[u8])) -> Option<Marker> {
+        self.push_until(chunk, on_chunk, false)
+    }
+
+    fn push_until(&mut self, chunk: &[u8], on_chunk: &mut dyn FnMut(&[u8]), armed_only: bool) -> Option<Marker> {
         self.pending.extend_from_slice(chunk);
-        if let Some(at) = find(&self.pending, &self.prefix) {
-            if at > 0 {
-                self.bytes += at as u64;
-                on_chunk(&self.pending[..at]);
-                self.pending.drain(..at);
-            }
-            let after = &self.pending[self.prefix.len()..];
-            if let Some(end) = after.iter().position(|byte| *byte == 0x07) {
-                if end <= 128 {
-                    let marker = parse_payload(&String::from_utf8_lossy(&after[..end]));
-                    self.pending.clear();
-                    return Some(marker);
+        let mut search = 0;
+        let mut emit_len = self.pending.len();
+        let mut found = None;
+        while let Some(offset) = find(&self.pending[search..], &self.prefix) {
+            let at = search + offset;
+            search = at + self.prefix.len();
+            let after = &self.pending[search..];
+            // Never consume a later valid marker as part of a corrupt or overlong candidate.
+            // Bound each scan and drain once, even when a chunk holds many false starts.
+            if let Some(end) = after.iter().take(129).position(|byte| *byte == 0x07) {
+                if let Ok(payload) = std::str::from_utf8(&after[..end])
+                    && let Some(marker) = parse_payload(payload)
+                    && (!armed_only || marker.ready)
+                {
+                    emit_len = at;
+                    found = Some(marker);
+                    break;
                 }
             } else if after.len() <= 128 {
-                return None;
+                emit_len = at;
+                break;
             }
         }
-        let keep = longest_suffix_prefix(&self.pending, &self.prefix);
-        let emit_len = self.pending.len().saturating_sub(keep);
+        if emit_len == self.pending.len() {
+            emit_len -= longest_suffix_prefix(&self.pending, &self.prefix);
+        }
         if emit_len > 0 {
             self.bytes += emit_len as u64;
             on_chunk(&self.pending[..emit_len]);
+        }
+        if found.is_some() {
+            self.pending.clear();
+        } else {
             self.pending.drain(..emit_len);
         }
-        None
+        found
     }
 }
 
@@ -449,22 +528,20 @@ struct Marker {
     ready: bool,
 }
 
-fn parse_payload(payload: &str) -> Marker {
+fn parse_payload(payload: &str) -> Option<Marker> {
     let mut parts = payload.split(';');
-    let code = parts.next().unwrap_or("").trim();
-    let ok = parts.next().unwrap_or("1").trim();
-    let ready = parts.next().unwrap_or("0").trim() == "1";
+    let code = parts.next()?.trim();
+    let ok = parts.next()?.trim();
+    let ready = parts.next()?.trim();
+    if !matches!(ok, "0" | "1") || !matches!(ready, "0" | "1") || parts.next().is_some() {
+        return None;
+    }
+    let code = if code.is_empty() { 0 } else { code.parse::<i32>().ok()? };
     // A dot-source boundary can succeed after native failure; normalized nonzero code wins.
-    let exit_code = if let Ok(code) = code.parse::<i32>()
-        && code != 0
-    {
-        Some(code)
-    } else if ok == "1" {
-        Some(0)
-    } else {
-        Some(1)
-    };
-    Marker { exit_code, ready }
+    Some(Marker {
+        exit_code: Some(if code == 0 && ok == "0" { 1 } else { code }),
+        ready: ready == "1",
+    })
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -513,16 +590,46 @@ mod tests {
     }
 
     #[test]
+    fn malformed_and_overlong_candidates_never_hide_the_next_prompt_at_any_split() {
+        let prefix = b"\x1b]1337;barehand=7-0;";
+        for damaged in [b"bad\x07".as_slice(), b"truncated", &[b'x'; 129], b"0;1;1;bad\x07"] {
+            let noise = [b"before".as_slice(), prefix, damaged].concat();
+            let stream = [noise.as_slice(), prefix, b"-9;0;1\x07"].concat();
+            for split in 0..=stream.len() {
+                let mut filter = MarkerFilter::new(prefix.to_vec());
+                let mut output = Vec::new();
+                let marker = push(&mut filter, &stream[..split], &mut output)
+                    .or_else(|| push(&mut filter, &stream[split..], &mut output))
+                    .expect("the valid marker must survive");
+                assert_eq!(marker.exit_code, Some(-9), "split {split}");
+                assert!(marker.ready);
+                assert_eq!(output, noise, "split {split}");
+                assert_eq!(filter.bytes, noise.len() as u64);
+            }
+        }
+    }
+
+    #[test]
+    fn startup_ignores_unarmed_prompts_without_losing_the_ready_marker_in_the_same_chunk() {
+        let mut filter = MarkerFilter::new(b"marker;".to_vec());
+        let marker = filter
+            .push_until(b"marker;0;1;0\x07setup marker;2;0;1\x07", &mut |_| {}, true)
+            .unwrap();
+        assert!(marker.ready);
+        assert_eq!(marker.exit_code, Some(2));
+    }
+
+    #[test]
     fn the_ready_marker_is_read_from_the_last_field() {
         assert_eq!(
-            parse_payload("0;0;1"),
+            parse_payload("0;0;1").unwrap(),
             Marker {
                 exit_code: Some(1),
                 ready: true
             }
         );
         assert_eq!(
-            parse_payload(";1;0"),
+            parse_payload(";1;0").unwrap(),
             Marker {
                 exit_code: Some(0),
                 ready: false
@@ -546,18 +653,10 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&out), "ab");
     }
 
-    fn test_terminal() -> Option<(SharedTerminal, barehand_shell::TerminalSetup)> {
+    fn test_terminal() -> Option<SharedTerminal> {
         let engine = barehand_shell::discover_all().into_iter().next()?;
         let cwd = std::env::current_dir().unwrap();
-        let env = barehand_terminal::envblock::EnvBlock::from_process();
-        let nonce = new_nonce();
-        let setup_text = barehand_shell::terminal_setup(std::env::current_exe().ok().as_deref(), &nonce);
-        let setup = barehand_shell::terminal_setup_file(&setup_text).expect("write setup");
-        let args = barehand_shell::terminal_args(setup.path());
-        let opts = barehand_terminal::PtyOpts::new(&engine.path, &args, &cwd, &env);
-        let pty = Arc::new(barehand_terminal::Pty::spawn(&opts).expect("spawn terminal"));
-        let bridge = SharedTerminal::new(pty, nonce);
-        Some((bridge, setup))
+        Some(SharedTerminal::launch(&engine.path, &cwd).expect("spawn terminal"))
     }
 
     /// Device tests must not hang on a missing exit marker. Cancellation also exercises recovery.
@@ -581,15 +680,15 @@ mod tests {
 
     #[test]
     fn a_nonzero_normalized_code_wins_over_dot_source_success() {
-        assert_eq!(parse_payload("7;1;1").exit_code, Some(7));
-        assert_eq!(parse_payload("-9;1;1").exit_code, Some(-9));
-        assert_eq!(parse_payload("0;0;1").exit_code, Some(1));
+        assert_eq!(parse_payload("7;1;1").unwrap().exit_code, Some(7));
+        assert_eq!(parse_payload("-9;1;1").unwrap().exit_code, Some(-9));
+        assert_eq!(parse_payload("0;0;1").unwrap().exit_code, Some(1));
     }
 
     #[test]
     #[ignore = "device test: real PowerShell ConPTY status and shared scope"]
     fn final_native_and_powershell_errors_do_not_become_success_at_dot_source_boundary() {
-        let (bridge, _setup) = test_terminal().expect("PowerShell is installed");
+        let bridge = test_terminal().expect("PowerShell is installed");
         for (command, expected) in [
             ("cmd.exe /d /c exit 7", 7),
             ("Write-Error 'expected-nonterminating-error'", 1),
@@ -612,7 +711,7 @@ mod tests {
     #[test]
     #[ignore = "device test: real PowerShell ConPTY unicode and long output"]
     fn unicode_and_long_output_keep_the_final_completion_marker() {
-        let (bridge, _setup) = test_terminal().expect("PowerShell is installed");
+        let bridge = test_terminal().expect("PowerShell is installed");
         let (result, output) = device_run(
             &bridge,
             "1..1200 | ForEach-Object { Write-Output ('row-' + $_ + '-漢字-😀-' + ('x' * 80)) }\nWrite-Output 'UNICODE-FINAL-TAIL'",
@@ -625,7 +724,7 @@ mod tests {
     }
 
     fn run_in_shared_terminal(command: &str, expected: &str) {
-        let Some((bridge, _setup)) = test_terminal() else {
+        let Some(bridge) = test_terminal() else {
             return;
         };
         let cancel = CancelToken::new();
@@ -710,7 +809,7 @@ mod tests {
     #[test]
     #[ignore = "device test: spawns a real PowerShell ConPTY"]
     fn cancellation_recovers_the_prompt_before_the_next_tool() {
-        let Some((bridge, _setup)) = test_terminal() else {
+        let Some(bridge) = test_terminal() else {
             return;
         };
         bridge
@@ -742,7 +841,7 @@ mod tests {
     #[test]
     #[ignore = "device test: spawns a real PowerShell ConPTY"]
     fn cancellation_does_not_wait_for_another_call_to_release_the_terminal() {
-        let Some((bridge, _setup)) = test_terminal() else {
+        let Some(bridge) = test_terminal() else {
             return;
         };
         let guard = bridge.run_lock.lock().unwrap();

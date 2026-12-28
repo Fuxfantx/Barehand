@@ -1,19 +1,21 @@
 //! Native file picker. The window is modal to the app while it is open.
 
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 
-use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-    CoUninitialize,
-};
+use windows::Win32::Foundation::ERROR_CANCELLED;
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FILEOPENDIALOGOPTIONS, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
-    FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog,
-    IFileOpenDialog, IFileSaveDialog, SIGDN_FILESYSPATH,
+    FILEOPENDIALOGOPTIONS, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT,
+    FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, IModalWindow,
+    IShellItem, SIGDN_FILESYSPATH,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::PCWSTR;
+
+use crate::system::shell_apartment;
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -29,10 +31,7 @@ pub fn pick_files(title: &str) -> Result<Vec<PathBuf>, String> {
 
 /// Show the folder picker, returning the chosen folder. Cancelling is `None`.
 pub fn pick_folder(title: &str) -> Result<Option<PathBuf>, String> {
-    let paths = pick(
-        title,
-        FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST,
-    )?;
+    let paths = pick(title, FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)?;
     Ok(paths.into_iter().next())
 }
 
@@ -44,33 +43,7 @@ pub fn save_file(
     pattern: &str,
     default_extension: &str,
 ) -> Result<Option<PathBuf>, String> {
-    // SAFETY: COM is initialized for this UI thread for the lifetime of the dialog.
-    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    let uninitialize = hr.0 >= 0;
-    if !uninitialize && hr.0 != (0x8001_0106_u32 as i32) {
-        return Err(format!("Windows could not start the file dialog: {hr:?}"));
-    }
-    let result = save_inner(
-        title,
-        default_name,
-        filter_name,
-        pattern,
-        default_extension,
-    );
-    if uninitialize {
-        // SAFETY: paired with the successful CoInitializeEx above, after the dialog objects drop.
-        unsafe { CoUninitialize() };
-    }
-    result
-}
-
-fn save_inner(
-    title: &str,
-    default_name: &str,
-    filter_name: &str,
-    pattern: &str,
-    default_extension: &str,
-) -> Result<Option<PathBuf>, String> {
+    let _apartment = shell_apartment()?;
     let title_wide = wide(title);
     let name_wide = wide(default_name);
     let filter_name_wide = wide(filter_name);
@@ -81,14 +54,9 @@ fn save_inner(
         pszSpec: PCWSTR(pattern_wide.as_ptr()),
     }];
     // SAFETY: the dialog is created on the COM-initialized UI thread.
-    let dialog: IFileSaveDialog = unsafe {
-        CoCreateInstance(
-            &FileSaveDialog,
-            None::<&windows::core::IUnknown>,
-            CLSCTX_ALL,
-        )
-    }
-    .map_err(|error| format!("Windows could not open the save dialog: {}", error.message()))?;
+    let dialog: IFileSaveDialog =
+        unsafe { CoCreateInstance(&FileSaveDialog, None::<&windows::core::IUnknown>, CLSCTX_ALL) }
+            .map_err(|error| format!("Windows could not open the save dialog: {}", error.message()))?;
     // SAFETY: the interface methods are used on the owning thread.
     unsafe {
         let options = dialog
@@ -110,51 +78,21 @@ fn save_inner(
             .SetFileTypes(&filters)
             .map_err(|error| format!("The save dialog could not be prepared: {}", error.message()))?;
     }
-    let owner = unsafe { GetForegroundWindow() };
-    let owner = if owner.0.is_null() { None } else { Some(owner) };
-    // SAFETY: the dialog is modal and owns its message loop while open.
-    match unsafe { dialog.Show(owner) } {
-        Ok(()) => {}
-        // ERROR_CANCELLED is the ordinary close button, not a failure.
-        Err(error) if error.code().0 == (0x8007_04C7_u32 as i32) => return Ok(None),
-        Err(error) => {
-            return Err(format!("The save dialog closed with an error: {}", error.message()));
-        }
+    if !show(&dialog)? {
+        return Ok(None);
     }
     let item = unsafe { dialog.GetResult() }
         .map_err(|error| format!("The chosen path could not be read: {}", error.message()))?;
-    // SAFETY: the display name is a COM string, copied and released in pwstr_to_string.
-    let name = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }
-        .map_err(|error| format!("The chosen path could not be read: {}", error.message()))?;
-    Ok(Some(PathBuf::from(unsafe { pwstr_to_string(name) })))
+    selected_path(&item).map(Some)
 }
 
 fn pick(title: &str, extra: FILEOPENDIALOGOPTIONS) -> Result<Vec<PathBuf>, String> {
-    // SAFETY: COM is initialized for this UI thread for the lifetime of the dialog.
-    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    let uninitialize = hr.0 >= 0;
-    if !uninitialize && hr.0 != (0x8001_0106_u32 as i32) {
-        return Err(format!("Windows could not start the file dialog: {hr:?}"));
-    }
-    let result = pick_inner(title, extra);
-    if uninitialize {
-        // SAFETY: paired with the successful CoInitializeEx above, after the dialog objects drop.
-        unsafe { CoUninitialize() };
-    }
-    result
-}
-
-fn pick_inner(title: &str, extra: FILEOPENDIALOGOPTIONS) -> Result<Vec<PathBuf>, String> {
+    let _apartment = shell_apartment()?;
     let title_wide = wide(title);
     // SAFETY: the dialog is created on the COM-initialized UI thread.
-    let dialog: IFileOpenDialog = unsafe {
-        CoCreateInstance(
-            &FileOpenDialog,
-            None::<&windows::core::IUnknown>,
-            CLSCTX_ALL,
-        )
-    }
-    .map_err(|error| format!("Windows could not open the file dialog: {}", error.message()))?;
+    let dialog: IFileOpenDialog =
+        unsafe { CoCreateInstance(&FileOpenDialog, None::<&windows::core::IUnknown>, CLSCTX_ALL) }
+            .map_err(|error| format!("Windows could not open the file dialog: {}", error.message()))?;
     // SAFETY: the interface methods are used on the owning thread.
     unsafe {
         let options = dialog
@@ -167,43 +105,43 @@ fn pick_inner(title: &str, extra: FILEOPENDIALOGOPTIONS) -> Result<Vec<PathBuf>,
             .SetTitle(PCWSTR(title_wide.as_ptr()))
             .map_err(|error| format!("The file dialog could not be prepared: {}", error.message()))?;
     }
-    let owner = unsafe { GetForegroundWindow() };
-    let owner = if owner.0.is_null() { None } else { Some(owner) };
-    // SAFETY: the dialog is modal and owns its message loop while open.
-    match unsafe { dialog.Show(owner) } {
-        Ok(()) => {}
-        // ERROR_CANCELLED is the ordinary close button, not a failure.
-        Err(error) if error.code().0 == (0x8007_04C7_u32 as i32) => return Ok(Vec::new()),
-        Err(error) => return Err(format!("The file dialog closed with an error: {}", error.message())),
+    if !show(&dialog)? {
+        return Ok(Vec::new());
     }
     // SAFETY: results live while the dialog object is alive.
     let results = unsafe { dialog.GetResults() }
         .map_err(|error| format!("The selected files could not be read: {}", error.message()))?;
     let count = unsafe { results.GetCount() }
         .map_err(|error| format!("The selected files could not be read: {}", error.message()))?;
-    let mut paths = Vec::new();
+    let mut paths = Vec::with_capacity(count as usize);
     for index in 0..count {
         // SAFETY: the index is below the returned count.
         let item = unsafe { results.GetItemAt(index) }
             .map_err(|error| format!("A selected file could not be read: {}", error.message()))?;
-        // SAFETY: the display name is a COM string, copied and released in pwstr_to_string.
-        let name = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }
-            .map_err(|error| format!("A selected file could not be read: {}", error.message()))?;
-        paths.push(PathBuf::from(unsafe { pwstr_to_string(name) }));
+        paths.push(selected_path(&item)?);
     }
     Ok(paths)
 }
 
-/// Copy a NUL-terminated COM string, then release it with the matching allocator.
-unsafe fn pwstr_to_string(value: PWSTR) -> String {
-    let mut len = 0usize;
-    // SAFETY: the pointer is a NUL-terminated string returned by the shell.
-    while unsafe { *value.0.add(len) } != 0 {
-        len += 1;
+fn show(dialog: &IModalWindow) -> Result<bool, String> {
+    // Never make another application's foreground window modal when focus just changed.
+    let owner = unsafe { GetActiveWindow() };
+    match unsafe { dialog.Show((!owner.0.is_null()).then_some(owner)) } {
+        Ok(()) => Ok(true),
+        Err(error) if error.code() == ERROR_CANCELLED.to_hresult() => Ok(false),
+        Err(error) => Err(format!("The file dialog closed with an error: {}", error.message())),
     }
-    // SAFETY: the string has `len` UTF-16 code units before the terminator.
-    let text = unsafe { String::from_utf16_lossy(std::slice::from_raw_parts(value.0, len)) };
-    // SAFETY: the shell allocated this string with CoTaskMemAlloc.
-    unsafe { CoTaskMemFree(Some(value.0 as *const core::ffi::c_void)) };
-    text
+}
+
+fn selected_path(item: &IShellItem) -> Result<PathBuf, String> {
+    let name = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }
+        .map_err(|error| format!("The chosen path could not be read: {}", error.message()))?;
+    if name.is_null() {
+        return Err("The chosen path is unavailable.".into());
+    }
+    // SAFETY: Shell returns a NUL-terminated CoTaskMem string. Preserve unpaired UTF-16
+    // surrogates: lossy conversion could select a different file.
+    let path = OsString::from_wide(unsafe { name.as_wide() });
+    unsafe { CoTaskMemFree(Some(name.0.cast())) };
+    Ok(path.into())
 }

@@ -25,7 +25,10 @@
 //! - **Never destroy an untracked file.** The delete set is not "whatever is under a path the snapshot does
 //!   not mention": it is only a path that (a) exists in the turn's *end* tree and not in its *before* tree —
 //!   the turn demonstrably created it — and (b) was not edited after the turn unless the caller asked for
-//!   [`Policy::Force`]. A file the user dropped into the folder, a build output, or anything over
+//!   [`Policy::Force`]. A path that existed on disk at `before` but was ignored then, and only entered a
+//!   checkpoint because the turn changed ignore rules (or switched branches), is also not treated as
+//!   created by the turn: under every policy it is kept untouched and reported in [`Restore::kept`].
+//!   A file the user dropped into the folder, a build output, or anything over
 //!   [`crate::store::MAX_FILE_BYTES`] is invisible to this function and stays on disk.
 //! - **Never remove a directory.** Upstream's `_remove`/`_clear_dir` (`snapshots.py:556-575`) call
 //!   `shutil.rmtree` to make room for a file. Here a directory in the way is reported as
@@ -38,17 +41,19 @@
 //!   [`crate::store::MAX_FILE_BYTES`], or otherwise never committed — is not in the recovery commit
 //!   either, so overwriting it would lose its bytes. It is reported as [`Blocked::UnbackedFileInWay`]
 //!   under every policy; [`restore_paths`] refuses the same way, before any file changes.
-//! - **Nothing is written until the whole plan is checked**, so "half the files came back" cannot happen.
-//! - **The folder is committed before anything moves** (upstream's `before safe restore`, `snapshots.py:325`)
+//! - **Nothing is written until the whole plan is checked**, including Windows sharing and access
+//!   checks. A late I/O failure may still interrupt a restore; its error names the recovery commit.
+//! - **The affected paths are committed before anything moves** (upstream's `before safe restore`)
 //!   and that id is returned as [`Restore::backup()`] — under [`Policy::Force`] it is where the replaced
 //!   bytes still live.
 
+use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 use crate::index::SnapshotId;
-use crate::store::{Blob, MAX_FILE_BYTES, Store};
+use crate::store::{Blob, MAX_FILE_BYTES, Store, Tree};
 
 /// How to treat a file someone else changed after the turn.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -310,6 +315,8 @@ impl Restore {
 struct Step {
     path: String,
     how: How,
+    /// What the recovery commit holds. Absence means a checkout must create a new file.
+    current_size: Option<u64>,
     /// The commit to `checkout` from, for [`How::Restored`].
     from: Option<SnapshotId>,
     /// Bytes to write, for [`How::Merged`].
@@ -341,7 +348,19 @@ impl Plan {
         self.steps.push(Step {
             path: path.to_string(),
             how: How::Kept,
+            current_size: None,
             from: None,
+            merged: None,
+        });
+    }
+
+    /// A checkout and a removal differ only in whether the source has a file at this path.
+    fn replace(&mut self, path: String, current: Option<&Blob>, source: Option<&SnapshotId>) {
+        self.steps.push(Step {
+            path,
+            how: if source.is_some() { How::Restored } else { How::Removed },
+            current_size: current.map(|blob| blob.size),
+            from: source.cloned(),
             merged: None,
         });
     }
@@ -357,15 +376,103 @@ impl Plan {
 /// [`Error::NoSnapshot`] when the turn was never checkpointed, plus runner and filesystem failures. A
 /// *conflict* is not an error — it is [`Restore::Merged`].
 pub fn restore(store: &mut Store, turn: u32, policy: Policy) -> Result<Restore> {
-    let Some(entry) = store.manifest().entry(turn).cloned() else {
+    restore_with(store, turn, policy, None)
+}
+
+/// The checkpoint and the exact file versions shown in a rewind dialog. Holds object ids, not
+/// file contents. Only conflicting paths from that preview may bypass the three-way merge.
+#[derive(Debug)]
+pub struct RewindReview {
+    turn: u32,
+    before: SnapshotId,
+    end: SnapshotId,
+    ignored: Option<SnapshotId>,
+    left_out: BTreeSet<String>,
+    current: Tree,
+    overwrite: BTreeSet<String>,
+}
+
+/// Preview a merge and retain the version checks for [`RewindReview::confirm`].
+///
+/// # Errors
+/// As [`preview`]. A blocked restore cannot be confirmed and is returned as an error.
+pub fn review_rewind(store: &Store, turn: u32) -> Result<(Restore, RewindReview)> {
+    let entry = store.manifest().entry(turn).ok_or(Error::NoSnapshot { turn })?;
+    let end = entry
+        .end
+        .as_ref()
+        .ok_or_else(|| Error::FileRestore(Blocked::NoTurnEnd { turn }.message()))?;
+    let mut current = Tree::default();
+    let result = preview_with(store, turn, Policy::Merge, Some(&mut current))?;
+    if !result.applied() {
+        return Err(Error::FileRestore(result.summary()));
+    }
+    let review = RewindReview {
+        turn,
+        before: entry.commit.clone(),
+        end: end.clone(),
+        ignored: entry.ignored.clone(),
+        left_out: store.left_out_paths(turn),
+        current,
+        overwrite: result.conflicts().iter().map(|c| c.path.clone()).collect(),
+    };
+    Ok((result, review))
+}
+
+impl RewindReview {
+    /// Apply a reviewed rewind, preserving non-conflicting hand edits even in a mixed restore.
+    ///
+    /// # Errors
+    /// As [`restore`]. Rejects stale checkpoints, changed target files or new conflicts before writing.
+    pub fn confirm(&self, store: &mut Store, turn: u32) -> Result<Restore> {
+        restore_with(store, turn, Policy::Merge, Some(self))
+    }
+}
+
+fn restore_with(store: &mut Store, turn: u32, policy: Policy, review: Option<&RewindReview>) -> Result<Restore> {
+    let Some(entry) = store.manifest().entry(turn) else {
         return Err(Error::NoSnapshot { turn });
     };
-    let backup = store.commit_now("before safe restore", None)?;
-    let plan = plan(store, turn, &entry.commit, entry.end.as_ref(), &backup, policy)?;
-    if let Some(reason) = plan.blocked.clone() {
+    if review.is_some_and(|r| {
+        r.turn != turn
+            || r.before != entry.commit
+            || entry.end.as_ref() != Some(&r.end)
+            || r.ignored != entry.ignored
+            || r.left_out != store.left_out_paths(turn)
+    }) {
+        return Err(Error::FileRestore(
+            "The checkpoint changed. Review the files again.".into(),
+        ));
+    }
+    if entry.end.is_none() && policy != Policy::Force {
+        return Ok(Restore::Blocked {
+            reason: Blocked::NoTurnEnd { turn },
+        });
+    }
+    store.verify()?;
+    let (now, owned, scoped) = if let Some(end) = &entry.end {
+        let owned = owned_paths(store, &entry.commit, end)?;
+        if owned.is_empty() {
+            return Ok(outcome(Plan::default(), Vec::new(), Some(end.clone())));
+        }
+        let tree = capture_rewind(store, store, &owned)?;
+        (tree, owned, true)
+    } else {
+        // Legacy Force has no end: the current folder itself defines the affected set.
+        let before = entry.commit.clone();
+        let backup = store.commit_now("before safe restore", None)?;
+        let owned = owned_paths(store, &before, &backup)?;
+        (backup, owned, false)
+    };
+    let plan = plan(store, turn, owned, &now, policy, review.map(Check::Confirm))?;
+    if let Some(reason) = plan.blocked {
         return Ok(Restore::Blocked { reason });
     }
-    let changes = apply(store, &plan)?;
+    if review.is_some() && !plan.conflicts.is_empty() {
+        return Err(stale_preview());
+    }
+    let backup = if scoped { store.save_recovery(&now)? } else { now };
+    let changes = apply(store, &plan, &backup)?;
     Ok(outcome(plan, changes, Some(backup)))
 }
 
@@ -388,11 +495,15 @@ pub fn restore_paths(
     wanted.sort();
     wanted.dedup();
     for path in &wanted {
-        if !crate::store::safe_rel(path) {
+        if !crate::store::safe_rel(path) || path.ends_with('/') {
             return Err(Error::PathOutside { path: path.clone() });
         }
     }
+    store.verify()?;
     let backup = store.commit_now("before file restore", None)?;
+    if wanted.is_empty() {
+        return Ok((backup, Vec::new()));
+    }
     let backup_tree = store.tree_at(&backup, &wanted)?;
     if let Some(expected) = expected {
         let expected_tree = store.tree_at(expected, &wanted)?;
@@ -407,6 +518,7 @@ pub fn restore_paths(
     }
     let work = store.work_dir();
     let from_tree = store.tree_at(from, &wanted)?;
+    let ignored = store.ignored_at(from)?;
     let mut plan = Plan::default();
     for path in wanted {
         let before = backup_tree.get(&path);
@@ -416,102 +528,69 @@ pub fn restore_paths(
                 "Cannot restore {path}: not a regular file."
             )));
         }
-        // Check parents before looking through them, including Windows directory junctions.
-        // The target itself is classified by [`unbacked_file_in_way`] below.
-        let mut target = work.to_path_buf();
-        let mut exists = true;
-        let mut parts = path.split('/').peekable();
-        let mut meta = None;
-        while let Some(part) = parts.next() {
-            target.push(part);
-            let found = match target.symlink_metadata() {
-                Ok(found) => found,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    exists = false;
-                    break;
-                }
-                Err(e) => return Err(Error::io(format!("inspect {path}"), &e)),
-            };
-            if parts.peek().is_none() {
-                meta = Some(found);
-                continue;
-            }
-            #[cfg(windows)]
-            let linked = std::os::windows::fs::MetadataExt::file_attributes(&found) & 0x400 != 0;
-            #[cfg(not(windows))]
-            let linked = found.is_symlink();
-            if linked || !found.is_dir() {
+        if let Some(reason) = obstruction(work, &path, before)? {
+            if matches!(reason, Blocked::DirectoryInWay { .. }) {
                 return Err(Error::FileRestore(format!(
-                    "Cannot restore {path}: a folder, link or other object is in the way."
+                    "Cannot restore {path}: a folder is in the way."
                 )));
             }
+            return Err(Error::FileRestore(reason.message()));
         }
-        let current = meta.as_ref();
-        #[cfg(windows)]
-        let linked = current.is_some_and(|m| std::os::windows::fs::MetadataExt::file_attributes(m) & 0x400 != 0);
-        #[cfg(not(windows))]
-        let linked = current.is_some_and(|m| m.is_symlink());
-        if current.is_some_and(|m| !m.is_file()) || linked {
-            return Err(Error::FileRestore(format!(
-                "Cannot restore {path}: a folder, link or other object is in the way."
-            )));
-        }
-        if let Some(dir) = nested_repo_on(work, &path) {
-            return Err(Error::FileRestore(format!(
-                "Cannot restore {path}: {dir} holds its own git repository. No files were changed."
-            )));
-        }
-        if exists != before.is_some() {
-            return Err(Error::FileRestore(format!(
-                "Cannot restore {path}: the current file does not match the recovery snapshot."
-            )));
-        }
-        // A missing snapshot entry can mean an ignored or over-cap file. Never
-        // replace something for which the recovery commit has no bytes.
-        if exists && unbacked_file_in_way(work, &path, before).is_some() {
-            return Err(Error::FileRestore(format!(
-                "Cannot restore {path}: a file excluded from snapshots or a link is in the way, and the \
-                 recovery snapshot has no copy of it. No files were changed."
-            )));
+        if after.is_none() && ignored.was_left_out(&path) {
+            // A selected file need not have come from the filtered Changes listing. Absence from a
+            // checkpoint that explicitly ignored it is never evidence that we should delete it.
+            plan.keep(&path, None);
+            continue;
         }
         if same_blob(before, after) {
             continue;
         }
-        if after.is_some() {
-            plan.steps.push(Step {
-                path,
-                how: How::Restored,
-                from: Some(from.clone()),
-                merged: None,
-            });
-        } else {
-            plan.steps.push(Step {
-                path,
-                how: How::Removed,
-                from: None,
-                merged: None,
-            });
-        }
+        plan.replace(path, before, after.map(|_| from));
     }
-    let changes = apply(store, &plan)?;
+    let changes = apply(store, &plan, &backup)?;
     Ok((backup, changes))
 }
 
-/// What a restore would do, with no writes at all — the panel's "3 files, 1 conflict" line.
+/// What a restore would do, without mutating the work tree or shared checkpoint state.
 ///
 /// The returned [`Restore`] describes the plan, not the tree: no file moves, and nothing is committed
-/// either. The comparison reads the index as it stands, which only counts a file the user removed behind
-/// git's back; every other edit shows in the index exactly as it shows in the folder.
+/// either. A temporary index and object store include edits made after the last checkpoint.
 ///
 /// # Errors
 /// As [`restore`].
 pub fn preview(store: &mut Store, turn: u32, policy: Policy) -> Result<Restore> {
-    let Some(entry) = store.manifest().entry(turn).cloned() else {
+    preview_with(store, turn, policy, None)
+}
+
+fn preview_with(store: &Store, turn: u32, policy: Policy, capture: Option<&mut Tree>) -> Result<Restore> {
+    let Some(entry) = store.manifest().entry(turn) else {
         return Err(Error::NoSnapshot { turn });
     };
-    let backup = store.head()?;
-    let plan = plan(store, turn, &entry.commit, entry.end.as_ref(), &backup, policy)?;
-    Ok(match plan.blocked.clone() {
+    if entry.end.is_none() && policy != Policy::Force {
+        return Ok(Restore::Blocked {
+            reason: Blocked::NoTurnEnd { turn },
+        });
+    }
+    store.verify()?;
+    let owned = entry
+        .end
+        .as_ref()
+        .map(|end| owned_paths(store, &entry.commit, end))
+        .transpose()?;
+    if owned.as_ref().is_some_and(Vec::is_empty) {
+        return Ok(outcome(Plan::default(), Vec::new(), None));
+    }
+    let plan = store.with_preview_store(entry, |view| {
+        let (tree, owned) = if let Some(paths) = owned {
+            (capture_rewind(store, view, &paths)?, paths)
+        } else {
+            let tree = view.full_preview_tree(store)?;
+            let paths = owned_paths(view, &entry.commit, &tree)?;
+            (tree, paths)
+        };
+        plan(view, turn, owned, &tree, policy, capture.map(Check::Capture))
+    })?;
+    Ok(match plan.blocked {
         Some(reason) => Restore::Blocked { reason },
         None => {
             let changes = plan
@@ -529,7 +608,7 @@ pub fn preview(store: &mut Store, turn: u32, policy: Policy) -> Result<Restore> 
 }
 
 fn outcome(plan: Plan, changes: Vec<Change>, backup: Option<SnapshotId>) -> Restore {
-    let kept = plan.kept.clone();
+    let kept = plan.kept;
     // A conflict has to reach the caller whatever else happened: `Clean` carries no list, so choosing the
     // variant by mechanism alone would drop an `AddedThenEdited` (or any kept path) on the floor — which is
     // how a rewind could claim to be clean while a file it refused to touch went unmentioned.
@@ -545,97 +624,74 @@ fn outcome(plan: Plan, changes: Vec<Change>, backup: Option<SnapshotId>) -> Rest
     }
 }
 
+enum Check<'a> {
+    Capture(&'a mut Tree),
+    Confirm(&'a RewindReview),
+}
+
+fn stale_preview() -> Error {
+    Error::FileRestore("Files changed since the rewind preview. Review the files again.".into())
+}
+
 /// Decide everything, write nothing. A refusal to proceed short-circuits here so [`apply`] cannot half-run.
 fn plan(
-    store: &mut Store,
+    store: &Store,
     turn: u32,
-    before: &SnapshotId,
-    end: Option<&SnapshotId>,
+    owned: Vec<String>,
     now: &SnapshotId,
     policy: Policy,
+    check: Option<Check<'_>>,
 ) -> Result<Plan> {
     let mut plan = Plan::default();
-    let Some(end_id) = end else {
-        if policy == Policy::Force {
-            // Force means "put it back as it was before that turn, whatever happened after": the blunt
-            // before↔now diff, which is upstream's `_restore` for an entry with no boundary
-            // (`snapshots.py:577-590`).
-            return plan_blunt(store, before, now, plan);
-        }
-        plan.blocked(Blocked::NoTurnEnd { turn });
+    let entry = store.manifest().entry(turn).ok_or(Error::NoSnapshot { turn })?;
+    let before = &entry.commit;
+    let end_id = entry.end.as_ref().unwrap_or(now);
+    if owned.is_empty() {
         return Ok(plan);
+    }
+    let before_tree = store.tree_at(before, &owned)?;
+    let end_tree = store.tree_at(end_id, &owned)?;
+    let current = (now != end_id).then(|| store.tree_at(now, &owned)).transpose()?;
+    let now_tree = current.as_ref().unwrap_or(&end_tree);
+    // tree_at restricts the comparison to this turn. Unrelated edits must not invalidate the dialog.
+    let overwrite = match check {
+        Some(Check::Confirm(review)) if review.current.files != now_tree.files => return Err(stale_preview()),
+        Some(Check::Confirm(review)) => Some(&review.overwrite),
+        _ => None,
     };
-
-    let owned = owned_paths(store, before, end_id)?;
-    let before_tree = store.tree(before)?;
-    let end_tree = store.tree(end_id)?;
-    let now_tree = store.tree(now)?;
     let left_out = store.left_out_paths(turn);
-    let work = store.work_dir().to_path_buf();
+    let ignored = store.read_ignored(entry.ignored.as_ref())?;
+    let work = store.work_dir();
 
     for path in owned {
-        if !crate::store::safe_rel(&path) {
-            return Err(Error::PathOutside { path });
-        }
-        if let Some(dir) = nested_repo_on(store.work_dir(), &path) {
-            plan.blocked(Blocked::NestedRepo { path: dir });
-            return Ok(plan);
-        }
-        // A directory where a file has to go. Writing it would mean removing it first, and this crate does
-        // not remove directories (`snapshots.py:571-575` does, with `shutil.rmtree`).
-        if work.join(&path).is_dir() {
-            plan.blocked(Blocked::DirectoryInWay { path });
-            return Ok(plan);
+        if !before_tree.contains(&path) && ignored.was_left_out(&path) {
+            // Present on disk before the turn but ignored then; the turn un-ignored it (an edited
+            // `.gitignore`, a branch switch). It is not the turn's creation, so leave it alone under
+            // every policy and name it in `Restore::kept`. Before any guard or write, because we
+            // touch nothing here.
+            plan.keep(&path, None);
+            continue;
         }
         let b = before_tree.get(&path);
         let e = end_tree.get(&path);
         let n = now_tree.get(&path);
-
-        if same_blob(n, e) {
-            // Nobody has touched it since the turn ended: straight out of the snapshot, or removed if the
-            // turn created it. Putting a file back at a path where something sits that the `now` commit
-            // does not hold (not in the backup either) would overwrite bytes nobody can recover.
-            match b {
-                Some(_) => {
-                    if unbacked_file_in_way(&work, &path, n).is_some() {
-                        plan.blocked(Blocked::UnbackedFileInWay { path });
-                        return Ok(plan);
-                    }
-                    plan.steps.push(Step {
-                        path,
-                        how: How::Restored,
-                        from: Some(before.clone()),
-                        merged: None,
-                    });
-                }
-                None => plan.steps.push(Step {
-                    path,
-                    how: How::Removed,
-                    from: None,
-                    merged: None,
-                }),
-            }
+        if let Some(reason) = obstruction(work, &path, n)? {
+            plan.blocked(reason);
+            return Ok(plan);
+        }
+        if same_blob(b, n) {
+            // A previous restore, or the user, already put this file back. In particular an
+            // already-removed addition is not an AddedThenEdited conflict.
             continue;
         }
-
+        if same_blob(n, e) || policy == Policy::Force || overwrite.is_some_and(|paths| paths.contains(&path)) {
+            plan.replace(path, n, b.map(|_| before));
+            continue;
+        }
         match policy {
-            Policy::Safe => {
+            Policy::Safe | Policy::Force => {
                 plan.blocked(Blocked::LocalEdits { paths: vec![path] });
                 return Ok(plan);
-            }
-            Policy::Force => {
-                // The replaced bytes are supposed to be in the backup; a file the `now` commit does not
-                // hold is not, so even Force refuses rather than overwrite it.
-                if b.is_some() && unbacked_file_in_way(&work, &path, n).is_some() {
-                    plan.blocked(Blocked::UnbackedFileInWay { path });
-                    return Ok(plan);
-                }
-                plan.steps.push(Step {
-                    from: b.map(|_| before.clone()),
-                    how: if b.is_some() { How::Restored } else { How::Removed },
-                    path,
-                    merged: None,
-                });
             }
             Policy::Merge => {
                 if b.is_none() {
@@ -666,12 +722,13 @@ fn plan(
                     plan.keep(&path, None);
                     continue;
                 }
-                match three_way(store, n, e, b) {
+                match three_way(store, n, e, b)? {
                     Merge::Ok(bytes) => {
                         plan.merged_any = true;
                         plan.steps.push(Step {
                             path,
                             how: How::Merged,
+                            current_size: n.map(|blob| blob.size),
                             from: None,
                             merged: Some(bytes),
                         });
@@ -686,6 +743,7 @@ fn plan(
                         plan.steps.push(Step {
                             path,
                             how: How::Merged,
+                            current_size: n.map(|blob| blob.size),
                             from: None,
                             merged: Some(bytes),
                         });
@@ -705,56 +763,51 @@ fn plan(
             }
         }
     }
-    Ok(plan)
-}
-
-/// The force-without-a-boundary plan: every difference between the checkpoint and now goes back.
-fn plan_blunt(store: &mut Store, before: &SnapshotId, now: &SnapshotId, mut plan: Plan) -> Result<Plan> {
-    let owned = owned_paths(store, before, now)?;
-    let before_tree = store.tree(before)?;
-    let work = store.work_dir().to_path_buf();
-    for path in owned {
-        if !crate::store::safe_rel(&path) {
-            return Err(Error::PathOutside { path });
-        }
-        if let Some(dir) = nested_repo_on(store.work_dir(), &path) {
-            plan.blocked(Blocked::NestedRepo { path: dir });
-            return Ok(plan);
-        }
-        if work.join(&path).is_dir() {
-            plan.blocked(Blocked::DirectoryInWay { path });
-            return Ok(plan);
-        }
-        if before_tree.contains(&path) {
-            if unbacked_file_in_way(&work, &path, None).is_some() {
-                plan.blocked(Blocked::UnbackedFileInWay { path });
-                return Ok(plan);
-            }
-            plan.steps.push(Step {
-                path,
-                how: How::Restored,
-                from: Some(before.clone()),
-                merged: None,
-            });
-        } else {
-            plan.steps.push(Step {
-                path,
-                how: How::Removed,
-                from: None,
-                merged: None,
-            });
-        }
+    if let Some(Check::Capture(tree)) = check {
+        *tree = current.unwrap_or(end_tree);
     }
     Ok(plan)
 }
 
 /// The paths a turn changed — and nothing else (`snapshots.py:326-327`).
 fn owned_paths(store: &Store, from: &SnapshotId, to: &SnapshotId) -> Result<Vec<String>> {
+    if from == to {
+        return Ok(Vec::new());
+    }
     let out = store
         .cmd(["diff", "--name-only", "--no-renames", "-z", from.as_str(), to.as_str()])
         .run()?;
     out.require_complete(store.repo_dir())?;
-    Ok(crate::git::split_z(&out.stdout))
+    let paths = crate::git::split_z(&out.stdout);
+    if let Some(path) = paths.iter().find(|path| !crate::store::safe_rel(path)) {
+        return Err(Error::PathOutside { path: path.clone() });
+    }
+    Ok(paths)
+}
+
+/// Only stage regular files reachable without crossing a link or nested repository. Missing
+/// and excluded paths stay absent in the temporary tree. The planner checks them again
+/// against that tree, so an unbacked file in the way still blocks even an overwrite.
+fn capture_rewind(store: &Store, destination: &Store, paths: &[String]) -> Result<SnapshotId> {
+    let mut files = Vec::new();
+    for path in paths {
+        let TargetState::File(size) = target_state(store.work_dir(), path)? else {
+            continue;
+        };
+        // The size limit applies to new files only, as in a full checkpoint.
+        if size > MAX_FILE_BYTES
+            && !store
+                .cmd(["ls-files", "--cached", "--error-unmatch", "--"])
+                .arg(format!(":(literal){path}"))
+                .allow([1])
+                .run()?
+                .success()
+        {
+            continue;
+        }
+        files.push(path.as_str());
+    }
+    destination.rewind_tree(store, &files)
 }
 
 /// The three-way merge outcome for one path.
@@ -769,7 +822,7 @@ enum Merge {
 
 /// `current` with the turn's change reversed: ours = the folder now, base = the turn's end, theirs = the
 /// turn's start (`snapshots.py:340`, `:377-391`).
-fn three_way(store: &Store, ours: Option<&Blob>, base: Option<&Blob>, theirs: Option<&Blob>) -> Merge {
+fn three_way(store: &Store, ours: Option<&Blob>, base: Option<&Blob>, theirs: Option<&Blob>) -> Result<Merge> {
     // Upstream's `_text` (`snapshots.py:371-375`): mergeable only when it is a regular file with no NUL in
     // it. The size test happens before the read, because `ls-tree -l` already gave us the number.
     let sides = [ours, base, theirs];
@@ -777,13 +830,13 @@ fn three_way(store: &Store, ours: Option<&Blob>, base: Option<&Blob>, theirs: Op
         .iter()
         .any(|s| !s.is_some_and(|b| b.is_file() && b.size <= MAX_FILE_BYTES))
     {
-        return Merge::NotText;
+        return Ok(Merge::NotText);
     }
     let mut texts: [Vec<u8>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     for (slot, side) in texts.iter_mut().zip(sides.iter().flatten()) {
-        match store.blob(&side.oid) {
-            Ok(Some(bytes)) if !bytes.contains(&0) => *slot = bytes,
-            _ => return Merge::NotText,
+        match store.blob(&side.oid)? {
+            Some(bytes) if !bytes.contains(&0) => *slot = bytes,
+            _ => return Ok(Merge::NotText),
         }
     }
     let [ours_t, base_t, theirs_t] = texts;
@@ -791,22 +844,11 @@ fn three_way(store: &Store, ours: Option<&Blob>, base: Option<&Blob>, theirs: Op
 }
 
 /// One `git merge-file --diff3 -p`, with the three sides in files under **our** repository.
-fn merge_file(store: &Store, ours: &[u8], base: &[u8], theirs: &[u8]) -> Merge {
-    let dir = store.repo_dir().join("bh-capture");
-    // One subdirectory per merge, numbered from the same counter the runner uses: two merges in one store
-    // must never see each other's inputs, and the runner deletes files under this same tree after every
-    // git run. `create_dir_all` makes both levels.
-    let seq = crate::git::next_seq();
-    let dir = dir.join(format!("m-{}-{seq}", std::process::id()));
-    if std::fs::create_dir_all(&dir).is_err() {
-        return Merge::NotText;
-    }
-    let mut paths: [PathBuf; 3] = [dir.join("0-ours"), dir.join("1-base"), dir.join("2-theirs")];
-    for (path, data) in paths.iter_mut().zip([ours, base, theirs]) {
-        if std::fs::write(path, data).is_err() {
-            remove_all(&paths);
-            return Merge::NotText;
-        }
+fn merge_file(store: &Store, ours: &[u8], base: &[u8], theirs: &[u8]) -> Result<Merge> {
+    let dir = crate::git::Scratch::new(store.repo_dir(), "merge")?;
+    let paths = [dir.0.join("ours"), dir.0.join("base"), dir.0.join("theirs")];
+    for (path, data) in paths.iter().zip([ours, base, theirs]) {
+        std::fs::write(path, data).map_err(|e| Error::io("write merge input", &e))?;
     }
     // `-L` labels instead of the temp paths, so a marker block names the roles: a person resolving it in
     // an editor is reading `current` / `after turn` / `before turn`, not a capture filename.
@@ -821,42 +863,123 @@ fn merge_file(store: &Store, ours: &[u8], base: &[u8], theirs: &[u8]) -> Merge {
             "after turn",
             "-L",
             "before turn",
-            &paths[0].to_string_lossy(),
-            &paths[1].to_string_lossy(),
-            &paths[2].to_string_lossy(),
         ])
-        .allow(1..=4096)
-        .run();
-    remove_all(&paths);
-    let Ok(out) = out else {
-        return Merge::NotText;
-    };
-    let merged = out.stdout;
-    let hunks = merged.windows(8).filter(|w| *w == b"<<<<<<< ").count();
-    if hunks == 0 {
-        Merge::Ok(merged)
+        .args(&paths)
+        // Git caps the conflict count at 127. Exit 128/129/255 is a failure, not a successful
+        // merge with an empty stdout that we should write over the user's file.
+        .allow(1..=127)
+        .run()?;
+    out.require_complete(store.repo_dir())?;
+    if out.success() {
+        Ok(Merge::Ok(out.stdout))
     } else {
-        Merge::Conflicted(merged, hunks)
+        // Marker-like text in the file is not evidence of a conflict: use Git's result. Only at
+        // the saturation point do we need to count the generated markers ourselves.
+        let count = out.code.unwrap_or_default() as usize;
+        let hunks = if count < 127 {
+            count
+        } else {
+            out.stdout
+                .split(|&b| b == b'\n')
+                .filter(|line| line.starts_with(b"<<<<<<< current"))
+                .count()
+                .max(count)
+        };
+        Ok(Merge::Conflicted(out.stdout, hunks))
     }
 }
 
-fn remove_all(paths: &[PathBuf]) {
-    for p in paths {
-        let _ = std::fs::remove_file(p);
+/// Check only targets we intend to change. A lock on a kept file must not block other paths.
+/// Opening a Windows file for DELETE tests both the effective delete permission (including a
+/// parent's delete-child grant) and other handles' sharing modes, without changing the file.
+fn check_target(path: &Path, current_size: Option<u64>) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+
+    let Some(size) = current_size else {
+        return match path.symlink_metadata() {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+            Ok(_) => Err(Error::new(ErrorKind::AlreadyExists, "a file appeared after the backup")),
+        };
+    };
+    #[cfg(windows)]
+    let meta = {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const DELETE: u32 = 0x0001_0000;
+        const FILE_READ_ATTRIBUTES: u32 = 0x80;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let meta = std::fs::OpenOptions::new()
+            .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?
+            .metadata()?;
+        if meta.permissions().readonly() || meta.file_attributes() & 0x400 != 0 {
+            return Err(Error::new(ErrorKind::PermissionDenied, "read-only file or link"));
+        }
+        meta
+    };
+    #[cfg(not(windows))]
+    let meta = path.symlink_metadata()?;
+    if !meta.is_file() || size != meta.len() {
+        return Err(Error::other("file changed after the backup"));
     }
-    if let Some(dir) = paths.first().and_then(|p| p.parent()) {
-        // Short retry loop: a child git process may still hold the directory it read from.
-        for _ in 0..5 {
-            if std::fs::remove_dir(dir).is_ok() || !dir.exists() {
-                return;
+    Ok(())
+}
+
+/// A checkout or merged write needs a new directory entry. For a missing tree, only the first
+/// directory creation can be checked without creating anything. Probe each destination parent once.
+#[cfg(windows)]
+fn check_parent(path: &Path, checked: &mut std::collections::HashSet<PathBuf>) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_ADD_FILE: u32 = 2;
+    const FILE_ADD_SUBDIRECTORY: u32 = 4;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let parent = path.parent().ok_or_else(|| std::io::Error::other("missing parent"))?;
+    if checked.contains(parent) {
+        return Ok(());
+    }
+    let mut access = FILE_ADD_FILE;
+    for dir in parent.ancestors() {
+        match std::fs::OpenOptions::new()
+            .access_mode(access)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir)
+        {
+            Ok(_) => {
+                checked.insert(parent.to_owned());
+                return Ok(());
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => access = FILE_ADD_SUBDIRECTORY,
+            Err(e) => return Err(e),
         }
     }
+    Err(std::io::Error::other("missing work folder"))
+}
+
+fn apply(store: &mut Store, plan: &Plan, backup: &SnapshotId) -> Result<Vec<Change>> {
+    #[cfg(windows)]
+    let mut checked = std::collections::HashSet::new();
+    for step in plan.steps.iter().filter(|step| step.how != How::Kept) {
+        let path = store.work_dir().join(&step.path);
+        let refused =
+            |error| Error::FileRestore(format!("Cannot restore {}: {error}. No files were changed.", step.path));
+        check_target(&path, step.current_size).map_err(refused)?;
+        #[cfg(windows)]
+        if step.how != How::Removed {
+            check_parent(&path, &mut checked).map_err(refused)?;
+        }
+    }
+    // A lock can arrive after preflight, and even one checkout may have partially succeeded.
+    // Do not blindly restore the backup over concurrent hand edits. Return the exact recovery id.
+    write_plan(store, plan).map_err(|error| {
+        Error::FileRestore(format!(
+            "Restore interrupted. Recovery snapshot: {backup}. Some files may have changed. {error}"
+        ))
+    })
 }
 
 /// Write the plan. Returns the changes that actually happened.
-fn apply(store: &mut Store, plan: &Plan) -> Result<Vec<Change>> {
+fn write_plan(store: &mut Store, plan: &Plan) -> Result<Vec<Change>> {
     let mut changes: Vec<Change> = Vec::new();
     let work = store.work_dir().to_path_buf();
     // One `checkout` per source commit, chunked at 200 (upstream's chunk size).
@@ -910,13 +1033,18 @@ fn flush_checkout(
         paths.clear();
         return Ok(());
     };
-    for chunk in paths.chunks(200) {
-        let mut args: Vec<String> = vec!["checkout".into(), from.as_str().into(), "--".into()];
+    let mut pending = paths.as_slice();
+    while !pending.is_empty() {
+        let count = crate::store::path_batch_len(pending.iter().map(String::as_str));
+        let (chunk, rest) = pending.split_at(count);
+        pending = rest;
         // Every user-derived path is prefixed `:(literal)`, the same form upstream uses for its exclusions
         // (`snapshots.py:194`, `:405`). Without it a folder containing both `[ab].txt` and `a.txt` would
         // have `a.txt` checked out by a restore that was only ever asked to touch `[ab].txt`.
-        args.extend(chunk.iter().map(|p| format!(":(literal){p}")));
-        store.cmd(&args).run()?;
+        store
+            .cmd(["checkout", from.as_str(), "--"])
+            .args(chunk.iter().map(|p| format!(":(literal){p}")))
+            .run()?;
         // Recorded here rather than by the caller, because this function empties the list.
         changes.extend(chunk.iter().map(|p| Change {
             path: p.clone(),
@@ -981,50 +1109,58 @@ fn same_blob(a: Option<&Blob>, b: Option<&Blob>) -> bool {
     }
 }
 
-/// What sits on disk at `path` when a restore would write a file there, if nothing the recovery commit
-/// holds is there to describe.
-///
-/// The second argument is the entry in the commit the restore backs up with and plans against: for a
-/// turn restore the backup commit [`restore`] took, for a preview the head, for the blunt Force plan
-/// the `now` commit, for [`restore_paths`] the recovery commit. A path that is **absent** from that
-/// tree while something exists on disk is a file git's snapshot left out: ignored by an ignore rule
-/// the user added, or over [`crate::store::MAX_FILE_BYTES`] and so written to `info/exclude`.
-/// `git checkout` from `before` would then replace bytes no commit in this repository holds. A link
-/// is refused on its own: it is never written through, and a link the tree does record holds the
-/// link target as its bytes, which is not the contents of the thing it points at.
-///
-/// Returns the kind of thing on disk (`"a link"`, `"a file excluded from snapshots"`, …) when writing
-/// there would not be recoverable, `None` when it is safe (nothing on disk, or a plain file the
-/// backup holds).
-fn unbacked_file_in_way(work: &Path, path: &str, backed: Option<&Blob>) -> Option<&'static str> {
-    let full = work.join(path);
-    let meta = match full.symlink_metadata() {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(e) => {
-            log::warn!(
-                "could not inspect {}: {e}; refusing to treat it as absent",
-                full.display()
-            );
-            return Some("a path that could not be inspected");
+/// Check the recovery tree against the actual path, from the work root outwards. Checking the
+/// final component alone cannot detect a link, junction or regular file in place of a parent.
+/// Use this for removals as well as writes, even under Force: an ignored replacement has no backup.
+fn obstruction(work: &Path, path: &str, backed: Option<&Blob>) -> Result<Option<Blocked>> {
+    Ok(match target_state(work, path)? {
+        TargetState::Blocked(reason) => Some(reason),
+        TargetState::Missing if backed.is_none() => None,
+        TargetState::File(size) if backed.is_some_and(|b| b.is_file() && b.size == size) => None,
+        _ => Some(Blocked::UnbackedFileInWay { path: path.to_owned() }),
+    })
+}
+
+enum TargetState {
+    Missing,
+    File(u64),
+    Blocked(Blocked),
+}
+
+fn target_state(work: &Path, path: &str) -> Result<TargetState> {
+    let unbacked = || TargetState::Blocked(Blocked::UnbackedFileInWay { path: path.to_owned() });
+    let mut state = TargetState::Missing;
+    let mut full = work.to_path_buf();
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        full.push(part);
+        let meta = match full.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(Error::io(format!("inspect {path}"), &e)),
+        };
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0;
+        #[cfg(not(windows))]
+        let linked = meta.is_symlink();
+        if linked || (parts.peek().is_some() && !meta.is_dir()) {
+            return Ok(unbacked());
         }
-    };
-    #[cfg(windows)]
-    let linked = std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0;
-    #[cfg(not(windows))]
-    let linked = meta.is_symlink();
-    if linked {
-        return Some("a link");
+        if parts.peek().is_none() {
+            if meta.is_dir() {
+                return Ok(TargetState::Blocked(if full.join(".git").symlink_metadata().is_ok() {
+                    Blocked::NestedRepo { path: path.to_owned() }
+                } else {
+                    Blocked::DirectoryInWay { path: path.to_owned() }
+                }));
+            }
+            if !meta.is_file() {
+                return Ok(unbacked());
+            }
+            state = TargetState::File(meta.len());
+        }
     }
-    if !meta.is_file() {
-        // A directory is reported earlier as `DirectoryInWay`; anything else (a device, a stray
-        // reparse the attribute test missed) cannot be backed up as a file.
-        return Some("an object that is not a regular file");
-    }
-    if backed.is_none() {
-        return Some("a file excluded from snapshots");
-    }
-    None
+    Ok(nested_repo_on(work, path).map_or(state, |path| TargetState::Blocked(Blocked::NestedRepo { path })))
 }
 
 #[cfg(test)]
@@ -1424,5 +1560,640 @@ mod tests {
         restore_paths(&mut store, &recovery, &["foo".into()], None).unwrap();
         assert_eq!(std::fs::read(work.join("foo")).unwrap(), b"mine, now ignored\n");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A scratch folder with a session `Store` prepared, for the ignored-at-`before` regressions.
+    struct IgnoredFixture {
+        root: PathBuf,
+        work: PathBuf,
+        layout: crate::Layout,
+        store: Store,
+    }
+
+    impl IgnoredFixture {
+        fn new(tag: &str, gitignore: &str, ignored_files: &[&str]) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "bh-snap-{tag}-{}-{}",
+                std::process::id(),
+                crate::git::next_seq()
+            ));
+            let work = root.join("work");
+            let session = root.join("session");
+            std::fs::create_dir_all(&work).unwrap();
+            std::fs::write(work.join("tracked.txt"), b"base\n").unwrap();
+            std::fs::write(work.join(".gitignore"), gitignore).unwrap();
+            for rel in ignored_files {
+                let full = work.join(rel);
+                std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+                std::fs::write(full, b"pre-existing\n").unwrap();
+            }
+            let git = crate::git::Git::discover().expect("system git");
+            let layout = crate::Layout::for_session(&session, &work);
+            let mut store = Store::with_layout(layout.clone(), &work, git);
+            store.prepare().unwrap();
+            Self {
+                root,
+                work,
+                layout,
+                store,
+            }
+        }
+
+        /// A fresh `Store` over the same repository and `snapshots.json`, proving persistence.
+        fn reopened(&self) -> Store {
+            let mut store = Store::with_layout(
+                self.layout.clone(),
+                &self.work,
+                crate::git::Git::discover().expect("system git"),
+            );
+            store.prepare().unwrap();
+            store
+        }
+    }
+
+    impl Drop for IgnoredFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn a_live_diff_includes_untracked_and_staged_only_changes() {
+        let mut fx = IgnoredFixture::new("live-diff", "", &[]);
+        let before = fx.store.commit_workdir(1, "before").unwrap().id;
+        std::fs::write(fx.work.join("new.txt"), b"created\n").unwrap();
+        let diff = crate::patch::diff_against_workdir(&mut fx.store, &before).unwrap();
+        assert_ne!(diff.to, before);
+        assert_eq!(diff.files.len(), 1);
+        assert_eq!(diff.files[0].path, "new.txt");
+        assert_eq!(diff.files[0].status, 'A');
+        assert_eq!(fx.store.commit_now("no-op", Some(&diff.to)).unwrap(), diff.to);
+
+        // A snapshot checkout changes the private index and work tree together, so a stat-only
+        // refresh sees a clean index even though the folder no longer matches HEAD.
+        std::fs::write(fx.work.join("tracked.txt"), b"different\n").unwrap();
+        fx.store.cmd(["add", "--", "tracked.txt"]).run().unwrap();
+        let newer = fx.store.commit_now("staged", Some(&diff.to)).unwrap();
+        assert_ne!(newer, diff.to);
+        let tree = fx.store.tree(&newer).unwrap();
+        assert_eq!(
+            fx.store.blob(&tree.get("tracked.txt").unwrap().oid).unwrap().unwrap(),
+            b"different\n"
+        );
+    }
+
+    #[test]
+    fn rewind_scopes_preview_and_backup_to_literal_changed_paths() {
+        let mut fx = IgnoredFixture::new("scoped-rewind", "", &["src/[ab].txt", "src/a.txt"]);
+        let path = fx.work.join("src/[ab].txt");
+        let sibling = fx.work.join("src/a.txt");
+        fx.store.commit_workdir(1, "edit one file").unwrap();
+        std::fs::write(&path, b"turn\n").unwrap();
+        let end = fx.store.finish_turn(1).unwrap().unwrap();
+        let exclude = fx.store.repo_dir().join("info/exclude");
+        let original = std::fs::read(&exclude).unwrap();
+        std::fs::File::create(fx.work.join("large.bin"))
+            .unwrap()
+            .set_len(MAX_FILE_BYTES + 1)
+            .unwrap();
+        std::fs::write(&sibling, b"unrelated pending edit\n").unwrap();
+        #[cfg(windows)]
+        let _lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&sibling)
+                .unwrap()
+        };
+        let (preview, review) = review_rewind(&fx.store, 1).unwrap();
+        assert_eq!(preview.changes().len(), 1);
+        assert_eq!(preview.changes()[0].path, "src/[ab].txt");
+        std::fs::write(fx.work.join("new"), b"irrelevant\n").unwrap();
+        let result = review.confirm(&mut fx.store, 1).unwrap();
+        assert_eq!(result.changes(), preview.changes());
+        let backup = fx.store.tree(result.backup().unwrap()).unwrap();
+        assert_eq!(backup.len(), 1);
+        let file = backup.get("src/[ab].txt").unwrap();
+        assert_eq!(fx.store.blob(&file.oid).unwrap().unwrap(), b"turn\n");
+        assert_eq!(fx.store.head().unwrap(), end);
+        assert_eq!(std::fs::read(exclude).unwrap(), original);
+        assert_eq!(std::fs::read(path).unwrap(), b"pre-existing\n");
+        #[cfg(windows)]
+        drop(_lock);
+        assert_eq!(std::fs::read(sibling).unwrap(), b"unrelated pending edit\n");
+    }
+
+    #[test]
+    fn rewind_rechecks_same_size_edits_after_preview_before_writing_any_path() {
+        let mut fx = IgnoredFixture::new("rewind-stale", "", &[]);
+        let file = fx.work.join("tracked.txt");
+        fx.store.commit_workdir(1, "edit").unwrap();
+        std::fs::write(&file, b"turn\n").unwrap();
+        std::fs::write(fx.work.join("a"), b"created").unwrap();
+        fx.store.finish_turn(1).unwrap();
+        std::fs::write(&file, b"mine\n").unwrap();
+        let (preview, review) = review_rewind(&fx.store, 1).unwrap();
+        assert_eq!(preview.conflicts().len(), 1);
+        let stamp = file.metadata().unwrap().modified().unwrap();
+        std::fs::write(&file, b"next\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        let error = review.confirm(&mut fx.store, 1).unwrap_err();
+        assert!(error.to_string().contains("changed since"), "{error}");
+        assert_eq!(std::fs::read(file).unwrap(), b"next\n");
+        assert_eq!(std::fs::read(fx.work.join("a")).unwrap(), b"created");
+    }
+
+    #[test]
+    fn rewind_with_no_changes_does_not_need_the_working_folder_or_index() {
+        let mut fx = IgnoredFixture::new("empty-rewind", "", &[]);
+        let start = fx.store.commit_workdir(1, "text").unwrap().id;
+        fx.store.finish_turn_unchanged(1).unwrap();
+        std::fs::remove_dir_all(&fx.work).unwrap();
+        std::fs::remove_file(fx.store.repo_dir().join("index")).unwrap();
+        let (preview, review) = review_rewind(&fx.store, 1).unwrap();
+        assert!(preview.changes().is_empty());
+        let result = review.confirm(&mut fx.store, 1).unwrap();
+        assert!(result.changes().is_empty());
+        assert_eq!(result.backup(), Some(&start));
+        assert!(!fx.work.exists());
+    }
+
+    #[test]
+    fn preview_reads_fresh_edits_without_publishing_git_state_or_exclusions() {
+        let mut fx = IgnoredFixture::new("live-preview", "", &[]);
+        fx.store.commit_workdir(1, "edit").unwrap();
+        let path = fx.work.join("tracked.txt");
+        std::fs::write(&path, b"turn\n").unwrap();
+        let end = fx.store.finish_turn(1).unwrap().unwrap();
+        std::fs::write(&path, b"later manual edit\n").unwrap();
+        std::fs::File::create(fx.work.join("huge.bin"))
+            .unwrap()
+            .set_len(MAX_FILE_BYTES + 10)
+            .unwrap();
+        let index = fx.store.repo_dir().join("index");
+        let exclude = fx.store.repo_dir().join("info/exclude");
+        let index_before = std::fs::read(&index).unwrap();
+        let exclude_before = std::fs::read(&exclude).unwrap();
+        let safe = preview(&mut fx.store, 1, Policy::Safe).unwrap();
+        assert!(matches!(
+            safe,
+            Restore::Blocked {
+                reason: Blocked::LocalEdits { .. }
+            }
+        ));
+        let merge = preview(&mut fx.store, 1, Policy::Merge).unwrap();
+        assert_eq!(merge.conflicts().len(), 1);
+        assert_eq!(merge.conflicts()[0].kind, ConflictKind::Markers);
+        assert_eq!(merge.conflicts()[0].hunks, 1);
+        assert!(merge.backup().is_none());
+        assert_eq!(fx.store.head().unwrap(), end);
+        assert_eq!(std::fs::read(&path).unwrap(), b"later manual edit\n");
+        assert_eq!(std::fs::read(index).unwrap(), index_before);
+        assert_eq!(std::fs::read(exclude).unwrap(), exclude_before);
+        assert!(
+            !std::fs::read_dir(fx.store.repo_dir())
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with("bh-preview-"))
+        );
+        let applied = restore(&mut fx.store, 1, Policy::Merge).unwrap();
+        assert_eq!(applied.conflicts(), merge.conflicts());
+        assert_eq!(applied.changes(), merge.changes());
+    }
+
+    #[test]
+    fn force_without_an_end_restores_backed_edits_and_preserves_a_recovery_commit() {
+        let mut fx = IgnoredFixture::new("unfinished", "", &[]);
+        let before = fx.store.commit_workdir(1, "unfinished").unwrap().id;
+        std::fs::write(fx.work.join("tracked.txt"), b"edited\n").unwrap();
+        let blocked = restore(&mut fx.store, 1, Policy::Merge).unwrap();
+        assert!(matches!(
+            blocked,
+            Restore::Blocked {
+                reason: Blocked::NoTurnEnd { .. }
+            }
+        ));
+        assert_eq!(fx.store.head().unwrap(), before);
+        let result = restore(&mut fx.store, 1, Policy::Force).unwrap();
+        assert!(result.applied(), "{result:?}");
+        assert_eq!(std::fs::read(fx.work.join("tracked.txt")).unwrap(), b"base\n");
+        let recovery = fx.store.tree(result.backup().unwrap()).unwrap();
+        assert_eq!(
+            fx.store
+                .blob(&recovery.get("tracked.txt").unwrap().oid)
+                .unwrap()
+                .unwrap(),
+            b"edited\n"
+        );
+    }
+
+    #[test]
+    fn force_cannot_remove_an_unbacked_replacement_or_partially_apply_the_plan() {
+        let mut fx = IgnoredFixture::new("force-delete", "", &[]);
+        fx.store.commit_workdir(1, "add files").unwrap();
+        std::fs::write(fx.work.join("a"), b"turn\n").unwrap();
+        std::fs::write(fx.work.join("z"), b"turn\n").unwrap();
+        fx.store.finish_turn(1).unwrap();
+        std::fs::remove_file(fx.work.join("z")).unwrap();
+        fx.store.commit_now("removed", None).unwrap();
+        std::fs::write(fx.work.join(".gitignore"), b"z\n").unwrap();
+        std::fs::write(fx.work.join("z"), b"untracked replacement\n").unwrap();
+        let result = restore(&mut fx.store, 1, Policy::Force).unwrap();
+        assert!(matches!(result, Restore::Blocked { reason: Blocked::UnbackedFileInWay { ref path } } if path == "z"));
+        assert_eq!(std::fs::read(fx.work.join("z")).unwrap(), b"untracked replacement\n");
+        assert_eq!(std::fs::read(fx.work.join("a")).unwrap(), b"turn\n");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_second_removal_preserves_both_files_and_the_same_selection_can_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut fx = IgnoredFixture::new("locked-removal", "", &[]);
+        let before = fx.store.commit_workdir(1, "add two files").unwrap().id;
+        let wanted = [String::from("a"), String::from("z")];
+        for path in &wanted {
+            std::fs::write(fx.work.join(path), path.as_bytes()).unwrap();
+        }
+        let shown = fx.store.finish_turn(1).unwrap().unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 2) // readable by Git, but not removable
+            .open(fx.work.join("z"))
+            .unwrap();
+        let err = restore_paths(&mut fx.store, &before, &wanted, Some(&shown)).unwrap_err();
+        assert!(err.to_string().contains("Cannot restore z:"), "{err}");
+        for path in &wanted {
+            assert_eq!(std::fs::read(fx.work.join(path)).unwrap(), path.as_bytes());
+        }
+        drop(lock);
+        let (_, changes) = restore_paths(&mut fx.store, &before, &wanted, Some(&shown)).unwrap();
+        assert_eq!(changes.len(), 2);
+        assert!(wanted.iter().all(|path| !fx.work.join(path).exists()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_checkout_or_merge_prevents_an_earlier_removal_in_a_turn() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut fx = IgnoredFixture::new("locked-replace", "", &[]);
+        let tracked = fx.work.join("tracked.txt");
+        let added = fx.work.join("a");
+        fx.store.commit_workdir(1, "modify and add").unwrap();
+        std::fs::write(&added, b"added").unwrap();
+        std::fs::write(&tracked, b"changed\n").unwrap();
+        fx.store.finish_turn(1).unwrap();
+        std::fs::write(&tracked, b"hand edit\n").unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 2)
+            .open(&tracked)
+            .unwrap();
+        for policy in [Policy::Force, Policy::Merge] {
+            let err = restore(&mut fx.store, 1, policy).unwrap_err();
+            assert!(err.to_string().contains("Cannot restore tracked.txt:"), "{err}");
+            assert_eq!(std::fs::read(&added).unwrap(), b"added");
+            assert_eq!(std::fs::read(&tracked).unwrap(), b"hand edit\n");
+        }
+        drop(lock);
+        let original = std::fs::metadata(&tracked).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(&tracked, readonly).unwrap();
+        let result = restore(&mut fx.store, 1, Policy::Force);
+        std::fs::set_permissions(&tracked, original).unwrap();
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&added).unwrap(), b"added");
+        assert_eq!(std::fs::read(&tracked).unwrap(), b"hand edit\n");
+        assert!(restore(&mut fx.store, 1, Policy::Force).unwrap().applied());
+        assert!(!added.exists());
+        assert_eq!(std::fs::read(&tracked).unwrap(), b"base\n");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_kept_file_does_not_block_recreating_a_missing_directory() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut fx = IgnoredFixture::new("locked-kept", "", &[]);
+        let original = fx.work.join("sub/nested/old.txt");
+        let added = fx.work.join("new.txt");
+        std::fs::create_dir_all(original.parent().unwrap()).unwrap();
+        std::fs::write(&original, b"original").unwrap();
+        fx.store.commit_workdir(1, "replace files").unwrap();
+        std::fs::remove_dir_all(fx.work.join("sub")).unwrap();
+        std::fs::write(&added, b"added").unwrap();
+        fx.store.finish_turn(1).unwrap();
+        std::fs::write(&added, b"hand edit").unwrap();
+        let _lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 2)
+            .open(&added)
+            .unwrap();
+        let result = restore(&mut fx.store, 1, Policy::Merge).unwrap();
+        assert_eq!(result.kept(), &["new.txt"]);
+        assert_eq!(std::fs::read(&added).unwrap(), b"hand edit");
+        assert_eq!(std::fs::read(&original).unwrap(), b"original");
+    }
+
+    #[test]
+    fn interrupted_checkout_reports_a_usable_pre_write_commit() {
+        let mut fx = IgnoredFixture::new("late-checkout", "", &[]);
+        let backup = fx.store.commit_workdir(1, "before").unwrap().id;
+        let tree = fx.store.tree(&backup).unwrap();
+        let mut plan = Plan::default();
+        plan.replace("tracked.txt".into(), tree.get("tracked.txt"), None);
+        // Simulate an execution error after the removal: there is no such checkout source.
+        plan.replace("missing".into(), None, Some(&backup));
+        let err = apply(&mut fx.store, &plan, &backup).unwrap_err();
+        assert!(err.to_string().contains(backup.as_str()), "{err}");
+        paths_to_restore(&mut fx.store, &backup, &["tracked.txt"]).unwrap();
+        assert_eq!(std::fs::read(fx.work.join("tracked.txt")).unwrap(), b"base\n");
+    }
+
+    #[test]
+    fn a_selected_restore_cannot_delete_an_originally_ignored_file() {
+        let mut fx = IgnoredFixture::new("ignored-selected", "keep.txt\n", &["keep.txt"]);
+        let before = fx.store.commit_workdir(1, "rules").unwrap().id;
+        std::fs::write(fx.work.join(".gitignore"), "").unwrap();
+        fx.store.finish_turn(1).unwrap();
+        let (_, changes) = paths_to_restore(&mut fx.store, &before, &["keep.txt"]).unwrap();
+        assert!(changes.is_empty());
+        assert_eq!(std::fs::read(fx.work.join("keep.txt")).unwrap(), b"pre-existing\n");
+    }
+
+    #[test]
+    fn preexisting_marker_text_is_not_a_merge_conflict() {
+        let fx = IgnoredFixture::new("marker-like", "", &[]);
+        let content = b"text with <<<<<<< a literal example\n";
+        let merged = merge_file(&fx.store, content, content, content).unwrap();
+        assert!(matches!(merged, Merge::Ok(bytes) if bytes == content));
+    }
+
+    #[test]
+    fn manifest_workdir_and_repository_marker_must_both_match() {
+        let mut fx = IgnoredFixture::new("wrong-workdir", "", &[]);
+        let before = fx.store.commit_workdir(1, "add").unwrap().id;
+        let added = fx.work.join("a");
+        std::fs::write(&added, b"added").unwrap();
+        let end = fx.store.finish_turn(1).unwrap().unwrap();
+        let marker = fx.store.repo_dir().join("workdir");
+        let here = fx.work.display().to_string();
+        let other = fx.root.join("other").display().to_string();
+        for (manifest, repo) in [(&other, &here), (&here, &other)] {
+            fx.store.manifest_mut().workdir = Some(manifest.clone());
+            std::fs::write(&marker, repo).unwrap();
+            assert!(matches!(
+                preview(&mut fx.store, 1, Policy::Merge),
+                Err(Error::Repo { .. })
+            ));
+            assert!(matches!(
+                restore(&mut fx.store, 1, Policy::Force),
+                Err(Error::Repo { .. })
+            ));
+            assert!(matches!(
+                paths_to_restore(&mut fx.store, &before, &["a"]),
+                Err(Error::Repo { .. })
+            ));
+            assert_eq!(fx.store.head().unwrap(), end);
+            assert_eq!(std::fs::read(&added).unwrap(), b"added");
+        }
+        // Older manifests lack workdir, and branches retain the original session's owner.
+        fx.store.manifest_mut().workdir = None;
+        fx.store.manifest_mut().entries[0].owner = Some("another-session".into());
+        std::fs::write(&marker, here).unwrap();
+        assert!(restore(&mut fx.store, 1, Policy::Force).unwrap().applied());
+        assert!(!added.exists());
+    }
+
+    #[test]
+    fn a_file_in_place_of_a_parent_blocks_the_whole_turn_before_any_removal() {
+        let mut fx = IgnoredFixture::new("ancestor-file", "", &[]);
+        std::fs::create_dir(fx.work.join("dir")).unwrap();
+        std::fs::write(fx.work.join("dir/old"), b"old").unwrap();
+        fx.store.commit_workdir(1, "delete").unwrap();
+        std::fs::remove_file(fx.work.join("dir/old")).unwrap();
+        std::fs::remove_dir(fx.work.join("dir")).unwrap();
+        std::fs::write(fx.work.join("a"), b"added").unwrap();
+        fx.store.finish_turn(1).unwrap();
+        std::fs::write(fx.work.join("dir"), b"manual").unwrap();
+        let result = restore(&mut fx.store, 1, Policy::Force).unwrap();
+        assert!(matches!(result, Restore::Blocked { .. }));
+        assert_eq!(std::fs::read(fx.work.join("dir")).unwrap(), b"manual");
+        assert_eq!(std::fs::read(fx.work.join("a")).unwrap(), b"added");
+    }
+
+    #[test]
+    fn equal_git_trees_do_not_reuse_incompatible_ignore_records() {
+        let mut fx = IgnoredFixture::new("ignore-changed", "local.txt\n", &[]);
+        let a = fx.store.commit_workdir(1, "empty ignore list").unwrap().id;
+        fx.store.finish_turn_unchanged(1).unwrap();
+        std::fs::write(fx.work.join("local.txt"), b"manual\n").unwrap();
+        let b = fx.store.commit_workdir(2, "ignored file exists").unwrap().id;
+        assert_ne!(a, b);
+        assert!(!fx.store.ignored_at(&a).unwrap().was_left_out("local.txt"));
+        assert!(fx.store.ignored_at(&b).unwrap().was_left_out("local.txt"));
+        fx.store.finish_turn_unchanged(2).unwrap();
+        let c = fx.store.commit_workdir(3, "same ignore list").unwrap().id;
+        assert_eq!(b, c);
+        std::fs::write(fx.work.join(".gitignore"), "").unwrap();
+        fx.store.finish_turn(3).unwrap();
+        let (preview, review) = review_rewind(&fx.store, 3).unwrap();
+        assert!(preview.kept().iter().any(|path| path == "local.txt"));
+        fx.store.manifest_mut().entries[2].ignored = None;
+        assert!(review.confirm(&mut fx.store, 3).is_err());
+        assert_eq!(std::fs::read(fx.work.join("local.txt")).unwrap(), b"manual\n");
+        assert_eq!(std::fs::read(fx.work.join(".gitignore")).unwrap(), b"");
+    }
+
+    #[test]
+    fn ignored_file_unignored_by_the_turn_survives_every_policy_and_added_files_still_go() {
+        for policy in [Policy::Safe, Policy::Merge, Policy::Force] {
+            let mut fx = IgnoredFixture::new("unignored-file", "secret.txt\n", &["secret.txt"]);
+            let before = fx.store.commit_workdir(1, "unignore secret").unwrap().id;
+            let before_tree = fx.store.tree(&before).unwrap();
+            assert!(!before_tree.contains("secret.txt"), "{policy:?}");
+            assert!(fx.store.manifest().entry(1).unwrap().ignored.is_some());
+
+            // The turn un-ignores `secret.txt`, edits a tracked file and adds a genuinely new one.
+            std::fs::write(fx.work.join(".gitignore"), "# changed rules\n").unwrap();
+            std::fs::write(fx.work.join("tracked.txt"), b"turn edit\n").unwrap();
+            std::fs::write(fx.work.join("brand-new.txt"), b"turn added\n").unwrap();
+            fx.store.finish_turn(1).unwrap().unwrap();
+
+            // Reopen from disk so the test exercises the stored blob, not in-memory state.
+            let mut store = fx.reopened();
+            let listed = store.ignored_at(&before).unwrap();
+            assert!(listed.was_left_out("secret.txt"));
+
+            let planned = preview(&mut store, 1, policy).unwrap();
+            assert!(planned.applied(), "{policy:?}: {planned:?}");
+            assert!(
+                planned.kept().iter().any(|p| p == "secret.txt"),
+                "{policy:?}: {planned:?}"
+            );
+            assert!(!planned.changes().iter().any(|c| c.path == "secret.txt"), "{planned:?}");
+
+            let outcome = restore(&mut store, 1, policy).unwrap();
+            assert!(outcome.applied(), "{policy:?}: {outcome:?}");
+            assert!(
+                outcome.kept().iter().any(|p| p == "secret.txt"),
+                "{policy:?}: {outcome:?}"
+            );
+            assert!(
+                !outcome
+                    .changes()
+                    .iter()
+                    .any(|c| c.path == "secret.txt" && c.how == How::Removed),
+                "{policy:?}: {outcome:?}"
+            );
+            assert_eq!(std::fs::read(fx.work.join("secret.txt")).unwrap(), b"pre-existing\n");
+            assert_eq!(std::fs::read(fx.work.join(".gitignore")).unwrap(), b"secret.txt\n");
+            assert_eq!(std::fs::read(fx.work.join("tracked.txt")).unwrap(), b"base\n");
+            assert!(
+                !fx.work.join("brand-new.txt").exists(),
+                "{policy:?}: turn-created file kept"
+            );
+            assert!(
+                outcome
+                    .changes()
+                    .iter()
+                    .any(|c| c.path == "brand-new.txt" && c.how == How::Removed),
+                "{policy:?}: {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wholly_ignored_directory_and_nested_gitignore_survive_but_sibling_adds_go() {
+        for policy in [Policy::Safe, Policy::Merge, Policy::Force] {
+            // `cache_dir/` is ignored whole (`!! cache_dir/`); `logs/*.log` ignores one file inside
+            // `logs/` without ignoring `logs/` itself, so a new `logs/new.txt` really is new.
+            let mut fx = IgnoredFixture::new(
+                "unignored-dir",
+                "cache_dir/\nlogs/*.log\n",
+                &["cache_dir/sub/data.bin", "logs/old.log"],
+            );
+            std::fs::create_dir_all(fx.work.join("sub")).unwrap();
+            std::fs::write(fx.work.join("sub/.gitignore"), "local.cfg\n").unwrap();
+            std::fs::write(fx.work.join("sub/local.cfg"), b"nested pre-existing\n").unwrap();
+            fx.store.commit_workdir(1, "before rules change").unwrap();
+
+            std::fs::write(fx.work.join(".gitignore"), "").unwrap();
+            std::fs::write(fx.work.join("sub/.gitignore"), "# all visible\n").unwrap();
+            std::fs::write(fx.work.join("logs/new.txt"), b"new unignored sibling\n").unwrap();
+            fx.store.finish_turn(1).unwrap().unwrap();
+
+            let mut store = fx.reopened();
+            let outcome = restore(&mut store, 1, policy).unwrap();
+            assert!(outcome.applied(), "{policy:?}: {outcome:?}");
+            assert_eq!(
+                std::fs::read(fx.work.join("cache_dir/sub/data.bin")).unwrap(),
+                b"pre-existing\n"
+            );
+            assert_eq!(
+                std::fs::read(fx.work.join("sub/local.cfg")).unwrap(),
+                b"nested pre-existing\n"
+            );
+            assert_eq!(std::fs::read(fx.work.join("logs/old.log")).unwrap(), b"pre-existing\n");
+            for kept in ["cache_dir/sub/data.bin", "sub/local.cfg", "logs/old.log"] {
+                assert!(
+                    outcome.kept().iter().any(|p| p == kept),
+                    "{policy:?} missing {kept}: {outcome:?}"
+                );
+            }
+            assert_eq!(std::fs::read(fx.work.join("sub/.gitignore")).unwrap(), b"local.cfg\n");
+            assert!(
+                !fx.work.join("logs/new.txt").exists(),
+                "{policy:?}: unrelated new file kept"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_checkpoint_without_an_ignored_list_keeps_the_old_behaviour() {
+        for policy in [Policy::Safe, Policy::Merge, Policy::Force] {
+            let mut fx = IgnoredFixture::new("legacy-no-list", "secret.txt\n", &["secret.txt"]);
+            fx.store.commit_workdir(1, "before").unwrap();
+            std::fs::write(fx.work.join(".gitignore"), "").unwrap();
+            fx.store.finish_turn(1).unwrap().unwrap();
+
+            // Strip the field the way a pre-change `snapshots.json` on disk lacks it.
+            let raw = std::fs::read(&fx.layout.index_path).unwrap();
+            let mut json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            json["entries"][0].as_object_mut().unwrap().remove("ignored");
+            std::fs::write(&fx.layout.index_path, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+
+            let mut store = fx.reopened();
+            assert!(store.manifest().entry(1).unwrap().ignored.is_none());
+            let outcome = restore(&mut store, 1, policy).unwrap();
+            assert!(outcome.applied(), "{policy:?}: {outcome:?}");
+            assert!(
+                outcome
+                    .changes()
+                    .iter()
+                    .any(|c| c.path == "secret.txt" && c.how == How::Removed),
+                "{policy:?}: legacy checkpoint changed behaviour: {outcome:?}"
+            );
+            assert!(!fx.work.join("secret.txt").exists());
+        }
+    }
+
+    #[test]
+    fn changed_files_listings_do_not_report_a_left_out_path_as_added() {
+        let mut fx = IgnoredFixture::new(
+            "left-out-diff",
+            "secret.txt\ncache_dir/\n",
+            &["secret.txt", "cache_dir/a.bin"],
+        );
+        let before = fx.store.commit_workdir(1, "diff before").unwrap().id;
+        std::fs::write(fx.work.join(".gitignore"), "").unwrap();
+        std::fs::write(fx.work.join("genuinely-new.txt"), b"new\n").unwrap();
+        let end = fx.store.finish_turn(1).unwrap().unwrap();
+
+        let store = fx.reopened();
+        let check = |files: &[crate::patch::FileStatus]| {
+            assert!(
+                !files
+                    .iter()
+                    .any(|f| f.path == "secret.txt" || f.path == "cache_dir/a.bin"),
+                "left-out file reported as changed: {files:?}"
+            );
+            assert!(
+                files.iter().any(|f| f.path == "genuinely-new.txt" && f.status == 'A'),
+                "{files:?}"
+            );
+            assert!(
+                files.iter().any(|f| f.path == ".gitignore" && f.status == 'M'),
+                "{files:?}"
+            );
+        };
+        check(&crate::patch::file_changes(&store, &before, &end).unwrap());
+        let patch = crate::patch::diff(&store, &before, &end).unwrap();
+        check(&patch.files);
+        assert!(patch.patch.contains("genuinely-new.txt"));
+        assert!(!patch.patch.contains("pre-existing"));
+        assert!(!patch.patch.contains("diff --git a/secret.txt"));
+
+        let mut live = fx.reopened();
+        let now = live.commit_now("for diff", Some(&before)).unwrap();
+        check(&crate::patch::diff(&live, &before, &now).unwrap().files);
+
+        // Without the record (legacy), the same diff reports `secret.txt` as `A` again.
+        let mut legacy = fx.reopened();
+        for entry in &mut legacy.manifest_mut().entries {
+            entry.ignored = None;
+        }
+        legacy.save().unwrap();
+        let legacy = fx.reopened();
+        let files = crate::patch::file_changes(&legacy, &before, &end).unwrap();
+        assert!(
+            files.iter().any(|f| f.path == "secret.txt" && f.status == 'A'),
+            "{files:?}"
+        );
     }
 }

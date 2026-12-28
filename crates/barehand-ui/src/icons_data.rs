@@ -123,4 +123,11 @@ pub const ICONS: &[(&str, &str)] = &[
     // A tray with a downward arrow: fetching/downloading objects from the remote into the local
     // repository. Added for the Git actions menu's Fetch entry.
     ("download", "M12 4L12 15M8 10.5L12 15L16 10.5M4 17L4 20L20 20L20 17"),
+    // Undo and redo for the composer's editing menu: the standard U-turn arrows, drawn for this
+    // table in the same 24-grid stroke style (FreeHand's icon table has neither).
+    ("undo", "M8 4.5L4 8.5L8 12.5M4 8.5L14 8.5A5.5 5.5 0 0 1 14 19.5L10 19.5"),
+    (
+        "redo",
+        "M16 4.5L20 8.5L16 12.5M20 8.5L10 8.5A5.5 5.5 0 0 0 10 19.5L14 19.5",
+    ),
 ];

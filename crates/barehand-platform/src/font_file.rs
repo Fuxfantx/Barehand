@@ -4,13 +4,14 @@
 //! glyph outlines actually drawn need to be resident. Mapping the files read-only lets those pages
 //! stay file-backed and be paged in on demand instead of committing every byte to the process.
 
-use std::path::Path;
 use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
 use std::sync::Arc;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    GetFileSizeEx, OPEN_EXISTING,
 };
 use windows::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY, UnmapViewOfFile,
@@ -31,14 +32,17 @@ pub struct MappedFile {
 unsafe impl Send for MappedFile {}
 unsafe impl Sync for MappedFile {}
 
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
 impl MappedFile {
     /// Map `path` read-only. Returns `None` when the file is missing, empty, or cannot be mapped.
     pub fn open(path: &Path) -> Option<Arc<Self>> {
-        let len = std::fs::metadata(path).ok()?.len();
-        let len = usize::try_from(len).ok()?;
-        if len == 0 {
-            return None;
-        }
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
         let file = unsafe {
             CreateFileW(
@@ -52,24 +56,31 @@ impl MappedFile {
             )
         }
         .ok()?;
-        let mapping = match unsafe { CreateFileMappingW(file, None, PAGE_READONLY, 0, 0, PCWSTR::null()) } {
-            Ok(mapping) => mapping,
-            Err(_) => {
-                let _ = unsafe { CloseHandle(file) };
-                return None;
-            }
-        };
-        let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0) };
-        if view.Value.is_null() {
-            let _ = unsafe { CloseHandle(mapping) };
-            let _ = unsafe { CloseHandle(file) };
+        let file = OwnedHandle(file);
+        // Measure the handle we actually opened, never a prior path lookup: a file that shrank
+        // between metadata and CreateFileMapping would otherwise produce a slice past the view.
+        let mut size = 0i64;
+        if unsafe { GetFileSizeEx(file.0, &mut size) }.is_err() || size <= 0 {
             return None;
         }
+        let len = usize::try_from(size).ok()?;
+        let mapping = unsafe { CreateFileMappingW(file.0, None, PAGE_READONLY, 0, 0, PCWSTR::null()) }.ok()?;
+        let mapping = OwnedHandle(mapping);
+        let view = unsafe { MapViewOfFile(mapping.0, FILE_MAP_READ, 0, 0, 0) };
+        if view.Value.is_null() {
+            return None;
+        }
+        // Keep the handles open for the lifetime of the mapping so their section stays pinned.
+        let view_ptr = view.Value.cast();
+        let mapping_handle = mapping.0;
+        let file_handle = file.0;
+        std::mem::forget(file);
+        std::mem::forget(mapping);
         Some(Arc::new(Self {
-            view: view.Value.cast(),
+            view: view_ptr,
             len,
-            mapping,
-            file,
+            mapping: mapping_handle,
+            file: file_handle,
         }))
     }
 
@@ -103,10 +114,18 @@ mod tests {
 
     #[test]
     fn maps_a_file_read_only() {
-        let path = std::env::temp_dir().join(format!("barehand-map-test-{}.txt", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "barehand-map-test-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
         std::fs::write(&path, b"mapped bytes").unwrap();
         let mapped = MappedFile::open(&path).expect("mapping");
         assert_eq!(mapped.bytes(), b"mapped bytes");
+        let slice: &[u8] = AsRef::<[u8]>::as_ref(mapped.as_ref());
+        assert_eq!(slice, b"mapped bytes");
         drop(mapped);
         std::fs::remove_file(&path).unwrap();
     }

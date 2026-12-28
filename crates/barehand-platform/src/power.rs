@@ -28,7 +28,8 @@ impl PowerGuard {
 impl Drop for PowerGuard {
     fn drop(&mut self) {
         if self.previous.0 != 0 {
-            // SAFETY: this is the previous state returned for this same thread.
+            // SAFETY: same thread. Without ES_CONTINUOUS this call can only reset
+            // an idle timer; it cannot clear a persistent power request.
             let _ = unsafe { SetThreadExecutionState(EXECUTION_STATE(self.previous.0 | ES_CONTINUOUS.0)) };
         }
     }
@@ -59,5 +60,18 @@ mod tests {
             flags_for(LeaveMode::KeepAwake).map(|f| f.0),
             Some(ES_CONTINUOUS.0 | ES_SYSTEM_REQUIRED.0 | ES_DISPLAY_REQUIRED.0)
         );
+    }
+
+    #[test]
+    fn guard_restores_the_thread_execution_state_on_drop() {
+        let outer = PowerGuard::acquire(LeaveMode::PreventSleep).unwrap();
+        let inner = PowerGuard::acquire(LeaveMode::KeepAwake).unwrap();
+        assert_ne!(inner.previous.0 & ES_SYSTEM_REQUIRED.0, 0);
+        drop(inner);
+        let probe = PowerGuard::acquire(LeaveMode::KeepAwake).unwrap();
+        assert_eq!(probe.previous.0 & ES_DISPLAY_REQUIRED.0, 0);
+        assert_ne!(probe.previous.0 & ES_SYSTEM_REQUIRED.0, 0);
+        drop(probe);
+        drop(outer);
     }
 }

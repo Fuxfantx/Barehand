@@ -168,9 +168,7 @@ fn front_matter(text: &str) -> BTreeMap<String, String> {
         let value = if matches!(value, ">" | "|" | ">-" | "|-") {
             String::new()
         } else {
-            value
-                .trim_matches(|ch| ch == '"' || ch == '\'')
-                .to_owned()
+            value.trim_matches(|ch| ch == '"' || ch == '\'').to_owned()
         };
         out.insert(name.to_owned(), value);
         key = Some(name.to_owned());
@@ -201,20 +199,7 @@ fn first_line(text: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn scratch(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "barehand-commands-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        root
-    }
+    use crate::test_support::temp_dir as scratch;
 
     #[test]
     fn only_the_personal_commands_folder_is_read() {

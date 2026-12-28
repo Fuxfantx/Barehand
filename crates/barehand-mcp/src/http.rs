@@ -381,6 +381,9 @@ impl<'a> McpSink<'a> {
             Ok(Value::Array(items)) => {
                 for item in items {
                     self.push_value(item);
+                    if self.found || self.error.is_some() {
+                        break;
+                    }
                 }
             }
             Ok(value) => self.push_value(value),
@@ -422,6 +425,14 @@ impl<'a> McpSink<'a> {
 
 impl ResponseSink for McpSink<'_> {
     fn on_head(&mut self, status: u16, headers: &[(String, String)]) -> Result<(), HttpError> {
+        // No MCP request here is a range request. Even a valid object with the
+        // expected id must not be accepted from an incomplete representation.
+        if status == 206 {
+            return Err(HttpError::new(
+                HttpErrorKind::Protocol,
+                "unexpected HTTP 206 Partial Content from MCP server",
+            ));
+        }
         self.status = Some(status);
         self.www_authenticate.clear();
         for (name, value) in headers {
@@ -504,6 +515,40 @@ mod tests {
 
     fn inbox() -> VecDeque<Value> {
         VecDeque::new()
+    }
+
+    #[test]
+    fn unsolicited_partial_content_is_rejected_before_publishing_any_message() {
+        let mut inbox = inbox();
+        let mut sink = McpSink::new(&mut inbox, Some(json!(3)));
+        let error = sink
+            .on_head(206, &[("Content-Type".into(), "text/event-stream".into())])
+            .unwrap_err();
+        assert_eq!(error.kind, HttpErrorKind::Protocol);
+        assert!(sink.status.is_none() && !sink.found && sink.inbox.is_empty());
+    }
+
+    #[test]
+    fn a_batch_stops_at_the_wanted_reply_like_individual_events_do() {
+        let mut items = vec![json!({"id":5,"method":"ping"}), json!({"id":5,"result":"ok"})];
+        items.extend(vec![json!({"method":"notifications/progress"}); MAX_INBOX]);
+        let body = serde_json::to_string(&items).unwrap();
+        for stream in [true, false] {
+            let mut inbox = inbox();
+            let mut sink = McpSink::new(&mut inbox, Some(json!(5)));
+            if stream {
+                sink.on_head(200, &[("Content-Type".into(), "text/event-stream".into())])
+                    .unwrap();
+                assert!(sink.on_data(format!("data: {body}\n\n").as_bytes()).is_err());
+            } else {
+                sink.on_head(200, &[]).unwrap();
+                sink.on_data(body.as_bytes()).unwrap();
+                sink.on_end().unwrap();
+            }
+            assert!(sink.found && sink.error.is_none());
+            assert_eq!(sink.inbox.len(), 2);
+            assert_eq!(sink.inbox[1]["result"], "ok");
+        }
     }
 
     #[test]

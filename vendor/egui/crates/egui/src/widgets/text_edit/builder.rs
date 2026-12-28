@@ -1,6 +1,6 @@
 use alloc::sync::Arc;
 
-use emath::{Rect, TSTransform};
+use emath::{GuiRounding as _, Rect, TSTransform};
 use epaint::text::{Galley, LayoutJob, TextWrapMode, cursor::CCursor};
 
 use crate::{
@@ -19,7 +19,7 @@ use crate::{
     text_selection::{
         self, CCursorRange, DraggedText, ExternalTextDrop, external_text_drop_id,
         text_cursor_state::cursor_rect,
-        visuals::{SELECTION_PAD_X, paint_selection_bands, row_at_y, selection_bands},
+        visuals::{SELECTION_PAD_X, append_selection_mesh, paint_selection_bands, row_at_y, selection_bands},
     },
     text::CharIndex,
     vec2,
@@ -1314,9 +1314,9 @@ impl<'t> TextEdit<'t> {
 
             let owner = text_selection::motion::text_selection_owner(ui.ctx());
             let may_paint = owner.is_none() || owner == Some(id);
-            let collapse_to = text_selection::motion::selection_press_origin(ui.ctx()).map(|global| {
-                (global - (galley_pos - vec2(galley.rect.left(), 0.0))).to_pos2()
-            });
+            let origin = galley_pos - vec2(galley.rect.left(), 0.0);
+            let collapse_to = text_selection::motion::selection_press_origin(ui.ctx())
+                .map(|global| (global - origin).to_pos2());
             let show_live = has_focus
                 && claims_selection
                 && (state.cursor_purpose.is_selection()
@@ -1327,6 +1327,7 @@ impl<'t> TextEdit<'t> {
                 && (show_live || !has_focus || !live_selection);
             let mut repaint_clips = Vec::new();
             let mut text_galley = None;
+            let mut wash = None;
             if should_animate {
                 // Hit tests and copy keep the exact target range; only the painted bands
                 // interpolate. An empty range lets a collapse finish animating.
@@ -1351,8 +1352,7 @@ impl<'t> TextEdit<'t> {
                         if !inner_rect.contains(pos) {
                             return None;
                         }
-                        let point = pos - (galley_pos - vec2(galley.rect.left(), 0.0));
-                        row_at_y(&galley, point.y)
+                        row_at_y(&galley, pos.y - origin.y)
                     })
                 } else {
                     None
@@ -1365,10 +1365,43 @@ impl<'t> TextEdit<'t> {
                     &target_bands,
                     collapse_to,
                 );
-                if !painted.is_empty() {
-                    // Keep a glyph-only copy: `paint_selection_bands` appends the wash to the
-                    // galley. Re-painting that galley for the selected glyphs would stack the
-                    // wash a second time (and make TextEdit look darker than a Label selection).
+                if !painted.is_empty() && clip_text {
+                    // A short atom ends at its last character, and a centred line is lifted
+                    // above it. Its glyph scissor would slice both corners of the selection.
+                    // Give only the wash the field's available padding, never a scrolled glyph.
+                    let mut clip = response.rect.intersect(clip_rect_before_selection);
+                    let extent = galley.rect.translate(origin.to_vec2());
+                    if extent.left() < inner_rect.left() - 0.01 {
+                        clip.min.x = clip.min.x.max(inner_rect.left());
+                    }
+                    if extent.right() > inner_rect.right() + 0.01 {
+                        clip.max.x = clip.max.x.min(inner_rect.right());
+                    }
+                    let snapped = origin.round_to_pixels(galley.pixels_per_point).to_vec2();
+                    // At a flush field edge, fit a visible endpoint before rounding it.
+                    // A selection continuing off screen must still meet a straight scissor.
+                    let mut fitted;
+                    let bands = if let [band] = painted.as_ref() {
+                        fitted = *band;
+                        let bounds = clip.translate(-snapped);
+                        let pad = SELECTION_PAD_X + 0.5 / galley.pixels_per_point;
+                        if band.left >= bounds.left() - pad {
+                            fitted.left = band.left.max(bounds.left());
+                        }
+                        if band.right <= bounds.right() + pad {
+                            fitted.right = band.right.min(bounds.right());
+                        }
+                        std::slice::from_ref(&fitted)
+                    } else {
+                        painted.as_ref()
+                    };
+                    let mut mesh = epaint::Mesh::default();
+                    repaint_clips = append_selection_mesh(
+                        &mut mesh, snapped, ui.visuals(), bands, pointer_row,
+                    );
+                    wash = Some((clip, mesh));
+                } else if !painted.is_empty() {
+                    // Embedded washes need a glyph-only copy for the foreground pass.
                     text_galley = Some(galley.clone());
                     repaint_clips = paint_selection_bands(
                         &mut galley,
@@ -1384,28 +1417,24 @@ impl<'t> TextEdit<'t> {
                 text_selection::motion::clear_selection(ui.ctx(), id);
             }
 
-            // The caret needs room at both edges, but horizontally scrolled
-            // glyphs and their selection overlays must stay in the text slot.
+            // Both glyph passes stay in the text slot, independent of wash and caret clips.
             let clipped = clip_text.then(|| painter.with_clip_rect(text_clip_rect.intersect(clip_rect_before_selection)));
             let text_painter = clipped.as_ref().unwrap_or(&painter);
-            text_painter.galley(
-                galley_pos - vec2(galley.rect.left(), 0.0),
-                Arc::clone(&galley),
-                text_color,
-            );
+            text_painter.galley(origin, Arc::clone(&galley), text_color);
+            if let Some((clip, mesh)) = wash {
+                painter.with_clip_rect(clip).add(mesh);
+            }
 
             // Lift the selected glyphs above the translucent wash, exactly like a Label does.
-            if let Some(text_galley) = text_galley {
-                let origin = galley_pos - vec2(galley.rect.left(), 0.0);
-                for clip in repaint_clips {
-                    let repaint_clip = clip.translate(origin.to_vec2()).expand(1.0);
-                    text_painter.with_clip_rect(repaint_clip).galley(origin, text_galley.clone(), text_color);
-                }
+            let glyphs = text_galley.as_ref().unwrap_or(&galley);
+            for clip in repaint_clips {
+                let repaint_clip = clip.translate(origin.to_vec2()).expand(1.0);
+                text_painter.with_clip_rect(repaint_clip).galley(origin, glyphs.clone(), text_color);
             }
 
             if has_focus && let Some(cursor_range) = state.cursor.range(&galley) {
                 let primary_cursor_rect = cursor_rect(&galley, &cursor_range.primary, row_height)
-                    .translate(galley_pos.to_vec2() - vec2(galley.rect.left(), 0.0));
+                    .translate(origin.to_vec2());
 
                 if response.changed() || selection_changed {
                     // Scroll to keep primary cursor in view:

@@ -52,11 +52,17 @@ Some tests need an interactive Windows session, a specific device, or extra time
 cargo test --locked -p winit --lib native_pan_recontact_and_pinch -- --ignored
 # Real pseudoconsole sessions
 cargo test --locked -p barehand-terminal --test pty -- --ignored --test-threads=1
-cargo test --locked -p barehand-app --lib shell_shared -- --ignored --test-threads=1
+cargo test --locked -p barehand-app --lib -- shell_shared::tests workbench::tests --ignored --test-threads=1
 # Headless text/layout fixtures, not desktop GPU frame times
-cargo test --locked -p barehand-app --lib twenty_thousand_turns_only -- --nocapture
+cargo test --locked -p barehand-app --lib sidebar_frame_cost_at_twenty_thousand -- --ignored --nocapture --test-threads=1
+cargo test --locked -p barehand-app --lib -- twenty_thousand_turns_only structural_cache_reuses_twenty --nocapture --test-threads=1
 cargo test --locked -p barehand-app --lib perf10_code_block_render -- --ignored --nocapture
+# Search budgets, appended journals and cancellation; reviewed rewind vs. explicit restore
+cargo test --locked -p barehand-app --lib -- gui::search::tests rewind::tests
+cargo test --locked -p barehand-snapshot --lib restore::tests
 ```
+
+For timing comparisons, build both revisions with the same test profile, use independent binaries and alternate their runs on the same host. Separate first layout from steady scrolling. Check row geometry, hit counts and skipped rows before comparing times. A faster frame with missing content is a regression. The debug-only `BAREHAND_QA_TEX_REPORT` accepts a file path for a one-shot allocator and texture inventory; clear the variable for ordinary runs.
 
 ## Dependencies and review
 
@@ -64,4 +70,4 @@ The workspace depends on local SolidCraft crates by path. It patches egui and wi
 
 The [dependency policy](../deny.toml) rejects wildcard requirements, unapproved sources and licenses, and native OpenSSL and SQLite dependencies. Run `cargo deny check` with a current advisory database, or `cargo deny --offline --locked check licenses bans sources` for the checks that do not require one. Multiple versions of a transitive dependency are warnings to review, not a reason to replace a fork automatically.
 
-See [Contributing](../CONTRIBUTING.md) for the pull request checklist.
+Barehand no longer accepts external pull requests. You can [report a bug](../CONTRIBUTING.md#reporting-a-bug) or [work on your own copy](../CONTRIBUTING.md#working-on-your-own-copy).

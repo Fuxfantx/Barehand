@@ -128,7 +128,7 @@ Supported client → agent methods:
 | `session/cancel` | Notification; cancels the running turn (`stopReason: "cancelled"`). |
 | `session/list` | Newest first, requires absolute `cwd`, 50 per page with opaque `nextCursor`. |
 | `session/resume` / `session/load` | Reopens a session (checking `cwd` matches) and restores its saved model and effort. MCP servers are restored from `params.mcpServers` when supplied, otherwise reused from the live session in this process. `load` also replays user text and image chunks (`image` blocks with `mimeType`/`data`) and assistant messages. |
-| `session/close` | Cancels session work and forgets the in-memory handle (session stays on disk). |
+| `session/close` | Cancels the active turn for that session, then forgets its in-memory handle. The session stays on disk. |
 | `session/set_title` | Stores a trimmed whitespace-collapsed title (max 120 chars), disables auto-title, returns `session_info_update` if active. |
 | `session/delete` | Moves the session to Barehand's Trash (recoverable in the GUI). Unknown session IDs succeed silently. |
 | `session/set_mode` | Accepts only `agent`. |
@@ -137,11 +137,11 @@ Supported client → agent methods:
 Agent → client traffic:
 
 - `session/update` notifications: `agent_message_chunk`, `agent_thought_chunk` (reasoning / summaries), `tool_call` / `tool_call_update` (shell tool, `kind: "execute"`) and `usage_update`.
-- `session/request_permission`: sent **before each shell command** with `allow_once`, `allow_always`, `reject_once` and `reject_always`. `allow_always` / `reject_always` apply to the rest of that turn; `reject_once` refuses that exact command for the rest of the turn. (In the desktop GUI, shell commands run directly — see the safety section of [Data, backup and security](data-and-security.md).)
+- `session/request_permission`: identifies the pending tool call by `toolCallId`. `allow_once` and `reject_once` apply only to that call, even if another call repeats its arguments. `allow_always` and `reject_always` apply to the rest of that turn. Cancellation, a missing selection or a disconnected client does not grant permission. In the desktop GUI, shell commands run directly — see [Data, backup and security](data-and-security.md).
 - Optional client capabilities:
   - `fs.readTextFile` → adds a `read_file` tool over `fs/read_text_file` (60 s timeout).
   - `fs.writeTextFile` → adds a `write_file` tool over `fs/write_text_file` (60 s timeout).
-  - `terminal` → adds a `terminal` tool over the client's `terminal/create`, `wait_for_exit`, `output` and `release` (killed and released on cancel/timeout). Arguments run directly without an intervening shell.
+  - `terminal` → adds a `terminal` tool over the client's `terminal/create`, `wait_for_exit`, `output` and `release`. Arguments run directly without an intervening shell. On cancellation or a failed wait, Barehand requests `kill` and `release` for a known terminal id, with a one-second response budget for each. Cleanup is best-effort if the client disconnects or never returns an id.
 - Stop reasons: `end_turn`, `cancelled`, `refusal`, `max_tokens`, or JSON-RPC `-32603` with a sanitized error for provider/transport failures.
 
 Limitations: one `agent` mode, `model`/`effort` config options only, and no audio prompt blocks.

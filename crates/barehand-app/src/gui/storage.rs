@@ -7,7 +7,7 @@ use super::{
 use barehand_core::{
     CancelToken,
     config::Language,
-    session::{SessionStore, load_meta},
+    session::{SessionMeta, SessionStore, load_meta},
 };
 use barehand_platform::system::free_space;
 use std::collections::HashMap;
@@ -22,6 +22,7 @@ pub(super) struct Storage {
 }
 
 pub(super) enum Change {
+    Trimmed(barehand_snapshot::TrimReport),
     MoveReady { source: PathBuf, target: PathBuf },
     Project(PathBuf),
     Cleaned(bool),
@@ -69,7 +70,9 @@ impl Storage {
         self.pending = None;
         self.transferring = None;
         // After a write the old rows may offer a destructive action against a retired ID.
-        if matches!(result, Ok(Change::Project(_) | Change::Cleaned(_) | Change::Deleted(_))) {
+        if matches!(result, Ok(Change::Trimmed(_))) {
+            self.workspaces.clear();
+        } else if matches!(result, Ok(Change::Project(_) | Change::Cleaned(_) | Change::Deleted(_))) {
             self.workspaces.clear();
             self.trash.clear();
         } else {
@@ -87,6 +90,8 @@ impl Storage {
 
 pub(super) struct WorkspaceListing {
     pub items: Vec<WorkspaceItem>,
+    pub snapshot_bytes: u64,
+    pub partial: bool,
     pub free: Option<u64>,
 }
 
@@ -212,14 +217,6 @@ pub(super) fn workspace_inventory_with_limit(path: &Path, limit: u64, cancel: &C
     }
     (bytes, files, partial)
 }
-struct WorkspaceOwner {
-    id: String,
-    title: String,
-    cwd: String,
-    archived: bool,
-    trashed: bool,
-    project: Option<String>,
-}
 
 #[derive(Clone)]
 pub(super) struct WorkspaceOpen {
@@ -239,48 +236,83 @@ pub(super) struct WorkspaceItem {
     pub can_promote: bool,
 }
 
+/// Index folders once, then assign each conversation to its folder. Live rows precede Trash
+/// so a single live owner stays openable even when older branches are in Trash.
+fn bind_workspace_owners(store: &SessionStore, items: &mut [WorkspaceItem], cancel: &CancelToken) {
+    if items.is_empty() || cancel.is_cancelled() {
+        return;
+    }
+    let mut by_path = HashMap::with_capacity(items.len());
+    let mut by_name = HashMap::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        if cancel.is_cancelled() {
+            return;
+        }
+        let canonical = item.path.canonicalize().ok();
+        by_name.insert(item.id.to_ascii_lowercase(), (i, canonical.is_some()));
+        if let Some(path) = canonical {
+            by_path.insert(path, i);
+        }
+    }
+    let all_resolved = by_path.len() == items.len();
+    let mut resolved = HashMap::new();
+    let mut bind = |meta: SessionMeta, trashed: bool| {
+        let Some(index) = *resolved.entry(meta.cwd).or_insert_with_key(|cwd| {
+            let path = Path::new(cwd);
+            let canonical = path.canonicalize().ok();
+            if let Some(index) = canonical
+                .as_deref()
+                .and_then(|p| p.ancestors().find_map(|p| by_path.get(p)))
+            {
+                return Some(*index);
+            }
+            // Do not match two different resolved folders just because they have the same name.
+            if all_resolved && canonical.is_some() {
+                return None;
+            }
+            path.ancestors().find_map(|ancestor| {
+                let name = ancestor.file_name()?.to_str()?.to_ascii_lowercase();
+                let &(i, known) = by_name.get(&name)?;
+                (!known || canonical.is_none()).then_some(i)
+            })
+        }) else {
+            return;
+        };
+        let item = &mut items[index];
+        if !trashed {
+            item.can_promote |= meta.project.is_none();
+            item.open = (item.owners == 0).then(|| WorkspaceOpen {
+                id: meta.id.clone(),
+                archived: meta.archived,
+            });
+        }
+        item.labels.push(if meta.title.trim().is_empty() {
+            meta.id
+        } else {
+            meta.title
+        });
+        item.owners += 1;
+    };
+    for meta in store.list_cancellable(cancel) {
+        if cancel.is_cancelled() {
+            return;
+        }
+        bind(meta, false);
+    }
+    let trash = trash_dir(store);
+    for id in store.trashed() {
+        if cancel.is_cancelled() {
+            return;
+        }
+        if let Ok(meta) = load_meta(&trash.join(id)) {
+            bind(meta, true);
+        }
+    }
+}
+
 pub(super) fn collect_workspaces(store: &SessionStore, cancel: &CancelToken) -> std::io::Result<WorkspaceListing> {
     let root = store.paths().root();
     let workspace_root = root.join("conversations");
-    // Resolve each distinct folder once per scan. A failed resolution or a redirected folder
-    // must not survive a refresh and silently remove an owner from the next listing.
-    let mut resolved: HashMap<String, Option<PathBuf>> = HashMap::new();
-    let mut owners: Vec<WorkspaceOwner> = Vec::new();
-    for meta in store.list_cancellable(cancel) {
-        if cancel.is_cancelled() {
-            break;
-        }
-        resolved
-            .entry(meta.cwd.clone())
-            .or_insert_with(|| Path::new(&meta.cwd).canonicalize().ok());
-        owners.push(WorkspaceOwner {
-            id: meta.id,
-            title: meta.title,
-            cwd: meta.cwd,
-            archived: meta.archived,
-            trashed: false,
-            project: meta.project,
-        });
-    }
-    for id in store.trashed() {
-        if cancel.is_cancelled() {
-            break;
-        }
-        let Ok(meta) = load_meta(&trash_dir(store).join(&id)) else {
-            continue;
-        };
-        resolved
-            .entry(meta.cwd.clone())
-            .or_insert_with(|| Path::new(&meta.cwd).canonicalize().ok());
-        owners.push(WorkspaceOwner {
-            id,
-            title: meta.title,
-            cwd: meta.cwd,
-            archived: false,
-            trashed: true,
-            project: meta.project,
-        });
-    }
     let mut items = Vec::new();
     for entry in entries(&workspace_root)?.into_iter().flatten() {
         if cancel.is_cancelled() {
@@ -300,50 +332,20 @@ pub(super) fn collect_workspaces(store: &SessionStore, cancel: &CancelToken) -> 
             continue;
         }
         let path = entry.path();
-        let own_canonical = path.canonicalize().ok();
-        let matched: Vec<_> = owners
-            .iter()
-            .filter(|owner| {
-                owner_matches(
-                    &owner.cwd,
-                    resolved[&owner.cwd].as_deref(),
-                    &id,
-                    own_canonical.as_deref(),
-                )
-            })
-            .collect();
-        let mut live = matched.iter().filter(|owner| !owner.trashed);
-        let open = live
-            .next()
-            .filter(|_| live.next().is_none())
-            .map(|owner| WorkspaceOpen {
-                id: owner.id.clone(),
-                archived: owner.archived,
-            });
-        let can_promote = matched.iter().any(|owner| !owner.trashed && owner.project.is_none());
-        let labels = matched
-            .iter()
-            .map(|owner| {
-                if owner.title.trim().is_empty() {
-                    owner.id.clone()
-                } else {
-                    owner.title.clone()
-                }
-            })
-            .collect();
         let (bytes, files, partial) = workspace_inventory_with_limit(&path, WORKSPACE_INVENTORY_LIMIT, cancel);
         items.push(WorkspaceItem {
             id,
             path,
-            labels,
-            owners: matched.len(),
-            open,
+            labels: Vec::new(),
+            owners: 0,
+            open: None,
             bytes,
             files,
             partial,
-            can_promote,
+            can_promote: false,
         });
     }
+    bind_workspace_owners(store, &mut items, cancel);
     items.sort_by_cached_key(|item| {
         (
             item.labels
@@ -358,20 +360,19 @@ pub(super) fn collect_workspaces(store: &SessionStore, cancel: &CancelToken) -> 
     } else {
         free_space(&workspace_root).or_else(|| free_space(root))
     };
-    Ok(WorkspaceListing { items, free })
-}
-
-/// Same-file ownership: the folder itself, or the same canonical folder. Canonical paths are
-/// what the settings inventory compares; without one only the workspace id identifies a folder
-/// created by this application, so unrelated user folders are never treated as owned.
-fn owner_matches(cwd: &str, owner_canonical: Option<&Path>, id: &str, workspace_canonical: Option<&Path>) -> bool {
-    match (owner_canonical, workspace_canonical) {
-        (Some(a), Some(b)) => a == b,
-        _ => Path::new(cwd)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.eq_ignore_ascii_case(id)),
-    }
+    // One shared store can serve several conversations, including projects outside the
+    // managed workspaces. Count it once, even when the workspace list is empty.
+    let snapshots = root.join("snapshots");
+    let (snapshot_bytes, _, partial) = match snapshots.try_exists() {
+        Ok(false) => (0, 0, false),
+        _ => workspace_inventory_with_limit(&snapshots, WORKSPACE_INVENTORY_LIMIT, cancel),
+    };
+    Ok(WorkspaceListing {
+        partial: partial || items.iter().any(|item| item.partial),
+        items,
+        snapshot_bytes,
+        free,
+    })
 }
 
 /// A destructive action rechecks ownership instead of trusting its earlier UI inventory.
@@ -393,8 +394,16 @@ pub(super) fn workspace_has_other_owner(
             if live && except_live == Some(meta.id.as_str()) {
                 continue;
             }
-            let owner_canonical = Path::new(&meta.cwd).canonicalize().ok();
-            if owner_matches(&meta.cwd, owner_canonical.as_deref(), id, canonical.as_deref()) {
+            let cwd = Path::new(&meta.cwd);
+            // A child folder is removed along with the root. If it is offline, err on the side
+            // of keeping the workspace, including when a path component has changed casing.
+            let owned = match (cwd.canonicalize(), canonical.as_deref()) {
+                (Ok(owner), Some(root)) => owner.starts_with(root),
+                _ => cwd
+                    .ancestors()
+                    .any(|p| p.file_name().is_some_and(|name| name.eq_ignore_ascii_case(id))),
+            };
+            if owned {
                 return Ok(true);
             }
         }
@@ -432,6 +441,16 @@ pub(super) fn remove_unowned_workspace(
         ));
     }
     let workspace = store.paths().root().join("conversations").join(id);
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    for path in workspace.ancestors().take(2) {
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 => {}
+            Ok(_) => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
     if projects.iter().any(|project| {
         let project = Path::new(&project.path);
         crate::folder_is_inside_or_equal(project, &workspace) || crate::folder_is_inside_or_equal(&workspace, project)
@@ -450,20 +469,11 @@ mod tests {
         paths::Paths,
         session::{SessionMeta, save_meta},
     };
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let path = std::env::temp_dir().join(format!(
-                "barehand-storage-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).unwrap();
-            Self(path)
+            Self(crate::test_support::temp_dir("storage"))
         }
         fn store(&self) -> SessionStore {
             SessionStore::new(Paths::rooted(&self.0))
@@ -503,6 +513,22 @@ mod tests {
         }
         assert!(!storage.busy() && storage.trash.value.is_none());
         assert!(storage.trash.needs_load());
+    }
+
+    #[test]
+    fn space_used_counts_private_stores_once_without_counting_project_files() {
+        let f = Fixture::new();
+        let store = f.store();
+        let cancel = CancelToken::new();
+        let listing = collect_workspaces(&store, &cancel).unwrap();
+        assert_eq!((listing.snapshot_bytes, listing.partial), (0, false));
+        let repo = f.0.join("snapshots/shared");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("example"), b"12345").unwrap();
+        std::fs::write(f.0.join("outside"), b"not counted").unwrap();
+        let listing = collect_workspaces(&store, &cancel).unwrap();
+        assert!(listing.items.is_empty());
+        assert_eq!((listing.snapshot_bytes, listing.partial), (5, false));
     }
 
     #[test]
@@ -572,6 +598,34 @@ mod tests {
         assert!(workspace.is_dir());
         assert!(remove_unowned_workspace(&store, &[], "orphan").unwrap());
         assert!(!workspace.exists());
+    }
+
+    #[test]
+    fn a_subfolder_owner_protects_the_workspace_but_a_same_named_external_folder_does_not() {
+        let f = Fixture::new();
+        let store = f.store();
+        let root = f.0.join("conversations/owned");
+        let child = root.join("sub");
+        let other = f.0.join("elsewhere/owned");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        store.create(&other.to_string_lossy()).unwrap();
+        let session = store.create(&child.to_string_lossy()).unwrap();
+        let listing = collect_workspaces(&store, &CancelToken::new()).unwrap();
+        assert_eq!(listing.items[0].owners, 1);
+        assert_eq!(listing.items[0].open.as_ref().unwrap().id, session.id);
+        assert!(!remove_unowned_workspace(&store, &[], "owned").unwrap());
+        std::fs::remove_dir(&child).unwrap();
+        assert_eq!(
+            collect_workspaces(&store, &CancelToken::new()).unwrap().items[0].owners,
+            1
+        );
+        assert!(!remove_unowned_workspace(&store, &[], "owned").unwrap());
+        store.trash(&session.id).unwrap();
+        assert!(!remove_unowned_workspace(&store, &[], "owned").unwrap());
+        remove_trashed(&store, &session.id).unwrap();
+        assert!(remove_unowned_workspace(&store, &[], "owned").unwrap());
+        assert!(other.is_dir());
     }
 
     #[test]

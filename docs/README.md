@@ -11,9 +11,9 @@
 
 ## Building and maintaining Barehand
 
-- [Development and tests](development.md) → [Architecture](architecture.md) → [Contributing](../CONTRIBUTING.md)
+- [Development and tests](development.md) → [Architecture](architecture.md) → [Working on your own copy](../CONTRIBUTING.md#working-on-your-own-copy)
 - [Vendored UI patches](../vendor/README-solidcraft.md) · [Local packaging and artwork](packaging-and-brand.md)
-- [Security reports](../SECURITY.md) · [License](../LICENSE-MIT) · [Notices](../NOTICE) · [Attribution](../ATTRIBUTION.md)
+- [Bug reports](../CONTRIBUTING.md#reporting-a-bug) · [Security reports](../SECURITY.md) · [License](../LICENSE-MIT) · [Notices](../NOTICE) · [Attribution](../ATTRIBUTION.md)
 
 ## 中文阅读指南
 
@@ -23,4 +23,5 @@
 - **怎样备份和换机？** [数据与安全](data-and-security.md)说明了数据目录、凭据和权限。会话日志（journal）和模型上下文（transcript）是两份数据。项目源码也要另行备份，不能只复制应用目录。
 - **怎样接入编辑器或脚本？** [命令行与集成](cli-and-integrations.md)给出了 JSON 任务示例、退出码、ACP 和 MCP 用法。
 - **哪些操作有风险？** 模型运行 PowerShell 时使用你的账户权限。请先读[使用限制](limitations-and-differences.md)，不要把工作目录或检查点当成沙箱。
-- **怎样构建和参与开发？** 先看[开发与测试](development.md)，再按[架构导览](architecture.md)定位代码。涉及安全的问题请[私下报告](../SECURITY.md)。
+- **怎样自行构建和修改？** 先看[开发与测试](development.md)，再按[架构导览](architecture.md)定位代码。
+- **怎样反馈问题？** 本仓库不再接受外部 Pull Request。发现 Bug 时，请在 Issue 里说明[复现步骤](../CONTRIBUTING.md#reporting-a-bug)。涉及安全漏洞时，请[私下报告](../SECURITY.md)。

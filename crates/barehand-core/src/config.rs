@@ -26,6 +26,17 @@ pub enum ThemeMode {
     Dark,
 }
 
+// Tolerate unknown presentation preferences without duplicating the enum spellings or
+// relaxing validation of execution policies, connection protocols and other data.
+fn de_preference<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(T::deserialize(value).unwrap_or_default())
+}
+
 /// Power behavior while tasks are running and the user is away.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -73,6 +84,14 @@ pub enum Language {
     /// Simplified Chinese.
     #[serde(rename = "zh-CN")]
     Chinese,
+}
+
+fn de_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 impl Language {
@@ -262,8 +281,7 @@ impl Default for ShellEnvironmentPolicy {
     }
 }
 
-/// The reference's default secret-looking excludes, applied only when asked.
-const DEFAULT_ENV_EXCLUDES: &[&str] = &["*KEY*", "*SECRET*", "*TOKEN*"];
+const DEFAULT_ENV_EXCLUDES: &[&str] = &["KEY", "SECRET", "TOKEN"];
 
 /// Variables kept by `inherit: "core"`. Windows needs its system roots and module path for
 /// PowerShell to start; the POSIX names from the reference are kept as well.
@@ -314,79 +332,71 @@ impl ShellEnvironmentPolicy {
     /// Whether a base-process variable is kept. `set` entries are added by the runner after this
     /// filter, so they are not part of this check.
     pub fn keeps(&self, name: &str) -> bool {
+        if self.inherit == EnvInherit::None {
+            return false;
+        }
+        if self.inherit == EnvInherit::All
+            && self.ignore_default_excludes
+            && self.exclude.is_empty()
+            && self.include_only.is_empty()
+        {
+            return true;
+        }
         let name = name.to_uppercase();
-        let inherited = match self.inherit {
-            EnvInherit::All => true,
-            EnvInherit::Core => CORE_ENV.contains(&name.as_str()),
-            EnvInherit::None => false,
-        };
-        if !inherited {
+        if self.inherit == EnvInherit::Core && !CORE_ENV.contains(&name.as_str()) {
             return false;
         }
-        if !self.ignore_default_excludes && DEFAULT_ENV_EXCLUDES.iter().any(|pattern| glob_match(pattern, &name)) {
+        if !self.ignore_default_excludes && DEFAULT_ENV_EXCLUDES.iter().any(|word| name.contains(word)) {
             return false;
         }
-        if self
-            .exclude
-            .iter()
-            .any(|pattern| glob_match(&pattern.to_uppercase(), &name))
-        {
-            return false;
-        }
-        if !self.include_only.is_empty()
-            && !self
-                .include_only
-                .iter()
-                .any(|pattern| glob_match(&pattern.to_uppercase(), &name))
-        {
-            return false;
-        }
-        true
+        !self.exclude.iter().any(|pattern| glob_match(pattern, &name))
+            && (self.include_only.is_empty() || self.include_only.iter().any(|pattern| glob_match(pattern, &name)))
     }
 }
 
-/// Case-insensitive `*`, `?` and character-class glob used by the environment filter.
+/// Match an already uppercased variable name. Only classes and compound wildcards need a
+/// dynamic-programming row. Update backwards for a single character, forwards for a star.
 fn glob_match(pattern: &str, text: &str) -> bool {
-    let pattern: Vec<char> = pattern.to_uppercase().chars().collect();
-    let text: Vec<char> = text.to_uppercase().chars().collect();
+    let pattern = pattern.to_uppercase();
+    if !pattern.contains(['?', '[']) {
+        let Some((prefix, suffix)) = pattern.split_once('*') else {
+            return pattern == text;
+        };
+        if !suffix.contains('*') {
+            return text.strip_prefix(prefix).is_some_and(|rest| rest.ends_with(suffix));
+        }
+    }
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
     let mut states = vec![false; text.len() + 1];
     states[0] = true;
     let mut index = 0;
     while index < pattern.len() {
-        let mut next = vec![false; text.len() + 1];
-        match pattern[index] {
-            '*' => {
-                while index + 1 < pattern.len() && pattern[index + 1] == '*' {
-                    index += 1;
-                }
-                for position in 0..=text.len() {
-                    next[position] = states[position] || (position > 0 && next[position - 1]);
-                }
+        let literal = pattern[index];
+        if literal == '*' {
+            while pattern.get(index) == Some(&'*') {
+                index += 1;
             }
-            '?' => {
-                next[1..=text.len()].copy_from_slice(&states[..text.len()]);
+            for position in 1..states.len() {
+                states[position] |= states[position - 1];
             }
-            '[' => {
-                if let Some((token, end)) = character_class(&pattern, index) {
-                    for position in 1..=text.len() {
-                        next[position] = states[position - 1] && token.matches(text[position - 1]);
-                    }
-                    states = next;
-                    index = end + 1;
-                    continue;
-                }
-                for position in 1..=text.len() {
-                    next[position] = states[position - 1] && text[position - 1] == '[';
-                }
-            }
-            literal => {
-                for position in 1..=text.len() {
-                    next[position] = states[position - 1] && text[position - 1] == literal;
-                }
-            }
+            continue;
         }
-        states = next;
-        index += 1;
+        let class = if literal == '[' {
+            character_class(&pattern, index)
+        } else {
+            None
+        };
+        for position in (1..states.len()).rev() {
+            let ch = text[position - 1];
+            states[position] = states[position - 1]
+                && match &class {
+                    Some((token, _)) => token.matches(ch),
+                    None => literal == '?' || literal == ch,
+                };
+        }
+        states[0] = false;
+        index = class.map_or(index + 1, |(_, end)| end + 1);
     }
     states[text.len()]
 }
@@ -580,20 +590,25 @@ impl McpServerConfig {
 #[serde(default)]
 pub struct Config {
     /// Colour scheme preference.
+    #[serde(deserialize_with = "de_preference")]
     pub theme: ThemeMode,
     /// Interface language.
+    #[serde(deserialize_with = "de_preference")]
     pub language: Language,
     /// Keyboard shortcut overrides, keyed by action id; absent actions use the defaults.
     pub shortcuts: BTreeMap<String, String>,
     /// Reading typeface.
+    #[serde(deserialize_with = "de_preference")]
     pub font: FontChoice,
     /// Reading text size in points (conversations and the message box).
     pub font_size: f32,
     /// Spacing density.
+    #[serde(deserialize_with = "de_preference")]
     pub density: Density,
     /// Maximum simultaneously running `barehand -d` instances. Non-headless instances do not count.
     pub headless_max_instances: u32,
     /// Power behavior while GUI or headless tasks are running.
+    #[serde(deserialize_with = "de_preference")]
     pub leave_mode: LeaveMode,
     /// HTTP request retries for one model call, 0–100.
     pub request_max_retries: u32,
@@ -611,21 +626,28 @@ pub struct Config {
     /// Keep retrying when a remote connection fails, until cancelled or the retry budget is spent.
     pub unbounded_connection_retries: bool,
     /// Notification channels.
+    #[serde(default, deserialize_with = "de_null_default")]
     pub notifications: Notifications,
     /// Preferred editor for the workspace overview.
     pub editor: String,
     /// Per-service connection overrides, keyed by service id.
+    #[serde(default, deserialize_with = "de_null_default")]
     pub connections: BTreeMap<String, ConnectionConfig>,
     /// `<connection>/<model-id>` for new conversations.
     pub default_model: Option<String>,
     /// Reasoning effort for new conversations, when the model takes one.
     pub default_effort: Option<String>,
     /// Projects pinned to the sidebar.
+    #[serde(default, deserialize_with = "de_null_default")]
     pub projects: Vec<Project>,
     /// Project-scoped file suggestions only. Not workspace or snapshot roots.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub completion_folders: BTreeMap<String, Vec<String>>,
+    /// How many recent rows each sidebar list previews before "View all" (`1..=60`).
+    #[serde(default, skip_serializing_if = "SidebarLimits::is_default")]
+    pub sidebar_limits: SidebarLimits,
     /// Window geometry and pane sizes.
+    #[serde(default, deserialize_with = "de_null_default")]
     pub window: WindowState,
     /// Last opened session id.
     pub last_session: Option<String>,
@@ -674,6 +696,7 @@ impl Default for Config {
             default_effort: None,
             projects: Vec::new(),
             completion_folders: BTreeMap::new(),
+            sidebar_limits: SidebarLimits::default(),
             window: WindowState::default(),
             last_session: None,
             side_chat_default_prompt: None,
@@ -692,34 +715,115 @@ fn default_auto_titles() -> bool {
     true
 }
 
+/// Smallest and largest row counts a sidebar recent list accepts (upstream `web_sidebar_limits`).
+pub const SIDEBAR_LIMIT_MIN: u32 = 1;
+pub const SIDEBAR_LIMIT_MAX: u32 = 60;
+
+/// How many recent rows each sidebar list previews before "View all". Pinned rows, View all
+/// pages and search are not limited by these.
+///
+/// Deserialized like `HooksConfig` from a JSON value so a missing or wrong-typed key falls back
+/// to Barehand's default for that list alone instead of failing the whole settings file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SidebarLimits {
+    /// Loose conversations without a project.
+    pub conversations: u32,
+    /// Sessions in each expanded project.
+    pub sessions: u32,
+    /// Projects.
+    pub projects: u32,
+}
+
+impl Default for SidebarLimits {
+    fn default() -> Self {
+        Self {
+            conversations: 3,
+            sessions: 6,
+            projects: 4,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SidebarLimits {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        let mut limits = Self::default();
+        let apply = |key: &str, slot: &mut u32| {
+            // `as_u64` accepts JSON integers only, never floats, strings or booleans.
+            if let Some(n) = value.get(key).and_then(Value::as_u64)
+                && let Ok(n) = u32::try_from(n)
+                && (SIDEBAR_LIMIT_MIN..=SIDEBAR_LIMIT_MAX).contains(&n)
+            {
+                *slot = n;
+            }
+        };
+        if let Value::Object(_) = &value {
+            apply("conversations", &mut limits.conversations);
+            apply("sessions", &mut limits.sessions);
+            apply("projects", &mut limits.projects);
+        }
+        Ok(limits)
+    }
+}
+
+impl SidebarLimits {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Re-apply the range limits to values set in code.
+    pub fn clamp(&mut self) {
+        self.conversations = self.conversations.clamp(SIDEBAR_LIMIT_MIN, SIDEBAR_LIMIT_MAX);
+        self.sessions = self.sessions.clamp(SIDEBAR_LIMIT_MIN, SIDEBAR_LIMIT_MAX);
+        self.projects = self.projects.clamp(SIDEBAR_LIMIT_MIN, SIDEBAR_LIMIT_MAX);
+    }
+}
+
 impl Config {
     /// Read `config.json`, or return defaults when it does not exist.
     pub fn load(paths: &Paths) -> Result<Self> {
+        Self::load_snapshot(paths).map(|(config, _)| config)
+    }
+
+    /// Keep the exact bytes that passed validation for the GUI's recovery backup.
+    pub fn load_snapshot(paths: &Paths) -> Result<(Self, Option<Vec<u8>>)> {
         let path = paths.config_file();
         match std::fs::read(&path) {
             Ok(bytes) => {
                 let mut config: Self = serde_json::from_slice(&bytes).map_err(|e| Error::json(&path, e))?;
                 config.clamp();
-                Ok(config)
+                Ok((config, Some(bytes)))
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((Self::default(), None)),
             Err(error) => Err(Error::io(&path, error)),
         }
     }
 
     /// Persist atomically.
     pub fn save(&self, paths: &Paths) -> Result<()> {
+        self.save_snapshot(paths).map(drop)
+    }
+
+    /// Return the bytes actually written, not a second read of a possibly changed file.
+    pub fn save_snapshot(&self, paths: &Paths) -> Result<Vec<u8>> {
         let path = paths.config_file();
-        let mut text = serde_json::to_string_pretty(self).map_err(|e| Error::json(&path, e))?;
-        text.push('\n');
-        atomic_write(&path, text.as_bytes()).map_err(|e| Error::io(&path, e))
+        let mut bytes = serde_json::to_vec_pretty(self).map_err(|e| Error::json(&path, e))?;
+        bytes.push(b'\n');
+        atomic_write(&path, &bytes).map_err(|e| Error::io(&path, e))?;
+        Ok(bytes)
     }
 
     /// Apply the range limits.
     pub fn clamp(&mut self) {
         self.headless_max_instances = self.headless_max_instances.clamp(1, 256);
+        self.request_max_retries = self.request_max_retries.min(100);
+        self.stream_max_retries = self.stream_max_retries.min(100);
         self.cache_keepalive_s = self.cache_keepalive_s.min(86_400);
         self.window.clamp();
+        self.sidebar_limits.clamp();
     }
 
     /// The connection override for a service id.
@@ -805,6 +909,55 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_limits_fall_back_per_key_and_ignore_non_integers() {
+        // Missing section keeps Barehand's defaults and is not written back.
+        let defaults: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(defaults.sidebar_limits, SidebarLimits::default());
+        assert!(!serde_json::to_string(&defaults).unwrap().contains("sidebar_limits"));
+
+        // One valid override changes only its own list; bad values keep that list's default.
+        let partial: Config =
+            serde_json::from_str(r#"{"sidebar_limits":{"sessions":12,"conversations":0,"projects":"9","other":40}}"#)
+                .unwrap();
+        assert_eq!(
+            partial.sidebar_limits,
+            SidebarLimits {
+                conversations: 3,
+                sessions: 12,
+                projects: 4,
+            }
+        );
+        // Floats, booleans, negative numbers and out-of-range integers are all rejected.
+        for bad in ["1.5", "true", "-2", "0", "61", "4294967297"] {
+            let json = format!(r#"{{"sidebar_limits":{{"conversations":{bad},"sessions":{bad},"projects":{bad}}}}}"#);
+            let c: Config = serde_json::from_str(&json).unwrap();
+            assert_eq!(c.sidebar_limits, SidebarLimits::default(), "{bad} is refused");
+        }
+        // Non-object sections are ignored too.
+        let c: Config = serde_json::from_str(r#"{"sidebar_limits":4}"#).unwrap();
+        assert_eq!(c.sidebar_limits, SidebarLimits::default());
+
+        // Programmatic values are clamped to 1..=60.
+        let mut c = Config {
+            sidebar_limits: SidebarLimits {
+                conversations: 0,
+                sessions: 500,
+                projects: 60,
+            },
+            ..Config::default()
+        };
+        c.clamp();
+        assert_eq!(
+            c.sidebar_limits,
+            SidebarLimits {
+                conversations: 1,
+                sessions: 60,
+                projects: 60,
+            }
+        );
+    }
+
+    #[test]
     fn removed_shell_choices_are_ignored() {
         let c: Config = serde_json::from_str(
             r#"{"script":{"category":"git-bash"},"default_timeout_s":5,"show_shell_console":true}"#,
@@ -814,7 +967,10 @@ mod tests {
         // Retired Next-question flag in an existing config is ignored on load and never written back.
         let with_old: Config = serde_json::from_str(r#"{"suggestions":true}"#).unwrap();
         let saved = serde_json::to_string(&with_old).unwrap();
-        assert!(!saved.contains("suggestions"), "retired flag must not be serialized: {saved}");
+        assert!(
+            !saved.contains("suggestions"),
+            "retired flag must not be serialized: {saved}"
+        );
     }
 
     #[test]
@@ -828,6 +984,71 @@ mod tests {
         let default: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(default.language, Language::English);
         assert_eq!(Language::English.tag(), "en");
+        for odd in [
+            r#"{"language":"zh-TW"}"#,
+            r#"{"language":"fr"}"#,
+            r#"{"language":null}"#,
+            r#"{"language":42}"#,
+        ] {
+            let c: Config = serde_json::from_str(odd).unwrap();
+            assert_eq!(c.language, Language::English, "{odd}");
+        }
+    }
+
+    #[test]
+    fn one_odd_setting_never_resets_unrelated_settings() {
+        let c: Config = serde_json::from_str(
+            r#"{
+                "editor": "zed",
+                "theme": "neon",
+                "density": 17,
+                "font": null,
+                "leave_mode": "sometimes",
+                "shell_environment_policy": {"inherit": "none"},
+                "window": null,
+                "notifications": null,
+                "connections": null,
+                "projects": null,
+                "request_max_retries": 400,
+                "stream_max_retries": 900
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(c.editor, "zed");
+        assert_eq!(c.theme, ThemeMode::System);
+        assert_eq!(c.density, Density::Comfortable);
+        assert_eq!(c.font, FontChoice::System);
+        assert_eq!(c.leave_mode, LeaveMode::Off);
+        assert_eq!(
+            c.shell_environment_policy.as_ref().map(|p| p.inherit),
+            Some(EnvInherit::None)
+        );
+        assert!(serde_json::from_str::<Config>(r#"{"shell_environment_policy":{"inherit":"bogus"}}"#).is_err());
+        assert_eq!(c.window, WindowState::default());
+        assert_eq!(c.notifications, Notifications::default());
+        assert!(c.connections.is_empty() && c.projects.is_empty());
+        // Explicit `null` on an enum field uses that enum's default, and valid tags still parse.
+        let dark: Config = serde_json::from_str(r#"{"theme":"dark","leave_mode":null}"#).unwrap();
+        assert_eq!(dark.theme, ThemeMode::Dark);
+        assert_eq!(dark.leave_mode, LeaveMode::Off);
+
+        // Loading through `Config::load` also clamps retry limits to their documented 0-100 range.
+        let dir = std::env::temp_dir().join(format!(
+            "barehand-config-clamp-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let paths = Paths::rooted(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(paths.config_file(), serde_json::to_string(&c).unwrap()).unwrap();
+        let loaded = Config::load(&paths).unwrap();
+        assert_eq!(loaded.request_max_retries, 100);
+        assert_eq!(loaded.stream_max_retries, 100);
+        assert_eq!(loaded.editor, "zed");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -933,6 +1154,21 @@ mod tests {
         assert!(!policy.keeps("PATH"));
         assert!(glob_match("[!A]*", "BETA"));
         assert!(!glob_match("[!A]*", "ALPHA"));
+        for (pattern, name, expected) in [
+            ("*", "", true),
+            ("?", "", false),
+            ("a*a", "A", false),
+            ("a*a", "AA", true),
+            ("*a**[b-d]?*", "ABA", true),
+            ("*a**[b-d]?*", "AB", false),
+            ("[z-a]*", "[Z-A]RAW", true),
+            ("[^A-Z]??", "中文A", true),
+            ("ü_*", "Ü_VAR", true),
+            ("[!A]?*Z", "AZ", false),
+            ("**?", "界", true),
+        ] {
+            assert_eq!(glob_match(pattern, name), expected, "{pattern}: {name}");
+        }
     }
 
     #[test]

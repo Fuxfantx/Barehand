@@ -11,6 +11,9 @@ pub struct UiState {
     pub last_session: Option<String>,
     #[serde(default)]
     pub last_folder: Option<String>,
+    /// Display-only aliases. An alias neither grants project access nor changes a session's cwd.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub project_names: BTreeMap<String, String>,
     /// Ids of conversations whose last turn finished out of sight and still need attention.
     #[serde(default)]
     pub unread: Vec<String>,
@@ -47,40 +50,25 @@ mod tests {
 
     #[test]
     fn ui_state_round_trips_and_ignores_damage() {
-        let root = std::env::temp_dir().join(format!(
-            "barehand-ui-state-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = crate::test_support::temp_dir("ui-state");
         let path = root.join("ui.json");
         let state = UiState {
             last_session: Some("session-1".to_owned()),
             last_folder: Some("C:\\work".to_owned()),
+            project_names: BTreeMap::from([("C:\\work".into(), "Atlas".into())]),
             unread: vec!["session-2".to_owned()],
             manual_unread: vec!["session-3".to_owned()],
             folded_conversations: true,
-            favorite_models: BTreeMap::from([(
-                "openai".to_owned(),
-                vec!["gpt-1".to_owned()],
-            )]),
-            recent_models: BTreeMap::from([(
-                "openai".to_owned(),
-                vec!["gpt-2".to_owned(), "gpt-1".to_owned()],
-            )]),
+            favorite_models: BTreeMap::from([("openai".to_owned(), vec!["gpt-1".to_owned()])]),
+            recent_models: BTreeMap::from([("openai".to_owned(), vec!["gpt-2".to_owned(), "gpt-1".to_owned()])]),
         };
         save(&path, &state).unwrap();
         assert_eq!(load(&path), state);
-        std::fs::write(
-            &path,
-            br#"{"last_session":"session-1","last_folder":"C:\\work"}"#,
-        )
-        .unwrap();
+        std::fs::write(&path, br#"{"last_session":"session-1","last_folder":"C:\\work"}"#).unwrap();
         let older = load(&path);
         assert_eq!(older.last_session.as_deref(), Some("session-1"));
         assert!(older.unread.is_empty());
+        assert!(older.project_names.is_empty());
         assert!(older.manual_unread.is_empty());
         assert!(!older.folded_conversations);
         assert!(older.favorite_models.is_empty());

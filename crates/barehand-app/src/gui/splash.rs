@@ -1,59 +1,36 @@
-//! The opening film: FreeHand's mark written with a pen, the Barehand wordmark wiped in, and the
-//! whole lockup flown to the sidebar logo. This mirrors the reference's single clock; the app owns
-//! the overlay so it can sit above every other layer.
+//! The opening film uses one egui timestamp per pass, from the first stroke to the sidebar handoff.
 
-use std::time::{Duration, Instant};
-
-use barehand_ui::brand::{LOCKUP_ASPECT, LOCKUP_HEIGHT, SPLASH_MARK_DY, film_mark_target, paint_film_mark};
+use barehand_ui::brand::LOCKUP_ASPECT;
 use barehand_ui::brand_motion::{self, SplashFrame};
-use egui::{Color32, Context, Id, Order, Rect, Sense, Ui, pos2, vec2};
+use egui::{Color32, Context, Id, LayerId, Order, Rect, Ui, vec2};
 
 use super::App;
 
-/// One frame of the opening film's app-side state.
 pub(super) struct Splash {
-    start: Instant,
-    flight_target: Option<Rect>,
-    flight_measured: bool,
+    start: f64,
+    frame: SplashFrame,
 }
 
 impl Splash {
-    fn new(now: Instant) -> Self {
+    fn new(now: f64) -> Self {
         Self {
             start: now,
-            flight_target: None,
-            flight_measured: false,
+            frame: brand_motion::splash_frame(0.0),
         }
     }
 
-    fn elapsed_ms(&self, now: Instant) -> f32 {
-        now.saturating_duration_since(self.start).as_secs_f32() * 1000.0
-    }
-
-    fn frame(&self, now: Instant) -> SplashFrame {
-        brand_motion::splash_frame(self.elapsed_ms(now))
-    }
-
-    fn skip(&mut self, now: Instant) {
-        if self.elapsed_ms(now) < brand_motion::SKIP_TO_MS {
-            self.start = now
-                .checked_sub(Duration::from_millis(brand_motion::SKIP_TO_MS as u64))
-                .unwrap_or(now);
-            self.flight_measured = false;
-            self.flight_target = None;
-        }
-    }
-
-    fn target(&mut self, sidebar: Option<Rect>, frame: &SplashFrame) -> Option<Rect> {
-        if frame.flight > 0.0 {
-            if !self.flight_measured {
-                self.flight_target = sidebar;
-                self.flight_measured = true;
-            }
-            self.flight_target
+    /// Only the click/key that cuts the opening short belongs to the film. During the
+    /// flight the window is interactive, including on the very next input event.
+    fn advance(&mut self, now: f64, pressed: bool) -> bool {
+        let elapsed = ((now - self.start).max(0.0) * 1000.0) as f32;
+        let skip = pressed && elapsed < brand_motion::SKIP_TO_MS;
+        self.frame = if skip {
+            self.start = now - f64::from(brand_motion::SKIP_TO_MS) / 1000.0;
+            brand_motion::splash_frame(brand_motion::SKIP_TO_MS)
         } else {
-            None
-        }
+            brand_motion::splash_frame(elapsed)
+        };
+        skip || self.frame.blocks_input
     }
 }
 
@@ -73,147 +50,116 @@ pub(super) fn should_run() -> bool {
     if let Ok(value) = std::env::var("BAREHAND_REDUCED_MOTION") {
         return !matches!(value.trim(), "1" | "yes" | "true" | "on");
     }
-    // The polish deliverable is a debug build and must show the film on a host whose Windows
-    // animation-effects setting is off (as many QA/remote sessions are). The release build keeps
-    // FreeHand's system reduced-motion gate.
-    if cfg!(debug_assertions) {
-        true
-    } else {
-        barehand_platform::system::animations_enabled()
-    }
+    // Debug builds also exercise the opening film in remote sessions without Windows animations.
+    cfg!(debug_assertions) || barehand_platform::system::animations_enabled()
 }
 
-/// Start the film once, consume any skip input, and disable the app while the opaque part of the
-/// splash is showing. The app is re-enabled at the flight, as the reference releases its overlay.
 pub(super) fn begin_frame(app: &mut App, ctx: &Context, ui: &mut Ui) -> Gate {
+    if app.splash_considered && app.splash.is_none() {
+        return Gate { blocks_input: false };
+    }
+    let now = ctx.input(|input| input.time);
     if !app.splash_considered {
         app.splash_considered = true;
         if should_run() {
-            app.splash = Some(Splash::new(Instant::now()));
+            app.splash = Some(Splash::new(now));
         }
     }
-    let now = Instant::now();
-    let skip = app.splash.is_some()
-        && ctx.input(|input| {
-            input.pointer.any_pressed()
-                || input
-                    .events
-                    .iter()
-                    .any(|event| matches!(event, egui::Event::Key { pressed: true, .. }))
-        });
-    if let Some(state) = app.splash.as_mut()
-        && skip
-    {
-        state.skip(now);
-    }
-    let mut frame = app.splash.as_ref().map(|state| state.frame(now));
-    if frame.is_some_and(|frame| frame.done) {
+    let Some(state) = &mut app.splash else {
+        return Gate { blocks_input: false };
+    };
+    let pressed = ctx.input(|input| {
+        input.pointer.any_pressed()
+            || input
+                .events
+                .iter()
+                .any(|event| matches!(event, egui::Event::Key { pressed: true, .. }))
+    });
+    let blocks_input = state.advance(now, pressed);
+    if state.frame.done {
+        // Clear ownership before the sidebar draws: it paints the very first settled frame.
         app.splash = None;
-        frame = None;
+    } else {
+        ctx.request_repaint();
     }
-    let blocks_input = frame.is_some_and(|frame| frame.blocks_input) || (skip && frame.is_some());
     if blocks_input {
-        // The opaque splash covers the app for this whole interval, so the multiply-opacity that
-        // `Ui::disable` applies is not visible. At the flight the app is re-enabled and the veil
-        // fades over it, exactly as the reference does.
         ui.disable();
     }
     Gate { blocks_input }
 }
 
-fn lerp_rect(a: Rect, b: Rect, k: f32) -> Rect {
-    let min = a.min + (b.min - a.min) * k;
-    let max = a.max + (b.max - a.max) * k;
-    Rect::from_min_max(min, max)
+/// For a hidden sidebar there is no logo to take over, so shrink and fade in place.
+fn flight(art: Rect, sidebar: Option<Rect>, k: f32) -> (Rect, f32) {
+    if let Some(target) = sidebar {
+        (art.lerp_towards(&target, k), 1.0)
+    } else {
+        (Rect::from_min_size(art.min, art.size() * (1.0 - 0.06 * k)), 1.0 - k)
+    }
 }
 
-/// Paint the splash overlay above the app. The frame is recomputed from the same clock the app
-/// gated on, so the mark/wordmark/flight never disagree with the input gate.
 pub(super) fn draw(app: &mut App, ctx: &Context, window: Rect) {
-    let Some(state) = app.splash.as_mut() else {
-        return;
-    };
-    let now = Instant::now();
-    let frame = state.frame(now);
-    let target = state.target(app.sidebar_brand_rect, &frame);
-    let palette = app.palette;
-    let dark = app.dark;
-    let brand = &mut app.brand;
+    let Some(state) = &app.splash else { return };
+    let frame = state.frame;
+    let width = (window.width() * 0.56).min(600.0);
+    let art = Rect::from_center_size(window.center(), vec2(width, width / LOCKUP_ASPECT));
+    let sidebar = app
+        .sidebar_brand_rect
+        .filter(|rect| rect.is_positive() && window.intersects(*rect));
+    let (current, opacity) = flight(art, sidebar, frame.flight);
 
-    let art_width = (window.width() * 0.56).min(600.0);
-    let art = Rect::from_center_size(window.center(), vec2(art_width, art_width / LOCKUP_ASPECT));
-    let mut current = art;
-    let mut opacity = 1.0;
-    if let Some(target) = target {
-        current = lerp_rect(art, target, frame.flight);
-    } else if frame.flight > 0.0 {
-        // The reference's no-sidebar fallback: fade and shrink .94 about the top-left.
-        let scale = 1.0 - 0.06 * frame.flight;
-        current = Rect::from_min_size(art.min, art.size() * scale);
-        opacity = 1.0 - frame.flight;
+    // No Area sizing pass or implicit fade: the veil owns every pixel from the very first pass.
+    let mut painter = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::unique("barehand-splash")));
+    let bg = app.palette.bg;
+    let alpha = (frame.veil * 2.55).round() as u8;
+    painter.rect_filled(
+        window,
+        0.0,
+        Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), alpha),
+    );
+    painter.multiply_opacity(opacity);
+    // Rasterize once at the largest pen size instead of magnifying the edge texels.
+    // Use the sidebar's exact raster for the final subpixel handoff.
+    let raster_width = sidebar
+        .filter(|target| (current.min - target.min).length() * ctx.pixels_per_point() < 1.0)
+        .map_or(width * brand_motion::GROW, |target| target.width());
+    app.brand.paint_splash(&painter, app.dark, current, raster_width, frame);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::pos2;
+
+    #[test]
+    fn skip_completes_the_art_and_releases_following_input_during_flight() {
+        let mut state = Splash::new(100.0);
+        assert!(state.advance(100.25, false));
+        assert_eq!(state.frame.t, 250.0);
+        assert!(state.frame.pen > 0.0 && state.frame.pen < 1.0);
+        assert!(state.advance(100.26, true));
+        assert_eq!(state.frame, brand_motion::splash_frame(brand_motion::SKIP_TO_MS));
+        assert_eq!(state.frame.word_wipe, 1.0);
+        assert_eq!(state.frame.flight, 0.0);
+        assert!(!state.advance(100.66, true));
+        assert!(state.frame.flight > 0.0 && state.frame.flight < 1.0);
+        assert!(!state.advance(101.12, false));
+        assert!(state.frame.done);
     }
 
-    egui::Area::new(Id::unique("barehand-splash"))
-        .order(Order::Tooltip)
-        .fixed_pos(window.min)
-        .interactable(false)
-        .show(ctx, |ui| {
-            let _ = ui.allocate_exact_size(window.size(), Sense::hover());
-            // Keep the opening frame fully opaque in the app's own theme colour. A partially
-            // transparent veil over the OS-provided surface produced a black/white seam for one
-            // or two frames; the theme background is the only correct backdrop.
-            let veil = if frame.flight > 0.0 {
-                (frame.veil / 100.0 * 255.0).round() as u8
-            } else {
-                255
-            };
-            let backdrop = Color32::from_rgba_unmultiplied(palette.bg.r(), palette.bg.g(), palette.bg.b(), veil);
-            ui.painter().rect_filled(window, 0.0, backdrop);
-
-            let painter = if opacity < 1.0 {
-                let mut painter = ui.painter().clone();
-                painter.multiply_opacity(opacity);
-                painter
-            } else {
-                ui.painter().clone()
-            };
-
-            let (target_center, target_height) = film_mark_target(current);
-            let initial = pos2(
-                current.center().x,
-                target_center.y + SPLASH_MARK_DY * current.height() / LOCKUP_HEIGHT,
-            );
-            let centre = target_center + (initial - target_center) * frame.shift;
-            let height = target_height * frame.mark_scale;
-            if frame.pen >= 1.0 {
-                // The pen trace is a centre-line approximation; once the pen has written the whole
-                // mark, the film's actual one-contour outline replaces it (this also closes the
-                // loop that the uniform nib would otherwise leave open).
-                if let Some(texture) = brand.film_mark(ui.ctx(), height) {
-                    let size = texture.size_vec2();
-                    let width = height * size.x / size.y.max(1.0);
-                    painter.add(egui::Shape::image(
-                        texture.id(),
-                        Rect::from_center_size(centre, vec2(width, height)),
-                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                        Color32::WHITE,
-                    ));
-                } else {
-                    paint_film_mark(&painter, centre, height, frame.pen);
-                }
-            } else {
-                paint_film_mark(&painter, centre, height, frame.pen);
-            }
-
-            if let Some(texture) =
-                brand.splash_wordmark(ui.ctx(), dark, art.width(), frame.word_edge, frame.word_opacity)
-            {
-                painter.add(egui::Shape::image(
-                    texture.id(),
-                    current,
-                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                    Color32::WHITE,
-                ));
-            }
-        });
+    #[test]
+    fn flight_keeps_the_whole_logo_visible_until_the_sidebar_takes_over() {
+        let art = Rect::from_center_size(pos2(600.0, 320.0), vec2(600.0, 600.0 / LOCKUP_ASPECT));
+        let target = Rect::from_min_size(pos2(20.0, 10.0), vec2(27.0 * LOCKUP_ASPECT, 27.0));
+        assert_eq!(flight(art, Some(target), 0.0), (art, 1.0));
+        assert_eq!(flight(art, Some(target), 1.0), (target, 1.0));
+        for step in 0..=100 {
+            let k = step as f32 / 100.0;
+            let (r, opacity) = flight(art, Some(target), k);
+            assert_eq!(opacity, 1.0);
+            assert!((r.aspect_ratio() - LOCKUP_ASPECT).abs() < 0.0001);
+            let (hidden, opacity) = flight(art, None, k);
+            assert_eq!(hidden.min, art.min);
+            assert_eq!(opacity, 1.0 - k);
+        }
+    }
 }

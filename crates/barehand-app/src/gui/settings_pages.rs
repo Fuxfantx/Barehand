@@ -1,17 +1,20 @@
 //! Usage, workspaces, trash and about. These pages are children of the settings sheet so they can
 //! share its row, button and type helpers.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::mpsc::TryRecvError;
 
-use crate::gui::storage::{self, Change, TrashItem, WorkspaceItem, WorkspaceOpen};
+use crate::format_count;
+use crate::gui::background::Worker;
+use crate::gui::storage::{self, Change, WorkspaceItem, WorkspaceOpen};
 use barehand_core::models::{ConnectionConfig, SERVICES};
-use barehand_core::session::load_run_state;
+use barehand_core::session::{RunState, SessionMeta, SessionStore, load_run_state, recover_run_state};
+use barehand_core::time::{civil_from_days, days_from_civil, now_unix};
 use barehand_ui::brand::MARK_ASPECT;
 use barehand_ui::fonts;
 use barehand_ui::theme::Palette;
+use barehand_ui::widgets;
 use egui::{Color32, Context, FontId, Id, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 use crate::gui::i18n::t;
@@ -20,8 +23,8 @@ use barehand_core::config::Language;
 
 use super::{
     App, ButtonKind, CARD_RADIUS, CONTROL_HEIGHT, ROW_MIN, ROW_PAD_X, RowSpec, SectionLead, SegControl, SegMetrics,
-    SegOption, SettingsState, UsagePeriod, allocate_run, button_at, button_width, control_rect, draw_row_text,
-    empty_card, layout_text, row_heights, section_head, seg_at, seg_width, select_at, text_input_at,
+    SettingsState, UsagePeriod, allocate_run, button_at, button_at_enabled, button_width, control_rect, draw_rows,
+    empty_card, layout_text, section_head, seg_at, seg_width, select_at, text_input_at, text_segment,
 };
 
 /// Every settings card anchors its button row to the same inner-footer line, so wrapped text or an
@@ -29,6 +32,12 @@ use super::{
 fn card_footer_top(card: Rect, pad: f32, button_h: f32) -> f32 {
     card.bottom() - pad - button_h
 }
+
+/// Keep workspace and Trash confirmations in step with the other sheet dialogs.
+const CONFIRMATION_WIDTH: f32 = 560.0;
+const CONFIRMATION_PAD: f32 = 20.0;
+const CONFIRMATION_TITLE_FONT: f32 = 15.5;
+const CONFIRMATION_TITLE_LINE: f32 = CONFIRMATION_TITLE_FONT * 1.4;
 
 /// Show a card body as a Rename-style modal. The body is laid out in a centred, auto-sized Area on
 /// top of a dimmed interactable backdrop, so its own card becomes the popup panel.
@@ -136,6 +145,7 @@ pub(super) fn form_popup<T>(
         .show(ctx, |ui| {
             ui.multiply_opacity(opacity);
             ui.set_width(width);
+            ui.set_max_height((screen.height() - 24.0).max(0.0));
             let panel = egui::Frame::new()
                 .fill(palette.raised)
                 .stroke(Stroke::new(1.0, palette.hair))
@@ -143,7 +153,7 @@ pub(super) fn form_popup<T>(
                 .inner_margin(20.0)
                 .shadow(barehand_ui::theme::panel_shadow(dark))
                 .show(ui, |ui| {
-                    ui.set_width((width - 40.0).max(0.0));
+                    ui.set_width(ui.available_width());
                     body(ui, body_max_height)
                 })
                 .inner;
@@ -163,7 +173,10 @@ pub(super) fn form_popup<T>(
 /// The service whose usage the page opens on: the open conversation's, otherwise the one a new
 /// conversation would use.
 pub(super) fn default_usage_service(app: &App) -> String {
-    let configured = usage_configured_ids(app);
+    current_usage_service(app, &usage_configured_ids(app))
+}
+
+fn current_usage_service(app: &App, configured: &BTreeSet<String>) -> String {
     if !app.view_new
         && let Some(provider) = app.current_meta().and_then(|meta| meta.provider.as_deref())
         && configured.contains(provider.trim())
@@ -285,11 +298,11 @@ fn reconcile_usage_selection(selected: &mut String, available: impl Fn(&str) -> 
 /// selectable just because old conversations still mention it. Built-in services reachable from
 /// the environment count as configured too, so a key set outside Settings stays filterable.
 fn usage_configured_labels(
-    configured: impl Iterator<Item = String>,
+    configured: impl Iterator<Item = impl AsRef<str>>,
     custom_label: impl Fn(&str) -> Option<String>,
 ) -> BTreeSet<String> {
     configured
-        .map(|provider| usage_service_label_with(&provider, |id| custom_label(id)))
+        .map(|provider| usage_service_label_with(provider.as_ref(), &custom_label))
         .filter(|label| !label.is_empty())
         .collect()
 }
@@ -298,14 +311,10 @@ fn usage_configured_labels(
 /// connection that is ready to be called. This is the Usage filter's only source of options.
 fn usage_configured_providers<'a>(
     connections: &'a BTreeMap<String, ConnectionConfig>,
-    resolved: impl Iterator<Item = &'a str> + 'a,
-) -> Vec<String> {
-    let mut providers: Vec<String> = connections.keys().cloned().collect();
-    for id in resolved {
-        if !providers.iter().any(|existing| existing == id) {
-            providers.push(id.to_owned());
-        }
-    }
+    resolved: impl Iterator<Item = &'a str>,
+) -> BTreeSet<String> {
+    let mut providers: BTreeSet<_> = connections.keys().cloned().collect();
+    providers.extend(resolved.filter(|id| !connections.contains_key(*id)).map(str::to_owned));
     providers
 }
 
@@ -320,8 +329,6 @@ fn usage_configured_ids(app: &App) -> BTreeSet<String> {
             .filter(|connection| connection.connected)
             .map(|connection| connection.id.as_str()),
     )
-    .into_iter()
-    .collect()
 }
 
 /// Whether a recorded session belongs in the Usage totals, chart and model breakdown.
@@ -338,79 +345,67 @@ fn usage_session_counted(
     usage_matches_service_with(Some(id), service, custom_label)
 }
 
-fn draw_usage_service_filter(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width: f32, palette: Palette) {
-    let language = app.cfg.language;
-    let current = default_usage_service(app);
-    // The filter offers only the services the person has a connection for now: a conversation
-    // whose connection was removed must not keep its label selectable.
-    let providers = usage_configured_providers(
-        &app.cfg.connections,
-        app.connections
-            .iter()
-            .filter(|connection| connection.connected)
-            .map(|connection| connection.id.as_str()),
-    );
-    let configured = usage_configured_labels(providers.iter().cloned(), |id| usage_custom_connection_label(app, id));
-    let chatgpt_available = configured.contains("ChatGPT plan");
-    let has_limits = chatgpt_available && state.usage_limits.result.is_some();
-    if configured.is_empty() && !has_limits {
+fn draw_usage_service_filter(
+    language: Language,
+    ui: &mut Ui,
+    state: &mut SettingsState,
+    width: f32,
+    palette: Palette,
+    configured: &BTreeSet<String>,
+    current: &str,
+) {
+    // Reconcile before hiding the filter: removing the last profile must clear its label too.
+    reconcile_usage_selection(&mut state.usage_service, |label| configured.contains(label), current);
+    if configured.is_empty() {
         return;
     }
-    let mut services: BTreeSet<String> = configured;
-    // A rename or removal can leave the stored label stale; fall back to the open conversation's
-    // label instead of leaving an empty, unreachable selection.
-    reconcile_usage_selection(&mut state.usage_service, |label| services.contains(label), &current);
-    if has_limits {
-        services.insert("ChatGPT plan".to_owned());
-    }
-    let mut labels: Vec<String> = services.into_iter().collect();
-    if !current.is_empty()
-        && let Some(position) = labels.iter().position(|label| label == &current)
-    {
-        let label = labels.remove(position);
-        labels.insert(0, label);
-    }
-    let mut options = Vec::with_capacity(labels.len() + 1);
     let all_label = t(language, "All services", "所有服务");
-    options.push(all_label.to_owned());
-    options.extend(labels.iter().cloned());
+    let mut labels = Vec::with_capacity(configured.len() + 1);
+    labels.push(all_label);
+    if configured.contains(current) {
+        labels.push(current);
+    }
+    labels.extend(configured.iter().map(String::as_str).filter(|label| *label != current));
     let selected = if state.usage_service.is_empty() {
-        all_label.to_owned()
+        all_label
     } else {
-        state.usage_service.clone()
+        &state.usage_service
     };
-    let combo_width = 220.0_f32.min((width * 0.55).max(140.0));
-    let row_h = 34.0;
-    let (row, _) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::hover());
-    let combo = Rect::from_min_size(
-        Pos2::new(row.right() - combo_width, row.top()),
-        Vec2::new(combo_width, row_h),
-    );
     let label = layout_text(
         ui.ctx(),
         t(language, "Service", "服务"),
         FontId::new(13.0, fonts::regular()),
         palette.muted,
-        (combo.left() - row.left() - 10.0).max(20.0),
+        width,
         Some(13.0 * 1.55),
     );
-    ui.painter().galley(
-        barehand_ui::widgets::text_band_centered_top(&label, row.left(), row.center().y),
-        label,
-        Color32::PLACEHOLDER,
+    let preferred = (width * 0.55).clamp(140.0, 220.0);
+    let stacked = preferred + label.size().x + 10.0 > width;
+    let combo_width = if stacked { width } else { preferred };
+    let row_h = CONTROL_HEIGHT + if stacked { label.size().y + 6.0 } else { 0.0 };
+    let (row, _) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::hover());
+    let combo = Rect::from_min_size(
+        Pos2::new(row.right() - combo_width, row.bottom() - CONTROL_HEIGHT),
+        Vec2::new(combo_width, CONTROL_HEIGHT),
     );
-    if let Some(index) = select_at(app, ui, combo, "settings-usage-service", &selected, &options, palette) {
+    let axis = if stacked {
+        row.top() + label.size().y * 0.5
+    } else {
+        row.center().y
+    };
+    widgets::paint_galley_text_band_centered(ui.painter(), row.left(), axis, label);
+    if let Some(index) = select_at(ui, combo, "settings-usage-service", selected, &labels, palette) {
         state.usage_service = if index == 0 {
             String::new()
         } else {
-            labels.get(index - 1).cloned().unwrap_or_default()
+            labels[index].to_owned()
         };
     }
     ui.add_space(18.0);
 }
 
 fn draw_usage_limits(
-    app: &mut App,
+    language: Language,
     ui: &mut Ui,
     state: &mut SettingsState,
     width: f32,
@@ -418,8 +413,7 @@ fn draw_usage_limits(
     palette: Palette,
     configured_labels: &BTreeSet<String>,
 ) {
-    let language = app.cfg.language;
-    let Some(limit) = state.usage_limits.result.clone() else {
+    let Some(limit) = state.usage_limits.result.as_ref() else {
         return;
     };
     if !configured_labels.contains(&limit.service)
@@ -438,8 +432,7 @@ fn draw_usage_limits(
     let (heading_rect, _) = ui.allocate_exact_size(Vec2::new(width, heading.size().y), Sense::hover());
     ui.painter().galley(heading_rect.min, heading, Color32::PLACEHOLDER);
     ui.add_space(8.0);
-    let inner_width = (width - 48.0).max(120.0);
-    egui::Frame::new()
+    let refresh = egui::Frame::new()
         .fill(palette.raised)
         .stroke(Stroke::new(1.0, palette.hair))
         .corner_radius(CARD_RADIUS)
@@ -451,44 +444,40 @@ fn draw_usage_limits(
         })
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
+            let inner_width = ui.available_width();
             ui.set_width(inner_width);
             draw_usage_limit_group(
-                app,
                 ui,
-                state,
-                &UsageGroup {
-                    limit: &limit,
-                    width: inner_width,
-                    now,
-                },
+                state.usage_limits.worker.is_some(),
+                limit,
+                inner_width,
+                now,
                 language,
                 palette,
-            );
-        });
+            )
+        })
+        .inner;
+    if refresh {
+        state.usage_limits.refresh(ui.ctx());
+    }
     ui.add_space(18.0);
 }
 
-/// One plan-limit card: its data, column width and the time the chart ends at.
-struct UsageGroup<'a> {
-    limit: &'a PlanLimit,
+fn draw_usage_limit_group(
+    ui: &mut Ui,
+    checking: bool,
+    limit: &PlanLimit,
     width: f32,
     now: f64,
-}
-
-fn draw_usage_limit_group(
-    app: &mut App,
-    ui: &mut Ui,
-    state: &mut SettingsState,
-    group: &UsageGroup,
     language: Language,
     palette: Palette,
-) {
-    let UsageGroup { limit, width, now } = *group;
+) -> bool {
     draw_usage_limit_header(ui, limit, width, palette);
-    if limit.state == PlanLimitState::Ok {
+    let refresh = if limit.state == PlanLimitState::Ok {
         for window in &limit.windows {
             draw_usage_limit_window(ui, window, width, now, language, palette);
         }
+        false
     } else {
         let hint = usage_limit_hint(limit, language);
         let hint = layout_text(
@@ -506,14 +495,13 @@ fn draw_usage_limit_group(
             draw_plan_limit_command(ui, command, width, palette);
             ui.add_space(8.0);
         }
-        draw_usage_limit_check_again(app, ui, state, limit, width, language, palette);
-    }
+        draw_usage_limit_check_again(ui, checking, limit, width, language, palette)
+    };
     draw_usage_limit_footer(ui, limit, width, language, palette);
+    refresh
 }
 
 fn draw_usage_limit_header(ui: &mut Ui, limit: &PlanLimit, width: f32, palette: Palette) {
-    let row_h = 22.0;
-    let (row, _) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::hover());
     let name = layout_text(
         ui.ctx(),
         &limit.name,
@@ -522,33 +510,43 @@ fn draw_usage_limit_header(ui: &mut Ui, limit: &PlanLimit, width: f32, palette: 
         width,
         Some(19.6),
     );
-    let name_width = name.size().x;
-    ui.painter().galley(
-        barehand_ui::widgets::text_band_centered_top(&name, row.left(), row.center().y),
-        name,
-        Color32::PLACEHOLDER,
-    );
-    if let Some(plan) = limit.plan.as_deref().map(capitalize_plan)
-        && !plan.is_empty()
-    {
-        let plan = layout_text(
+    let plan = limit.plan.as_deref().filter(|s| !s.is_empty()).map(|plan| {
+        layout_text(
             ui.ctx(),
-            &plan,
+            &capitalize_plan(plan),
             FontId::new(11.5, fonts::regular()),
             palette.muted,
-            (width - name_width - 8.0).max(1.0),
+            (width - 14.0).max(0.0),
             None,
-        );
-        let chip = Rect::from_min_size(
-            Pos2::new(row.left() + name_width + 8.0, row.center().y - 9.0),
-            Vec2::new(plan.size().x + 14.0, 18.0),
-        );
-        ui.painter().rect_filled(chip, 999.0, palette.fill);
-        ui.painter().galley(
-            barehand_ui::widgets::text_band_centered_top(&plan, chip.left() + 7.0, chip.center().y),
-            plan,
-            Color32::PLACEHOLDER,
-        );
+        )
+    });
+    let chip = plan.as_ref().map_or(Vec2::ZERO, |g| {
+        Vec2::new((g.size().x + 14.0).min(width), (g.size().y + 2.0).max(18.0))
+    });
+    let stacked = plan.is_some() && name.size().x + 8.0 + chip.x > width;
+    let title_h = name.size().y.max(22.0);
+    let row_h = if stacked {
+        title_h + 4.0 + chip.y
+    } else {
+        title_h.max(chip.y)
+    };
+    let (row, _) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::hover());
+    let axis = if stacked {
+        row.top() + title_h * 0.5
+    } else {
+        row.center().y
+    };
+    let right = row.left() + name.size().x;
+    widgets::paint_galley_text_band_centered(ui.painter(), row.left(), axis, name);
+    if let Some(plan) = plan {
+        let origin = if stacked {
+            Pos2::new(row.left(), row.bottom() - chip.y)
+        } else {
+            Pos2::new(right + 8.0, axis - chip.y * 0.5)
+        };
+        let chip = Rect::from_min_size(origin, chip);
+        ui.painter().rect_filled(chip, 9.0, palette.fill);
+        widgets::paint_galley_text_band_centered(ui.painter(), chip.left() + 7.0, chip.center().y, plan);
     }
     ui.add_space(4.0);
 }
@@ -571,10 +569,12 @@ fn draw_usage_limit_window(
         &left_text,
         FontId::new(13.5, fonts::regular()),
         palette.ink,
-        f32::INFINITY,
+        (width - 34.0).max(0.0),
         None,
     );
-    let title_width = (width - label.size().x - 12.0 - 22.0 - 12.0).max(60.0);
+    let title_width = width - label.size().x - 12.0 - 22.0 - 12.0;
+    let stacked = title_width < 90.0;
+    let title_width = if stacked { width } else { title_width };
     let title = layout_text(
         ui.ctx(),
         &usage_window_name(window.minutes, language),
@@ -595,9 +595,19 @@ fn draw_usage_limit_window(
     });
     let reset_h = reset.as_ref().map(|galley| galley.size().y + 2.0).unwrap_or(0.0);
     let left_height = title.size().y + reset_h;
-    let row_h = (left_height.max(label.size().y).max(22.0) + 16.0).max(44.0);
+    let gauge_h = label.size().y.max(22.0);
+    let content_h = if stacked {
+        left_height + 6.0 + gauge_h
+    } else {
+        left_height.max(gauge_h)
+    };
+    let row_h = (content_h + 16.0).max(44.0);
     let (row, _) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::hover());
-    let top = row.top() + (row_h - left_height) * 0.5;
+    let top = if stacked {
+        row.top() + 8.0
+    } else {
+        row.center().y - left_height * 0.5
+    };
     ui.painter()
         .galley(Pos2::new(row.left(), top), title, Color32::PLACEHOLDER);
     if let Some(reset) = reset {
@@ -607,16 +617,14 @@ fn draw_usage_limit_window(
             Color32::PLACEHOLDER,
         );
     }
-    let ring_center = Pos2::new(row.right() - 11.0, row.center().y);
+    let axis = if stacked {
+        row.bottom() - 8.0 - gauge_h * 0.5
+    } else {
+        row.center().y
+    };
+    let ring_center = Pos2::new(row.right() - 11.0, axis);
     draw_usage_limit_ring(ui, ring_center, left, palette);
-    ui.painter().galley(
-        Pos2::new(
-            ring_center.x - 11.0 - 12.0 - label.size().x,
-            barehand_ui::widgets::text_band_centered_top(&label, 0.0, row.center().y).y,
-        ),
-        label,
-        Color32::PLACEHOLDER,
-    );
+    widgets::paint_galley_text_band_centered(ui.painter(), ring_center.x - 11.0 - 12.0 - label.size().x, axis, label);
     ui.painter().rect_filled(
         Rect::from_min_size(Pos2::new(row.left(), row.bottom() - 1.0), Vec2::new(width, 1.0)),
         0.0,
@@ -628,19 +636,16 @@ fn draw_usage_limit_ring(ui: &Ui, center: Pos2, left_percent: f32, palette: Pale
     let radius = 8.5;
     let segments = 48;
     let used = 1.0 - left_percent / 100.0;
-    let mut background = Vec::with_capacity(segments + 1);
-    let mut colored = Vec::new();
-    for index in 0..=segments {
+    ui.painter()
+        .circle_stroke(center, radius, Stroke::new(4.0, palette.fill_strong));
+    let first = (used * segments as f32).ceil() as usize;
+    let mut colored = Vec::with_capacity(segments + 1 - first);
+    for index in first..=segments {
         let fraction = index as f32 / segments as f32;
         let angle = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * fraction;
         let point = center + Vec2::new(angle.cos(), angle.sin()) * radius;
-        background.push(point);
-        if fraction >= used {
-            colored.push(point);
-        }
+        colored.push(point);
     }
-    ui.painter()
-        .add(egui::Shape::line(background, Stroke::new(4.0, palette.fill_strong)));
     if colored.len() > 1 {
         ui.painter().add(egui::Shape::line(
             colored,
@@ -672,48 +677,55 @@ fn draw_plan_limit_command(ui: &mut Ui, command: &str, width: f32, palette: Pale
 }
 
 fn draw_usage_limit_check_again(
-    app: &mut App,
     ui: &mut Ui,
-    state: &mut SettingsState,
+    checking: bool,
     limit: &PlanLimit,
     width: f32,
     language: Language,
     palette: Palette,
-) {
-    let label = if state.usage_limits.worker.is_some() {
+) -> bool {
+    let label = if checking {
         t(language, "Checking…", "正在检查…")
     } else {
         t(language, "Check again", "重新检查")
     };
-    let label_width = button_width(ui, label, None);
+    let label_width = button_width(ui, label, None).min(width);
     let (row, _) = ui.allocate_exact_size(Vec2::new(width, CONTROL_HEIGHT), Sense::hover());
     let rect = Rect::from_min_size(row.min, Vec2::new(label_width, CONTROL_HEIGHT));
-    if button_at(
-        app,
+    button_at_enabled(
         ui,
         rect,
         label,
-        None,
-        ButtonKind::Normal,
+        ButtonKind::Secondary,
         Id::unique(("usage-limit-check", limit.id.as_str())),
         palette,
-    ) && !state.usage_limits.worker.is_some()
-    {
-        state.usage_limits.refresh(ui.ctx());
-    }
+        !checking,
+    )
 }
 
 fn draw_usage_limit_footer(ui: &mut Ui, limit: &PlanLimit, width: f32, language: Language, palette: Palette) {
+    if limit.manage.is_none() && limit.state != PlanLimitState::Ok {
+        return;
+    }
     ui.add_space(12.0);
-    let link = layout_text(
-        ui.ctx(),
-        t(language, "Manage usage ↗", "管理用量 ↗"),
-        FontId::new(12.5, fonts::regular()),
-        palette.accent,
-        f32::INFINITY,
-        None,
-    );
-    let link_width = link.size().x;
+    let link = limit.manage.as_deref().map(|url| {
+        let text = layout_text(
+            ui.ctx(),
+            t(language, "Manage usage ↗", "管理用量 ↗"),
+            FontId::new(12.5, fonts::regular()),
+            palette.accent,
+            width,
+            None,
+        );
+        (url, text)
+    });
+    let link_size = link.as_ref().map_or(Vec2::ZERO, |(_, g)| g.size());
+    let stacked = link.is_some() && width - link_size.x < 140.0 && limit.state == PlanLimitState::Ok;
+    let report_width = if stacked || link.is_none() {
+        width
+    } else {
+        width - link_size.x - 8.0
+    };
     let reported = (limit.state == PlanLimitState::Ok).then(|| match language {
         Language::Chinese => format!("由 {} 按其登录账号报告。", limit.source),
         Language::English => format!("Reported by the {} for the account it is signed in to.", limit.source),
@@ -724,24 +736,28 @@ fn draw_usage_limit_footer(ui: &mut Ui, limit: &PlanLimit, width: f32, language:
             &text,
             FontId::new(12.5, fonts::regular()),
             palette.muted,
-            (width - link_width - 8.0).max(10.0),
+            report_width,
             Some(19.0),
         )
     });
-    let height = reported_galley
-        .as_ref()
-        .map(|galley| galley.size().y.max(link.size().y))
-        .unwrap_or(link.size().y);
+    let report_h = reported_galley.as_ref().map_or(0.0, |g| g.size().y);
+    let height = if stacked {
+        report_h + 6.0 + link_size.y
+    } else {
+        report_h.max(link_size.y)
+    };
     let (row, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     if let Some(galley) = reported_galley {
         ui.painter()
             .galley(Pos2::new(row.left(), row.top()), galley, Color32::PLACEHOLDER);
     }
-    if let Some(url) = limit.manage.as_deref() {
-        let link_rect = Rect::from_min_size(
-            Pos2::new(row.right() - link_width, row.top() + (height - link.size().y) * 0.5),
-            link.size(),
-        );
+    if let Some((url, link)) = link {
+        let top = if stacked {
+            row.bottom() - link_size.y
+        } else {
+            row.center().y - link_size.y * 0.5
+        };
+        let link_rect = Rect::from_min_size(Pos2::new(row.right() - link_size.x, top), link_size);
         let response = ui
             .interact(
                 link_rect,
@@ -842,9 +858,25 @@ fn usage_header_width(width: f32, period_width: f32) -> f32 {
     (width - 48.0 - period_width - 12.0).max(0.0)
 }
 
+/// Top inset of the usage header's label and the line height it is set in. The label and the
+/// 32 px period control on the right share the centre line this defines.
+const USAGE_HEADER_TOP: f32 = 22.0;
+const USAGE_LABEL_LINE: f32 = 19.375;
+
 /// Height of the usage header from its wrapped label through the optional change line.
 fn usage_header_height(label_h: f32, amount_h: f32, change_h: f32) -> f32 {
-    22.0 + label_h + 6.0 + amount_h + change_h
+    USAGE_HEADER_TOP + label_h + 6.0 + amount_h + change_h
+}
+
+/// The period selector, centred on the header label's line-box axis rather than on its own top
+/// edge; the 32 px control is taller than the 19.375 px label line.
+fn usage_period_rect(card: Rect, width: f32) -> Rect {
+    let height = 32.0;
+    let axis = card.top() + USAGE_HEADER_TOP + USAGE_LABEL_LINE * 0.5;
+    Rect::from_min_size(
+        Pos2::new(card.right() - 24.0 - width, axis - height * 0.5),
+        Vec2::new(width, height),
+    )
 }
 
 /// Inner text width of one of the four equal metric cells.
@@ -864,78 +896,82 @@ pub(super) fn draw_usage_page(app: &mut App, ui: &mut Ui, state: &mut SettingsSt
     if configured_ids.contains("chatgpt") {
         state.usage_limits.ensure(ui.ctx());
     }
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs_f64())
-        .unwrap_or(0.0);
-    draw_usage_service_filter(app, ui, state, width, palette);
-    let providers = usage_configured_providers(
-        &app.cfg.connections,
-        app.connections
+    let now = now_unix();
+    let current = current_usage_service(app, &configured_ids);
+    let configured_labels = usage_configured_labels(configured_ids.iter(), |id| usage_custom_connection_label(app, id));
+    draw_usage_service_filter(language, ui, state, width, palette, &configured_labels, &current);
+    draw_usage_limits(language, ui, state, width, now, palette, &configured_labels);
+    let providers = if state.usage_service.is_empty() {
+        configured_ids
+    } else {
+        configured_ids
             .iter()
-            .filter(|connection| connection.connected)
-            .map(|connection| connection.id.as_str()),
-    );
-    let configured_labels = usage_configured_labels(providers.into_iter(), |id| {
-        usage_custom_connection_label(app, id)
-    });
-    draw_usage_limits(app, ui, state, width, now, palette, &configured_labels);
+            .filter(|id| {
+                usage_session_counted(Some(id), &state.usage_service, &configured_ids, |id| {
+                    usage_custom_connection_label(app, id)
+                })
+            })
+            .cloned()
+            .collect()
+    };
+    // The selector can change mid-frame. Paint every part of this report with its own period.
+    let period = state.usage_period;
+    let key = UsageKey {
+        revision: app.session_revision,
+        providers,
+        period,
+        minute: (now / 60.0) as u64,
+    };
+    let loading = UsageData::default();
+    let Ok(report) = state.usage_reads.update(ui.ctx(), &app.store, &app.sessions, key, now) else {
+        empty_card(
+            ui,
+            width,
+            palette,
+            t(
+                language,
+                "Could not read local usage. Reopen Settings to retry.",
+                "无法读取本地用量。请重新打开设置重试。",
+            ),
+        );
+        return;
+    };
+    let pending = report.is_none();
     let UsageData {
         totals,
         models,
         series,
         labels,
-    } = usage_data(
-        app,
-        &mut state.usage_reads,
-        state.usage_period,
-        now,
-        &state.usage_service,
-        &configured_ids,
-    );
-    let change_text = usage_change_text(
-        totals.tokens() as f64,
-        totals.previous_tokens as f64,
-        state.usage_period,
-        language,
-    );
+    } = report.unwrap_or(&loading);
+    let change_text = usage_change_text(totals.tokens() as f64, totals.previous_tokens as f64, period, language);
     let change_galley = change_text.map(|change| {
         layout_text(
             ui.ctx(),
             &change,
             FontId::new(12.5, fonts::regular()),
             palette.muted,
-            width - 60.0,
+            // The card's inner width, matching the label, empty text and notes: a change line
+            // must not run past the card's 24 px right inset.
+            width - 48.0,
             Some(12.5 * 1.55),
         )
     });
-    let period_options = [
-        SegOption {
-            label: t(language, "7 days", "7 天"),
-            glyph: None,
-        },
-        SegOption {
-            label: t(language, "This month", "本月"),
-            glyph: None,
-        },
-        SegOption {
-            label: t(language, "This year", "今年"),
-            glyph: None,
-        },
+    let period_labels = [
+        t(language, "7 days", "7 天"),
+        t(language, "This month", "本月"),
+        t(language, "This year", "今年"),
     ];
-    let period_selected = match state.usage_period {
-        UsagePeriod::Week => 0,
-        UsagePeriod::Month => 1,
-        UsagePeriod::Year => 2,
-    };
+    let period_options = period_labels.map(text_segment);
+    let period_selected = period as usize;
     let period_width = seg_width(ui, &period_options, SegMetrics::usage());
     let has_chart = series.iter().any(|value| *value > 0.0);
     let change_h = change_galley.as_ref().map_or(0.0, |galley| 8.0 + galley.size().y);
     // On a narrow sheet the amount and the three-segment period control would overlap.
     // Collapse the period control to one measured select before that happens.
-    let compact_period = width < 400.0;
+    let label_min_width = 96.0;
+    let compact_period = usage_header_width(width, period_width) < label_min_width;
     let period_control_width = (if compact_period { 120.0 } else { period_width }).min((width - 48.0).max(0.0));
-    let label_text = match state.usage_period {
+    let label_text = match period {
         UsagePeriod::Week => t(language, "Tokens in the last 7 days", "最近 7 天 Token"),
         UsagePeriod::Month => t(language, "Tokens this month", "本月 Token"),
         UsagePeriod::Year => t(language, "Tokens this year", "今年 Token"),
@@ -946,13 +982,13 @@ pub(super) fn draw_usage_page(app: &mut App, ui: &mut Ui, state: &mut SettingsSt
         FontId::new(12.5, fonts::regular()),
         palette.muted,
         usage_header_width(width, period_control_width),
-        Some(19.375),
+        Some(USAGE_LABEL_LINE),
     );
-    let label_height = label_galley.size().y.max(19.375);
-    let amount_text = format_usage_tokens(totals.tokens());
+    let label_height = label_galley.size().y.max(USAGE_LABEL_LINE);
+    let amount_text = report.map(|_| format_usage_tokens(totals.tokens()));
     let amount = super::layout_text_tracking(
         ui.ctx(),
-        &amount_text,
+        amount_text.as_deref().unwrap_or("—"),
         FontId::new(40.0, fonts::named(fonts::SEMIBOLD)),
         palette.ink,
         (width - 60.0).max(0.0),
@@ -960,14 +996,19 @@ pub(super) fn draw_usage_page(app: &mut App, ui: &mut Ui, state: &mut SettingsSt
         -1.4,
     );
     let amount_height = amount.size().y.max(40.0);
+    // The total and the four metrics arrive together when the placeholder gives way to data.
+    let appearance = barehand_ui::motion::appear(
+        ui.ctx(),
+        Id::unique(("usage-amount", period, state.usage_service.as_str(), pending)),
+    );
     let header_h = usage_header_height(label_height, amount_height, change_h);
-    let chart_h = if has_chart {
+    let chart_h = if has_chart || pending {
         30.0 + 190.0 + 30.0
     } else {
         56.0 + 20.15 + 56.0
     };
-    let cache_hit = (totals.cached * 100)
-        .checked_div(totals.input)
+    let cache_hit = (u128::from(totals.cached) * 100)
+        .checked_div(u128::from(totals.input))
         .map_or_else(|| "—".to_owned(), |percent| format!("{percent}%"));
     let metric_rows = [
         (
@@ -982,29 +1023,26 @@ pub(super) fn draw_usage_page(app: &mut App, ui: &mut Ui, state: &mut SettingsSt
         (t(language, "Cache hit", "缓存命中"), cache_hit),
     ];
     let metric_width = usage_metrics_cell_width(width);
-    let metric_galleys: Vec<(Arc<egui::Galley>, Arc<egui::Galley>)> = metric_rows
-        .iter()
-        .map(|(label, value)| {
-            (
-                layout_text(
-                    ui.ctx(),
-                    label,
-                    FontId::new(13.0, fonts::regular()),
-                    palette.muted,
-                    metric_width,
-                    Some(19.5),
-                ),
-                layout_text(
-                    ui.ctx(),
-                    value,
-                    FontId::new(18.0, fonts::named(fonts::SEMIBOLD)),
-                    palette.ink,
-                    metric_width,
-                    Some(25.2),
-                ),
-            )
-        })
-        .collect();
+    let metric_galleys = metric_rows.map(|(label, value)| {
+        (
+            layout_text(
+                ui.ctx(),
+                label,
+                FontId::new(13.0, fonts::regular()),
+                palette.muted,
+                metric_width,
+                Some(19.5),
+            ),
+            layout_text(
+                ui.ctx(),
+                if pending { "—" } else { &value },
+                FontId::new(18.0, fonts::named(fonts::SEMIBOLD)),
+                palette.ink,
+                metric_width,
+                Some(25.2),
+            ),
+        )
+    });
     let metrics_label_h = metric_galleys
         .iter()
         .map(|(label, _)| label.size().y)
@@ -1021,12 +1059,16 @@ pub(super) fn draw_usage_page(app: &mut App, ui: &mut Ui, state: &mut SettingsSt
     painter.rect_stroke(card, CARD_RADIUS, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
 
     painter.galley(
-        Pos2::new(card.left() + 24.0, card.top() + 22.0),
+        Pos2::new(card.left() + 24.0, card.top() + USAGE_HEADER_TOP),
         label_galley,
         Color32::PLACEHOLDER,
     );
-    painter.galley(
-        Pos2::new(card.left() + 24.0, card.top() + 22.0 + label_height + 6.0),
+    // Keep painting the number every frame and scale only its opacity: gating the galley on
+    // `appear > 0` blanked the total for the first frame of every period switch.
+    let mut amount_painter = painter.clone();
+    amount_painter.set_opacity(appearance);
+    amount_painter.galley(
+        Pos2::new(card.left() + 24.0, card.top() + USAGE_HEADER_TOP + label_height + 6.0),
         amount,
         Color32::PLACEHOLDER,
     );
@@ -1034,59 +1076,60 @@ pub(super) fn draw_usage_page(app: &mut App, ui: &mut Ui, state: &mut SettingsSt
         painter.galley(
             Pos2::new(
                 card.left() + 24.0,
-                card.top() + 22.0 + label_height + 6.0 + amount_height + 8.0,
+                card.top() + USAGE_HEADER_TOP + label_height + 6.0 + amount_height + 8.0,
             ),
             galley,
             Color32::PLACEHOLDER,
         );
     }
 
-    let period_rect = Rect::from_min_size(
-        Pos2::new(card.right() - 24.0 - period_control_width, card.top() + 22.0),
-        Vec2::new(period_control_width, 32.0),
-    );
-    if compact_period {
-        let labels: Vec<String> = period_options.iter().map(|option| option.label.to_owned()).collect();
-        if let Some(index) = select_at(
-            app,
+    let period_rect = usage_period_rect(card, period_control_width);
+    let picked = if compact_period {
+        select_at(
             ui,
             period_rect,
             "settings-usage-period-compact",
-            labels[period_selected].as_str(),
-            &labels,
+            period_labels[period_selected],
+            &period_labels,
             palette,
-        ) {
-            state.usage_period = [UsagePeriod::Week, UsagePeriod::Month, UsagePeriod::Year][index];
-        }
-    } else if let Some(index) = seg_at(
-        app,
-        ui,
-        period_rect,
-        SegControl {
-            options: &period_options,
-            selected: period_selected,
-            metrics: SegMetrics::usage(),
-            id: "settings-usage-period",
-        },
-        palette,
-    ) {
+        )
+    } else {
+        seg_at(
+            app,
+            ui,
+            period_rect,
+            SegControl {
+                options: &period_options,
+                selected: period_selected,
+                metrics: SegMetrics::usage(),
+                id: "settings-usage-period",
+            },
+            palette,
+        )
+    };
+    if let Some(index) = picked {
         state.usage_period = [UsagePeriod::Week, UsagePeriod::Month, UsagePeriod::Year][index];
+        ui.ctx().request_repaint();
     }
 
     if has_chart {
         draw_usage_chart(
             ui,
-            Id::unique(("usage-chart", state.usage_period, state.usage_service.as_str())),
+            Id::unique(("usage-chart", period, state.usage_service.as_str())),
             card,
             header_h,
-            &series,
-            &labels,
+            series,
+            labels,
             palette,
         );
     } else {
         let empty = layout_text(
             ui.ctx(),
-            t(language, "No token usage in this period.", "此期间没有 Token 用量。"),
+            if pending {
+                t(language, "Reading local usage…", "正在读取本地用量…")
+            } else {
+                t(language, "No token usage in this period.", "此期间没有 Token 用量。")
+            },
             FontId::new(13.0, fonts::regular()),
             palette.faint,
             width - 48.0,
@@ -1123,11 +1166,36 @@ pub(super) fn draw_usage_page(app: &mut App, ui: &mut Ui, state: &mut SettingsSt
             label_galley.clone(),
             Color32::PLACEHOLDER,
         );
-        painter.galley(
+        let mut value_painter = painter.clone();
+        value_painter.set_opacity(appearance);
+        value_painter.galley(
             Pos2::new(cell_left + 22.0, metrics_top + 16.0 + metrics_label_h + 4.0),
             value_galley.clone(),
             Color32::PLACEHOLDER,
         );
+        // The two computed metrics explain themselves on hover instead of in a footnote under
+        // the card that repeats their labels.
+        let definition = match index {
+            1 => Some(t(
+                language,
+                "Input that was not served from the prompt cache.",
+                "未命中提示缓存的输入。",
+            )),
+            3 => Some(t(
+                language,
+                "Cached input divided by total input.",
+                "缓存输入除以总输入。",
+            )),
+            _ => None,
+        };
+        if let Some(definition) = definition {
+            let cell = Rect::from_min_size(
+                Pos2::new(cell_left, metrics_top),
+                Vec2::new(card.width() / 4.0, card.bottom() - metrics_top),
+            );
+            ui.interact(cell, Id::unique(("usage-metric-definition", index)), Sense::hover())
+                .on_hover_text(definition);
+        }
     }
 
     if !models.is_empty() {
@@ -1163,7 +1231,6 @@ pub(super) fn draw_usage_page(app: &mut App, ui: &mut Ui, state: &mut SettingsSt
                 detail
             })
             .collect();
-        let values: Vec<String> = models.iter().map(|usage| format_usage_tokens(usage.tokens)).collect();
         let specs: Vec<RowSpec> = models
             .iter()
             .zip(details.iter())
@@ -1174,11 +1241,8 @@ pub(super) fn draw_usage_page(app: &mut App, ui: &mut Ui, state: &mut SettingsSt
                 extra_height: 0.0,
             })
             .collect();
-        let heights = row_heights(ui, width, &specs);
-        let rows = allocate_run(ui, width, &heights, palette);
-        for (index, spec) in specs.iter().enumerate() {
-            draw_row_text(ui, rows[index], spec, palette);
-            draw_right_value(ui, control_rect(rows[index], 110.0), &values[index], palette);
+        for (control, model) in draw_rows(ui, width, &specs, palette).into_iter().zip(models) {
+            draw_right_value(ui, control, &format_usage_tokens(model.tokens), palette);
         }
     }
 
@@ -1189,21 +1253,6 @@ pub(super) fn draw_usage_page(app: &mut App, ui: &mut Ui, state: &mut SettingsSt
             language,
             "Local token counts from session journals, not a provider bill.",
             "来自会话日志的本地 Token 统计，不是服务商账单。",
-        ),
-        FontId::new(13.0, fonts::regular()),
-        palette.muted,
-        width,
-        Some(13.0 * 1.55),
-    );
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, note.size().y), Sense::hover());
-    ui.painter().galley(rect.min, note, Color32::PLACEHOLDER);
-    ui.add_space(8.0);
-    let note = layout_text(
-        ui.ctx(),
-        t(
-            language,
-            "A conversation counts in the period it was last used in, whole. Uncached input is input not served from the prompt cache; cache hit is cached input divided by total input.",
-            "一个对话整体计入它最后一次使用的期间。未缓存输入是未命中提示缓存的输入；缓存命中率为缓存输入除以总输入。",
         ),
         FontId::new(13.0, fonts::regular()),
         palette.muted,
@@ -1321,6 +1370,7 @@ fn usage_change_text(current: f64, previous: f64, period: UsagePeriod, language:
     })
 }
 
+#[derive(Default)]
 struct UsageData {
     totals: UsageTotals,
     models: Vec<ModelUsage>,
@@ -1334,16 +1384,25 @@ struct UsageRead {
     run: barehand_core::session::RunState,
 }
 
-/// The Usage page's per-conversation reads, kept between frames.
 #[derive(Default)]
-pub(super) struct UsageReads(BTreeMap<String, UsageRead>);
+struct UsageCache(BTreeMap<String, UsageRead>);
 
-impl UsageReads {
+impl UsageCache {
+    /// Prune against the entire catalogue, not just the current provider or period. A filter
+    /// switch can still reuse the other conversations without reading their journals again.
+    fn retain_current(&mut self, sessions: &[SessionMeta]) {
+        if self.0.is_empty() {
+            return;
+        }
+        let live: HashMap<_, _> = sessions.iter().map(|meta| (meta.id.as_str(), meta.updated)).collect();
+        self.0.retain(|id, entry| live.get(id.as_str()) == Some(&entry.updated));
+    }
+
     fn get_or_try_insert(
         &mut self,
         id: &str,
         updated: f64,
-        read: impl FnOnce() -> Option<barehand_core::session::RunState>,
+        read: impl FnOnce() -> Option<RunState>,
     ) -> Option<&UsageRead> {
         if self.0.get(id).is_none_or(|entry| entry.updated != updated) {
             let run = read()?;
@@ -1351,21 +1410,130 @@ impl UsageReads {
         }
         self.0.get(id)
     }
+}
 
-    /// Drop reads of conversations the list no longer contains.
-    fn discard_unlisted(&mut self, sessions: &[barehand_core::session::SessionMeta]) {
-        self.0.retain(|id, _| sessions.iter().any(|meta| &meta.id == id));
+#[derive(PartialEq, Eq)]
+struct UsageKey {
+    revision: u64,
+    providers: BTreeSet<String>,
+    period: UsagePeriod,
+    // The prior-period comparison advances with the clock, even without new messages.
+    minute: u64,
+}
+
+struct UsageSession {
+    id: String,
+    updated: f64,
+    model: Option<String>,
+}
+
+/// Move the read cache into one worker and back. A newer selection cancels obsolete
+/// disk reads, but waits for that worker's cache before launching its replacement.
+#[derive(Default)]
+pub(super) struct UsageReads {
+    cache: UsageCache,
+    key: Option<UsageKey>,
+    data: [Option<UsageData>; 3],
+    job: Option<Worker<(UsageCache, Option<UsageData>)>>,
+    failed: bool,
+}
+
+impl UsageReads {
+    fn update(
+        &mut self,
+        ctx: &Context,
+        store: &SessionStore,
+        sessions: &[SessionMeta],
+        key: UsageKey,
+        now: f64,
+    ) -> Result<Option<&UsageData>, ()> {
+        let mut refresh = self.key.as_ref() != Some(&key);
+        let same_providers = self.key.as_ref().is_some_and(|last| last.providers == key.providers);
+        let index = key.period as usize;
+        if let Some(job) = &self.job {
+            match job.try_recv() {
+                Ok((cache, data)) => {
+                    self.cache = cache;
+                    if let Some(data) = data.filter(|_| !job.cancelled())
+                        && let Some(last) = &self.key
+                    {
+                        self.data[last.period as usize] = Some(data);
+                    } else {
+                        // A → B → A can cancel A and then request it again before the worker
+                        // returns. A cached chart is a placeholder, not a completed refresh.
+                        refresh = true;
+                    }
+                }
+                Err(TryRecvError::Empty) => {
+                    if refresh {
+                        job.cancel();
+                    }
+                    return Ok(if same_providers {
+                        self.data[index].as_ref()
+                    } else {
+                        None
+                    });
+                }
+                Err(TryRecvError::Disconnected) if job.cancelled() => refresh = true,
+                Err(TryRecvError::Disconnected) => self.failed = true,
+            }
+            self.job = None;
+        }
+        if !refresh {
+            return if self.failed {
+                Err(())
+            } else {
+                Ok(self.data[index].as_ref())
+            };
+        }
+        // Keep the current chart while refreshing. Never put another service's totals
+        // under the new filter, even for a single frame.
+        if !same_providers {
+            self.data = Default::default();
+        }
+        if self.key.as_ref().is_some_and(|last| last.revision != key.revision) {
+            self.cache.retain_current(sessions);
+        }
+        let sessions: Vec<_> = sessions
+            .iter()
+            .filter(|meta| {
+                meta.provider
+                    .as_deref()
+                    .is_some_and(|id| key.providers.contains(id.trim()))
+            })
+            .map(|meta| UsageSession {
+                id: meta.id.clone(),
+                updated: meta.updated,
+                model: meta.model.clone(),
+            })
+            .collect();
+        let period = key.period;
+        self.key = Some(key);
+        self.failed = false;
+        let mut cache = std::mem::take(&mut self.cache);
+        let store = store.clone();
+        match Worker::spawn(ctx, "barehand-usage", move |cancel, done| {
+            let data = usage_data(&store, &sessions, &mut cache, period, now, cancel);
+            let _ = done.send((cache, data));
+        }) {
+            Ok(job) => self.job = Some(job),
+            Err(_) => {
+                self.failed = true;
+                return Err(());
+            }
+        }
+        Ok(self.data[index].as_ref())
     }
 }
 
 fn usage_data(
-    app: &App,
-    reads: &mut UsageReads,
+    store: &SessionStore,
+    sessions: &[UsageSession],
+    reads: &mut UsageCache,
     period: UsagePeriod,
     now: f64,
-    service: &str,
-    configured_ids: &BTreeSet<String>,
-) -> UsageData {
+    cancel: &barehand_core::CancelToken,
+) -> Option<UsageData> {
     let today = now.div_euclid(86_400.0) as i64;
     let (year, month, _) = civil_from_days(today);
     let mut ranges: Vec<(f64, f64)> = Vec::new();
@@ -1408,7 +1576,6 @@ fn usage_data(
     }
     let cutoff = ranges.first().map(|(start, _)| *start).unwrap_or(now - 7.0 * 86_400.0);
     let (previous_start, previous_end) = usage_previous_range(period, now, cutoff);
-    reads.discard_unlisted(&app.sessions);
     let mut totals = UsageTotals {
         conversations: 0,
         input: 0,
@@ -1416,67 +1583,52 @@ fn usage_data(
         output: 0,
         previous_tokens: 0,
     };
-    let mut by_model: BTreeMap<String, ModelUsage> = BTreeMap::new();
+    let mut by_model: BTreeMap<&str, ModelUsage> = BTreeMap::new();
     let mut series = vec![0.0f64; ranges.len()];
-    for meta in &app.sessions {
-        if !usage_session_counted(meta.provider.as_deref(), service, configured_ids, |id| {
-            usage_custom_connection_label(app, id)
-        }) {
-            continue;
+    for meta in sessions {
+        if cancel.is_cancelled() {
+            return None;
         }
-        let current = meta.updated >= cutoff;
         let previous = meta.updated >= previous_start && meta.updated < previous_end;
+        let current = (cutoff..=now).contains(&meta.updated);
         if !current && !previous {
             continue;
         }
-        // The run state is a file read. It is kept while the conversation's `updated` stamp and
-        // the totals it was read for are unchanged, so repainting or changing the period does
-        // not read the profile again.
-        if reads
-            .get_or_try_insert(&meta.id, meta.updated, || {
-                app.store
-                    .files(&meta.id)
-                    .ok()
-                    .and_then(|files| load_run_state(&files).ok())
-            })
-            .is_none()
-        {
-            continue;
-        }
-        let run = &reads.0[&meta.id].run;
-        let model_name = current.then(|| usage_model_name(meta.model.as_deref()));
-        if current {
-            totals.conversations += 1;
-            if let Some(name) = &model_name {
-                let entry = by_model.entry(name.clone()).or_insert_with(|| ModelUsage {
-                    model: name.clone(),
-                    conversations: 0,
-                    tokens: 0,
-                });
-                entry.conversations += 1;
+        let Some(entry) = reads.get_or_try_insert(&meta.id, meta.updated, || {
+            let files = store.files(&meta.id).ok()?;
+            let mut run = load_run_state(&files).unwrap_or_default();
+            if run.turns == 0 && run.input_tokens == 0 && run.output_tokens == 0 {
+                let recovered = recover_run_state(&files);
+                run.input_tokens = recovered.input_tokens;
+                run.cached_tokens = recovered.cached_tokens;
+                run.output_tokens = recovered.output_tokens;
             }
-        }
+            Some(run)
+        }) else {
+            continue;
+        };
+        let run = &entry.run;
+        let tokens = run.input_tokens.saturating_add(run.output_tokens);
         if previous {
-            totals.previous_tokens += run.input_tokens + run.output_tokens;
-        }
-        if !current {
+            totals.previous_tokens = totals.previous_tokens.saturating_add(tokens);
             continue;
         }
-        totals.input += run.input_tokens;
-        totals.cached += run.cached_tokens;
-        totals.output += run.output_tokens;
-        let tokens = run.input_tokens + run.output_tokens;
-        if let Some(index) = ranges
-            .iter()
-            .position(|(start, end)| meta.updated >= *start && meta.updated < *end)
-        {
-            series[index] += tokens as f64;
+        totals.conversations += 1;
+        totals.input = totals.input.saturating_add(run.input_tokens);
+        totals.cached = totals.cached.saturating_add(run.cached_tokens.min(run.input_tokens));
+        totals.output = totals.output.saturating_add(run.output_tokens);
+        let index = ranges.partition_point(|(_, end)| *end <= meta.updated);
+        if let Some(bin) = series.get_mut(index) {
+            *bin += tokens as f64;
         }
-        if let Some(name) = &model_name
-            && let Some(entry) = by_model.get_mut(name)
-        {
-            entry.tokens += tokens;
-        }
+        let model = usage_model_name(meta.model.as_deref());
+        let entry = by_model.entry(model).or_insert_with(|| ModelUsage {
+            model: model.to_owned(),
+            conversations: 0,
+            tokens: 0,
+        });
+        entry.conversations += 1;
+        entry.tokens = entry.tokens.saturating_add(tokens);
     }
     let mut models: Vec<ModelUsage> = by_model.into_values().collect();
     models.sort_by(|a, b| {
@@ -1485,15 +1637,15 @@ fn usage_data(
             .then_with(|| b.conversations.cmp(&a.conversations))
             .then_with(|| a.model.to_lowercase().cmp(&b.model.to_lowercase()))
     });
-    let (totals, models, series) = (totals, models, series);
-    UsageData {
+    Some(UsageData {
         totals,
         models,
         series,
         labels,
-    }
+    })
 }
 
+#[derive(Default)]
 struct UsageTotals {
     conversations: u32,
     input: u64,
@@ -1518,52 +1670,16 @@ struct ModelUsage {
     tokens: u64,
 }
 
-fn usage_model_name(model: Option<&str>) -> String {
+fn usage_model_name(model: Option<&str>) -> &str {
     model
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .unwrap_or("Unknown model")
-        .to_owned()
-}
-
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp as u32 + 3 } else { mp as u32 - 9 };
-    (if m <= 2 { y + 1 } else { y }, m, d)
-}
-
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = y - if m <= 2 { 1 } else { 0 };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
-    let doy = (153 * mp + 2) / 5 + d as u64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe as i64 - 719_468
 }
 
 fn days_in_month(year: i64, month: u32) -> u32 {
     let (next_year, next_month) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
     (days_from_civil(next_year, next_month, 1) - days_from_civil(year, month, 1)) as u32
-}
-
-fn format_count(value: u64) -> String {
-    let text = value.to_string();
-    let mut out = String::new();
-    for (index, character) in text.chars().rev().enumerate() {
-        if index > 0 && index % 3 == 0 {
-            out.push(',');
-        }
-        out.push(character);
-    }
-    out.chars().rev().collect()
 }
 
 fn format_usage_tokens(tokens: u64) -> String {
@@ -1635,6 +1751,21 @@ impl App {
     pub(in crate::gui::app) fn poll_storage(&mut self, ctx: &Context) {
         let Some(result) = self.storage.poll() else { return };
         match result {
+            Ok(Change::Trimmed(report)) => {
+                if report.skipped > 0 {
+                    let (done, skipped) = (report.trimmed, report.skipped);
+                    self.notice(&match self.cfg.language {
+                        Language::Chinese => format!("已整理 {done} 个快照库，另有 {skipped} 个正忙或无法安全整理。"),
+                        Language::English => {
+                            format!("Snapshot stores trimmed: {done}. Skipped {skipped} busy or unavailable stores.")
+                        }
+                    });
+                } else if report.trimmed == 0 {
+                    self.notify_l("No snapshots to trim", "没有需要整理的快照", 3.0, None);
+                } else {
+                    self.notify_l("Snapshot storage trimmed", "快照已整理", 4.0, Some("check"));
+                }
+            }
             Ok(Change::MoveReady { source, target }) => {
                 // An invalid destination, linked worktree or newly shared folder must not
                 // tear down the person's terminal. Stop it only after preflight succeeded.
@@ -1646,6 +1777,8 @@ impl App {
                 let language = self.cfg.language;
                 let path = source.clone();
                 if let Err(error) = self.storage.start(ctx, Some(&path), move || {
+                    // A missing parent may have become a junction during the handoff.
+                    let target = workspace_destination(&source, &target, language, true)?;
                     move_workspace_tree(&source, &target).map_err(|e| {
                         super::super::detail_text(language, "The workspace could not be moved", "无法移动工作区", &e)
                     })?;
@@ -1659,13 +1792,7 @@ impl App {
                     state.clear_workspace_promote();
                 }
                 self.refresh_workbench_files();
-                if self.register_project_path(target).is_some() {
-                    self.notify_l(
-                        "Project ready. Start a new conversation there; the original conversation history is preserved.",
-                        "项目已就绪。在那里新建对话即可；原对话历史会保留。",
-                        5.0, Some("check"),
-                    );
-                }
+                self.check_project(ctx, target, super::super::ProjectAction::Promote);
             }
             Ok(Change::Cleaned(true)) => self.notify_l("Workspace removed", "工作区已删除", 4.0, Some("check")),
             Ok(Change::Cleaned(false)) => self.notice_l(
@@ -1731,36 +1858,110 @@ pub(super) fn draw_workspaces_page(
         return;
     };
     let items = &snapshot.items;
-    if let Some(id) = state.workspace_cleanup.clone()
-        && !items.iter().any(|item| item.id == id && item.owners == 0)
+    if let Some(form) = &state.workspace_cleanup
+        && !items.iter().any(|item| item.id == form.id && item.owners == 0)
     {
-        state.clear_workspace_cleanup();
+        state.workspace_cleanup = None;
     }
-    if let Some(id) = state.workspace_promote.clone()
+    if let Some(id) = state.workspace_promote.as_deref()
         && !items.iter().any(|item| item.id == id && item.can_promote)
     {
         state.clear_workspace_promote();
     }
-    let total = items.iter().fold(0u64, |total, item| total.saturating_add(item.bytes));
-    let free = snapshot.free;
-    let desc = free
-        .map(|bytes| match language {
-            Language::Chinese => format!("此磁盘剩余 {}", format_size(bytes)),
-            Language::English => format!("{} free on this disk", format_size(bytes)),
-        })
-        .unwrap_or_else(|| t(language, "Free space is unavailable.", "无法获取剩余空间。").to_owned());
-    let value = format_size(total);
-    let value_w = 100.0;
+    let total = items
+        .iter()
+        .fold(snapshot.snapshot_bytes, |total, item| total.saturating_add(item.bytes));
+    let mut desc = t(language, "Workspace files and snapshots", "工作区文件和快照").to_owned();
+    if let Some(bytes) = snapshot.free {
+        let size = format_size(bytes);
+        desc = match language {
+            Language::Chinese => format!("{desc} · 磁盘可用 {size}"),
+            Language::English => format!("{desc} · {size} free on disk"),
+        };
+    }
+    let mut value = format_size(total);
+    if snapshot.partial {
+        value.push('+');
+    }
+    let trim_label = t(language, "Trim", "精简");
+    let trim_w = button_width(ui, trim_label, None);
+    // Measure the value rather than reserving a fixed 100 px: the row's description can use the
+    // width a long value does not need.
+    let value_w = barehand_ui::widgets::truncated_line(
+        ui.ctx(),
+        &value,
+        FontId::new(13.5, fonts::regular()),
+        palette.muted,
+        f32::INFINITY,
+    )
+    .size()
+    .x
+    .max(40.0);
     let spec = RowSpec {
         title: t(language, "Space used", "已用空间"),
         desc: Some(&desc),
-        control_width: value_w,
+        control_width: value_w + 8.0 + trim_w,
         extra_height: 0.0,
     };
-    let heights = row_heights(ui, width, std::slice::from_ref(&spec));
-    let rows = allocate_run(ui, width, &heights, palette);
-    draw_row_text(ui, rows[0], &spec, palette);
-    draw_right_value(ui, control_rect(rows[0], value_w), &value, palette);
+    let controls = draw_rows(ui, width, &[spec], palette);
+    let mut value_rect = controls[0];
+    let trim_rect = Rect::from_min_size(
+        controls[0].right_top() - Vec2::new(trim_w, 0.0),
+        Vec2::new(trim_w, CONTROL_HEIGHT),
+    );
+    value_rect.set_right(trim_rect.left() - 8.0);
+    draw_right_value(ui, value_rect, &value, palette);
+    if button_at(
+        ui,
+        trim_rect,
+        trim_label,
+        ButtonKind::Secondary,
+        Id::unique("settings-trim"),
+        palette,
+    ) {
+        state.workspace_trim = true;
+    }
+    if state.workspace_trim {
+        let ((cancel, trim), close) = confirmation_popup(ui.ctx(), "settings-trim", |ui| {
+            let width = super::form_width(ui.ctx().content_rect().width(), CONFIRMATION_WIDTH);
+            let (card, _) = confirmation_card(
+                app,
+                ui,
+                width,
+                t(language, "Trim snapshot storage?", "精简快照存储？"),
+                t(
+                    language,
+                    "Permanently remove unused snapshots and compact the rest. Your files, conversations and undo history stay intact, even for conversations in Trash. Busy stores are skipped.",
+                    "永久删除不再使用的快照数据，并压缩其余快照。工作文件、对话和撤销记录都会保留，回收站里的对话也不例外。忙碌的快照库会跳过。",
+                ),
+                CONTROL_HEIGHT,
+            );
+            confirmation_actions(
+                app,
+                ui,
+                card,
+                Id::unique("settings-trim-dialog"),
+                trim_label,
+                ButtonKind::Primary,
+            )
+        });
+        if cancel || close || trim {
+            state.workspace_trim = false;
+        }
+        if trim && !cancel && !close {
+            let root = app.store.paths().root().to_owned();
+            if let Err(error) = app.storage.start(ui.ctx(), None, move || {
+                barehand_snapshot::trim_snapshots(&root)
+                    .map(Change::Trimmed)
+                    .map_err(|e| {
+                        super::super::detail_text(language, "Could not trim snapshot storage", "无法精简快照存储", &e)
+                    })
+            }) {
+                app.notice_with("Could not start Trim", "无法开始精简快照", error);
+            }
+            return;
+        }
+    }
 
     if items.is_empty() {
         section_head(
@@ -1777,151 +1978,82 @@ pub(super) fn draw_workspaces_page(
         // Ownership is expressed by grouping, not repeated in every row's title: rows in use
         // carry the owning conversations' names and Open/Move actions; unused rows carry their
         // folder name and only the Clean up action.
-        let unused = t(language, "Not in use", "未在使用");
+        let used = items.iter().filter(|item| item.owners > 0).count();
         let groups = [
-            (
-                t(language, "In use", "使用中"),
-                items.iter().filter(|item| item.owners > 0).collect::<Vec<_>>(),
-            ),
-            (unused, items.iter().filter(|item| item.owners == 0).collect::<Vec<_>>()),
+            (t(language, "In use", "使用中"), true, used),
+            (t(language, "Not in use", "未在使用"), false, items.len() - used),
         ];
         let open_label = t(language, "Open", "打开");
-        let promote_label = t(language, "Move…", "移动…");
+        let promote_label = t(language, "Move", "移动");
         let cleanup_label = t(language, "Clean up…", "清理…");
         let open_w = button_width(ui, open_label, None);
         let promote_w = button_width(ui, promote_label, None);
         let cleanup_w = button_width(ui, cleanup_label, None);
         let mut open_request: Option<WorkspaceOpen> = None;
-        for (heading, group_items) in groups {
-            if group_items.is_empty() {
+        for (heading, in_use, count) in groups {
+            if count == 0 {
                 continue;
             }
             section_head(app, ui, width, heading, None, SectionLead::BetweenSections, palette);
-            let group_sizes: Vec<String> = group_items.iter().map(|item| format_size(item.bytes)).collect();
-            let group_titles: Vec<String> = group_items
-                .iter()
-                .map(|item| {
-                    if item.labels.is_empty() {
-                        item.id.clone()
-                    } else {
-                        item.labels.join(", ")
+            let rows = allocate_run(ui, width, std::iter::repeat_n(ROW_MIN, count), palette);
+            let group = items.iter().filter(|item| (item.owners > 0) == in_use);
+            for (row, item) in rows.into_iter().zip(group) {
+                let actions = [
+                    (in_use && item.open.is_some()).then_some((WorkspaceAction::Open, open_w)),
+                    (in_use && item.can_promote).then_some((WorkspaceAction::Promote, promote_w)),
+                    (!in_use).then_some((WorkspaceAction::Cleanup, cleanup_w)),
+                ];
+                let control_width = 60.0 + actions.iter().flatten().map(|(_, width)| width + 8.0).sum::<f32>();
+                let control = control_rect(row, control_width);
+                let joined;
+                let title = match item.labels.as_slice() {
+                    [] => &item.id,
+                    [label] => label,
+                    labels => {
+                        joined = labels.join(", ");
+                        &joined
                     }
-                })
-                .collect();
-            let group_details: Vec<String> = group_items
-                .iter()
-                .map(|item| {
-                    let suffix = if item.partial { "+" } else { "" };
-                    let noun = match language {
-                        Language::Chinese => "个文件",
-                        Language::English => {
-                            if item.files == 1 {
-                                "file"
-                            } else {
-                                "files"
-                            }
-                        }
-                    };
-                    format!(
-                        "{count}{suffix} {noun} · {path}",
-                        count = format_count(item.files),
-                        path = shorten_path(&item.path)
-                    )
-                })
-                .collect();
-            let group_actions: Vec<Vec<(WorkspaceAction, f32)>> = group_items
-                .iter()
-                .map(|item| {
-                    if item.owners == 0 {
-                        vec![(WorkspaceAction::Cleanup, cleanup_w)]
-                    } else {
-                        let mut row = Vec::new();
-                        if item.open.is_some() {
-                            row.push((WorkspaceAction::Open, open_w));
-                        }
-                        if item.can_promote {
-                            row.push((WorkspaceAction::Promote, promote_w));
-                        }
-                        row
-                    }
-                })
-                .collect();
-            let group_control_widths: Vec<f32> = group_actions
-                .iter()
-                .map(|actions| {
-                    if actions.is_empty() {
-                        60.0
-                    } else {
-                        60.0 + 8.0
-                            + actions.iter().map(|(_, width)| *width).sum::<f32>()
-                            + 8.0 * (actions.len() - 1) as f32
-                    }
-                })
-                .collect();
-            let heights = vec![ROW_MIN; group_items.len()];
-            let rows = allocate_run(ui, width, &heights, palette);
-            for (index, item) in group_items.iter().enumerate() {
-                let row = rows[index];
-                let control = control_rect(row, group_control_widths[index]);
-                draw_workspace_row_text(
-                    ui,
-                    row,
-                    control.left(),
-                    &group_titles[index],
-                    &group_details[index],
-                    palette,
+                };
+                let suffix = if item.partial { "+" } else { "" };
+                let noun = match language {
+                    Language::Chinese => "个文件",
+                    Language::English if item.files == 1 => "file",
+                    Language::English => "files",
+                };
+                let detail = format!(
+                    "{count}{suffix} {noun} · {path}",
+                    count = format_count(item.files),
+                    path = shorten_path(&item.path)
                 );
-                let size_rect = Rect::from_min_size(
-                    Pos2::new(control.left(), control.center().y - CONTROL_HEIGHT * 0.5),
-                    Vec2::new(60.0, CONTROL_HEIGHT),
-                );
-                draw_right_value(ui, size_rect, &group_sizes[index], palette);
+                draw_workspace_row_text(ui, row, control.left(), title, &detail, palette);
+                let size_rect = Rect::from_min_size(control.min, Vec2::new(60.0, CONTROL_HEIGHT));
+                draw_right_value(ui, size_rect, &format_size(item.bytes), palette);
                 let mut x = size_rect.right() + 8.0;
-                for (action, button_w) in &group_actions[index] {
+                for (action, button_w) in actions.into_iter().flatten() {
                     let button_rect =
-                        Rect::from_min_size(Pos2::new(x, control.top()), Vec2::new(*button_w, CONTROL_HEIGHT));
-                    x += *button_w + 8.0;
-                    match action {
-                        WorkspaceAction::Open => {
-                            if button_at(
-                                app,
-                                ui,
-                                button_rect,
-                                open_label,
-                                None,
-                                ButtonKind::Normal,
-                                Id::unique(("settings-workspace-open", item.id.as_str())),
-                                palette,
-                            ) {
-                                open_request = item.open.clone();
-                            }
-                        }
+                        Rect::from_min_size(Pos2::new(x, control.top()), Vec2::new(button_w, CONTROL_HEIGHT));
+                    x += button_w + 8.0;
+                    let (label, kind, salt) = match action {
+                        WorkspaceAction::Open => (open_label, ButtonKind::Secondary, "settings-workspace-open"),
                         WorkspaceAction::Promote => {
-                            if button_at(
-                                app,
-                                ui,
-                                button_rect,
-                                promote_label,
-                                None,
-                                ButtonKind::Normal,
-                                Id::unique(("settings-workspace-promote", item.id.as_str())),
-                                palette,
-                            ) {
-                                state.begin_workspace_promote(&item.id);
-                            }
+                            (promote_label, ButtonKind::Secondary, "settings-workspace-promote")
                         }
-                        WorkspaceAction::Cleanup => {
-                            if button_at(
-                                app,
-                                ui,
-                                button_rect,
-                                cleanup_label,
-                                None,
-                                ButtonKind::Danger,
-                                Id::unique(("settings-workspace-cleanup", item.id.as_str())),
-                                palette,
-                            ) {
-                                state.begin_workspace_cleanup(&item.id);
+                        WorkspaceAction::Cleanup => (cleanup_label, ButtonKind::Danger, "settings-workspace-cleanup"),
+                    };
+                    if button_at(
+                        ui,
+                        button_rect,
+                        label,
+                        kind,
+                        Id::unique((salt, item.id.as_str())),
+                        palette,
+                    ) {
+                        match action {
+                            WorkspaceAction::Open => open_request = item.open.clone(),
+                            WorkspaceAction::Promote => state.begin_workspace_promote(&item.id),
+                            WorkspaceAction::Cleanup => {
+                                state.clear_workspace_promote();
+                                state.workspace_cleanup = Some(IdConfirmation::new(&item.id));
                             }
                         }
                     }
@@ -1948,31 +2080,70 @@ pub(super) fn draw_workspaces_page(
             }
         }
     }
-    if let Some(id) = state.workspace_cleanup.clone()
-        && let Some(item) = items.iter().find(|item| item.id == id && item.owners == 0)
+    if let Some(form) = &state.workspace_cleanup
+        && let Some(item) = items.iter().find(|item| item.id == form.id && item.owners == 0)
+        && confirm_removal(
+            app,
+            ui.ctx(),
+            &mut state.workspace_cleanup,
+            Removal {
+                popup: "settings-workspace-cleanup",
+                title: t(
+                    language,
+                    "Permanently remove this workspace?",
+                    "要永久删除这个工作区吗？",
+                ),
+                description: t(
+                    language,
+                    "The files in this workspace will be deleted. Files the conversations changed elsewhere are not touched.",
+                    "此工作区内的文件将被删除。对话在其他位置改动的文件不会受影响。",
+                ),
+                id_label: t(language, "Workspace ID", "工作区 ID"),
+                mismatch: t(
+                    language,
+                    "The workspace ID does not match. Type it exactly.",
+                    "工作区 ID 不匹配，请完全按原样输入。",
+                ),
+                action: t(language, "Remove workspace", "删除工作区"),
+            },
+        )
     {
-        let panel_w = super::form_width(ui.ctx().content_rect().width(), 520.0);
-        let (confirmed, close) = confirmation_popup(ui.ctx(), "settings-workspace-cleanup", |popup_ui| {
-            draw_workspace_cleanup_confirmation(app, popup_ui, state, item, panel_w, palette)
-        });
-        if close {
-            state.clear_workspace_cleanup();
-        }
-        if confirmed {
+        if !barehand_core::paths::is_safe_component(&item.id) {
+            app.notify(
+                t(language, "That workspace could not be removed", "该工作区无法删除"),
+                4.0,
+                None,
+            );
             return;
         }
+        if app.workspace_busy(&item.path) {
+            return app.notice_l("A session is working in this folder.", "有会话正在此文件夹中工作。");
+        }
+        let store = app.store.clone();
+        let projects = app.cfg.projects.clone();
+        let id = item.id.clone();
+        match app.storage.start(ui.ctx(), Some(&item.path), move || {
+            storage::remove_unowned_workspace(&store, &projects, &id)
+                .map(Change::Cleaned)
+                .map_err(|e| {
+                    super::super::detail_text(language, "That workspace could not be removed", "该工作区无法删除", &e)
+                })
+        }) {
+            Ok(()) => state.workspace_cleanup = None,
+            Err(error) => app.notice_with("That workspace could not be removed", "该工作区无法删除", error),
+        }
+        return;
     }
-    if let Some(id) = state.workspace_promote.clone()
+    if let Some(id) = state.workspace_promote.as_deref()
         && let Some(item) = items.iter().find(|item| item.id == id && item.can_promote)
     {
-        let panel_w = super::form_width(ui.ctx().content_rect().width(), 580.0);
-        let (confirmed, close) = confirmation_popup(ui.ctx(), "settings-workspace-promote", |popup_ui| {
+        let panel_w = super::form_width(ui.ctx().content_rect().width(), CONFIRMATION_WIDTH);
+        let (_, close) = confirmation_popup(ui.ctx(), "settings-workspace-promote", |popup_ui| {
             draw_workspace_promote_confirmation(app, popup_ui, state, item, panel_w, palette)
         });
         if close {
             state.clear_workspace_promote();
         }
-        let _ = confirmed;
     }
 }
 
@@ -2007,200 +2178,177 @@ enum WorkspaceAction {
     Cleanup,
 }
 
-fn draw_workspace_cleanup_confirmation(
-    app: &mut App,
-    ui: &mut Ui,
-    state: &mut SettingsState,
-    item: &WorkspaceItem,
-    width: f32,
-    palette: Palette,
-) -> bool {
-    let language = app.cfg.language;
-    let pad = 22.0;
-    let panel_w = super::form_width(ui.ctx().content_rect().width(), 560.0);
-    let inner_w = panel_w - pad * 2.0;
+/// A draft and its error belong to exactly one destructive action and target.
+pub(super) struct IdConfirmation {
+    id: String,
+    draft: String,
+    error: bool,
+    focus: bool,
+}
+
+impl IdConfirmation {
+    fn new(id: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            draft: String::new(),
+            error: false,
+            focus: true,
+        }
+    }
+
+    fn confirmed(&mut self, submitted: bool) -> bool {
+        let matches = trash_id_matches(&self.draft, &self.id);
+        self.error = !matches && (submitted || self.error);
+        submitted && matches
+    }
+}
+
+struct Removal<'a> {
+    popup: &'static str,
+    title: &'a str,
+    description: &'a str,
+    id_label: &'a str,
+    mismatch: &'a str,
+    action: &'a str,
+}
+
+/// Reserve the measured fields and footer below the wrapped title and description.
+fn confirmation_card(app: &App, ui: &mut Ui, width: f32, title: &str, desc: &str, body_h: f32) -> (Rect, f32) {
+    let palette = app.palette;
+    let pad = CONFIRMATION_PAD;
+    let inner_w = (width - pad * 2.0).max(20.0);
     let title = layout_text(
         ui.ctx(),
-        t(
-            language,
-            "Permanently remove this workspace?",
-            "要永久删除这个工作区吗？",
-        ),
-        FontId::new(14.0, fonts::named(fonts::SEMIBOLD)),
+        title,
+        FontId::new(CONFIRMATION_TITLE_FONT, fonts::named(fonts::SEMIBOLD)),
         palette.ink,
         inner_w,
-        Some(19.6),
+        Some(CONFIRMATION_TITLE_LINE),
     );
     let desc = layout_text(
         ui.ctx(),
-        t(
-            language,
-            "The files in this workspace will be deleted. Files the conversations changed elsewhere are not touched. Type the workspace ID below to confirm.",
-            "此工作区内的文件将被删除。对话在其他位置改动的文件不会受影响。请在下面输入工作区 ID 以确认。",
-        ),
+        desc,
         FontId::new(13.0, fonts::regular()),
         palette.muted,
         inner_w,
         Some(20.15),
     );
-    let id_label = layout_text(
-        ui.ctx(),
-        t(language, "Workspace ID", "工作区 ID"),
-        FontId::new(12.0, fonts::regular()),
-        palette.muted,
-        inner_w,
-        Some(18.0),
-    );
-    let id = layout_text(
-        ui.ctx(),
-        &item.id,
-        FontId::new(13.0, fonts::named(fonts::MONO)),
-        palette.ink,
-        inner_w,
-        Some(18.0),
-    );
-    let error = state.workspace_id_error.then(|| {
-        layout_text(
+    let desc_y = pad + title.size().y + 5.0;
+    let fields_y = desc_y + desc.size().y + 14.0;
+    let card_h = fields_y + body_h + pad;
+    let (card, _) = ui.allocate_exact_size(Vec2::new(width, card_h), Sense::hover());
+    let painter = ui.painter();
+    super::super::overlays::paint_panel_shadow(painter, card, 14.0, app.dark, palette.raised);
+    painter.rect_stroke(card, 14.0, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
+    painter.galley(card.min + Vec2::splat(pad), title, Color32::PLACEHOLDER);
+    painter.galley(card.min + Vec2::new(pad, desc_y), desc, Color32::PLACEHOLDER);
+    (card, card.top() + fields_y)
+}
+
+fn confirmation_actions(app: &App, ui: &Ui, card: Rect, id: Id, action: &str, kind: ButtonKind) -> (bool, bool) {
+    let cancel = t(app.cfg.language, "Cancel", "取消");
+    let y = card_footer_top(card, CONFIRMATION_PAD, CONTROL_HEIGHT);
+    let rect = |right: f32, label: &str| {
+        let w = button_width(ui, label, None);
+        Rect::from_min_size(Pos2::new(right - w, y), Vec2::new(w, CONTROL_HEIGHT))
+    };
+    let submit = rect(card.right() - CONFIRMATION_PAD, action);
+    let back = rect(submit.left() - 8.0, cancel);
+    (
+        button_at(ui, back, cancel, ButtonKind::Secondary, id.with("cancel"), app.palette),
+        button_at(ui, submit, action, kind, id.with("confirm"), app.palette),
+    )
+}
+
+/// Only a matching, explicitly submitted ID authorizes the caller to start its operation.
+/// Keep the draft if starting the operation fails; cancel and dismissal discard it together.
+fn confirm_removal(app: &App, ctx: &Context, state: &mut Option<IdConfirmation>, copy: Removal<'_>) -> bool {
+    let Some(form) = state.as_mut() else { return false };
+    let width = super::form_width(ctx.content_rect().width(), CONFIRMATION_WIDTH);
+    let palette = app.palette;
+    let ((cancel, submit), close) = confirmation_popup(ctx, copy.popup, |ui| {
+        let pad = CONFIRMATION_PAD;
+        let inner_w = (width - pad * 2.0).max(20.0);
+        let id_label = layout_text(
             ui.ctx(),
-            t(
-                language,
-                "The workspace ID does not match. Type it exactly.",
-                "工作区 ID 不匹配，请完全按原样输入。",
-            ),
-            FontId::new(12.5, fonts::regular()),
-            palette.red,
+            copy.id_label,
+            FontId::new(12.0, fonts::regular()),
+            palette.muted,
             inner_w,
             Some(18.0),
-        )
-    });
-    let title_h = title.size().y;
-    let desc_h = desc.size().y;
-    let id_label_h = id_label.size().y;
-    let id_h = id.size().y;
-    let error_h = error.as_ref().map(|galley| 6.0 + galley.size().y).unwrap_or(0.0);
-    let input_h = 36.0;
-    let button_h = CONTROL_HEIGHT;
-    let cancel_label = t(language, "Cancel", "取消");
-    let remove_label = t(language, "Remove workspace", "删除工作区");
-    let cancel_w = button_width(ui, cancel_label, None);
-    let remove_w = button_width(ui, remove_label, None);
-    let card_h = pad
-        + title_h
-        + 5.0
-        + desc_h
-        + 14.0
-        + id_label_h
-        + 4.0
-        + id_h
-        + 10.0
-        + input_h
-        + error_h
-        + 14.0
-        + button_h
-        + pad;
-
-    let (card, _) = ui.allocate_exact_size(Vec2::new(width, card_h), Sense::hover());
-    let painter = ui.painter().clone();
-    super::super::overlays::paint_panel_shadow(&painter, card, 14.0, app.dark, palette.raised);
-    painter.rect_stroke(card, 14.0, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
-    let x = card.left() + pad;
-    let mut y = card.top() + pad;
-    painter.galley(Pos2::new(x, y), title, Color32::PLACEHOLDER);
-    y += title_h + 5.0;
-    painter.galley(Pos2::new(x, y), desc, Color32::PLACEHOLDER);
-    y += desc_h + 14.0;
-    painter.galley(Pos2::new(x, y), id_label, Color32::PLACEHOLDER);
-    y += id_label_h + 4.0;
-    painter.galley(Pos2::new(x, y), id, Color32::PLACEHOLDER);
-    y += id_h + 10.0;
-    let input_id = Id::unique(("settings-workspace-id", item.id.as_str()));
-    let input_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(inner_w, input_h));
-    if state.workspace_id_focus {
-        ui.memory_mut(|memory| memory.request_focus(input_id));
-        state.workspace_id_focus = false;
-        ui.scroll_to_rect(card, Some(egui::Align::Center));
-    }
-    text_input_at(
-        ui,
-        input_rect,
-        input_id,
-        &mut state.workspace_id_draft,
-        t(language, "Workspace ID", "工作区 ID"),
-        false,
-        palette,
-    );
-    y += input_h;
-    if let Some(error) = error {
-        y += 6.0;
-        painter.galley(Pos2::new(x, y), error, Color32::PLACEHOLDER);
-    }
-    // The footer is anchored to the card's inner bottom edge. Reusing the text cursor here let a
-    // wrapped description or an ID error push the buttons past the card, over the page note.
-    let button_y = card_footer_top(card, pad, button_h);
-    if trash_id_matches(&state.workspace_id_draft, &item.id) {
-        state.workspace_id_error = false;
-    }
-    let remove_x = card.right() - pad - remove_w;
-    let cancel_x = remove_x - 8.0 - cancel_w;
-    let cancel_rect = Rect::from_min_size(Pos2::new(cancel_x, button_y), Vec2::new(cancel_w, button_h));
-    let remove_rect = Rect::from_min_size(Pos2::new(remove_x, button_y), Vec2::new(remove_w, button_h));
-    let cancel = button_at(
-        app,
-        ui,
-        cancel_rect,
-        cancel_label,
-        None,
-        ButtonKind::Normal,
-        Id::unique(("settings-workspace-cancel", item.id.as_str())),
-        palette,
-    );
-    let remove = button_at(
-        app,
-        ui,
-        remove_rect,
-        remove_label,
-        None,
-        ButtonKind::Danger,
-        Id::unique(("settings-workspace-confirm", item.id.as_str())),
-        palette,
-    );
-    if cancel {
-        state.clear_workspace_cleanup();
-    } else if remove {
-        if !trash_id_matches(&state.workspace_id_draft, &item.id) {
-            state.workspace_id_error = true;
-        } else if !barehand_core::paths::is_safe_component(&item.id) {
-            app.notify(
-                t(language, "That workspace could not be removed", "该工作区无法删除"),
-                4.0,
-                None,
-            );
-        } else {
-            let store = app.store.clone();
-            let projects = app.cfg.projects.clone();
-            let id = item.id.clone();
-            match app.storage.start(ui.ctx(), None, move || {
-                storage::remove_unowned_workspace(&store, &projects, &id)
-                    .map(Change::Cleaned)
-                    .map_err(|e| {
-                        super::super::detail_text(
-                            language,
-                            "That workspace could not be removed",
-                            "该工作区无法删除",
-                            &e,
-                        )
-                    })
-            }) {
-                Ok(()) => {
-                    state.clear_workspace_cleanup();
-                    return true;
-                }
-                Err(error) => app.notice_with("That workspace could not be removed", "该工作区无法删除", error),
-            }
+        );
+        let id = layout_text(
+            ui.ctx(),
+            &form.id,
+            FontId::new(13.0, fonts::named(fonts::MONO)),
+            palette.ink,
+            inner_w,
+            Some(18.0),
+        );
+        let error = form.error.then(|| {
+            layout_text(
+                ui.ctx(),
+                copy.mismatch,
+                FontId::new(12.5, fonts::regular()),
+                palette.red,
+                inner_w,
+                Some(18.0),
+            )
+        });
+        let id_label_h = id_label.size().y;
+        let id_h = id.size().y;
+        let error_h = error.as_ref().map(|galley| 6.0 + galley.size().y).unwrap_or(0.0);
+        let input_h = 36.0;
+        let fields_h = id_label_h + 4.0 + id_h + 10.0 + input_h + error_h + 14.0 + CONTROL_HEIGHT;
+        let (card, mut y) = confirmation_card(app, ui, width, copy.title, copy.description, fields_h);
+        let painter = ui.painter().clone();
+        let x = card.left() + pad;
+        painter.galley(Pos2::new(x, y), id_label, Color32::PLACEHOLDER);
+        y += id_label_h + 4.0;
+        painter.galley(Pos2::new(x, y), id, Color32::PLACEHOLDER);
+        y += id_h + 10.0;
+        let dialog_id = Id::unique((copy.popup, form.id.as_str()));
+        let input_id = dialog_id.with("input");
+        let input_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(inner_w, input_h));
+        if std::mem::take(&mut form.focus) {
+            ui.memory_mut(|memory| memory.request_focus(input_id));
+            // Opening a form reveals its card immediately. Reading travel lives in `motion::travel`
+            // (the log's find/timeline jumps); egui's distance-based scroll clock belongs to no
+            // Barehand surface.
+            barehand_ui::widgets::scroll_to_rect_now(ui, card, egui::Align::Center);
         }
+        text_input_at(ui, input_rect, input_id, &mut form.draft, "", false, palette);
+        y += input_h;
+        if let Some(error) = error {
+            y += 6.0;
+            painter.galley(Pos2::new(x, y), error, Color32::PLACEHOLDER);
+        }
+        confirmation_actions(app, ui, card, dialog_id, copy.action, ButtonKind::Danger)
+    });
+    if cancel || close {
+        *state = None;
+        return false;
     }
+    form.confirmed(submit)
+}
 
-    false
+/// Right-align the actions, or stack them at full width. Copy stays last even when
+/// the workspace is shared and there is no Move button.
+fn workspace_promote_buttons(width: f32, cancel: f32, move_w: Option<f32>, copy: f32) -> (Rect, Option<Rect>, Rect) {
+    let total = cancel + 8.0 + move_w.map_or(0.0, |w| w + 8.0) + copy;
+    let mut cursor = Pos2::new((width - total).max(0.0), 0.0);
+    let mut next = |w: f32| {
+        let start = cursor;
+        let w = if total > width {
+            cursor.y += CONTROL_HEIGHT + 8.0;
+            width
+        } else {
+            cursor.x += w + 8.0;
+            w
+        };
+        Rect::from_min_size(start, Vec2::new(w, CONTROL_HEIGHT))
+    };
+    (next(cancel), move_w.map(&mut next), next(copy))
 }
 
 fn draw_workspace_promote_confirmation(
@@ -2210,30 +2358,30 @@ fn draw_workspace_promote_confirmation(
     item: &WorkspaceItem,
     width: f32,
     palette: Palette,
-) -> bool {
+) {
     let language = app.cfg.language;
-    let pad = 20.0;
+    let pad = CONFIRMATION_PAD;
     let inner_w = (width - pad * 2.0).max(20.0);
-    let title = layout_text(
-        ui.ctx(),
-        t(language, "Move to project", "移动为项目"),
-        FontId::new(14.0, fonts::named(fonts::SEMIBOLD)),
-        palette.ink,
-        inner_w,
-        Some(19.6),
+    // A single live owner can still share its workspace with a conversation in Trash.
+    let can_move = item.owners == 1 && item.open.is_some();
+    let title = t(
+        language,
+        "Move or copy files to a new project",
+        "移动或复制文件到新项目",
     );
-    let desc = layout_text(
-        ui.ctx(),
+    let desc = if can_move {
         t(
             language,
-            "Choose a new absolute project folder. Files will be copied or moved there. The original conversation and its context stay in place. Moving leaves its working folder empty and old file links may no longer work. Shared workspaces can only be copied.",
-            "选择一个全新的绝对项目文件夹，文件会被复制或移动到那里。原对话及其上下文保持不变。移动会让原工作文件夹变空，旧的文件链接可能失效。共享的工作区只能复制。",
-        ),
-        FontId::new(13.0, fonts::regular()),
-        palette.muted,
-        inner_w,
-        Some(20.15),
-    );
+            "The conversation stays here. Copy keeps the originals and skips .git. Move closes workspace terminals and moves all files, so old links may break.",
+            "对话会留在原工作区。复制会保留原文件，跳过 .git；移动会关闭工作区终端并移走所有文件（包括 .git），旧链接可能失效。",
+        )
+    } else {
+        t(
+            language,
+            "This workspace is shared, so you can only copy its files. Copy skips .git and leaves the original files and conversations in place.",
+            "这个工作区由多个对话共用，只能复制文件。复制时会跳过 .git，原文件和对话都留在原处。",
+        )
+    };
     let source = layout_text(
         ui.ctx(),
         &match language {
@@ -2242,14 +2390,6 @@ fn draw_workspace_promote_confirmation(
         },
         FontId::new(12.0, fonts::regular()),
         palette.faint,
-        inner_w,
-        Some(18.0),
-    );
-    let label = layout_text(
-        ui.ctx(),
-        t(language, "New project folder", "新项目文件夹"),
-        FontId::new(12.0, fonts::regular()),
-        palette.muted,
         inner_w,
         Some(18.0),
     );
@@ -2263,112 +2403,94 @@ fn draw_workspace_promote_confirmation(
             Some(18.5),
         )
     });
-    let title_h = title.size().y;
-    let desc_h = desc.size().y;
     let source_h = source.size().y;
-    let label_h = label.size().y;
     let error_h = error.as_ref().map(|galley| 6.0 + galley.size().y).unwrap_or(0.0);
     let input_h = 36.0;
-    let button_h = CONTROL_HEIGHT;
     let cancel_label = t(language, "Cancel", "取消");
-    let copy_label = t(language, "Copy (keep original)", "复制（保留原文件）");
-    let move_label = t(language, "Move files", "移动文件");
-    let cancel_w = button_width(ui, cancel_label, None);
-    let copy_w = button_width(ui, copy_label, None);
-    let move_w = button_width(ui, move_label, None);
-    let card_h = pad
-        + title_h
-        + 5.0
-        + desc_h
-        + 6.0
-        + source_h
-        + 14.0
-        + label_h
-        + 4.0
-        + input_h
-        + error_h
-        + 14.0
-        + button_h
-        + pad;
-
-    let (card, _) = ui.allocate_exact_size(Vec2::new(width, card_h), Sense::hover());
+    let copy_label = t(language, "Copy", "复制");
+    let move_label = t(language, "Move", "移动");
+    let (cancel_rect, move_rect, copy_rect) = workspace_promote_buttons(
+        inner_w,
+        button_width(ui, cancel_label, None),
+        can_move.then(|| button_width(ui, move_label, None)),
+        button_width(ui, copy_label, None),
+    );
+    let footer_h = copy_rect.bottom();
+    let body_h = source_h + 14.0 + input_h + error_h + 14.0 + footer_h;
+    let (card, mut y) = confirmation_card(app, ui, width, title, desc, body_h);
     let painter = ui.painter().clone();
-    super::super::overlays::paint_panel_shadow(&painter, card, 14.0, app.dark, palette.raised);
-    painter.rect_stroke(card, 14.0, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
     let x = card.left() + pad;
-    let mut y = card.top() + pad;
-    painter.galley(Pos2::new(x, y), title, Color32::PLACEHOLDER);
-    y += title_h + 5.0;
-    painter.galley(Pos2::new(x, y), desc, Color32::PLACEHOLDER);
-    y += desc_h + 6.0;
     painter.galley(Pos2::new(x, y), source, Color32::PLACEHOLDER);
     y += source_h + 14.0;
-    painter.galley(Pos2::new(x, y), label, Color32::PLACEHOLDER);
-    y += label_h + 4.0;
     let input_id = Id::unique(("settings-workspace-destination", item.id.as_str()));
     let input_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(inner_w, input_h));
     if state.workspace_promote_focus {
         ui.memory_mut(|memory| memory.request_focus(input_id));
         state.workspace_promote_focus = false;
-        ui.scroll_to_rect(card, Some(egui::Align::Center));
+        // Immediate reveal, same policy as the other jump-to-card forms.
+        barehand_ui::widgets::scroll_to_rect_now(ui, card, egui::Align::Center);
     }
-    text_input_at(
+    if text_input_at(
         ui,
         input_rect,
         input_id,
         &mut state.workspace_destination,
-        "C:\\Projects\\name",
+        t(language, "Full path to the new folder", "新文件夹的完整路径"),
         false,
         palette,
-    );
+    ) {
+        state.workspace_promote_error = None;
+    }
     y += input_h;
     if let Some(galley) = error {
         y += 6.0;
         painter.galley(Pos2::new(x, y), galley, Color32::PLACEHOLDER);
     }
-    let button_y = card_footer_top(card, pad, button_h);
-    let move_x = card.right() - pad - move_w;
-    let copy_x = move_x - 8.0 - copy_w;
-    let cancel_x = copy_x - 8.0 - cancel_w;
-    let cancel_rect = Rect::from_min_size(Pos2::new(cancel_x, button_y), Vec2::new(cancel_w, button_h));
-    let copy_rect = Rect::from_min_size(Pos2::new(copy_x, button_y), Vec2::new(copy_w, button_h));
-    let move_rect = Rect::from_min_size(Pos2::new(move_x, button_y), Vec2::new(move_w, button_h));
+    let footer = Vec2::new(x, card_footer_top(card, pad, footer_h));
     let cancel = button_at(
-        app,
         ui,
-        cancel_rect,
+        cancel_rect.translate(footer),
         cancel_label,
-        None,
-        ButtonKind::Quiet,
+        ButtonKind::Secondary,
         Id::unique(("settings-workspace-promote-cancel", item.id.as_str())),
         palette,
     );
+    let move_files = move_rect.is_some_and(|rect| {
+        button_at(
+            ui,
+            rect.translate(footer),
+            move_label,
+            ButtonKind::Danger,
+            Id::unique(("settings-workspace-promote-move", item.id.as_str())),
+            palette,
+        )
+    });
     let copy = button_at(
-        app,
         ui,
-        copy_rect,
+        copy_rect.translate(footer),
         copy_label,
-        None,
-        ButtonKind::Normal,
+        ButtonKind::Primary,
         Id::unique(("settings-workspace-promote-copy", item.id.as_str())),
-        palette,
-    );
-    let move_files = button_at(
-        app,
-        ui,
-        move_rect,
-        move_label,
-        None,
-        ButtonKind::Normal,
-        Id::unique(("settings-workspace-promote-move", item.id.as_str())),
         palette,
     );
     if cancel {
         state.clear_workspace_promote();
-        return false;
+        return;
     }
     if !copy && !move_files {
-        return false;
+        return;
+    }
+    if state.workspace_destination.trim().is_empty() {
+        state.workspace_promote_error = Some(
+            t(
+                language,
+                "Enter the new project folder’s full path.",
+                "请填写新项目文件夹的完整路径。",
+            )
+            .to_owned(),
+        );
+        state.workspace_promote_focus = true;
+        return;
     }
     if app.workspace_busy(&item.path) {
         state.workspace_promote_error = Some(
@@ -2379,23 +2501,20 @@ fn draw_workspace_promote_confirmation(
             )
             .to_owned(),
         );
-        return false;
+        return;
     }
     let shared = t(
         language,
         "This workspace is shared with another conversation or Trash entry. Copy it instead, so the other conversation keeps its files.",
         "此工作区与其他对话或回收站条目共享。请改用复制，让另一个对话保留它的文件。",
     );
-    if move_files && (item.owners != 1 || item.open.is_none()) {
-        state.workspace_promote_error = Some(shared.to_owned());
-        return false;
-    }
     let source = item.path.clone();
-    let raw = state.workspace_destination.clone();
+    let destination = PathBuf::from(state.workspace_destination.trim());
     let owner = item.open.clone();
     let store = app.store.clone();
     let result = app.storage.start(ui.ctx(), Some(&item.path), move || {
-        let target = workspace_destination(&source, &raw, language)?;
+        // Move preflight stays read-only until ownership and activity checks succeed.
+        let target = workspace_destination(&source, &destination, language, !move_files)?;
         if move_files {
             let owner = owner.ok_or_else(|| shared.to_owned())?;
             if storage::workspace_has_other_owner(&store, &source, Some(&owner.id)).map_err(|e| e.to_string())?
@@ -2422,73 +2541,78 @@ fn draw_workspace_promote_confirmation(
     });
     if let Err(error) = result {
         state.workspace_promote_error = Some(error.to_string());
-        return false;
     }
-    true
 }
 
-fn workspace_destination(source: &Path, raw: &str, language: Language) -> Result<PathBuf, String> {
-    let absolute = t(language, "Choose an absolute destination path.", "请选择绝对目标路径。");
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return Err(absolute.to_owned());
-    }
-    let path = PathBuf::from(raw);
+fn workspace_destination(
+    source: &Path,
+    path: &Path,
+    language: Language,
+    create_parents: bool,
+) -> Result<PathBuf, String> {
+    use std::path::Component;
     if !path.is_absolute() {
-        return Err(absolute.to_owned());
+        return Err(t(language, "Choose an absolute destination path.", "请选择绝对目标路径。").to_owned());
     }
-    if std::fs::symlink_metadata(&path).is_ok() {
+    // Never append a parent traversal or another drive prefix to a canonical path.
+    if path.file_name().is_none()
+        || path.components().any(|part| match part {
+            Component::ParentDir => true,
+            Component::Normal(name) => name.to_string_lossy().contains(':'),
+            _ => false,
+        })
+    {
+        return Err(t(
+            language,
+            "Enter a new folder path without '..'.",
+            "请输入不含“..”的新文件夹路径。",
+        )
+        .to_owned());
+    }
+    let folder_error = |error| {
+        super::super::detail_text(
+            language,
+            "Could not prepare the destination folder",
+            "无法准备目标文件夹",
+            &error,
+        )
+    };
+    // Resolve the closest existing ancestor before creating anything. Only NotFound
+    // means a missing component: unreadable folders and dangling links are not gaps.
+    let mut ancestor = path;
+    let mut missing = Vec::new();
+    while let Err(error) = ancestor.symlink_metadata() {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(folder_error(error));
+        }
+        let (Some(name), Some(parent)) = (ancestor.file_name(), ancestor.parent()) else {
+            return Err(folder_error(error));
+        };
+        missing.push(name);
+        ancestor = parent;
+    }
+    let Some((name, parents)) = missing.split_first() else {
         return Err(t(
             language,
             "The destination already exists. Choose a new name; nothing was overwritten.",
             "目标已存在。请换一个新名称；没有覆盖任何内容。",
         )
         .to_owned());
-    }
-    let Some(name) = path.file_name() else {
-        return Err(t(
-            language,
-            "Choose a folder name for the new project.",
-            "请为新项目选择一个文件夹名称。",
-        )
-        .to_owned());
     };
-    let Some(parent) = path.parent() else {
-        return Err(t(
-            language,
-            "The destination's parent folder does not exist.",
-            "目标的上级文件夹不存在。",
-        )
-        .to_owned());
-    };
+    let mut parent = ancestor.canonicalize().map_err(folder_error)?;
     if !parent.is_dir() {
         return Err(t(
             language,
-            "The destination's parent folder does not exist.",
-            "目标的上级文件夹不存在。",
+            "A file is in the way of the new folder.",
+            "目标路径中有同名文件，无法创建文件夹。",
         )
         .to_owned());
     }
-    let parent = parent.canonicalize().map_err(|error| match language {
-        Language::Chinese => format!("无法读取目标的上级文件夹：{error}"),
-        Language::English => {
-            format!("The destination's parent folder could not be read: {error}")
-        }
-    })?;
-    let target = parent.join(name);
-    if std::fs::symlink_metadata(&target).is_ok() {
-        return Err(t(
-            language,
-            "The destination already exists. Choose a new name; nothing was overwritten.",
-            "目标已存在。请换一个新名称；没有覆盖任何内容。",
-        )
-        .to_owned());
-    }
-    let source = source.canonicalize().map_err(|error| match language {
+    let canonical_source = source.canonicalize().map_err(|error| match language {
         Language::Chinese => format!("无法读取工作区：{error}"),
         Language::English => format!("The workspace could not be read: {error}"),
     })?;
-    if target == source || target.starts_with(&source) {
+    if path.starts_with(source) || parent.starts_with(canonical_source) {
         return Err(t(
             language,
             "Choose a destination outside the source workspace.",
@@ -2496,7 +2620,15 @@ fn workspace_destination(source: &Path, raw: &str, language: Language) -> Result
         )
         .to_owned());
     }
-    Ok(target)
+    // Refuse a concurrent creator instead of traversing an unexpected junction. The
+    // transfer still publishes the final folder in one rename, not a partial copy.
+    for part in parents.iter().rev() {
+        parent.push(part);
+        if create_parents {
+            std::fs::create_dir(&parent).map_err(folder_error)?;
+        }
+    }
+    Ok(parent.join(name))
 }
 
 fn transfer_sibling(path: &Path) -> PathBuf {
@@ -2623,9 +2755,9 @@ pub(super) fn draw_trash_page(app: &mut App, ui: &mut Ui, state: &mut SettingsSt
     if state
         .trash_confirm
         .as_ref()
-        .is_some_and(|confirmed| !items.iter().any(|item| item.id == *confirmed))
+        .is_some_and(|form| !items.iter().any(|item| item.id == form.id))
     {
-        state.clear_trash_delete();
+        state.trash_confirm = None;
     }
     if items.is_empty() {
         empty_card(ui, width, palette, t(language, "Trash is empty.", "回收站是空的。"));
@@ -2646,46 +2778,38 @@ pub(super) fn draw_trash_page(app: &mut App, ui: &mut Ui, state: &mut SettingsSt
             extra_height: 0.0,
         })
         .collect();
-    let heights = row_heights(ui, width, &specs);
-    let rows = allocate_run(ui, width, &heights, palette);
     let mut restore: Option<String> = None;
-    for (index, item) in items.iter().enumerate() {
-        draw_row_text(ui, rows[index], &specs[index], palette);
-        let control = control_rect(rows[index], control_w);
+    for (control, item) in draw_rows(ui, width, &specs, palette).into_iter().zip(items.iter()) {
         let restore_rect = Rect::from_min_size(control.min, Vec2::new(restore_w, CONTROL_HEIGHT));
         let delete_rect = Rect::from_min_size(
             Pos2::new(control.right() - delete_w, control.top()),
             Vec2::new(delete_w, CONTROL_HEIGHT),
         );
         if button_at(
-            app,
             ui,
             restore_rect,
             restore_label,
-            None,
-            ButtonKind::Normal,
+            ButtonKind::Secondary,
             Id::unique(("settings-trash-restore", item.id.as_str())),
             palette,
         ) {
             restore = Some(item.id.clone());
         } else if button_at(
-            app,
             ui,
             delete_rect,
             delete_label,
-            None,
             ButtonKind::Danger,
             Id::unique(("settings-trash-delete", item.id.as_str())),
             palette,
         ) {
-            state.begin_trash_delete(&item.id);
+            state.trash_confirm = Some(IdConfirmation::new(&item.id));
         }
     }
     if let Some(id) = restore {
         if app.store.restore(&id).is_ok() {
-            app.reload_sessions();
+            app.reload_session(&id);
             app.notify(t(language, "Conversation restored", "对话已恢复"), 3.0, Some("check"));
-            state.clear_trash_delete();
+            state.trash_confirm = None;
             app.storage.invalidate();
         } else {
             app.notify(
@@ -2696,191 +2820,38 @@ pub(super) fn draw_trash_page(app: &mut App, ui: &mut Ui, state: &mut SettingsSt
         }
         return;
     }
-    if let Some(id) = state.trash_confirm.clone()
-        && let Some(item) = items.iter().find(|item| item.id == id)
+    if let Some(form) = &state.trash_confirm
+        && let Some(item) = items.iter().find(|item| item.id == form.id)
     {
-        let panel_w = super::form_width(ui.ctx().content_rect().width(), 560.0);
-        let (confirmed, close) = confirmation_popup(ui.ctx(), "settings-trash-confirm", |popup_ui| {
-            draw_trash_delete_confirmation(app, popup_ui, state, item, panel_w, palette)
-        });
-        if close {
-            state.clear_trash_delete();
-        }
-        if confirmed {
-            return;
-        }
-    }
-    trash_note(ui, width, language, palette);
-}
-
-/// Ask for the conversation ID before permanently deleting a trashed conversation.
-/// Returns true when the deletion happened.
-fn draw_trash_delete_confirmation(
-    app: &mut App,
-    ui: &mut Ui,
-    state: &mut SettingsState,
-    item: &TrashItem,
-    width: f32,
-    palette: Palette,
-) -> bool {
-    let language = app.cfg.language;
-    let pad = 20.0;
-    let inner_w = (width - pad * 2.0).max(20.0);
-    let title = layout_text(
-        ui.ctx(),
-        t(language, "Delete this conversation for good?", "要永久删除这个对话吗？"),
-        FontId::new(14.0, fonts::named(fonts::SEMIBOLD)),
-        palette.ink,
-        inner_w,
-        Some(19.6),
-    );
-    let desc_text = match language {
-        Language::Chinese => format!("“{}” 将无法再恢复。请在下面输入对话 ID 以确认。", item.title(language)),
-        Language::English => format!(
-            "“{}” will no longer be restorable. Type the conversation ID below to confirm.",
-            item.title(language)
-        ),
-    };
-    let desc = layout_text(
-        ui.ctx(),
-        &desc_text,
-        FontId::new(13.0, fonts::regular()),
-        palette.muted,
-        inner_w,
-        Some(20.15),
-    );
-    let id_label = layout_text(
-        ui.ctx(),
-        t(language, "Conversation ID", "对话 ID"),
-        FontId::new(12.0, fonts::regular()),
-        palette.muted,
-        inner_w,
-        Some(18.0),
-    );
-    let id = layout_text(
-        ui.ctx(),
-        &item.id,
-        FontId::new(13.0, fonts::named(fonts::MONO)),
-        palette.ink,
-        inner_w,
-        Some(18.0),
-    );
-    let error = state.trash_id_error.then(|| {
-        layout_text(
+        let description = match language {
+            Language::Chinese => format!("“{}” 将无法再恢复。", item.title(language)),
+            Language::English => format!("“{}” will no longer be restorable.", item.title(language)),
+        };
+        if confirm_removal(
+            app,
             ui.ctx(),
-            t(
-                language,
-                "The conversation ID does not match. Type it exactly.",
-                "对话 ID 不匹配，请完全按原样输入。",
-            ),
-            FontId::new(12.5, fonts::regular()),
-            palette.red,
-            inner_w,
-            Some(18.0),
-        )
-    });
-    let title_h = title.size().y;
-    let desc_h = desc.size().y;
-    let id_label_h = id_label.size().y;
-    let id_h = id.size().y;
-    let error_h = error.as_ref().map(|galley| 6.0 + galley.size().y).unwrap_or(0.0);
-    let input_h = 36.0;
-    let button_h = CONTROL_HEIGHT;
-    let cancel_label = t(language, "Cancel", "取消");
-    let delete_label = t(language, "Delete for good", "永久删除");
-    let cancel_w = button_width(ui, cancel_label, None);
-    let delete_w = button_width(ui, delete_label, None);
-    let card_h = pad
-        + title_h
-        + 5.0
-        + desc_h
-        + 14.0
-        + id_label_h
-        + 4.0
-        + id_h
-        + 10.0
-        + input_h
-        + error_h
-        + 14.0
-        + button_h
-        + pad;
-
-    let (card, _) = ui.allocate_exact_size(Vec2::new(width, card_h), Sense::hover());
-    let painter = ui.painter().clone();
-    super::super::overlays::paint_panel_shadow(&painter, card, 14.0, app.dark, palette.raised);
-    painter.rect_stroke(card, 14.0, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
-
-    let x = card.left() + pad;
-    let mut y = card.top() + pad;
-    painter.galley(Pos2::new(x, y), title, Color32::PLACEHOLDER);
-    y += title_h + 5.0;
-    painter.galley(Pos2::new(x, y), desc, Color32::PLACEHOLDER);
-    y += desc_h + 14.0;
-    painter.galley(Pos2::new(x, y), id_label, Color32::PLACEHOLDER);
-    y += id_label_h + 4.0;
-    painter.galley(Pos2::new(x, y), id, Color32::PLACEHOLDER);
-    y += id_h + 10.0;
-
-    let input_id = Id::unique(("settings-trash-id", item.id.as_str()));
-    let input_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(inner_w, input_h));
-    if state.trash_id_focus {
-        ui.memory_mut(|memory| memory.request_focus(input_id));
-        state.trash_id_focus = false;
-        ui.scroll_to_rect(card, Some(egui::Align::Center));
-    }
-    text_input_at(
-        ui,
-        input_rect,
-        input_id,
-        &mut state.trash_id_draft,
-        t(language, "Conversation ID", "对话 ID"),
-        false,
-        palette,
-    );
-    y += input_h;
-    if let Some(error) = error {
-        y += 6.0;
-        painter.galley(Pos2::new(x, y), error, Color32::PLACEHOLDER);
-    }
-    let button_y = card_footer_top(card, pad, button_h);
-    if trash_id_matches(&state.trash_id_draft, &item.id) {
-        state.trash_id_error = false;
-    }
-
-    let delete_x = card.right() - pad - delete_w;
-    let cancel_x = delete_x - 8.0 - cancel_w;
-    let cancel_rect = Rect::from_min_size(Pos2::new(cancel_x, button_y), Vec2::new(cancel_w, button_h));
-    let delete_rect = Rect::from_min_size(Pos2::new(delete_x, button_y), Vec2::new(delete_w, button_h));
-    let cancel = button_at(
-        app,
-        ui,
-        cancel_rect,
-        cancel_label,
-        None,
-        ButtonKind::Normal,
-        Id::unique(("settings-trash-cancel", item.id.as_str())),
-        palette,
-    );
-    let delete = button_at(
-        app,
-        ui,
-        delete_rect,
-        delete_label,
-        None,
-        ButtonKind::Danger,
-        Id::unique(("settings-trash-confirm", item.id.as_str())),
-        palette,
-    );
-    if cancel {
-        state.clear_trash_delete();
-    } else if delete {
-        if !trash_id_matches(&state.trash_id_draft, &item.id) {
-            state.trash_id_error = true;
-        } else {
+            &mut state.trash_confirm,
+            Removal {
+                popup: "settings-trash-confirm",
+                title: t(language, "Delete this conversation for good?", "要永久删除这个对话吗？"),
+                description: &description,
+                id_label: t(language, "Conversation ID", "对话 ID"),
+                mismatch: t(
+                    language,
+                    "The conversation ID does not match. Type it exactly.",
+                    "对话 ID 不匹配，请完全按原样输入。",
+                ),
+                action: delete_label,
+            },
+        ) {
             let id = item.id.clone();
+            let workspace = app.paths.root().join("conversations").join(&id);
+            if app.workspace_busy(&workspace) {
+                return app.notice_l("A session is working in this folder.", "有会话正在此文件夹中工作。");
+            }
             let store = app.store.clone();
             let projects = app.cfg.projects.clone();
-            if let Err(error) = app.storage.start(ui.ctx(), None, move || {
+            if let Err(error) = app.storage.start(ui.ctx(), Some(&workspace), move || {
                 storage::remove_trashed(&store, &id).map_err(|e| {
                     super::super::detail_text(language, "That conversation could not be deleted", "该对话无法删除", &e)
                 })?;
@@ -2890,14 +2861,13 @@ fn draw_trash_delete_confirmation(
                 Ok(Change::Deleted(warning))
             }) {
                 app.notice_with("That conversation could not be deleted", "该对话无法删除", error);
-                return false;
+            } else {
+                state.trash_confirm = None;
+                return;
             }
-            state.clear_trash_delete();
-            return true;
         }
     }
-
-    false
+    trash_note(ui, width, language, palette);
 }
 
 fn trash_id_matches(typed: &str, id: &str) -> bool {
@@ -2923,14 +2893,11 @@ fn trash_note(ui: &mut Ui, width: f32, language: Language, palette: Palette) {
 }
 
 fn copyright_years() -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0.0, |elapsed| elapsed.as_secs_f64());
-    copyright_years_at(now)
+    copyright_years_at(now_unix())
 }
 
 fn copyright_years_at(now: f64) -> String {
-    let (year, _, _) = civil_from_days((now / 86_400.0).round() as i64);
+    let (year, _, _) = civil_from_days(now.div_euclid(86_400.0) as i64);
     if year <= 2026 {
         "2026".to_owned()
     } else {
@@ -2962,7 +2929,9 @@ pub(super) fn draw_about_page(app: &mut App, ui: &mut Ui, width: f32, palette: P
         width - 80.0,
         Some(20.15),
     );
-    let content_h = title_galley.size().y + tagline.size().y;
+    // The title and its tagline are a stacked pair like every other stack on this page: 2 px
+    // between their line boxes, not zero.
+    let content_h = title_galley.size().y + 2.0 + tagline.size().y;
     let hero_h = 62.0_f32.max(content_h + 12.0);
     let (hero, _) = ui.allocate_exact_size(Vec2::new(width, hero_h), Sense::hover());
     let tile = Rect::from_min_size(Pos2::new(hero.left(), hero.center().y - 26.0), Vec2::new(52.0, 52.0));
@@ -2987,7 +2956,7 @@ pub(super) fn draw_about_page(app: &mut App, ui: &mut Ui, width: f32, palette: P
     ui.painter()
         .galley(Pos2::new(text_x, text_top), title_galley.clone(), Color32::PLACEHOLDER);
     ui.painter().galley(
-        Pos2::new(text_x, text_top + title_galley.size().y),
+        Pos2::new(text_x, text_top + title_galley.size().y + 2.0),
         tagline,
         Color32::PLACEHOLDER,
     );
@@ -3058,25 +3027,14 @@ pub(super) fn draw_about_page(app: &mut App, ui: &mut Ui, width: f32, palette: P
         (t(language, "Conversations", "对话"), data_value, data_desc),
     ];
     let health_value_w = 190.0;
-    let specs: Vec<RowSpec> = health_rows
-        .iter()
-        .map(|(title, _, desc)| RowSpec {
-            title,
-            desc: Some(desc.as_str()),
-            control_width: health_value_w,
-            extra_height: 0.0,
-        })
-        .collect();
-    let heights = row_heights(ui, width, &specs);
-    let rows = allocate_run(ui, width, &heights, palette);
-    for (index, spec) in specs.iter().enumerate() {
-        draw_row_text(ui, rows[index], spec, palette);
-        draw_right_value(
-            ui,
-            control_rect(rows[index], health_value_w),
-            &health_rows[index].1,
-            palette,
-        );
+    let specs = health_rows.each_ref().map(|(title, _, desc)| RowSpec {
+        title,
+        desc: Some(desc.as_str()),
+        control_width: health_value_w,
+        extra_height: 0.0,
+    });
+    for (control, (_, value, _)) in draw_rows(ui, width, &specs, palette).into_iter().zip(&health_rows) {
+        draw_right_value(ui, control, value, palette);
     }
 
     let _ = section_head(
@@ -3088,40 +3046,56 @@ pub(super) fn draw_about_page(app: &mut App, ui: &mut Ui, width: f32, palette: P
         SectionLead::BetweenSections,
         palette,
     );
-    let settings_path = shorten_path(&app.paths.config_file());
-    let conversations_path = shorten_path(&app.paths.sessions_dir());
-    let commands_path = shorten_path(&app.paths.root().join("commands"));
+    let settings_path = app.paths.config_file();
+    let conversations_path = app.paths.sessions_dir();
+    let commands_path = app.paths.root().join("commands");
     let copy_label = t(language, "Copy path", "复制路径");
     let copy_w = button_width(ui, copy_label, None);
+    let open_label = t(language, "Open file", "打开文件");
+    let open_w = button_width(ui, open_label, None);
+    let settings_control_w = open_w + 8.0 + copy_w;
+    // Display the `~`-shortened path; copy the real one, which the shell and Explorer resolve.
     let rows_data = [
         (t(language, "Settings", "设置"), settings_path),
         (t(language, "Conversations", "对话"), conversations_path),
         (t(language, "Commands", "命令"), commands_path),
     ];
-    let specs: Vec<RowSpec> = rows_data
-        .iter()
-        .map(|(title, path)| RowSpec {
-            title,
-            desc: Some(path.as_str()),
-            control_width: copy_w,
-            extra_height: 0.0,
-        })
-        .collect();
-    let heights = row_heights(ui, width, &specs);
-    let rows = allocate_run(ui, width, &heights, palette);
-    for (index, spec) in specs.iter().enumerate() {
-        draw_row_text(ui, rows[index], spec, palette);
+    let display_paths = rows_data.each_ref().map(|(_, path)| shorten_path(path));
+    let specs = std::array::from_fn::<_, 3, _>(|index| RowSpec {
+        title: rows_data[index].0,
+        desc: Some(display_paths[index].as_str()),
+        // The settings file row offers Open file beside Copy path, like upstream.
+        control_width: if index == 0 { settings_control_w } else { copy_w },
+        extra_height: 0.0,
+    });
+    for (index, area) in draw_rows(ui, width, &specs, palette).into_iter().enumerate() {
+        if index == 0 {
+            let open_rect = Rect::from_min_max(area.min, Pos2::new(area.left() + open_w, area.bottom()));
+            if button_at_enabled(
+                ui,
+                open_rect,
+                open_label,
+                ButtonKind::Secondary,
+                Id::unique("settings-about-open-config"),
+                palette,
+                !app.profile_writes.open,
+            ) {
+                app.profile_writes.open = true;
+            }
+        }
+        let copy_rect = Rect::from_min_max(
+            Pos2::new((area.right() - copy_w).max(area.left()), area.top()),
+            area.max,
+        );
         if button_at(
-            app,
             ui,
-            control_rect(rows[index], copy_w),
+            copy_rect,
             copy_label,
-            None,
-            ButtonKind::Normal,
+            ButtonKind::Secondary,
             Id::unique(("settings-about-copy", rows_data[index].0)),
             palette,
         ) {
-            ui.ctx().copy_text(rows_data[index].1.clone());
+            ui.ctx().copy_text(rows_data[index].1.display().to_string());
             app.notify(t(language, "Path copied", "路径已复制"), 2.0, None);
         }
     }
@@ -3155,20 +3129,14 @@ pub(super) fn draw_about_page(app: &mut App, ui: &mut Ui, width: f32, palette: P
         ),
     ];
     let value_w = 360.0;
-    let specs: Vec<RowSpec> = build_rows
-        .iter()
-        .map(|(title, _)| RowSpec {
-            title,
-            desc: None,
-            control_width: value_w,
-            extra_height: 0.0,
-        })
-        .collect();
-    let heights = row_heights(ui, width, &specs);
-    let rows = allocate_run(ui, width, &heights, palette);
-    for (index, spec) in specs.iter().enumerate() {
-        draw_row_text(ui, rows[index], spec, palette);
-        draw_right_value(ui, control_rect(rows[index], value_w), &build_rows[index].1, palette);
+    let specs = build_rows.each_ref().map(|(title, _)| RowSpec {
+        title,
+        desc: None,
+        control_width: value_w,
+        extra_height: 0.0,
+    });
+    for (control, (_, value)) in draw_rows(ui, width, &specs, palette).into_iter().zip(&build_rows) {
+        draw_right_value(ui, control, value, palette);
     }
 
     let _ = section_head(
@@ -3192,16 +3160,12 @@ pub(super) fn draw_about_page(app: &mut App, ui: &mut Ui, width: f32, palette: P
         control_width: copy_diag_w,
         extra_height: 0.0,
     }];
-    let heights = row_heights(ui, width, &specs);
-    let rows = allocate_run(ui, width, &heights, palette);
-    draw_row_text(ui, rows[0], &specs[0], palette);
+    let controls = draw_rows(ui, width, &specs, palette);
     if button_at(
-        app,
         ui,
-        control_rect(rows[0], copy_diag_w),
+        controls[0],
         diagnostics_label,
-        None,
-        ButtonKind::Normal,
+        ButtonKind::Secondary,
         Id::unique("settings-about-diagnostics"),
         palette,
     ) {
@@ -3375,6 +3339,7 @@ fn diagnostics_report(app: &App) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::temp_dir as workspace_test_dir;
 
     #[test]
     fn confirmation_viewport_grows_for_validation_and_shrinks_to_the_screen() {
@@ -3494,13 +3459,6 @@ mod tests {
         assert_eq!(copyright_years_at(early_2027), "2026-2027");
     }
 
-    fn workspace_test_dir(name: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!("barehand-workspace-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        path
-    }
-
     #[test]
     fn trash_ids_must_match_exactly() {
         assert!(trash_id_matches("s_123_ab_0", "s_123_ab_0"));
@@ -3508,6 +3466,23 @@ mod tests {
         assert!(!trash_id_matches("S_123_AB_0", "s_123_ab_0"));
         assert!(!trash_id_matches("s_123_ab", "s_123_ab_0"));
         assert!(!trash_id_matches("", "s_123_ab_0"));
+    }
+
+    #[test]
+    fn removal_requires_a_fresh_submission_after_correcting_an_id() {
+        let mut form = IdConfirmation::new("s_123");
+        assert!(form.focus);
+        form.draft.push_str("s_12");
+        assert!(!form.confirmed(false));
+        assert!(!form.error);
+        assert!(!form.confirmed(true));
+        assert!(form.error);
+        assert!(!form.confirmed(false));
+        assert!(form.error);
+        form.draft.push('3');
+        assert!(!form.confirmed(false));
+        assert!(!form.error);
+        assert!(form.confirmed(true));
     }
 
     #[test]
@@ -3552,6 +3527,53 @@ mod tests {
         assert_eq!(format_usage_tokens(999), "999");
         assert_eq!(format_usage_tokens(12_300), "12.3k");
         assert_eq!(format_usage_tokens(1_500_000), "1.50M");
+    }
+
+    #[test]
+    fn narrow_plan_card_stacks_the_badge_gauge_and_manage_link() {
+        let ctx = Context::default();
+        barehand_ui::install(&ctx, false);
+        let mut limit = crate::plan_limits::unavailable("");
+        limit.name = "Test provider and extended account heading".into();
+        limit.plan = Some("long subscription plan".into());
+        limit.state = PlanLimitState::Ok;
+        limit.manage = Some("https://example.invalid/usage".into());
+        let window = RateWindow {
+            id: "test".into(),
+            minutes: Some(300),
+            used_percent: 5.0,
+            resets_at: Some(7320.0),
+        };
+        for dpi in [1.0, 1.25, 1.5, 2.0] {
+            ctx.set_pixels_per_point(dpi);
+            let width = 126.0;
+            let mut height = 0.0;
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                ui.set_width(width);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let palette = Palette::light();
+                draw_usage_limit_header(ui, &limit, width, palette);
+                draw_usage_limit_window(ui, &window, width, 0.0, Language::English, palette);
+                draw_usage_limit_footer(ui, &limit, width, Language::English, palette);
+                height = ui.min_rect().height();
+            });
+            output.textures_delta.clear();
+            let mut last_bottom = 0.0;
+            let mut count = 0;
+            for shape in output.shapes {
+                if let egui::Shape::Text(text) = shape.shape {
+                    let rect = Rect::from_min_size(text.pos, text.galley.size());
+                    assert!(rect.left() >= -0.5 && rect.right() <= width + 0.5, "{dpi}x {rect:?}");
+                    assert!(
+                        rect.top() >= last_bottom - 0.5 && rect.bottom() <= height + 0.5,
+                        "{dpi}x {rect:?}"
+                    );
+                    last_bottom = rect.bottom();
+                    count += 1;
+                }
+            }
+            assert_eq!(count, 7);
+        }
     }
 
     #[test]
@@ -3809,24 +3831,34 @@ mod tests {
             assert!(!usage_session_counted(Some("  "), service, &configured, custom));
         }
         assert!(usage_session_counted(Some("anthropic"), "", &configured, custom));
-        assert!(usage_session_counted(Some("anthropic"), "Anthropic API", &configured, custom));
-        assert!(!usage_session_counted(Some("anthropic"), "Work gateway", &configured, custom));
-        assert!(usage_session_counted(Some("custom-2"), "Work gateway", &configured, custom));
+        assert!(usage_session_counted(
+            Some("anthropic"),
+            "Anthropic API",
+            &configured,
+            custom
+        ));
+        assert!(!usage_session_counted(
+            Some("anthropic"),
+            "Work gateway",
+            &configured,
+            custom
+        ));
+        assert!(usage_session_counted(
+            Some("custom-2"),
+            "Work gateway",
+            &configured,
+            custom
+        ));
     }
 
     #[test]
     fn usage_reads_are_kept_while_the_conversation_is_unchanged() {
-        use barehand_core::session::{RunState, SessionMeta};
+        use barehand_core::session::RunState;
         let run = |input: u64| RunState {
             input_tokens: input,
             ..RunState::default()
         };
-        let session = |id: &str, updated: f64| SessionMeta {
-            id: id.into(),
-            updated,
-            ..SessionMeta::default()
-        };
-        let mut reads = UsageReads::default();
+        let mut reads = UsageCache::default();
         assert!(reads.get_or_try_insert("a", 1.0, || Some(run(10))).is_some());
         // An unchanged stamp reuses the stored totals; a new stamp reads again.
         assert_eq!(
@@ -3846,14 +3878,158 @@ mod tests {
             20
         );
         assert!(reads.get_or_try_insert("b", 1.0, || None).is_none());
-        reads.discard_unlisted(&[session("a", 2.0)]);
         assert_eq!(reads.0.len(), 1);
     }
 
     #[test]
+    fn usage_revision_prunes_removed_and_changed_ids_not_other_services() {
+        let mut cache = UsageCache::default();
+        for id in ["unchanged", "changed", "removed"] {
+            cache.get_or_try_insert(id, 1.0, || Some(RunState::default())).unwrap();
+        }
+        let session = |id: &str, updated| SessionMeta {
+            id: id.into(),
+            updated,
+            provider: Some("other".into()),
+            ..Default::default()
+        };
+        let key = |revision| UsageKey {
+            revision,
+            providers: BTreeSet::from(["selected".into()]),
+            period: UsagePeriod::Week,
+            minute: 1,
+        };
+        let mut reads = UsageReads {
+            key: Some(key(1)),
+            cache,
+            ..Default::default()
+        };
+        let ctx = Context::default();
+        let root = crate::test_support::TempSession::new();
+        let store = SessionStore::new(barehand_core::paths::Paths::rooted(&root.files.dir));
+        let sessions = [session("unchanged", 1.0), session("changed", 2.0)];
+        assert!(reads.update(&ctx, &store, &sessions, key(2), 60.0).unwrap().is_none());
+        let (mut cache, data) = reads.job.take().unwrap().finish_writer().unwrap();
+        assert_eq!(data.unwrap().totals.conversations, 0);
+        assert_eq!(cache.0.len(), 1);
+        assert!(cache.0.contains_key("unchanged"));
+        cache.retain_current(&[]);
+        assert!(cache.0.is_empty());
+    }
+
+    #[test]
+    fn usage_cancel_then_return_refreshes_the_original_key_and_only_shows_matching_charts() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let ctx = Context::default();
+        let root = crate::test_support::TempSession::new();
+        let store = SessionStore::new(barehand_core::paths::Paths::rooted(&root.files.dir));
+        let key = |provider: &str, period| UsageKey {
+            revision: 1,
+            providers: BTreeSet::from([provider.to_owned()]),
+            period,
+            minute: 1,
+        };
+        let report = |input| UsageData {
+            totals: UsageTotals {
+                input,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Completion can race cancellation. Neither a missing result nor a late result
+        // from a cancelled job may suppress the replacement read.
+        for result in [None, Some(report(99))] {
+            let (release, gate) = mpsc::channel();
+            let (sent, finished) = mpsc::channel();
+            let job = Worker::spawn(&ctx, "usage-cancel-test", move |cancel, sender| {
+                gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert!(cancel.is_cancelled());
+                let _ = sender.send((UsageCache::default(), result));
+                sent.send(()).unwrap();
+            })
+            .unwrap();
+            let mut reads = UsageReads {
+                key: Some(key("a", UsagePeriod::Week)),
+                data: [Some(report(1)), Some(report(2)), None],
+                job: Some(job),
+                ..Default::default()
+            };
+            let visible = |reads: &mut UsageReads, key| {
+                reads
+                    .update(&ctx, &store, &[], key, 60.0)
+                    .unwrap()
+                    .map(|data| data.totals.input)
+            };
+            assert_eq!(visible(&mut reads, key("b", UsagePeriod::Week)), None);
+            assert_eq!(visible(&mut reads, key("a", UsagePeriod::Month)), Some(2));
+            assert_eq!(visible(&mut reads, key("a", UsagePeriod::Year)), None);
+            assert_eq!(visible(&mut reads, key("a", UsagePeriod::Week)), Some(1));
+            release.send(()).unwrap();
+            finished.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(visible(&mut reads, key("a", UsagePeriod::Week)), Some(1));
+            let replacement = reads.job.take().expect("A was cancelled and needs a fresh read");
+            assert!(!replacement.cancelled());
+            let (_, data) = replacement.finish_writer().unwrap();
+            assert_eq!(data.unwrap().totals.tokens(), 0);
+        }
+    }
+
+    #[test]
+    fn usage_recovers_missing_totals_ignores_future_rows_and_saturates() {
+        use barehand_core::session::{JournalEvent, append_journal, save_run_state};
+        let root = crate::test_support::TempSession::new();
+        let store = SessionStore::new(barehand_core::paths::Paths::rooted(&root.files.dir));
+        let now = 10.0 * 86_400.0;
+        let mut sessions = Vec::new();
+        for (index, when) in [now, now, now + 86_400.0].into_iter().enumerate() {
+            let meta = store.create("").unwrap();
+            let files = store.files(&meta.id).unwrap();
+            if index == 0 {
+                append_journal(
+                    &files,
+                    &JournalEvent::Step {
+                        model: None,
+                        input_tokens: Some(10),
+                        cached_tokens: Some(3),
+                        output_tokens: Some(20),
+                    },
+                )
+                .unwrap();
+            } else {
+                save_run_state(
+                    &files,
+                    &RunState {
+                        input_tokens: u64::MAX,
+                        output_tokens: 1,
+                        ..RunState::default()
+                    },
+                )
+                .unwrap();
+            }
+            sessions.push(UsageSession {
+                id: meta.id,
+                updated: when,
+                model: Some("m".into()),
+            });
+        }
+        let mut cache = UsageCache::default();
+        let cancel = barehand_core::CancelToken::new();
+        let report = usage_data(&store, &sessions, &mut cache, UsagePeriod::Week, now, &cancel).unwrap();
+        assert_eq!(report.totals.conversations, 2);
+        assert_eq!(report.totals.cached, 3);
+        assert_eq!(report.totals.output, 21);
+        assert_eq!(report.totals.tokens(), u64::MAX);
+        assert_eq!(report.models[0].tokens, u64::MAX);
+        assert_eq!(cache.0.len(), 2);
+        cancel.cancel();
+        assert!(usage_data(&store, &sessions, &mut cache, UsagePeriod::Week, now, &cancel).is_none());
+    }
+
+    #[test]
     fn workspace_inventory_counts_files_and_reports_a_cap() {
-        let root = std::env::temp_dir().join(format!("barehand-workspace-inventory-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = workspace_test_dir("inventory");
         std::fs::create_dir_all(root.join("nested")).unwrap();
         std::fs::write(root.join("a.txt"), b"abc").unwrap();
         std::fs::write(root.join("nested").join("b.txt"), b"hello").unwrap();
@@ -3875,16 +4051,150 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    fn move_item(root: &Path) -> WorkspaceItem {
+        WorkspaceItem {
+            id: "work".into(),
+            path: root.join("work"),
+            labels: vec![],
+            owners: 1,
+            open: Some(WorkspaceOpen {
+                id: "chat".into(),
+                archived: false,
+            }),
+            bytes: 0,
+            files: 0,
+            partial: false,
+            can_promote: true,
+        }
+    }
+
+    #[test]
+    fn workspace_move_buttons_use_hand_cursor_and_validate_before_starting_a_job() {
+        use crate::gui::app::tests::{click_at, test_app};
+        let (mut app, root) = test_app("move-hover");
+        let ctx = Context::default();
+        fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, false);
+        let palette = app.palette;
+        let mut state = SettingsState::new(&app, super::super::SettingsTab::Workspaces);
+        let item = move_item(&root);
+        state.begin_workspace_promote(&item.id);
+        let mut frame = |state: &mut SettingsState, events| {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                    events,
+                    ..Default::default()
+                },
+                |_| {
+                    confirmation_popup(&ctx, "settings-workspace-promote", |ui| {
+                        draw_workspace_promote_confirmation(&mut app, ui, state, &item, CONFIRMATION_WIDTH, palette);
+                    });
+                },
+            );
+            let cursor = output.platform_output.cursor_icon;
+            output.drop_without_applying_deltas();
+            cursor
+        };
+        for action in ["cancel", "move", "copy"] {
+            for _ in 0..3 {
+                frame(&mut state, vec![]);
+            }
+            let id = Id::unique((format!("settings-workspace-promote-{action}"), item.id.as_str()));
+            let pos = ctx.read_response(id).unwrap().rect.center();
+            assert_eq!(
+                frame(&mut state, vec![egui::Event::PointerMoved(pos)]),
+                egui::CursorIcon::PointingHand,
+                "{action}"
+            );
+            if action != "cancel" {
+                frame(&mut state, click_at(pos));
+                assert!(state.workspace_promote_error.take().is_some());
+            }
+        }
+        assert!(!app.storage.busy());
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn workspace_move_dialog_wraps_one_paragraph_and_paints_cancel_at_rest() {
+        use super::super::{SettingsTab, form_width};
+        let (mut app, root) = crate::gui::app::tests::test_app("move-dialog");
+        let ctx = Context::default();
+        fonts::install(&ctx);
+        let palette = app.palette;
+        let mut state = SettingsState::new(&app, SettingsTab::Workspaces);
+        let mut item = move_item(&root);
+        for language in [Language::English, Language::Chinese] {
+            app.cfg.language = language;
+            for owners in [1, 2] {
+                item.owners = owners;
+                for screen in [420.0, 1024.0] {
+                    let width = form_width(screen, CONFIRMATION_WIDTH);
+                    let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        draw_workspace_promote_confirmation(&mut app, ui, &mut state, &item, width, palette);
+                    });
+                    let mut text = output.shapes.iter().filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) => Some(t),
+                        _ => None,
+                    });
+                    let title = &text.next().unwrap().galley;
+                    assert!(title.text().contains(t(language, "Move", "移动")) && title.rows.len() == 1);
+                    let desc = &text.next().unwrap().galley;
+                    assert!(!desc.text().contains('\n') && !desc.elided);
+                    assert!(
+                        (2..=3).contains(&desc.rows.len()),
+                        "{language:?}, {owners} owners, {width} px: {} lines",
+                        desc.rows.len()
+                    );
+                    let hint = t(language, "Full path to the new folder", "新文件夹的完整路径");
+                    let source = text.next().unwrap();
+                    let placeholder = text.next().unwrap();
+                    assert_eq!(placeholder.galley.text(), hint);
+                    assert!(placeholder.pos.y - source.pos.y - source.galley.size().y < 30.0);
+                    let cancel = text.find(|s| s.galley.text() == t(language, "Cancel", "取消")).unwrap();
+                    let center = cancel.pos + cancel.galley.size() * 0.5;
+                    assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                        if r.rect.contains(center) && r.fill == palette.fill && r.corner_radius.nw > 0)));
+                    output.drop_without_applying_deltas();
+                }
+            }
+        }
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn workspace_promote_footer_fits_narrow_cards_and_omits_move_when_shared() {
+        for width in [96.0, 520.0] {
+            for move_w in [None, Some(64.0)] {
+                let (cancel, move_rect, copy) = workspace_promote_buttons(width, 70.0, move_w, 60.0);
+                assert_eq!(move_rect.is_some(), move_w.is_some());
+                assert_eq!(copy.right(), width);
+                assert_eq!(copy.top() > cancel.top(), width == 96.0);
+                let mut previous = cancel;
+                assert!(cancel.left() >= 0.0);
+                for rect in move_rect.into_iter().chain([copy]) {
+                    assert!(rect.left() >= 0.0 && rect.right() <= width);
+                    assert!(!previous.intersects(rect));
+                    previous = rect;
+                }
+            }
+        }
+    }
+
     #[test]
     fn workspace_destination_errors_speak_both_languages() {
         let root = workspace_test_dir("destination-language");
         let source = root.join("source");
         std::fs::create_dir_all(&source).unwrap();
-        let english = workspace_destination(&source, "", Language::English).unwrap_err();
-        let chinese = workspace_destination(&source, "", Language::Chinese).unwrap_err();
+        let english = workspace_destination(&source, Path::new(""), Language::English, false).unwrap_err();
+        let chinese = workspace_destination(&source, Path::new(""), Language::Chinese, false).unwrap_err();
         assert!(english.contains("absolute"));
         assert!(chinese.contains("绝对"));
         assert_ne!(english, chinese);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -3893,20 +4203,42 @@ mod tests {
         let source = root.join("source");
         std::fs::create_dir_all(source.join("nested")).unwrap();
         std::fs::create_dir_all(root.join("parent")).unwrap();
-        assert!(workspace_destination(&source, "", Language::English).is_err());
-        assert!(workspace_destination(&source, "relative\\new", Language::English).is_err());
+        let prepare = |path: &Path| workspace_destination(&source, path, Language::English, true);
+        assert!(prepare(Path::new("")).is_err());
+        assert!(prepare(Path::new("relative\\new")).is_err());
         let existing = root.join("parent").join("existing");
         std::fs::create_dir_all(&existing).unwrap();
-        assert!(workspace_destination(&source, &existing.to_string_lossy(), Language::English).is_err());
-        let missing = root.join("missing").join("new");
-        assert!(workspace_destination(&source, &missing.to_string_lossy(), Language::English).is_err());
-        let inside = source.join("inside");
-        assert!(workspace_destination(&source, &inside.to_string_lossy(), Language::English).is_err());
+        assert!(prepare(&existing).is_err());
+        assert!(prepare(&source.join("inside/nested/new")).is_err());
+        assert!(prepare(&root.join("missing/../source/inside/new")).is_err());
+        assert!(!root.join("missing").exists() && !source.join("inside").exists());
+        std::fs::write(root.join("file"), b"keep").unwrap();
+        assert!(prepare(&root.join("file/nested/new")).is_err());
+        assert_eq!(std::fs::read(root.join("file")).unwrap(), b"keep");
         let good = root.join("parent").join("new");
-        let target = workspace_destination(&source, &good.to_string_lossy(), Language::English).unwrap();
+        let target = prepare(&good).unwrap();
         assert_eq!(target.parent().unwrap(), root.join("parent").canonicalize().unwrap());
         assert_eq!(target.file_name().unwrap(), "new");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workspace_destination_rechecks_a_junction_created_after_move_preflight() {
+        let root = workspace_test_dir("move-junction");
+        let source = root.join("source");
+        std::fs::create_dir(&source).unwrap();
+        let path = root.join("alias/nested/project");
+        let target = workspace_destination(&source, &path, Language::English, false).unwrap();
+        assert!(!root.join("alias").exists());
+        let made = std::process::Command::new("cmd")
+            .current_dir(&root)
+            .args(["/D", "/C", "mklink", "/J", "alias", "source"])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        assert!(workspace_destination(&source, &target, Language::English, true).is_err());
+        assert!(!source.join("nested").exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -3916,9 +4248,10 @@ mod tests {
         let target = root.join("destination");
         std::fs::create_dir(&source).unwrap();
         std::fs::write(source.join("source.txt"), "original").unwrap();
-        let target = workspace_destination(&source, &target.to_string_lossy(), Language::English).unwrap();
+        let target = workspace_destination(&source, &target, Language::English, false).unwrap();
         std::fs::create_dir(&target).unwrap();
         std::fs::write(target.join("user.txt"), "unrelated").unwrap();
+        assert!(workspace_destination(&source, &target, Language::English, true).is_err());
         assert!(copy_workspace_tree(&source, &target, true).is_err());
         assert!(move_workspace_tree(&source, &target).is_err());
         assert!(move_across_volumes(&source, &target).is_err());
@@ -3957,7 +4290,8 @@ mod tests {
         std::fs::write(source.join("nested").join("b.txt"), "beta").unwrap();
         std::fs::write(source.join(".env"), "secret").unwrap();
 
-        let copy = root.join("copy");
+        let copy = workspace_destination(&source, &root.join("missing/nested/copy"), Language::English, true).unwrap();
+        assert!(copy.parent().unwrap().is_dir() && !copy.exists());
         copy_workspace_tree(&source, &copy, true).unwrap();
         assert!(copy.join("a.txt").is_file());
         assert!(copy.join("nested").join("b.txt").is_file());
@@ -3968,7 +4302,10 @@ mod tests {
         copy_workspace_tree(&source, &full, false).unwrap();
         assert!(full.join(".git").join("config").is_file());
 
-        let moved = root.join("moved");
+        let moved = workspace_destination(&source, &root.join("new/nested/moved"), Language::English, false).unwrap();
+        assert!(!root.join("new").exists());
+        let moved = workspace_destination(&source, &moved, Language::English, true).unwrap();
+        assert!(moved.parent().unwrap().is_dir() && !moved.exists());
         move_workspace_tree(&source, &moved).unwrap();
         assert!(moved.join("a.txt").is_file());
         assert!(moved.join(".git").join("config").is_file());

@@ -292,8 +292,8 @@ pub fn text_of(item: &Value) -> String {
     message_text(item).into_owned()
 }
 
-/// The common one-text-part form can be compared or searched by reference.
-fn message_text(item: &Value) -> std::borrow::Cow<'_, str> {
+/// Like [`text_of`], but borrows the common string and single-text-part forms.
+pub fn message_text(item: &Value) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
     match item.get("content") {
         Some(Value::String(text)) => Cow::Borrowed(text),
@@ -323,8 +323,7 @@ fn text_part(part: &Value) -> Option<&str> {
 /// True for an object with `"type":"message"` and the given role.
 pub fn is_message(item: &Value, role: &str) -> bool {
     item.as_object().is_some_and(|o| {
-        o.get("type").and_then(Value::as_str) == Some("message")
-            && o.get("role").and_then(Value::as_str) == Some(role)
+        o.get("type").and_then(Value::as_str) == Some("message") && o.get("role").and_then(Value::as_str) == Some(role)
     })
 }
 
@@ -431,7 +430,9 @@ pub fn sync_system_prompt(
     let mut index = 0;
     items.retain(|item| {
         if is_message(item, "system") {
-            if first.is_some() { return false; }
+            if first.is_some() {
+                return false;
+            }
             first = Some(index);
         }
         index += 1;
@@ -458,6 +459,18 @@ pub fn system_message(text: &str) -> Value {
     })
 }
 
+/// Prefix for Barehand's own notices, distinct from provider and user content.
+pub const NOTE_PREFIX: &str = "[BH]";
+
+/// Present older notes consistently without rewriting the transcript or its wire prefix.
+pub fn display_note(text: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
+    if let Some(body) = text.strip_prefix("[harness]") {
+        format!("{NOTE_PREFIX}{body}").into()
+    } else {
+        text
+    }
+}
+
 /// A developer/harness note.
 pub fn developer_note(text: &str) -> Value {
     json!({
@@ -474,7 +487,10 @@ pub fn user_message(text: &str, images: &[(String, String)]) -> Value {
 
 /// A user message with native image and audio content parts.
 pub fn user_message_with_audio(text: &str, images: &[(String, String)], audios: &[Value]) -> Value {
-    let parts = images.iter().map(|(url, detail)| image_part(url, detail)).chain(audios.iter().cloned());
+    let parts = images
+        .iter()
+        .map(|(url, detail)| image_part(url, detail))
+        .chain(audios.iter().cloned());
     user_message_with_parts(text, parts)
 }
 
@@ -514,13 +530,11 @@ pub fn prepend_first_user_context(items: &mut [Value], context: &str) -> bool {
     };
     match object.get_mut("content") {
         Some(Value::Array(parts)) => {
-            if let Some(part) = parts.iter_mut().find(|part| {
-                part.get("type").and_then(Value::as_str) == Some("input_text")
-            }) {
-                let existing = part
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+            if let Some(part) = parts
+                .iter_mut()
+                .find(|part| part.get("type").and_then(Value::as_str) == Some("input_text"))
+            {
+                let existing = part.get("text").and_then(Value::as_str).unwrap_or("");
                 if existing.contains("<context>") {
                     return false;
                 }
@@ -589,29 +603,24 @@ pub fn function_call_output(call_id: &str, output: &str) -> Value {
     })
 }
 
-/// Extract image content parts of a message item as `(url, detail)` pairs.
-pub fn images_of(item: &Value) -> Vec<(String, String)> {
-    let mut found = Vec::new();
-    let Some(parts) = item
-        .as_object()
-        .and_then(|o| o.get("content"))
+/// Visit image parts without copying their embedded (often multi-MB) data URLs.
+pub fn image_parts(item: &Value) -> impl Iterator<Item = (&str, &str)> {
+    item.get("content")
         .and_then(Value::as_array)
-    else {
-        return found;
-    };
-    for part in parts {
-        let Some(object) = part.as_object() else {
-            continue;
-        };
-        if object.get("type").and_then(Value::as_str) != Some("input_image") {
-            continue;
-        }
-        if let Some(url) = object.get("image_url").and_then(Value::as_str) {
-            let detail = object.get("detail").and_then(Value::as_str).unwrap_or("auto");
-            found.push((url.to_owned(), detail.to_owned()));
-        }
-    }
-    found
+        .into_iter()
+        .flatten()
+        .filter(|part| part.get("type").and_then(Value::as_str) == Some("input_image"))
+        .filter_map(|part| {
+            let url = part.get("image_url")?.as_str()?;
+            let detail = part.get("detail").and_then(Value::as_str).unwrap_or("auto");
+            Some((url, detail))
+        })
+}
+
+pub fn images_of(item: &Value) -> Vec<(String, String)> {
+    image_parts(item)
+        .map(|(url, detail)| (url.into(), detail.into()))
+        .collect()
 }
 
 /// Output text of a `function_call_output` item.
@@ -635,11 +644,7 @@ pub fn summarize_old_tool_calls(items: &mut [Value], keep_groups: usize) -> bool
     if groups.len() <= keep_groups {
         return false;
     }
-    let protected: BTreeSet<String> = groups[groups.len() - keep_groups..]
-        .iter()
-        .flatten()
-        .cloned()
-        .collect();
+    let protected: BTreeSet<String> = groups[groups.len() - keep_groups..].iter().flatten().cloned().collect();
     let mut changed = false;
     for item in items.iter_mut() {
         let Some(object) = item.as_object_mut() else {
@@ -695,10 +700,7 @@ pub fn prune_meter_notes(items: &mut Vec<Value>, keep: usize) -> bool {
         return false;
     }
     meters.sort_by_key(|&(index, turn)| (turn, index));
-    let remove: BTreeSet<usize> = meters[..meters.len() - keep]
-        .iter()
-        .map(|&(index, _)| index)
-        .collect();
+    let remove: BTreeSet<usize> = meters[..meters.len() - keep].iter().map(|&(index, _)| index).collect();
     let before = items.len();
     let mut index = 0;
     items.retain(|_| {
@@ -746,15 +748,8 @@ fn tool_call_groups(items: &[Value]) -> Vec<Vec<String>> {
 }
 
 fn summarize_call(object: &mut serde_json::Map<String, Value>) -> bool {
-    let old_arguments = object
-        .get("arguments")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let name = object
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or("tool")
-        .trim();
+    let old_arguments = object.get("arguments").and_then(Value::as_str).unwrap_or_default();
+    let name = object.get("name").and_then(Value::as_str).unwrap_or("tool").trim();
     let parsed = serde_json::from_str::<Value>(old_arguments).ok();
     let description = parsed
         .as_ref()
@@ -816,12 +811,38 @@ fn exit_code_of(output: &str) -> Option<i32> {
     code.parse().ok()
 }
 
-/// A rough context-size estimate used when a provider gives no usage numbers. Images carry a flat
-/// charge, matching the order of magnitude of the providers' tile billing.
+/// Unrounded estimate in quarter tokens. Cached prefixes and appended items must be
+/// combined before rounding, otherwise every partial token is billed once per chunk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TokenEstimate(u64);
+
+impl TokenEstimate {
+    pub fn tokens(self) -> u64 {
+        self.0.div_ceil(4)
+    }
+}
+
+impl std::ops::Add for TokenEstimate {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self(self.0.saturating_add(other.0))
+    }
+}
+
+impl std::ops::AddAssign for TokenEstimate {
+    fn add_assign(&mut self, other: Self) {
+        *self = *self + other;
+    }
+}
+
 pub fn estimate_tokens(items: &[Value]) -> u64 {
+    token_estimate(items).tokens()
+}
+
+/// A rough context-size estimate used when a provider gives no usage numbers.
+pub fn token_estimate(items: &[Value]) -> TokenEstimate {
     let mut chars = 0usize;
-    let mut images = 0usize;
-    let mut audios = 0usize;
     for item in items {
         let Some(object) = item.as_object() else {
             continue;
@@ -836,12 +857,11 @@ pub fn estimate_tokens(items: &[Value]) -> u64 {
                             for part in parts {
                                 if let Some(text) = text_part(part) {
                                     chars += text.chars().count();
-                                } else {
-                                    match part.get("type").and_then(Value::as_str) {
-                                        Some("input_image") => images += 1,
-                                        Some("input_audio") => audios += 1,
-                                        _ => {}
-                                    }
+                                } else if matches!(
+                                    part.get("type").and_then(Value::as_str),
+                                    Some("input_image" | "input_audio")
+                                ) {
+                                    chars += 4 * 1_200;
                                 }
                             }
                         }
@@ -851,11 +871,7 @@ pub fn estimate_tokens(items: &[Value]) -> u64 {
             }
             Some("function_call") => {
                 chars += 24;
-                chars += object
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::len)
-                    .unwrap_or(0);
+                chars += object.get("name").and_then(Value::as_str).map(str::len).unwrap_or(0);
                 chars += object
                     .get("arguments")
                     .and_then(Value::as_str)
@@ -870,12 +886,28 @@ pub fn estimate_tokens(items: &[Value]) -> u64 {
                     .map(|s| s.chars().count())
                     .unwrap_or(0);
             }
-            _ => {
-                chars += serde_json::to_string(item).map(|s| s.len()).unwrap_or(0);
-            }
+            _ => chars += json_size(item),
         }
     }
-    (chars as u64).div_ceil(4) + (images as u64 + audios as u64) * 1_200
+    TokenEstimate(chars as u64)
+}
+
+// Unknown provider items can contain large opaque strings. Count their JSON bytes
+// without allocating an extra copy of the serialized value.
+fn json_size(item: &Value) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut bytes = Count(0);
+    serde_json::to_writer(&mut bytes, item).map_or(0, |()| bytes.0)
 }
 
 /// A short human line for the meter the framework appends after every turn.
@@ -999,6 +1031,25 @@ mod tests {
     }
 
     #[test]
+    fn token_estimates_are_independent_of_batch_boundaries() {
+        let opaque = serde_json::json!({"type":"reasoning", "content":"\"中\n\t\\"});
+        assert_eq!(json_size(&opaque), serde_json::to_vec(&opaque).unwrap().len());
+        let items = [
+            user_message("a", &[]),
+            assistant_message("b"),
+            opaque,
+            function_call_output("id", "x"),
+        ];
+        let mut estimate = TokenEstimate::default();
+        for (index, item) in items.iter().enumerate() {
+            estimate += token_estimate(std::slice::from_ref(item));
+            assert_eq!(estimate, token_estimate(&items[..=index]));
+        }
+        assert_eq!(estimate_tokens(&items[..2]), 9);
+        assert!(matches!(message_text(&items[0]), std::borrow::Cow::Borrowed("a")));
+    }
+
+    #[test]
     fn token_estimate_preserves_unicode_text_and_image_costs() {
         let items = vec![
             user_message(
@@ -1042,12 +1093,28 @@ mod tests {
             function_call("m1", "mcp_echo", r#"{"description":"Remote lookup","query":"x"}"#),
             function_call_output("c1", "one\n[exit 0, 0.1s]"),
             function_call_output("m1", "raw remote result"),
-            function_call("c2", "shell", r#"{"command":"echo two","description":"Second command"}"#),
+            function_call(
+                "c2",
+                "shell",
+                r#"{"command":"echo two","description":"Second command"}"#,
+            ),
             function_call_output("c2", "two\n[exit 2, 0.2s]"),
-            function_call("c3", "shell", r#"{"command":"echo three","description":"Third command"}"#),
+            function_call(
+                "c3",
+                "shell",
+                r#"{"command":"echo three","description":"Third command"}"#,
+            ),
             function_call_output("c3", "three\n[exit 3, 0.3s]"),
-            function_call("c4", "shell", r#"{"command":"echo four","description":"Fourth command"}"#),
-            function_call("c5", "shell", r#"{"command":"echo five","description":"Fifth command"}"#),
+            function_call(
+                "c4",
+                "shell",
+                r#"{"command":"echo four","description":"Fourth command"}"#,
+            ),
+            function_call(
+                "c5",
+                "shell",
+                r#"{"command":"echo five","description":"Fifth command"}"#,
+            ),
             function_call_output("c4", "four\n[exit 4, 0.4s]"),
             function_call_output("c5", "five\n[exit 5, 0.5s]"),
         ];
@@ -1081,10 +1148,7 @@ mod tests {
             &mut items,
             "<context>\n<environment>\ncwd: C:\\work\n</environment>\n</context>"
         ));
-        let first = items
-            .iter()
-            .find(|item| is_message(item, "user"))
-            .unwrap();
+        let first = items.iter().find(|item| is_message(item, "user")).unwrap();
         assert!(text_of(first).starts_with("<context>"));
         assert!(text_of(first).ends_with("first"));
         let all_text = items
@@ -1180,7 +1244,9 @@ mod tests {
 
     #[test]
     fn duplicate_prompts_do_not_disturb_a_long_edited_transcript() {
-        let mut items: Vec<_> = (0..20_001).flat_map(|i| [user_message(&i.to_string(), &[]), system_message("old")]).collect();
+        let mut items: Vec<_> = (0..20_001)
+            .flat_map(|i| [user_message(&i.to_string(), &[]), system_message("old")])
+            .collect();
         assert!(sync(&mut items, "128K", InputType::Text));
         assert_eq!(items.len(), 20_002);
         assert!(is_message(&items[1], "system"));
@@ -1274,11 +1340,12 @@ mod tests {
         assert_eq!(meters.len(), 1);
         assert!(meters[0].starts_with("[Turn 4] "));
         assert!(items.iter().any(|item| text_of(item) == "ordinary developer note"));
-        assert!(items.iter().any(|item| text_of(item) == "[Turn 99] unrelated bracketed note"));
-        assert_eq!(
-            items.iter().filter(|item| is_message(item, "user")).count(),
-            2
+        assert!(
+            items
+                .iter()
+                .any(|item| text_of(item) == "[Turn 99] unrelated bracketed note")
         );
+        assert_eq!(items.iter().filter(|item| is_message(item, "user")).count(), 2);
         let mut no_meters = vec![user_message("hi", &[])];
         assert!(!prune_meter_notes(&mut no_meters, 1));
     }

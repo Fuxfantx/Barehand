@@ -1,7 +1,7 @@
 //! The loop behind both the window and `barehand -d`.
 
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use barehand_core::Error as CoreError;
 use barehand_core::cancel::CancelToken;
 use barehand_core::models::ApiStyle;
+use barehand_core::paths::PendingReplace;
 use barehand_core::session::{
     self, JournalEvent, RunState, SessionFiles, load_run_state, recover_run_state, save_run_state,
 };
@@ -94,7 +95,7 @@ fn is_managed_note(item: &Value, kind: ManagedNote) -> bool {
     if !transcript::is_message(item, "developer") {
         return false;
     }
-    let text = transcript::text_of(item);
+    let text = transcript::message_text(item);
     let text = text.trim_start();
     match kind {
         ManagedNote::PersistentMode => text.starts_with(PERSISTENT_TAG_OPEN),
@@ -108,64 +109,40 @@ fn is_managed_note(item: &Value, kind: ManagedNote) -> bool {
     }
 }
 
-/// Put the managed developer note `text` in the transcript: rewrite the first existing note of
-/// the same kind in place, remove any duplicates, and insert one right after the system prompt
-/// when none is present. Returns whether the transcript changed.
-fn sync_developer_block(items: &mut Vec<Value>, text: &str) -> bool {
+/// Rewrite the first managed note in place and remove duplicates in one pass.
+/// An off note only replaces a previous note; never insert it in a new session.
+fn sync_developer_block(items: &mut Vec<Value>, text: &str, insert_missing: bool) -> bool {
     let kind = managed_note_of(text);
-    let desired = transcript::developer_note(text);
-    let existing = items.iter().position(|item| is_managed_note(item, kind));
-    let system_index = items.iter().position(|item| transcript::is_message(item, "system"));
-    match existing {
-        Some(index) => {
-            let mut changed = items[index] != desired;
-            items[index] = desired;
-            let mut later = index + 1;
-            while later < items.len() {
-                if is_managed_note(&items[later], kind) {
-                    items.remove(later);
-                    changed = true;
-                } else {
-                    later += 1;
-                }
-            }
-            changed
+    let mut found = false;
+    let mut changed = false;
+    items.retain_mut(|item| {
+        if !is_managed_note(item, kind) {
+            return true;
         }
-        None => {
-            // Keep the instructions note first and the deadline note after it: insert right after
-            // the system prompt, or after the managed note already sitting there.
-            let mut at = system_index.map(|index| index + 1).unwrap_or(0);
-            while at < items.len()
-                && (is_managed_note(&items[at], ManagedNote::PersistentMode)
-                    || is_managed_note(&items[at], ManagedNote::Deadline))
-            {
+        if found {
+            changed = true;
+            return false;
+        }
+        found = true;
+        let desired = transcript::developer_note(text);
+        if *item != desired {
+            *item = desired;
+            changed = true;
+        }
+        true
+    });
+    if !found && insert_missing {
+        let mut at = items
+            .iter()
+            .position(|item| transcript::is_message(item, "system"))
+            .map_or(0, |i| i + 1);
+        if kind == ManagedNote::Deadline {
+            while at < items.len() && is_managed_note(&items[at], ManagedNote::PersistentMode) {
                 at += 1;
             }
-            items.insert(at, desired);
-            true
         }
-    }
-}
-
-/// Rewrite an existing managed note in place (or remove it) without inserting one when none is
-/// present. Used when Persistent mode is switched off: a session that never used it must not
-/// gain a note saying it does not apply.
-fn retire_developer_block(items: &mut Vec<Value>, text: &str) -> bool {
-    let kind = managed_note_of(text);
-    let Some(index) = items.iter().position(|item| is_managed_note(item, kind)) else {
-        return false;
-    };
-    let desired = transcript::developer_note(text);
-    let mut changed = items[index] != desired;
-    items[index] = desired;
-    let mut later = index + 1;
-    while later < items.len() {
-        if is_managed_note(&items[later], kind) {
-            items.remove(later);
-            changed = true;
-        } else {
-            later += 1;
-        }
+        items.insert(at, transcript::developer_note(text));
+        changed = true;
     }
     changed
 }
@@ -214,8 +191,6 @@ fn is_local_base_url(base_url: &str) -> bool {
 }
 
 const TOOL_OUTPUT_MAX_CHARS: usize = 40_000;
-const TOOL_OUTPUT_CAP_BYTES: u64 = 4_000_000;
-const TOOL_OUTPUT_HALF_BYTES: u64 = 2_000_000;
 const TOOL_RESULT_PLACEHOLDER: &str = "[stopped by the person before this tool produced a result]";
 
 /// A decoded chunk of tool output. Incomplete UTF-8 at the end is held for the next chunk.
@@ -229,6 +204,11 @@ impl Utf8Stream {
     }
 
     fn push(&mut self, bytes: &[u8]) -> String {
+        if self.pending.is_empty()
+            && let Ok(text) = std::str::from_utf8(bytes)
+        {
+            return text.to_owned();
+        }
         self.pending.extend_from_slice(bytes);
         let mut out = String::with_capacity(self.pending.len());
         let mut consumed = 0;
@@ -281,9 +261,12 @@ impl StreamSink for UiSink<'_> {
         (self.emit)(AgentEvent::ReasoningDelta { text: delta.to_owned() });
     }
 
-    fn on_reasoning_summary(&mut self, delta: &str) {
+    fn on_reasoning_summary(&mut self, delta: &str, phases: usize) {
         self.produced = true;
-        (self.emit)(AgentEvent::ReasoningSummaryDelta { text: delta.to_owned() });
+        (self.emit)(AgentEvent::ReasoningSummaryDelta {
+            text: delta.to_owned(),
+            phases,
+        });
     }
 
     fn on_tool_call(&mut self, _id: &str, _name: &str) {
@@ -355,9 +338,14 @@ struct Runtime<'a> {
     /// The accepted prefix displaced by a provisional edit. While no edit is pending it is
     /// already the saved prefix of `doc`, so ordinary model calls retain no second document.
     accepted_items: Vec<Value>,
+    /// A pending tail is append-only until accepted or restored. Its saved
+    /// length is sufficient to detect changes, even for very large media.
+    saved_tail: Option<usize>,
+    /// Whether `transcript.accepted.json` holds the same bytes as `saved_file.bytes`.
+    accepted_current: bool,
     /// `(items, tokens)` for the document as a request last carried it, so the meter adds only
     /// what was appended since instead of rescaling the whole history on every model call.
-    estimated: Option<(usize, u64)>,
+    estimated: Option<(usize, transcript::TokenEstimate)>,
     last_bad_edit: Option<Vec<u8>>,
     state: RunState,
     /// A model always has a known context window before a turn starts.
@@ -397,27 +385,38 @@ fn edit_tail_path(files: &SessionFiles) -> PathBuf {
 
 /// Read the persisted recovery tail. `Some` (even an empty array) means an edit was pending when
 /// the state was last written, so the sidecar's existence doubles as the durable pending flag.
-fn load_edit_tail(files: &SessionFiles) -> Option<Vec<Value>> {
-    match std::fs::read(edit_tail_path(files)) {
-        Ok(bytes) => Some(serde_json::from_slice(&bytes).unwrap_or_default()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => Some(Vec::new()),
+fn load_edit_tail(path: &Path) -> std::io::Result<Option<Vec<Value>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
 /// Read the accepted sidecar at most once. The common equal case needs no JSON parse or
 /// deep copy; a different sidecar proves an external edit even without a persisted tail.
-fn recovery_prefix(files: &SessionFiles, transcript: &[u8], pending: bool, items: &[Value]) -> Option<Vec<Value>> {
+/// Returns the displaced accepted prefix (when an edit is pending) and whether the accepted
+/// sidecar already holds exactly `transcript` bytes.
+fn recovery_prefix(
+    files: &SessionFiles,
+    transcript: &[u8],
+    pending: bool,
+    items: &[Value],
+) -> (Option<Vec<Value>>, bool) {
     let accepted = std::fs::read(accepted_transcript_path(files)).ok();
+    let accepted_matches = accepted.as_deref() == Some(transcript);
     if !pending && accepted.as_deref().is_none_or(|bytes| bytes == transcript) {
-        return None;
+        return (None, accepted_matches);
     }
-    Some(
-        accepted
-            .as_deref()
-            .and_then(|bytes| std::str::from_utf8(bytes).ok())
-            .and_then(|text| transcript::parse_str(text).ok())
-            .map_or_else(|| items.to_vec(), |doc| doc.items),
+    (
+        Some(
+            accepted
+                .as_deref()
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .and_then(|text| transcript::parse_str(text).ok())
+                .map_or_else(|| items.to_vec(), |doc| doc.items),
+        ),
+        accepted_matches,
     )
 }
 
@@ -428,48 +427,80 @@ fn accepted_transcript_path(files: &SessionFiles) -> PathBuf {
     files.state().join("transcript.accepted.json")
 }
 
-/// Rewind writes `transcript.json` itself. Like FreeHand's `cut_items`, drop the removed items
-/// from a pending edit's recovery tail so a later rejection cannot bring them back. A pending
-/// edit itself is still provisional (`accepted.json` stays the last accepted copy); a rewind
-/// with no edit pending makes the rewound transcript the accepted baseline.
-pub fn note_rewind_transcript(files: &SessionFiles, removed: &[Value]) {
-    if let Some(mut tail) = load_edit_tail(files) {
+/// The two sources used to reconstruct a transcript after a rejected edit. A rewind must
+/// trim them before another turn can run, or a later rejection can resurrect removed input.
+pub struct RewindRecovery {
+    accepted: PathBuf,
+    tail: PathBuf,
+}
+
+impl RewindRecovery {
+    /// Resolve the sidecars without opening them.
+    pub fn new(files: &SessionFiles) -> Self {
+        Self {
+            accepted: accepted_transcript_path(files),
+            tail: edit_tail_path(files),
+        }
+    }
+
+    /// Targets the caller must guard against external edits until the histories commit.
+    pub fn paths(&self) -> [&Path; 2] {
+        [&self.accepted, &self.tail]
+    }
+
+    /// Prepare recovery from the same bytes as the main transcript. Never treat an
+    /// unreadable pending tail as empty and silently discard provisional input.
+    pub fn stage(
+        &self,
+        kept_users: usize,
+        removed: &[Value],
+        replacement: &[u8],
+    ) -> std::io::Result<Vec<PendingReplace<'_>>> {
+        let Some(mut tail) = load_edit_tail(&self.tail)? else {
+            return Ok(vec![PendingReplace::stage(&self.accepted, replacement)?]);
+        };
         for item in removed.iter().rev() {
             if tail.last() == Some(item) {
                 tail.pop();
             }
         }
-        if let Ok(bytes) = serde_json::to_vec(&tail) {
-            let _ = barehand_core::paths::atomic_write(&edit_tail_path(files), &bytes);
-        }
-        // A rewind may go *past* the provisional tail into the accepted prefix. Leaving
-        // that prefix intact resurrects removed messages on the next rejected edit.
-        let accepted = accepted_transcript_path(files);
-        if let Ok(kept) = transcript::load(&files.transcript())
-            && let Ok(mut baseline) = transcript::load(&accepted)
-        {
-            let users = kept
-                .items
-                .iter()
-                .filter(|item| transcript::is_message(item, "user"))
-                .count();
+        let mut writes = vec![PendingReplace::stage(&self.tail, &serde_json::to_vec(&tail)?)?];
+        // A pending edit stays provisional. Only cut its accepted prefix if the rewind
+        // actually reached into it.
+        if self.accepted.try_exists()? {
+            let mut baseline = transcript::load(&self.accepted).map_err(std::io::Error::other)?;
             if let Some((cut, _)) = baseline
                 .items
                 .iter()
                 .enumerate()
                 .filter(|(_, item)| transcript::is_message(item, "user"))
-                .nth(users)
+                .nth(kept_users)
             {
                 baseline.items.truncate(cut);
-                let _ = transcript::save(&accepted, &baseline);
+                writes.push(PendingReplace::stage(
+                    &self.accepted,
+                    transcript::encode(&baseline).as_bytes(),
+                )?);
             }
         }
-        return;
+        Ok(writes)
     }
-    let path = files.transcript();
-    if let Ok(bytes) = std::fs::read(&path) {
-        let to = accepted_transcript_path(files);
-        let _ = barehand_core::paths::atomic_write(&to, &bytes);
+}
+
+#[cfg(test)]
+fn note_rewind_transcript(files: &SessionFiles, removed: &[Value]) {
+    let kept = transcript::load(&files.transcript()).unwrap();
+    let users = kept
+        .items
+        .iter()
+        .filter(|item| transcript::is_message(item, "user"))
+        .count();
+    let recovery = RewindRecovery::new(files);
+    for write in recovery
+        .stage(users, removed, transcript::encode(&kept).as_bytes())
+        .unwrap()
+    {
+        write.commit().unwrap();
     }
 }
 
@@ -482,16 +513,19 @@ struct TranscriptFile {
 }
 
 /// The identity, size and modification time of the transcript file.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
     volume: u64,
     file: u64,
     size: u64,
     modified_ticks: u128,
 }
+
+/// Volume and file index of the open history file. Unlike timestamps these distinguish a
+/// journal or transcript that was atomically replaced while an older handle was live.
 #[cfg(windows)]
 #[allow(unsafe_code)] // One native identity query on a handle this process owns; no memory moved.
-fn file_identity(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
+pub fn file_identity(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
@@ -505,20 +539,20 @@ fn file_identity(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
 }
 
 #[cfg(not(windows))]
-fn file_identity(_file: &std::fs::File) -> std::io::Result<(u64, u64)> {
+pub fn file_identity(_file: &std::fs::File) -> std::io::Result<(u64, u64)> {
     Ok((0, 0))
 }
 
 /// The stamp of `path`, recorded from the very handle that was read. A replacement of the file
 /// during the read therefore cannot be mistaken for the file that was actually read.
-fn stamp_of(file: &std::fs::File, bytes: usize) -> Option<FileStamp> {
+fn stamp_of(file: &std::fs::File, meta: &std::fs::Metadata, size: u64) -> Option<FileStamp> {
     let (volume, file_id) = file_identity(file).ok()?;
-    let modified = file.metadata().ok()?.modified().ok()?;
+    let modified = meta.modified().ok()?;
     let modified = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
     Some(FileStamp {
         volume,
         file: file_id,
-        size: bytes as u64,
+        size,
         modified_ticks: modified.as_nanos(),
     })
 }
@@ -528,7 +562,8 @@ fn read_with_stamp(path: &Path) -> std::io::Result<(Vec<u8>, Option<FileStamp>)>
     let file = std::fs::File::open(path)?;
     let mut bytes = Vec::new();
     (&file).read_to_end(&mut bytes)?;
-    let stamp = stamp_of(&file, bytes.len());
+    let meta = file.metadata().ok();
+    let stamp = meta.as_ref().and_then(|meta| stamp_of(&file, meta, bytes.len() as u64));
 
     Ok((bytes, stamp))
 }
@@ -536,8 +571,8 @@ fn read_with_stamp(path: &Path) -> std::io::Result<(Vec<u8>, Option<FileStamp>)>
 /// The stamp `path` has now, without reading it: one open, one query, one close.
 fn current_stamp(path: &Path) -> Option<FileStamp> {
     let file = std::fs::File::open(path).ok()?;
-    let length = file.metadata().ok()?.len();
-    stamp_of(&file, length as usize)
+    let meta = file.metadata().ok()?;
+    stamp_of(&file, &meta, meta.len())
 }
 
 fn run_checkpoint(files: &SessionFiles) -> Option<session::RunCheckpoint> {
@@ -598,7 +633,7 @@ fn end_now(
 }
 
 pub(crate) fn run_turn(
-    cfg: &TurnConfig,
+    mut cfg: TurnConfig,
     start: Start,
     cancel: &CancelToken,
     steer: Option<&Receiver<SteerMessage>>,
@@ -697,9 +732,23 @@ pub(crate) fn run_turn(
     }
     let last_saved = existing_bytes.unwrap_or_else(|| transcript::encode(&doc).into_bytes());
     let saved_len = doc.items.len();
-    let persisted_tail = load_edit_tail(&files);
-    let recovery = recovery_prefix(&files, &last_saved, persisted_tail.is_some(), &doc.items);
+    let persisted_tail = match load_edit_tail(&edit_tail_path(&files)) {
+        Ok(tail) => tail,
+        Err(error) => {
+            return end_now(
+                emit,
+                TurnStatus::Error,
+                format!(
+                    "{}: could not read pending transcript edits: {error}. The transcript was not changed.",
+                    edit_tail_path(&files).display()
+                ),
+                0,
+            );
+        }
+    };
+    let (recovery, accepted_current) = recovery_prefix(&files, &last_saved, persisted_tail.is_some(), &doc.items);
     let edited_pending = recovery.is_some();
+    let saved_tail = persisted_tail.as_ref().map(Vec::len);
     let edit_tail = persisted_tail.unwrap_or_default();
     let accepted_items = recovery.unwrap_or_default();
     let context_size = barehand_core::models::format_context_window(Some(context_window));
@@ -721,11 +770,19 @@ pub(crate) fn run_turn(
         state.turn_number = state.turn_number.max(recovered.turns);
     }
     state.turn_number = state.turn_number.max(transcript::last_meter_turn(&doc.items));
+    // A delegate supplies its first user message in the input file. Never infer a fresh
+    // start from missing counters alone: older sessions already have a wire prefix.
+    if cfg.style == ApiStyle::Responses && state.turn_number == 0 && state.turns == 0 {
+        let mut history = doc.items.iter().filter(|item| !transcript::is_message(item, "system"));
+        state.responses_developer_prefix = match history.next() {
+            None => true,
+            Some(first) => !new_user && transcript::is_message(first, "user") && history.next().is_none(),
+        };
+    }
     state.turn_number = state.turn_number.saturating_add(1);
-    let mut runtime_cfg = cfg.clone();
-    let new_user_audio = std::mem::take(&mut runtime_cfg.new_user_audio);
+    let new_user_audio = std::mem::take(&mut cfg.new_user_audio);
     let mut runtime = Runtime {
-        cfg: runtime_cfg,
+        cfg,
         files,
         doc,
         saved_file: TranscriptFile {
@@ -737,6 +794,8 @@ pub(crate) fn run_turn(
         edited_pending,
         edit_tail,
         accepted_items,
+        saved_tail,
+        accepted_current,
         estimated: None,
         last_bad_edit: None,
         state,
@@ -773,25 +832,7 @@ pub(crate) fn run_turn(
     let mut changed = injected || !existed;
     let mut pending_user = None;
     if let Start::NewUser { text, images } = start {
-        let mut image_names = Vec::with_capacity(images.len());
-        let mut audio_names = Vec::with_capacity(new_user_audio.len());
-        let images = images.into_iter().map(
-            |UserImage {
-                 file_name,
-                 data_uri,
-                 detail,
-             }| {
-                if !file_name.is_empty() {
-                    image_names.push(file_name);
-                }
-                transcript::image_part(data_uri, &detail)
-            },
-        );
-        let audios = new_user_audio.into_iter().map(|audio| {
-            audio_names.push(audio.file_name);
-            transcript::audio_part(audio.data_uri, &audio.format, &audio.name, audio.path.as_deref())
-        });
-        runtime.append_user_message(transcript::user_message_with_parts(&text, images.chain(audios)));
+        let (image_names, audio_names) = runtime.append_input(&text, images, new_user_audio);
         pending_user = Some((text, image_names, audio_names));
         changed = true;
     }
@@ -945,28 +986,17 @@ impl Runtime<'_> {
             // What the model receives: the person's text, then the host's attachment blocks (file
             // contents, fallback paths for media the model cannot take natively). The journal and
             // `UserSteer` carry only the original text plus the attachment names.
-            let mut model_text = message.text.clone();
-            if !message.attachments_text.trim().is_empty() {
-                if !model_text.trim().is_empty() {
-                    model_text.push_str("\n\n");
-                }
-                model_text.push_str(message.attachments_text.trim_end());
-            }
-            let mut image_names = Vec::with_capacity(message.images.len());
-            let images = message.images.into_iter().map(|image| {
-                if !image.file_name.is_empty() {
-                    image_names.push(image.file_name);
-                }
-                transcript::image_part(&image.data_uri, &image.detail)
-            });
-            let mut audio_names = Vec::with_capacity(message.audio.len());
-            let audios = message.audio.into_iter().map(|audio| {
-                if !audio.file_name.is_empty() {
-                    audio_names.push(audio.file_name);
-                }
-                transcript::audio_part(&audio.data_uri, &audio.format, &audio.name, audio.path.as_deref())
-            });
-            self.append_user_message(transcript::user_message_with_parts(&model_text, images.chain(audios)));
+            let attachments = message.attachments_text.trim_end();
+            let combined;
+            let model_text = if attachments.is_empty() {
+                message.text.as_str()
+            } else if message.text.is_empty() {
+                attachments
+            } else {
+                combined = format!("{}\n\n{attachments}", message.text);
+                &combined
+            };
+            let (image_names, audio_names) = self.append_input(model_text, message.images, message.audio);
             pending.push((message.id, message.text, image_names, audio_names, message.files));
         }
         if pending.is_empty() {
@@ -988,6 +1018,31 @@ impl Runtime<'_> {
         Ok(true)
     }
 
+    /// Move each data URI into its one transcript part. The journal needs only its filename.
+    fn append_input(
+        &mut self,
+        text: &str,
+        images: Vec<UserImage>,
+        audio: Vec<crate::UserAudio>,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut image_names = Vec::with_capacity(images.len());
+        let mut audio_names = Vec::with_capacity(audio.len());
+        let images = images.into_iter().map(|image| {
+            if !image.file_name.is_empty() {
+                image_names.push(image.file_name);
+            }
+            transcript::image_part(image.data_uri, &image.detail)
+        });
+        let audio = audio.into_iter().map(|clip| {
+            if !clip.file_name.is_empty() {
+                audio_names.push(clip.file_name);
+            }
+            transcript::audio_part(clip.data_uri, &clip.format, &clip.name, clip.path.as_deref())
+        });
+        self.append_user_message(transcript::user_message_with_parts(text, images.chain(audio)));
+        (image_names, audio_names)
+    }
+
     /// Write a message the person just sent (new or steered), with its attachments. While a
     /// provisional edit is waiting for the API, the message also joins the recovery tail so a
     /// rejected edit puts it back after the last accepted transcript.
@@ -1000,58 +1055,91 @@ impl Runtime<'_> {
         index
     }
 
-    /// Persist or clear the pending edit's recovery tail in `.state/`. Written even when the
-    /// tail is empty, because the file's presence is the durable `edited_pending` flag.
-    fn persist_edit_tail(&self) {
+    /// Even an empty array marks an edit as provisional. Keep the marker until
+    /// both the working transcript and the accepted baseline are durable.
+    fn persist_edit_tail(&mut self) {
+        if self.saved_tail == self.edited_pending.then_some(self.edit_tail.len()) {
+            return;
+        }
         let path = edit_tail_path(&self.files);
         if self.edited_pending {
-            let bytes = serde_json::to_vec(&self.edit_tail).unwrap_or_default();
-            let _ = barehand_core::paths::atomic_write(&path, &bytes);
+            let result = serde_json::to_vec(&self.edit_tail)
+                .map_err(std::io::Error::other)
+                .and_then(|bytes| barehand_core::paths::atomic_write(&path, &bytes));
+            match result {
+                Ok(()) => self.saved_tail = Some(self.edit_tail.len()),
+                Err(error) => self.notice(format!(
+                    "the pending transcript edit could not be saved to {}: {error}",
+                    path.display()
+                )),
+            }
+        } else if let Err(error) = std::fs::remove_file(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            self.notice(format!(
+                "the pending transcript edit marker could not be removed from {}: {error}",
+                path.display()
+            ));
         } else {
-            let _ = std::fs::remove_file(&path);
+            self.saved_tail = None;
         }
     }
 
-    /// Replace the transcript file with the current document. The rename is the durable commit;
-    /// the restore copy is kept beside it. A failure is reported, never swallowed.
+    fn save_accepted(&mut self) -> Result<(), String> {
+        if !self.accepted_current {
+            let to = accepted_transcript_path(&self.files);
+            barehand_core::paths::atomic_write(&to, &self.saved_file.bytes).map_err(|error| {
+                format!(
+                    "{}: the last accepted transcript could not be kept ({error})",
+                    to.display()
+                )
+            })?;
+            self.accepted_current = true;
+        }
+        Ok(())
+    }
+
+    /// A second edit can land while the provider is answering. Commit the bytes
+    /// that were sent, never replace the live file with that older snapshot.
+    fn accept_pending(&mut self) -> Result<(), String> {
+        if self.edited_pending {
+            self.save_accepted()?;
+            self.edited_pending = false;
+            self.accepted_items = Vec::new();
+            self.edit_tail = Vec::new();
+            self.persist_edit_tail();
+        }
+        Ok(())
+    }
+
     fn save(&mut self) -> Result<(), String> {
         let path = &self.cfg.transcript_path;
         let encoded = transcript::encode(&self.doc).into_bytes();
-
-        if self.transcript_holds(&encoded) {
-            self.persist_edit_tail();
-            self.saved_len = self.doc.items.len();
-            if !self.edited_pending {
-                let to = accepted_transcript_path(&self.files);
-                let _ = barehand_core::paths::atomic_write(&to, &encoded);
-            }
-            return Ok(());
+        let same = self.saved_file.bytes == encoded;
+        let write = !same
+            || self
+                .saved_file
+                .stamp
+                .is_none_or(|stamp| Some(stamp) != current_stamp(path));
+        if write {
+            barehand_core::paths::atomic_write(path, &encoded)
+                .map_err(|error| format!("{}: the transcript could not be saved: {error}", path.display()))?;
+            self.accepted_current &= same;
+            self.saved_file = TranscriptFile {
+                bytes: encoded,
+                stamp: current_stamp(path),
+            };
+            self.last_bad_edit = None;
         }
-        barehand_core::paths::atomic_write(path, &encoded)
-            .map_err(|error| format!("{}: the transcript could not be saved: {error}", path.display()))?;
-        // Never arm recovery with a message whose transcript write failed.
-        self.persist_edit_tail();
-        self.saved_file = TranscriptFile {
-            bytes: encoded,
-            stamp: current_stamp(path),
-        };
-        self.last_bad_edit = None;
         self.saved_len = self.doc.items.len();
-        // An accepted transcript is what a rejected edit restores; saving an edited transcript the
-        // API has not accepted yet must not overwrite that snapshot.
-        if !self.edited_pending {
-            let to = accepted_transcript_path(&self.files);
-            if let Err(error) = barehand_core::paths::atomic_write(&to, &self.saved_file.bytes) {
-                self.notice(format!(
-                    "{}: the last accepted transcript could not be kept ({error})",
-                    to.display()
-                ));
-            }
+        if !self.edited_pending
+            && let Err(error) = self.save_accepted()
+        {
+            self.notice(error);
+        } else {
+            self.persist_edit_tail();
         }
-
-        // The bytes are already on disk: the checkpoint needs no read-back, only the link. A
-        // link that cannot be made is reported; the transcript itself is already durable.
-        if !session::checkpoint_saved_transcript(&self.files) {
+        if write && !session::checkpoint_saved_transcript(&self.files) {
             self.notice(format!(
                 "{}: the restore copy of the transcript could not be kept",
                 self.files.last_good_transcript().display()
@@ -1064,16 +1152,6 @@ impl Runtime<'_> {
         if let Err(error) = save_run_state(&self.files, &self.state) {
             self.notice(format!("the run state could not be saved: {error}"));
         }
-    }
-
-    /// Whether the transcript on disk already holds exactly `encoded`: the saved stamp proves
-    /// nothing touched it since the last save, and the bytes prove that save wrote this document.
-    fn transcript_holds(&self, encoded: &[u8]) -> bool {
-        let path = &self.cfg.transcript_path;
-        self.saved_file
-            .stamp
-            .is_some_and(|stamp| Some(stamp) == current_stamp(path))
-            && self.saved_file.bytes == encoded
     }
 
     /// Try the context-full fallback on a copy of the transcript. An external edit that landed
@@ -1099,20 +1177,13 @@ impl Runtime<'_> {
         })
     }
 
-    /// Pick up a transcript someone else wrote. Returns whether the document changed.
-    ///
-    /// The file is this harness's own editable transcript: the model edits it with a PowerShell
-    /// command, and a person (or the GUI) replaces it atomically. Its identity, size and modification
-    /// time therefore identify its content: Windows stamps a modification from the wall clock and
-    /// never invents a time, so a write made after the save is stamped later than it; an atomic
-    /// replacement (the only way `save` or the GUI writes this file) brings a new file id besides.
-    /// A stamp equal to the saved one therefore means the file still holds the saved bytes, and a
-    /// read could only re-prove it.
+    /// Check identity as well as size and modification time: an editor can replace a transcript
+    /// with a same-length document in one clock tick.
     fn adopt_edits(&mut self) -> bool {
         self.adopt_edits_during(None)
     }
 
-    fn adopt_edits_during(&mut self, round: Option<(usize, &mut Vec<Value>)>) -> bool {
+    fn adopt_edits_during(&mut self, images_out: Option<&mut Vec<Value>>) -> bool {
         let path = &self.cfg.transcript_path;
         let current = current_stamp(path);
         if self.saved_file.stamp.is_some_and(|stamp| Some(stamp) == current) {
@@ -1138,8 +1209,8 @@ impl Runtime<'_> {
                 let items_before = self.doc.items.len();
                 let items_after = doc.items.len();
                 let bytes_before = self.saved_file.bytes.len();
-                let tokens_before = transcript::estimate_tokens(&self.doc.items);
-                let tokens_after = transcript::estimate_tokens(&doc.items);
+                let tokens_before = self.estimated_tokens();
+                let edited_estimate = transcript::token_estimate(&doc.items);
                 // The items added since the last save (or adopted edit) are the current turn's own
                 // output: an in-flight assistant message, completed tool calls with their results,
                 // or input the person sent meanwhile. A history rewrite on disk replaces only the
@@ -1150,7 +1221,7 @@ impl Runtime<'_> {
                 // after them; history rewrites still win. The reference prefix is what the file
                 // last held reduced to the current length, so a second edit before a save still
                 // takes only what was added after it.
-                let append_view = round.is_some()
+                let append_view = images_out.is_some()
                     && doc.items.len() > before
                     && doc.items[..before] == *old
                     && doc.items[before..].iter().all(image_message);
@@ -1162,7 +1233,7 @@ impl Runtime<'_> {
                     // conversation prefix reasoning was generated against. The in-memory items
                     // stay (the in-flight call is among them); the caller appends the images after
                     // the tool results.
-                    if let Some((_, images)) = round {
+                    if let Some(images) = images_out {
                         *images = doc.items.split_off(before);
                     }
                     if !self.edited_pending {
@@ -1175,36 +1246,38 @@ impl Runtime<'_> {
                     self.doc.bare = doc.bare;
                 } else {
                     let tail = self.doc.items.split_off(before);
-                    // Items already in `edit_tail` must not be duplicated when they also appear
-                    // in the unsaved `tail`; add only the leading untracked remainder of `tail`.
-                    let mut tracked = self.edit_tail.len();
-                    let mut remaining = tail.len();
-                    while remaining > 0 && tracked > 0 {
-                        if tail[remaining - 1] == self.edit_tail[tracked - 1] {
-                            remaining -= 1;
-                        }
-                        tracked -= 1;
-                    }
+                    // Skip the leading prefix of `tail` that is already at the end of `edit_tail`;
+                    // append only the remaining untracked suffix of `tail`.
+                    let overlap = (0..=tail.len().min(self.edit_tail.len()))
+                        .rev()
+                        .find(|&count| self.edit_tail[self.edit_tail.len() - count..] == tail[..count])
+                        .unwrap_or(0);
                     if !self.edited_pending {
                         self.accepted_items = std::mem::take(&mut self.doc.items);
-                        self.edit_tail = tail[..remaining].to_vec();
-                    } else if remaining > 0 {
-                        self.edit_tail.extend_from_slice(&tail[..remaining]);
+                        self.edit_tail.clear();
                     }
+                    self.edit_tail.extend_from_slice(&tail[overlap..]);
                     doc.items.extend(tail);
                     self.doc = doc;
+                    // Only the disk prefix was measured above. The unsaved tail
+                    // is charged on the next call. append_view keeps the old items
+                    // in place, so its earlier prefix estimate is still valid.
+                    self.estimated = Some((saved_after, edited_estimate));
                 }
                 self.saved_file = TranscriptFile { bytes, stamp };
                 self.saved_len = saved_after;
+                self.accepted_current = false;
+                if !self.edited_pending {
+                    self.saved_tail = None;
+                }
                 self.edited_pending = true;
                 self.persist_edit_tail();
-                self.forget_estimate();
                 self.last_bad_edit = None;
                 self.journal(JournalEvent::Edit {
                     items_before,
                     items_after,
                     tokens_before,
-                    tokens_after,
+                    tokens_after: edited_estimate.tokens(),
                     ts: now_unix(),
                 });
                 self.notice(format!(
@@ -1293,27 +1366,18 @@ impl Runtime<'_> {
         request.include_usage = true;
         request.parallel_tool_calls = true;
         request.prompt_cache_key = self.cfg.prompt_cache_key.clone();
+        // A connection can explicitly supply its own top-level instructions. Keep that
+        // override authoritative rather than adding a second set of instructions.
+        request.responses_developer_prefix = self.cfg.style == ApiStyle::Responses
+            && self.state.responses_developer_prefix
+            && !request.extra_body.iter().any(|(key, _)| key.trim() == "instructions");
         request.timeouts = self.cfg.timeouts;
-        // The request owns the items now; note what they measure so the meter does not walk them
-        // again once the model has replied.
-        self.estimated = Some((request.items.len(), transcript::estimate_tokens(&request.items)));
-        // Emitted here, before the transport is called: the started event is the one point a
-        // person (or a test) can act on the request that is about to go out.
-        (self.emit)(AgentEvent::TurnStarted {
-            model_call: self.state.turns.saturating_add(1),
-        });
         request
     }
 
     fn record_usage(&mut self, usage: &Usage) -> u32 {
         self.state.turns = self.state.turns.saturating_add(1);
-        self.state.input_tokens = self.state.input_tokens.saturating_add(usage.input_tokens);
-        self.state.cached_tokens = self.state.cached_tokens.saturating_add(usage.cached_tokens);
-        self.state.output_tokens = self.state.output_tokens.saturating_add(usage.output_tokens);
-        self.turn_uncached = self
-            .turn_uncached
-            .saturating_add(usage.input_tokens.saturating_sub(usage.cached_tokens));
-        self.turn_output = self.turn_output.saturating_add(usage.output_tokens);
+        self.accumulate_usage(usage);
         let call = self.state.turns;
         self.journal(JournalEvent::Step {
             model: Some(self.cfg.model.clone()),
@@ -1331,7 +1395,7 @@ impl Runtime<'_> {
         call
     }
 
-    fn record_keepalive_usage(&mut self, usage: &Usage) {
+    fn accumulate_usage(&mut self, usage: &Usage) {
         self.state.input_tokens = self.state.input_tokens.saturating_add(usage.input_tokens);
         self.state.cached_tokens = self.state.cached_tokens.saturating_add(usage.cached_tokens);
         self.state.output_tokens = self.state.output_tokens.saturating_add(usage.output_tokens);
@@ -1367,7 +1431,8 @@ impl Runtime<'_> {
         // without cancelling the turn; joining it releases its potentially huge request promptly.
         let cancel = self.cancel.child_token();
         let worker_cancel = cancel.clone();
-        let mut due = *started + Duration::from_secs(interval);
+        let interval = Duration::from_secs(interval);
+        let mut due = started.checked_add(interval)?;
         // Aggregate in constant space even when a configured command refreshes thousands of times.
         let usage = Arc::new(Mutex::new(None::<Usage>));
         let worker_usage = Arc::clone(&usage);
@@ -1395,7 +1460,7 @@ impl Runtime<'_> {
                             total.reasoning_tokens = total.reasoning_tokens.saturating_add(usage.reasoning_tokens);
                             sent = sent.saturating_add(1);
                             failures = 0;
-                            if usage.cached_tokens.saturating_mul(2) < usage.input_tokens {
+                            if usage.cached_tokens < usage.input_tokens.div_ceil(2) {
                                 misses = misses.saturating_add(1);
                                 if misses >= 2 {
                                     break;
@@ -1403,14 +1468,14 @@ impl Runtime<'_> {
                             } else {
                                 misses = 0;
                             }
-                            due = Instant::now() + Duration::from_secs(interval);
+                            let Some(next) = Instant::now().checked_add(interval) else {
+                                break;
+                            };
+                            due = next;
                         }
                         Err(error) => {
                             failures = failures.saturating_add(1);
-                            if matches!(error.status, Some(400 | 404 | 422))
-                                || error.kind == ProviderErrorKind::Cancelled
-                                || failures >= 2
-                            {
+                            if !error.is_retryable() || failures >= 2 {
                                 break;
                             }
                             due = Instant::now() + Duration::from_secs(15);
@@ -1432,7 +1497,7 @@ impl Runtime<'_> {
         keepalive.stop();
         let usage = keepalive.usage.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(usage) = usage {
-            self.record_keepalive_usage(&usage);
+            self.accumulate_usage(&usage);
             if let Some((_, started, _)) = self.last_cache_request.as_mut() {
                 *started = Instant::now();
             }
@@ -1440,19 +1505,14 @@ impl Runtime<'_> {
         }
     }
 
-    /// The context estimate for the current document: the one noted when a request carried it, plus
-    /// only the items appended since. Every item contributes its own charge, so an unchanged prefix
-    /// keeps its total; a different length or a replaced document simply walks the whole list again.
+    /// Extend only a known unchanged prefix. Keep unrounded charges across calls:
+    /// rounding each tool batch separately would gradually overcount the context.
     fn estimated_tokens(&mut self) -> u64 {
         let length = self.doc.items.len();
-        let tokens = match self.estimated {
-            Some((seen, tokens)) if seen <= length => {
-                transcript::estimate_tokens(&self.doc.items[seen..]).saturating_add(tokens)
-            }
-            _ => transcript::estimate_tokens(&self.doc.items),
-        };
-        self.estimated = Some((length, tokens));
-        tokens
+        let (seen, prefix) = self.estimated.filter(|(seen, _)| *seen <= length).unwrap_or_default();
+        let estimate = prefix + transcript::token_estimate(&self.doc.items[seen..]);
+        self.estimated = Some((length, estimate));
+        estimate.tokens()
     }
 
     /// Forget what was noted about the document; the next meter walks it whole.
@@ -1549,7 +1609,7 @@ impl Runtime<'_> {
                 self.persistent_deadline = Some(barehand_core::time::now_secs().saturating_add(86_400));
             }
             let instructions = persistent_developer_text();
-            changed |= sync_developer_block(&mut self.doc.items, &instructions);
+            changed |= sync_developer_block(&mut self.doc.items, &instructions, true);
             let deadline = format!(
                 "<developer_instructions>\n{DEADLINE_NOTE_PREFIX}{}.\n</developer_instructions>",
                 utc_stamp(
@@ -1557,12 +1617,12 @@ impl Runtime<'_> {
                         .unwrap_or_else(|| { barehand_core::time::now_secs().saturating_add(86_400) })
                 )
             );
-            changed |= sync_developer_block(&mut self.doc.items, &deadline);
+            changed |= sync_developer_block(&mut self.doc.items, &deadline, true);
         } else {
             self.persistent_deadline = None;
             self.persistent_turn = None;
-            changed |= retire_developer_block(&mut self.doc.items, PERSISTENT_OFF_NOTE);
-            changed |= retire_developer_block(&mut self.doc.items, DEADLINE_OFF_NOTE);
+            changed |= sync_developer_block(&mut self.doc.items, PERSISTENT_OFF_NOTE, false);
+            changed |= sync_developer_block(&mut self.doc.items, DEADLINE_OFF_NOTE, false);
         }
         if changed {
             self.forget_estimate();
@@ -1662,7 +1722,7 @@ impl Runtime<'_> {
             // The previous cache prefix is no longer useful once another model call starts.
             self.last_cache_request = None;
             let mut request = self.request();
-            let prepared = match PreparedCompletion::new(&request, self.cancel) {
+            let mut prepared = match PreparedCompletion::new(&request, self.cancel) {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     self.doc.items = std::mem::take(&mut request.items);
@@ -1702,6 +1762,17 @@ impl Runtime<'_> {
                     Err(error) => {
                         if self.cancel.is_cancelled() || error.kind == ProviderErrorKind::Cancelled {
                             break Err(None);
+                        }
+                        // A rejected wire shape isn't a failed turn or a transcript edit. Re-encode
+                        // once, before output only, without changing the prompt or retry budgets.
+                        if request.responses_developer_prefix && !produced_output && error.rejects_developer_prefix() {
+                            self.state.responses_developer_prefix = false;
+                            request.responses_developer_prefix = false;
+                            prepared = match PreparedCompletion::new(&request, self.cancel) {
+                                Ok(legacy) => legacy,
+                                Err(error) => break Err(Some(error)),
+                            };
+                            continue;
                         }
                         // One decision: how long to wait, and whether this failure has a budget
                         // for that wait. Connection failures on a remote endpoint wait without a
@@ -1787,6 +1858,7 @@ impl Runtime<'_> {
                     && self.cfg.cache_keepalive_s > 0
                     && self.cache_keepalive_limit() > 0
                     && completion.usage.input_tokens >= 1_024
+                    && completion.finish == FinishReason::ToolCalls
                     && !completion.tool_calls.is_empty()
             });
             let cache_request = if keep_cache {
@@ -1808,13 +1880,8 @@ impl Runtime<'_> {
             drop(request);
             let completion = match completion {
                 Ok(completion) => {
-                    // The API accepted the transcript this request carried: it is now the copy a
-                    // later rejected edit restores, and any provisional-edit state is over.
-                    if self.edited_pending {
-                        self.accepted_items = Vec::new();
-                        self.edited_pending = false;
-                        self.edit_tail.clear();
-                        self.persist_edit_tail();
+                    if let Err(error) = self.accept_pending() {
+                        return self.finish_error(TurnStatus::Error, error, self.state.turns - start_turns);
                     }
                     completion
                 }
@@ -1824,7 +1891,10 @@ impl Runtime<'_> {
                     // what was added since: new messages with their attachments, shared context
                     // and completed tool calls with their results. Context-full is left to the
                     // normal handling; only a genuine transcript rejection triggers recovery.
-                    if self.edited_pending && is_transcript_edit_rejection(&error) && self.restore_rejected_edit(&error)
+                    if !produced_output
+                        && self.edited_pending
+                        && is_transcript_edit_rejection(&error)
+                        && self.restore_rejected_edit(&error)
                     {
                         continue;
                     }
@@ -1852,6 +1922,27 @@ impl Runtime<'_> {
                     self.state.turns - start_turns,
                 );
             }
+            // A syntactically valid prefix does not prove that the provider
+            // finished the batch. Never run tools from a token-limited reply.
+            if completion.finish == FinishReason::Length && !completion.tool_calls.is_empty() {
+                self.record_usage(&completion.usage);
+                return self.finish_error(
+                    TurnStatus::Error,
+                    "the model hit the output-token limit during tool calls; no tools were run".into(),
+                    self.state.turns - start_turns,
+                );
+            }
+            if completion.tool_calls.len() > 1 {
+                let mut ids = std::collections::HashSet::with_capacity(completion.tool_calls.len());
+                if completion.tool_calls.iter().any(|call| !ids.insert(call.id.as_str())) {
+                    self.record_usage(&completion.usage);
+                    return self.finish_error(
+                        TurnStatus::Error,
+                        "the provider returned duplicate tool call ids; no tools were run".into(),
+                        self.state.turns - start_turns,
+                    );
+                }
+            }
             // An `incomplete` terminal other than a token limit or safety stop ends the turn
             // here: it is a real failure with a named reason, never a silent retry loop and never
             // a half-reply treated as the final answer.
@@ -1872,11 +1963,13 @@ impl Runtime<'_> {
                 );
             }
 
-            for (text, summary) in [(&completion.reasoning, false), (&completion.reasoning_summary, true)] {
+            let has_reasoning = !completion.reasoning.is_empty() || !completion.reasoning_summary.is_empty();
+            for (text, summary) in [(completion.reasoning, false), (completion.reasoning_summary, true)] {
                 if !text.trim().is_empty() {
                     self.journal(JournalEvent::Reasoning {
-                        text: text.clone(),
+                        text,
                         summary,
+                        phases: summary.then_some(completion.summary_phases),
                         ts: now_unix(),
                     });
                 }
@@ -1889,7 +1982,7 @@ impl Runtime<'_> {
                 self.record_usage(&completion.usage);
                 // The empty-answer guard must not bypass the provider's no-replay policy.
                 // Reasoning/summary-only calls have output even without a final answer.
-                if produced_output || !completion.reasoning.is_empty() || !completion.reasoning_summary.is_empty() {
+                if produced_output || has_reasoning {
                     return self.finish_error(
                         TurnStatus::Error,
                         "the model returned output but no assistant answer or tool calls; not retrying to avoid replaying it".into(),
@@ -1926,7 +2019,6 @@ impl Runtime<'_> {
             }
             let model_call = self.state.turns;
             let no_tools = completion.tool_calls.is_empty();
-            let round_start = self.doc.items.len();
             let assistant_added = !completion.text.is_empty();
             if assistant_added {
                 let item = transcript::assistant_message(&completion.text);
@@ -1996,7 +2088,7 @@ impl Runtime<'_> {
 
             self.last_cache_request = None;
             let mut images = Vec::new();
-            self.adopt_edits_during(Some((round_start, &mut images)));
+            self.adopt_edits_during(Some(&mut images));
             let results_at = self.doc.items.len();
             append_tool_results(&mut self.doc.items, &completion.tool_calls, &runs);
             // Tool results are paired with their calls and belong to the current turn, even when
@@ -2027,11 +2119,18 @@ impl Runtime<'_> {
         if self.accepted_items.is_empty() {
             return false;
         }
+        // The rejection applies to the request we sent, not to a newer edit. This path is
+        // rare and destructive: compare bytes even on filesystems with coarse timestamps.
+        if !std::fs::read(&self.cfg.transcript_path).is_ok_and(|current| current == self.saved_file.bytes) {
+            self.notice("The transcript changed or became unavailable during the request. Review it before retrying; no recovery was written.".into());
+            return false;
+        }
         // The error message is already sanitized and capped by the provider layer; keep the
         // note short anyway so a long body never crowds the context.
         let detail = truncate_middle(&error.message, 1500, "");
         let note = format!(
-            "[harness] the API rejected your edited transcript (HTTP {}); the last accepted transcript was restored. Error: {detail}",
+            "{} The API rejected your edited transcript (HTTP {}); the last accepted transcript was restored. Error: {detail}",
+            transcript::NOTE_PREFIX,
             error.status.unwrap_or(400)
         );
         let mut items = std::mem::take(&mut self.accepted_items);
@@ -2039,12 +2138,9 @@ impl Runtime<'_> {
         items.push(transcript::developer_note(&note));
         self.doc.items = items;
         self.edited_pending = false;
-        self.persist_edit_tail();
         self.forget_estimate();
         self.journal(JournalEvent::Note {
-            text: format!(
-                "the API rejected the edited transcript; the last accepted transcript was restored: {detail}"
-            ),
+            text: note,
             ts: now_unix(),
         });
         if let Err(save_error) = self.save() {
@@ -2056,6 +2152,11 @@ impl Runtime<'_> {
     fn finish_provider_error(&mut self, error: ProviderError, model_calls: u32) -> TurnOutcome {
         match error.kind {
             ProviderErrorKind::Cancelled => self.finish_interrupted(model_calls),
+            ProviderErrorKind::PayloadTooLarge => self.finish_error(
+                TurnStatus::Error,
+                format!("The request exceeds the provider's size limit. Earlier images count too. Try fewer or smaller attachments, or start a new conversation. {error}"),
+                model_calls,
+            ),
             ProviderErrorKind::ContextLength => {
                 let label = barehand_core::models::format_context_window(self.cfg.context_window);
                 self.finish_error(
@@ -2090,7 +2191,13 @@ impl Runtime<'_> {
             args: args_value.clone(),
         });
 
-        let run = if call.name == "shell" {
+        let run = if self.cancel.is_cancelled() {
+            ToolRun {
+                cancelled: true,
+                killed: true,
+                ..ToolRun::error("[stopped]".into())
+            }
+        } else if call.name == "shell" {
             // The first shell command of a session is the latest harmless point to wait for the
             // background checkpoint; later turns already hold theirs synchronously.
             if self.snapshots.is_none() && self.first_turn_checkpoint.is_some() {
@@ -2102,6 +2209,11 @@ impl Runtime<'_> {
             // itself: no shell, no hooks, no files. A transcript already holding an earlier
             // persistent turn may still ask for it after the person switches to a normal effort.
             self.run_clock_tool(function, &args_value)
+        } else if !args_value.is_object() {
+            ToolRun::error(format!(
+                "{}: arguments are not a valid JSON object; nothing was run",
+                call.name
+            ))
         } else if let Some(custom) = &self.cfg.custom_tool {
             let started = std::time::Instant::now();
             let keepalive = self.begin_cache_keepalive();
@@ -2225,8 +2337,7 @@ impl Runtime<'_> {
                 ));
             }
         };
-        let prefix = format!("$ {command}\n");
-        if let Err(error) = file.write_all(prefix.as_bytes()) {
+        if let Err(error) = writeln!(file, "$ {command}") {
             return ToolRun::error(format!("shell: could not write the output file: {error}"));
         }
 
@@ -2243,6 +2354,7 @@ impl Runtime<'_> {
         let call_id = call_id.to_owned();
         let emit = &mut *self.emit;
         let mut utf8 = Utf8Stream::new();
+        let mut preview = OutputPreview::default();
         let mut write_error: Option<String> = None;
         let started = Instant::now();
         let mut on_chunk = |chunk: &[u8]| {
@@ -2253,6 +2365,7 @@ impl Runtime<'_> {
             }
             let text = utf8.push(chunk);
             if !text.is_empty() {
+                preview.push(&text);
                 (emit)(AgentEvent::ToolOutput {
                     id: call_id.clone(),
                     text,
@@ -2260,11 +2373,13 @@ impl Runtime<'_> {
             }
         };
         let outcome = match self.cfg.shared_shell.as_ref() {
-            Some(shared) => shared.run(command, self.cancel, &mut on_chunk),
-            None => barehand_shell::execute(&request, &mut on_chunk),
+            _ if self.cancel.is_cancelled() => Err(ShellError::Cancelled),
+            Some(shared) if shared.prepare() => shared.run(command, self.cancel, &mut on_chunk),
+            _ => barehand_shell::execute(&request, &mut on_chunk),
         };
         let tail = utf8.finish();
         if !tail.is_empty() {
+            preview.push(&tail);
             (emit)(AgentEvent::ToolOutput {
                 id: call_id,
                 text: tail,
@@ -2295,17 +2410,13 @@ impl Runtime<'_> {
                 output_path: Some(relative),
             },
             Ok(result) => {
-                let mut text = match read_output(&path, prefix.as_bytes()) {
-                    Ok(value) => value,
-                    Err(error) => format!("[shell: the command's output could not be read: {error}]"),
-                };
+                let mut text = preview.finish(&relative);
+                text.truncate(text.trim_end_matches(['\n', '\r']).len());
                 if let Some(error) = write_error {
                     text.push_str(&format!(
                         "\n[shell: the output file could not be written completely: {error}]"
                     ));
                 }
-                let text = truncate_middle(&text, TOOL_OUTPUT_MAX_CHARS, &relative);
-                let cleaned = text.trim_end_matches(['\n', '\r']).to_owned();
                 let status = if result.killed {
                     "[stopped]".into()
                 } else if let Some(code) = result.exit_code {
@@ -2313,13 +2424,12 @@ impl Runtime<'_> {
                 } else {
                     format!("[exit unknown, {:.1}s]", result.duration.as_secs_f64())
                 };
-                let combined = if cleaned.is_empty() {
-                    status
-                } else {
-                    format!("{cleaned}\n{status}")
-                };
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&status);
                 ToolRun {
-                    result: combined,
+                    result: text,
                     exit_code: if result.killed { None } else { result.exit_code },
                     killed: result.killed,
                     cancelled: result.cancelled,
@@ -2352,7 +2462,7 @@ fn check_description(args: &Value) -> Result<(), String> {
 /// trigger a recovery.
 fn is_transcript_edit_rejection(error: &ProviderError) -> bool {
     match error.status {
-        Some(400) => true,
+        Some(400) => error.kind == ProviderErrorKind::InvalidRequest,
         Some(422) => {
             if error.kind != ProviderErrorKind::InvalidRequest {
                 return false;
@@ -2438,39 +2548,61 @@ fn append_tool_results(items: &mut Vec<Value>, calls: &[ToolCall], runs: &[ToolR
     }
 }
 
-fn read_output(path: &Path, prefix: &[u8]) -> std::io::Result<String> {
-    let size = std::fs::metadata(path)?.len();
-    if size <= TOOL_OUTPUT_CAP_BYTES {
-        let mut bytes = std::fs::read(path)?;
-        if bytes.starts_with(prefix) {
-            bytes.drain(..prefix.len());
+/// The durable log receives the original bytes. The model gets a bounded
+/// preview of the same decoded stream as the UI, without reopening the log,
+/// rereading the command prefix or cutting UTF-8 at arbitrary byte offsets.
+#[derive(Default)]
+struct OutputPreview {
+    text: String,
+    omitted: usize,
+    started: bool,
+}
+
+impl OutputPreview {
+    fn push(&mut self, mut text: &str) {
+        if !self.started && !text.is_empty() {
+            self.started = true;
+            text = text.strip_prefix('\u{feff}').unwrap_or(text);
         }
-        return Ok(barehand_shell::decode_output(&bytes));
+        // Compact in batches, not on every packet beyond the limit. Even in
+        // all-four-byte UTF-8 this frees at least one full batch each time.
+        const BATCH: usize = 4 * TOOL_OUTPUT_MAX_CHARS;
+        while !text.is_empty() {
+            let (part, rest) = text.split_at(text.floor_char_boundary(BATCH));
+            self.text.push_str(part);
+            if self.text.len() >= 2 * BATCH {
+                let middle = omitted_range(&self.text, TOOL_OUTPUT_MAX_CHARS);
+                self.omitted += self.text[middle.clone()].chars().count();
+                self.text.replace_range(middle, "");
+            }
+            text = rest;
+        }
     }
-    let mut file = std::fs::File::open(path)?;
-    let mut head = vec![0u8; TOOL_OUTPUT_HALF_BYTES as usize];
-    file.read_exact(&mut head)?;
-    if head.starts_with(prefix) {
-        head.drain(..prefix.len());
+
+    fn finish(self, output_path: &str) -> String {
+        truncated(self.text, TOOL_OUTPUT_MAX_CHARS, output_path, self.omitted)
     }
-    file.seek(SeekFrom::End(-(TOOL_OUTPUT_HALF_BYTES as i64)))?;
-    let mut tail = vec![0u8; TOOL_OUTPUT_HALF_BYTES as usize];
-    file.read_exact(&mut tail)?;
-    let omitted = size.saturating_sub(TOOL_OUTPUT_HALF_BYTES * 2);
-    let mut text = barehand_shell::decode_output(&head);
-    text.push_str(&format!(
-        "\n…[{omitted} bytes omitted here; full output: {}]…\n",
-        path.display()
-    ));
-    text.push_str(&barehand_shell::decode_output(&tail));
-    Ok(text)
 }
 
 fn truncate_middle(text: &str, max_chars: usize, output_path: &str) -> String {
-    let count = text.chars().count();
-    if count <= max_chars {
-        return text.to_owned();
+    truncated(text.to_owned(), max_chars, output_path, 0)
+}
+
+fn truncated(mut text: String, max_chars: usize, output_path: &str, omitted: usize) -> String {
+    let count = text.chars().count() + omitted;
+    if count > max_chars {
+        let middle = omitted_range(&text, max_chars);
+        let notice = format!(
+            "\n…[{} characters omitted here; full output: {output_path}]…\n",
+            count - max_chars
+        );
+        text.replace_range(middle, &notice);
+        text.shrink_to_fit();
     }
+    text
+}
+
+fn omitted_range(text: &str, max_chars: usize) -> std::ops::Range<usize> {
     let head_count = max_chars / 2;
     let tail_count = max_chars.saturating_sub(head_count);
     let head_end = text.char_indices().nth(head_count).map_or(text.len(), |(i, _)| i);
@@ -2479,14 +2611,7 @@ fn truncate_middle(text: &str, max_chars: usize, output_path: &str) -> String {
     } else {
         text.char_indices().rev().nth(tail_count - 1).map_or(0, |(i, _)| i)
     };
-    let head = &text[..head_end];
-    let tail = &text[tail_start..];
-    let notice = format!(
-        "\n…[{} characters omitted here; full output: {}]…\n",
-        count.saturating_sub(head_count + tail_count),
-        output_path
-    );
-    format!("{head}{notice}{tail}")
+    head_end..tail_start
 }
 
 #[cfg(test)]
@@ -2523,6 +2648,8 @@ mod tests {
             edited_pending: false,
             edit_tail: Vec::new(),
             accepted_items: doc.items.clone(),
+            saved_tail: None,
+            accepted_current: false,
             estimated: None,
             doc,
             last_bad_edit: None,
@@ -2542,6 +2669,55 @@ mod tests {
             turn_output: 0,
             journal_file: None,
         }
+    }
+
+    #[test]
+    fn meter_rounds_once_across_batches_and_replaces_same_length_edited_prefixes() {
+        let (dir, files) = temporary_session();
+        let (transport, _) = scripted(Vec::<String>::new());
+        let cfg = config(&dir, transport);
+        let cancel = CancelToken::new();
+        let mut ignore = |_| {};
+        let doc = TranscriptDocument::new(Vec::new());
+        let mut runtime = runtime_on_saved_transcript(&cfg, &files, &doc, &cancel, &mut ignore);
+        for _ in 0..50 {
+            runtime.doc.items.push(transcript::user_message("新", &[]));
+            assert_eq!(
+                runtime.estimated_tokens(),
+                transcript::estimate_tokens(&runtime.doc.items)
+            );
+        }
+        runtime.save().unwrap();
+        let mut edited = transcript::load(&cfg.transcript_path).unwrap();
+        edited.items[0] = transcript::user_message(&"🌎".repeat(125), &[]);
+        transcript::save(&cfg.transcript_path, &edited).unwrap();
+        runtime.doc.items.push(transcript::assistant_message("tail"));
+        assert!(runtime.adopt_edits());
+        assert_eq!(
+            runtime.estimated_tokens(),
+            transcript::estimate_tokens(&runtime.doc.items)
+        );
+        assert_eq!(runtime.doc.items.len(), 51);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn managed_notes_deduplicate_without_disturbing_interleaved_history() {
+        let mut items = vec![
+            transcript::system_message("sys"),
+            transcript::developer_note(DEADLINE_OFF_NOTE),
+        ];
+        for _ in 0..10_000 {
+            items.push(transcript::developer_note(DEADLINE_OFF_NOTE));
+            items.push(transcript::user_message("session", &[]));
+        }
+        assert!(sync_developer_block(&mut items, PERSISTENT_OFF_NOTE, true));
+        assert!(sync_developer_block(&mut items, DEADLINE_OFF_NOTE, false));
+        assert!(!sync_developer_block(&mut items, DEADLINE_OFF_NOTE, false));
+        assert_eq!(items[1], transcript::developer_note(PERSISTENT_OFF_NOTE));
+        assert_eq!(items[2], transcript::developer_note(DEADLINE_OFF_NOTE));
+        assert_eq!(items.len(), 10_003);
+        assert!(items[3..].iter().all(|item| transcript::is_message(item, "user")));
     }
 
     #[test]
@@ -2602,6 +2778,27 @@ mod tests {
         let mut stream = Utf8Stream::new();
         assert_eq!(stream.push(&bytes), String::from_utf8_lossy(&bytes));
         assert!(stream.pending.is_empty());
+    }
+
+    #[test]
+    fn streamed_preview_is_bounded_and_matches_the_whole_decoded_output() {
+        let source = format!("\u{feff}head{}\u{feff}tail", "a🦀本é".repeat(510_000));
+        let expected = truncate_middle(&source['\u{feff}'.len_utf8()..], TOOL_OUTPUT_MAX_CHARS, "out.txt");
+        for chunk_size in [511, 64 * 1024, source.len()] {
+            let mut utf8 = Utf8Stream::new();
+            let mut preview = OutputPreview::default();
+            for chunk in source.as_bytes().chunks(chunk_size) {
+                preview.push(&utf8.push(chunk));
+                assert!(preview.text.len() < 8 * TOOL_OUTPUT_MAX_CHARS);
+            }
+            preview.push(&utf8.finish());
+            assert_eq!(preview.finish("out.txt"), expected);
+        }
+        let mut preview = OutputPreview::default();
+        for part in ["", "\u{feff}", "\u{feff}hi", "\n"] {
+            preview.push(part);
+        }
+        assert_eq!(preview.finish("out.txt"), "\u{feff}hi\n");
     }
 
     #[test]
@@ -3591,6 +3788,79 @@ mod tests {
     }
 
     #[test]
+    fn unsafe_tool_batches_are_metered_but_never_dispatched_or_saved() {
+        for batch in [
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"t","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":"length"}],"usage":{"prompt_tokens":17,"completion_tokens":7}}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"t","function":{"name":"lookup","arguments":"{}"}},{"index":1,"id":"t","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"completion_tokens":7}}"#,
+        ] {
+            let (dir, files) = temporary_session();
+            let response = sse_chunks(&[batch, "[DONE]"]);
+            let transport = Arc::new(FakeTransport {
+                responses: Mutex::new(vec![response]),
+                calls: AtomicUsize::new(0),
+            });
+            let mut cfg = config(&dir, transport.clone());
+            cfg.custom_tool = Some(Arc::new(|_, _| panic!("unexpected tool execution")));
+            let outcome = crate::run_turn(
+                &cfg,
+                Start::NewUser {
+                    text: "test".into(),
+                    images: vec![],
+                },
+                &CancelToken::new(),
+                &mut |event| assert!(!matches!(event, AgentEvent::ToolCall { .. })),
+            );
+            assert_eq!(outcome.status, TurnStatus::Error);
+            assert_eq!(outcome.model_calls, 1);
+            assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(load_run_state(&files).unwrap().output_tokens, 7);
+            let doc = transcript::load(&cfg.transcript_path).unwrap();
+            assert!(!doc.items.iter().any(|item| item.get("call_id").is_some()));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn cancellation_during_tool_notification_stops_before_custom_dispatch() {
+        let (dir, _) = temporary_session();
+        let transport = Arc::new(FakeTransport {
+            responses: Mutex::new(vec![chat_tool_call("a", "lookup", json!({}))]),
+            calls: AtomicUsize::new(0),
+        });
+        let mut cfg = config(&dir, transport);
+        cfg.custom_tool = Some(Arc::new(|_, _| panic!("dispatch after cancellation")));
+        let cancel = CancelToken::new();
+        let outcome = crate::run_turn(
+            &cfg,
+            Start::NewUser {
+                text: "test".into(),
+                images: vec![],
+            },
+            &cancel,
+            &mut |event| {
+                if matches!(event, AgentEvent::ToolCall { .. }) {
+                    cancel.cancel();
+                }
+            },
+        );
+        assert_eq!(outcome.status, TurnStatus::Interrupted);
+        let doc = transcript::load(&cfg.transcript_path).unwrap();
+        assert_eq!(doc.items.last().unwrap()["output"], TOOL_RESULT_PLACEHOLDER);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn context_and_policy_http_400_errors_do_not_undo_an_edit() {
+        for kind in [ProviderErrorKind::ContextLength, ProviderErrorKind::Refusal] {
+            let error = ProviderError::new(kind, "not an edit failure").with_status(400);
+            assert!(!is_transcript_edit_rejection(&error));
+        }
+        assert!(is_transcript_edit_rejection(
+            &ProviderError::new(ProviderErrorKind::InvalidRequest, "bad input").with_status(400)
+        ));
+    }
+
+    #[test]
     fn a_retryable_error_is_retried_and_partial_output_belongs_to_the_failed_attempt() {
         let (dir, _files) = temporary_session();
         let transport = Arc::new(FakeTransport {
@@ -3625,6 +3895,13 @@ mod tests {
         assert_eq!(outcome.final_text, "ok");
         assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
         assert_eq!(setups.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, AgentEvent::TurnStarted { .. }))
+                .count(),
+            1
+        );
         assert!(events.iter().any(|e| matches!(e, AgentEvent::Retrying { .. })));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4773,6 +5050,8 @@ mod tests {
             edited_pending: false,
             edit_tail: Vec::new(),
             accepted_items: doc.items.clone(),
+            saved_tail: None,
+            accepted_current: true,
             doc,
             saved_file: TranscriptFile {
                 bytes: last_saved,
@@ -4941,14 +5220,25 @@ mod tests {
         let reasoning: Vec<_> = rows
             .iter()
             .filter_map(|event| {
-                if let JournalEvent::Reasoning { text, summary, .. } = event {
-                    Some((text.as_str(), *summary))
+                if let JournalEvent::Reasoning {
+                    text, summary, phases, ..
+                } = event
+                {
+                    Some((text.as_str(), *summary, *phases))
                 } else {
                     None
                 }
             })
             .collect();
-        assert_eq!(reasoning, [("Raw fixture", false), ("Public fixture", true)]);
+        assert_eq!(
+            reasoning,
+            [("Raw fixture", false, None), ("Public fixture", true, Some(1))]
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::ReasoningSummaryDelta { phases: 1, .. }))
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -4984,7 +5274,7 @@ mod tests {
         });
         let mut retries = 0;
         let outcome = crate::run_turn(
-            &config(&dir, transport.clone()),
+            config(&dir, transport.clone()),
             Start::NewUser {
                 text: "test".into(),
                 images: Vec::new(),
@@ -5921,7 +6211,7 @@ mod tests {
     /// A shared response queue for a transport that outlives one turn of a session.
     type Script = Arc<std::sync::Mutex<std::collections::VecDeque<String>>>;
 
-    /// Records every request body and plays the next scripted reply. A scripted `"BOOM <code>"`
+    /// Records every request body and plays the next scripted reply. A scripted `"BOOM <code> [message]"`
     /// is an HTTP error with that status; anything else is an SSE response body. The queue is
     /// shared, so a later turn of the same session can be scripted before it starts.
     struct ScriptedTransport {
@@ -5946,9 +6236,13 @@ mod tests {
             self.requests.lock().unwrap().push(body);
             let next = self.queue.lock().unwrap().pop_front().unwrap_or_default();
             if let Some(rest) = next.strip_prefix("BOOM ") {
-                let status: u16 = rest.trim().parse().unwrap_or(500);
+                let (status, message) = rest
+                    .trim()
+                    .split_once(' ')
+                    .unwrap_or((rest.trim(), "synthetic failure"));
+                let status: u16 = status.parse().unwrap_or(500);
                 sink.on_head(status, &[("content-type".into(), "application/json".into())])?;
-                sink.on_data(br#"{"error":{"message":"synthetic failure"}}"#)?;
+                sink.on_data(json!({"error":{"message":message}}).to_string().as_bytes())?;
                 return sink.on_end();
             }
             if next.is_empty() {
@@ -5977,6 +6271,141 @@ mod tests {
         fn bodies(&self) -> Vec<Value> {
             self.requests.lock().unwrap().clone()
         }
+    }
+
+    #[test]
+    fn responses_layout_survives_resume_and_only_falls_back_on_an_explicit_rejection() {
+        for reject in [false, true] {
+            let (dir, files) = temporary_session();
+            let mut script = vec![responses_completed("first"), responses_completed("second")];
+            if reject {
+                script.insert(0, "BOOM 400 Instructions are required".into());
+            }
+            let (transport, _) = scripted(script);
+            let mut cfg = config(&dir, transport.clone());
+            cfg.style = ApiStyle::Responses;
+            cfg.request_max_retries = Some(0);
+            cfg.stream_max_retries = Some(0);
+            let prompt = prompt_for(&cfg);
+            for text in ["one", "two"] {
+                let result = crate::run_turn(
+                    &cfg,
+                    Start::NewUser {
+                        text: text.into(),
+                        images: vec![],
+                    },
+                    &CancelToken::new(),
+                    &mut |_| {},
+                );
+                assert_eq!(result.status, TurnStatus::Replied, "{}", result.summary);
+                assert_eq!(result.model_calls, 1);
+                assert_eq!(load_run_state(&files).unwrap().responses_developer_prefix, !reject);
+            }
+            let bodies = transport.bodies();
+            assert_eq!(bodies.len(), 2 + usize::from(reject));
+            for (n, body) in bodies.iter().enumerate() {
+                if n == 0 || !reject {
+                    assert!(body.get("instructions").is_none());
+                    assert_eq!(body["input"][0]["role"], "developer");
+                    assert_eq!(body["input"][0]["content"][0]["text"], prompt);
+                    assert_eq!(body["input"][1]["role"], "user");
+                } else {
+                    assert_eq!(body["instructions"], prompt);
+                    assert_eq!(body["input"][0]["role"], "user");
+                }
+            }
+            let doc = transcript::load(&files.transcript()).unwrap();
+            assert_eq!(transcript::system_prompt(&doc.items).as_deref(), Some(prompt.as_str()));
+            assert_eq!(
+                doc.items
+                    .iter()
+                    .filter(|i| transcript::message_text(i) == prompt)
+                    .count(),
+                1
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn responses_tool_continuation_uses_one_stable_prefix() {
+        let (dir, files) = temporary_session();
+        let (transport, _) = scripted(vec![
+            responses_tool_call("call_echo", "echo", json!({})),
+            responses_completed("done"),
+        ]);
+        let mut cfg = config(&dir, transport.clone());
+        cfg.style = ApiStyle::Responses;
+        cfg.custom_tool = Some(Arc::new(|_, _| "result".into()));
+        transcript::save(
+            &files.transcript(),
+            &TranscriptDocument::new(vec![transcript::user_message("task", &[])]),
+        )
+        .unwrap();
+        let result = crate::run_turn(&cfg, Start::Existing, &CancelToken::new(), &mut |_| {});
+        assert_eq!(result.status, TurnStatus::Replied, "{}", result.summary);
+        let bodies = transport.bodies();
+        assert_eq!(bodies.len(), 2);
+        let prefix = bodies[0]["input"].as_array().unwrap();
+        assert_eq!(prefix[0], transcript::developer_note(&prompt_for(&cfg)));
+        assert!(bodies[1]["input"].as_array().unwrap().starts_with(prefix));
+        assert!(bodies.iter().all(|body| body.get("instructions").is_none()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn responses_fallback_is_not_a_general_retry() {
+        for (error, attempts) in [
+            ("BOOM 422 developer role not supported", 2),
+            ("BOOM 400 invalid tool call", 1),
+        ] {
+            let (dir, _) = temporary_session();
+            let (transport, _) = scripted(vec![error, error]);
+            let mut cfg = config(&dir, transport.clone());
+            cfg.style = ApiStyle::Responses;
+            let result = crate::run_turn(
+                &cfg,
+                Start::NewUser {
+                    text: "one".into(),
+                    images: vec![],
+                },
+                &CancelToken::new(),
+                &mut |_| {},
+            );
+            assert_eq!(result.status, TurnStatus::Error);
+            assert_eq!(transport.calls.load(Ordering::SeqCst), attempts);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn existing_responses_history_keeps_top_level_instructions_even_without_counters() {
+        let (dir, files) = temporary_session();
+        let (transport, _) = scripted(vec![responses_completed("done")]);
+        let mut cfg = config(&dir, transport.clone());
+        cfg.style = ApiStyle::Responses;
+        transcript::save(
+            &files.transcript(),
+            &TranscriptDocument::new(vec![
+                transcript::user_message("previous", &[]),
+                transcript::assistant_message("answer"),
+            ]),
+        )
+        .unwrap();
+        let result = crate::run_turn(
+            &cfg,
+            Start::NewUser {
+                text: "next".into(),
+                images: vec![],
+            },
+            &CancelToken::new(),
+            &mut |_| {},
+        );
+        assert_eq!(result.status, TurnStatus::Replied);
+        let body = &transport.bodies()[0];
+        assert_eq!(body["instructions"], prompt_for(&cfg));
+        assert_eq!(body["input"][0]["role"], "user");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn plain_reply() -> String {
@@ -6285,7 +6714,8 @@ mod tests {
         assert!(
             request_user_texts(retry)
                 .iter()
-                .any(|text| text.contains("last accepted transcript was restored")),
+                .any(|text| text.starts_with("[BH] The API rejected")
+                    && text.contains("last accepted transcript was restored")),
             "the harness note reaches the model: {:?}",
             request_user_texts(retry)
         );
@@ -6452,7 +6882,9 @@ mod tests {
         let removed = current.items.split_off(cut);
         transcript::save(&cfg.transcript_path, &current).unwrap();
         note_rewind_transcript(&files, &removed);
-        let tail_after = load_edit_tail(&files).expect("the earlier edit is still pending");
+        let tail_after = load_edit_tail(&edit_tail_path(&files))
+            .unwrap()
+            .expect("the earlier edit is still pending");
         assert!(
             !tail_after.iter().any(|item| transcript::text_of(item) == "rewound"),
             "rewind removes the message from the recovery tail: {tail_after:?}"
@@ -6497,7 +6929,7 @@ mod tests {
         removed.push(pending);
         transcript::save(&files.transcript(), &accepted).unwrap();
         note_rewind_transcript(&files, &removed);
-        assert!(load_edit_tail(&files).unwrap().is_empty());
+        assert!(load_edit_tail(&edit_tail_path(&files)).unwrap().unwrap().is_empty());
         assert_eq!(transcript::load(&accepted_transcript_path(&files)).unwrap(), accepted);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -6521,9 +6953,47 @@ mod tests {
         doc.items = kept.to_vec();
         transcript::save(&files.transcript(), &doc).unwrap();
         note_rewind_transcript(&files, &accepted.items[2..]);
-        assert!(load_edit_tail(&files).is_none());
+        assert!(load_edit_tail(&edit_tail_path(&files)).unwrap().is_none());
         let baseline = std::fs::read(accepted_transcript_path(&files)).unwrap();
         assert_eq!(std::str::from_utf8(&baseline).unwrap(), transcript::encode(&doc));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn http_413_keeps_earlier_images_and_manual_edits_without_replaying_the_request() {
+        let (dir, files) = temporary_session();
+        let detail = "Payload too large (independent of context window)";
+        let (transport, _) = scripted(vec![
+            format!("BOOM 413 {detail}"),
+            "BOOM 413 Copilot prompt token limit exceeded".into(),
+        ]);
+        let mut cfg = config(&dir, transport.clone());
+        cfg.style = ApiStyle::Responses;
+        let image = "data:image/png;base64,iVBORw0KGgo=";
+        let mut doc = TranscriptDocument::new(vec![
+            transcript::system_message(&prompt_for(&cfg)),
+            transcript::user_message("<context>test</context>\nfirst", &[(image.into(), "auto".into())]),
+            transcript::assistant_message("accepted"),
+        ]);
+        std::fs::create_dir_all(files.state()).unwrap();
+        transcript::save(&accepted_transcript_path(&files), &doc).unwrap();
+        let accepted = std::fs::read(accepted_transcript_path(&files)).unwrap();
+        doc.items.push(transcript::user_message("manual edit", &[]));
+        transcript::save(&cfg.transcript_path, &doc).unwrap();
+        let original = std::fs::read(&cfg.transcript_path).unwrap();
+        for (attempt, status) in [(1, TurnStatus::Error), (2, TurnStatus::ContextFull)] {
+            let result = crate::run_turn(&cfg, Start::Existing, &CancelToken::new(), &mut |_| {});
+            assert_eq!(result.status, status, "{}", result.summary);
+            if status == TurnStatus::Error {
+                for expected in ["HTTP 413", detail, "images", "attachments"] {
+                    assert!(result.summary.contains(expected), "{}", result.summary);
+                }
+            }
+            assert_eq!(transport.calls.load(Ordering::SeqCst), attempt);
+            assert!(transport.bodies()[attempt - 1].to_string().contains(image));
+            assert_eq!(std::fs::read(&cfg.transcript_path).unwrap(), original);
+            assert_eq!(std::fs::read(accepted_transcript_path(&files)).unwrap(), accepted);
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -6591,6 +7061,286 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_second_edit_does_not_duplicate_a_tracked_prefix_of_the_unsaved_tail() {
+        let (dir, files) = temporary_session();
+        let transport = Arc::new(FakeTransport {
+            responses: std::sync::Mutex::new(vec![]),
+            calls: AtomicUsize::new(0),
+        });
+        let cfg = config(&dir, transport);
+        let prompt = prompt_for(&cfg);
+        let base = vec![
+            transcript::system_message(&prompt),
+            transcript::user_message("u1", &[]),
+            transcript::assistant_message("a1"),
+        ];
+        let cancel = CancelToken::new();
+        let mut ignore = |_| {};
+        let mut runtime = runtime_on_saved_transcript(
+            &cfg,
+            &files,
+            &TranscriptDocument::new(base.clone()),
+            &cancel,
+            &mut ignore,
+        );
+
+        // First external edit opens a provisional baseline; a user message then joins the tail.
+        let mut first_edit = base.clone();
+        first_edit[1] = transcript::user_message("u1 edited", &[]);
+        transcript::save(&cfg.transcript_path, &TranscriptDocument::new(first_edit)).unwrap();
+        assert!(runtime.adopt_edits());
+        let tail_user = transcript::user_message("kept tail", &[]);
+        runtime.append_user_message(tail_user.clone());
+
+        // `append_meter` appends to the document without adding the note to `edit_tail`, so the
+        // unsaved document tail is `[tail_user, meter]` while `edit_tail` already holds `tail_user`.
+        runtime.append_meter(&Usage::default());
+        let unsaved_tail = runtime.doc.items[runtime.saved_len..].to_vec();
+        assert_eq!(unsaved_tail.len(), 2);
+
+        // A second external edit of the saved prefix must merge `[tail_user, meter]` once, not
+        // duplicate `tail_user` into `edit_tail` (which recovery later appends after the baseline).
+        let mut second_edit = base.clone();
+        second_edit[1] = transcript::user_message("u1 edited twice", &[]);
+        transcript::save(&cfg.transcript_path, &TranscriptDocument::new(second_edit)).unwrap();
+        assert!(runtime.adopt_edits());
+        assert_eq!(runtime.edit_tail, unsaved_tail);
+
+        let error = ProviderError::new(ProviderErrorKind::InvalidRequest, "orphan output").with_status(400);
+        assert!(runtime.restore_rejected_edit(&error));
+        let recovered_tail = &runtime.doc.items[base.len()..runtime.doc.items.len() - 1];
+        assert_eq!(recovered_tail, unsaved_tail, "rejection restores each tail item once");
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_accepted_edit_is_committed_as_the_disk_baseline_before_tools_run() {
+        let (dir, files) = temporary_session();
+        let (transport, _) = scripted(vec![
+            plain_reply(),
+            chat_tool_call("call_after_edit", "work", json!({})),
+            plain_reply(),
+        ]);
+        let mut cfg = config(&dir, transport.clone());
+        cfg.cwd = dir.clone();
+        let first = crate::run_turn(
+            &cfg,
+            Start::NewUser {
+                text: "first".into(),
+                images: Vec::new(),
+            },
+            &CancelToken::new(),
+            &mut |_| {},
+        );
+        assert_eq!(first.status, TurnStatus::Replied);
+
+        // An external edit lands between turns and is pending when turn 2 starts.
+        let mut doc = transcript::load(&cfg.transcript_path).unwrap();
+        doc.items
+            .push(json!({"type":"function_call_output","call_id":"orphan","output":"edited"}));
+        transcript::save(&cfg.transcript_path, &doc).unwrap();
+
+        // While the tool runs, the edited request has already been accepted by the API. The disk
+        // state at that instant must be consistent so a crash here cannot resurrect recovery.
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed_in_tool = Arc::clone(&observed);
+        let transcript_path = cfg.transcript_path.clone();
+        let session_files = files.clone();
+        cfg.custom_tool = Some(Arc::new(move |_, _| {
+            let tail_exists = edit_tail_path(&session_files).exists();
+            let accepted = std::fs::read(accepted_transcript_path(&session_files)).ok();
+            let transcript = std::fs::read(&transcript_path).ok();
+            observed_in_tool
+                .lock()
+                .unwrap()
+                .push((tail_exists, accepted == transcript));
+            "ok".into()
+        }));
+        let second = crate::run_turn(
+            &cfg,
+            Start::NewUser {
+                text: "next".into(),
+                images: Vec::new(),
+            },
+            &CancelToken::new(),
+            &mut |_| {},
+        );
+        assert_eq!(second.status, TurnStatus::Replied, "{}", second.summary);
+        let observed = observed.lock().unwrap();
+        assert!(!observed.is_empty());
+        assert!(
+            observed.iter().all(|entry| *entry == (false, true)),
+            "during tools after acceptance, tail marker is gone and accepted baseline equals transcript: {observed:?}"
+        );
+        assert_eq!(
+            std::fs::read(accepted_transcript_path(&files)).unwrap(),
+            std::fs::read(&cfg.transcript_path).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn accepting_a_live_edit_never_overwrites_an_edit_that_arrived_during_the_call() {
+        let (dir, files) = temporary_session();
+        let (transport, _) = scripted(Vec::<String>::new());
+        let cfg = config(&dir, transport);
+        let version = |text| {
+            TranscriptDocument::new(vec![
+                transcript::system_message(&prompt_for(&cfg)),
+                transcript::user_message(text, &[]),
+            ])
+        };
+        let cancel = CancelToken::new();
+        let mut ignore = |_| {};
+        let mut runtime = runtime_on_saved_transcript(&cfg, &files, &version("base"), &cancel, &mut ignore);
+        runtime.save().unwrap();
+        assert!(runtime.accepted_current);
+        transcript::save(&cfg.transcript_path, &version("first")).unwrap();
+        assert!(runtime.adopt_edits());
+        assert!(!runtime.accepted_current);
+        transcript::save(&cfg.transcript_path, &version("second")).unwrap();
+        runtime.accept_pending().unwrap();
+        assert_eq!(
+            transcript::load(&accepted_transcript_path(&files)).unwrap(),
+            version("first")
+        );
+        assert_eq!(transcript::load(&cfg.transcript_path).unwrap(), version("second"));
+        assert!(!edit_tail_path(&files).exists());
+        assert!(runtime.adopt_edits());
+        assert_eq!(runtime.accepted_items, version("first").items);
+        let error = ProviderError::new(ProviderErrorKind::InvalidRequest, "rejected").with_status(400);
+        assert!(runtime.restore_rejected_edit(&error));
+        assert!(runtime.doc.items.starts_with(&version("first").items));
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rejection_preserves_a_later_edit_and_its_pending_recovery_record() {
+        let (dir, files) = temporary_session();
+        let (transport, _) = scripted(Vec::<String>::new());
+        let cfg = config(&dir, transport);
+        let version = |text| TranscriptDocument::new(vec![transcript::user_message(text, &[])]);
+        let cancel = CancelToken::new();
+        let mut ignore = |_| {};
+        let mut runtime = runtime_on_saved_transcript(&cfg, &files, &version("base"), &cancel, &mut ignore);
+        runtime.save().unwrap();
+        transcript::save(&cfg.transcript_path, &version("bad1")).unwrap();
+        assert!(runtime.adopt_edits());
+        let error = ProviderError::new(ProviderErrorKind::InvalidRequest, "orphan output").with_status(400);
+        for bytes in [transcript::encode(&version("good")).into_bytes(), b"{".to_vec()] {
+            std::fs::write(&cfg.transcript_path, &bytes).unwrap();
+            assert!(!runtime.restore_rejected_edit(&error));
+            assert_eq!(std::fs::read(&cfg.transcript_path).unwrap(), bytes);
+            assert!(runtime.edited_pending && edit_tail_path(&files).is_file());
+            assert_eq!(
+                transcript::load(&accepted_transcript_path(&files)).unwrap(),
+                version("base")
+            );
+        }
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unreadable_pending_input_is_never_treated_as_an_empty_recovery_tail() {
+        let (dir, files) = temporary_session();
+        let (transport, _) = scripted(Vec::<String>::new());
+        let cfg = config(&dir, transport.clone());
+        let doc = TranscriptDocument::new(vec![transcript::user_message("keep", &[])]);
+        transcript::save(&cfg.transcript_path, &doc).unwrap();
+        let path = edit_tail_path(&files);
+        std::fs::create_dir_all(files.state()).unwrap();
+        std::fs::write(&path, b"[{").unwrap();
+        let mut events = Vec::new();
+        let result = crate::run_turn(
+            &cfg,
+            Start::NewUser {
+                text: "next".into(),
+                images: vec![],
+            },
+            &CancelToken::new(),
+            &mut |event| events.push(event),
+        );
+        assert_eq!(result.status, TurnStatus::Error);
+        assert!(result.summary.contains("pending transcript edits"));
+        assert!(!events.iter().any(|event| matches!(event, AgentEvent::InputAccepted)));
+        assert!(transport.bodies().is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), b"[{");
+        assert_eq!(transcript::load(&cfg.transcript_path).unwrap(), doc);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failed_baseline_write_keeps_the_pending_recovery_marker() {
+        let (dir, files) = temporary_session();
+        let (transport, _) = scripted(Vec::<String>::new());
+        let cfg = config(&dir, transport);
+        let doc = TranscriptDocument::new(vec![transcript::user_message("initial", &[])]);
+        let cancel = CancelToken::new();
+        let mut ignore = |_| {};
+        let mut runtime = runtime_on_saved_transcript(&cfg, &files, &doc, &cancel, &mut ignore);
+        let edited = TranscriptDocument::new(vec![transcript::user_message("new", &[])]);
+        transcript::save(&cfg.transcript_path, &edited).unwrap();
+        assert!(runtime.adopt_edits());
+        let baseline = accepted_transcript_path(&files);
+        std::fs::create_dir(&baseline).unwrap();
+        assert!(runtime.accept_pending().is_err());
+        assert!(runtime.edited_pending && edit_tail_path(&files).exists());
+        assert_eq!(runtime.accepted_items, doc.items);
+        std::fs::remove_dir(&baseline).unwrap();
+        runtime.accept_pending().unwrap();
+        assert_eq!(transcript::load(&baseline).unwrap(), edited);
+        assert!(!runtime.edited_pending && !edit_tail_path(&files).exists());
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unchanged_recovery_sidecars_are_not_rewritten_on_repeated_saves() {
+        let (dir, files) = temporary_session();
+        let transport = Arc::new(FakeTransport {
+            responses: std::sync::Mutex::new(vec![]),
+            calls: AtomicUsize::new(0),
+        });
+        let cfg = config(&dir, transport);
+        let doc = TranscriptDocument::new(vec![
+            transcript::system_message(&prompt_for(&cfg)),
+            transcript::user_message("hello", &[]),
+        ]);
+        let cancel = CancelToken::new();
+        let mut ignore = |_| {};
+        let mut runtime = runtime_on_saved_transcript(&cfg, &files, &doc, &cancel, &mut ignore);
+
+        // First save writes the accepted sidecar; a second identical save rewrites neither file.
+        runtime.save().unwrap();
+        let accepted_path = accepted_transcript_path(&files);
+        let first_accepted = current_stamp(&accepted_path).unwrap();
+        runtime.save().unwrap();
+        assert_eq!(current_stamp(&accepted_path), Some(first_accepted));
+
+        // A pending edit writes its tail sidecar once, then skips identical rewrites.
+        let mut edited = doc.items.clone();
+        edited[1] = transcript::user_message("edited hello", &[]);
+        transcript::save(&cfg.transcript_path, &TranscriptDocument::new(edited)).unwrap();
+        assert!(runtime.adopt_edits());
+        let tail_path = edit_tail_path(&files);
+        assert!(tail_path.exists());
+        let first_tail = current_stamp(&tail_path).unwrap();
+        runtime.save().unwrap();
+        assert_eq!(current_stamp(&tail_path), Some(first_tail));
+
+        // Changing the tail persists the new tail again.
+        runtime.append_user_message(transcript::user_message("added", &[]));
+        runtime.save().unwrap();
+        assert_ne!(current_stamp(&tail_path), Some(first_tail));
+
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Save `doc` to `cfg.transcript_path` and hand back the `TranscriptFile` the runtime would
     /// have recorded for it (bytes plus the stamp the real loop takes after a save).
     fn saved_transcript_file(cfg: &TurnConfig, doc: &TranscriptDocument) -> TranscriptFile {
@@ -6617,6 +7367,8 @@ mod tests {
             edited_pending: false,
             edit_tail: Vec::new(),
             accepted_items: doc.items.clone(),
+            saved_tail: None,
+            accepted_current: false,
             saved_file,
             estimated: None,
             doc: doc.clone(),

@@ -11,13 +11,29 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use barehand_core::config::{
-    HOOK_DEFAULT_TIMEOUT_S, HOOK_MAX_TIMEOUT_S, HookSpec, HooksConfig,
-};
-use serde_json::{Map, Value};
+use barehand_core::config::{HOOK_DEFAULT_TIMEOUT_S, HOOK_MAX_TIMEOUT_S, HookSpec, HooksConfig};
+use serde::Serialize;
 
 const READ_LIMIT: u64 = 64 * 1024;
 const REASON_CHARS: usize = 1000;
+
+#[derive(Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum HookEvent<'a> {
+    OnSessionStart,
+    PreBash {
+        command: &'a str,
+    },
+    PostBash {
+        command: &'a str,
+        exit_code: i32,
+        duration_s: f64,
+    },
+    PostTurn {
+        status: &'a str,
+        elapsed_s: f64,
+    },
+}
 
 /// Runs the user's lifecycle hooks for one conversation.
 pub struct HookRunner {
@@ -43,77 +59,53 @@ impl HookRunner {
 
     /// Run the observational `on_session_start` hooks.
     pub fn on_session_start(&self) {
-        self.run_event("on_session_start", &Map::new(), false);
+        self.run_event(HookEvent::OnSessionStart);
     }
 
     /// Run `pre_bash` hooks; the first failing hook returns the refusal reason.
     pub fn pre_bash(&self, command: &str) -> Option<String> {
-        let mut payload = Map::new();
-        payload.insert("command".into(), Value::String(command.to_owned()));
-        self.run_event("pre_bash", &payload, true)
+        self.run_event(HookEvent::PreBash { command })
     }
 
     /// Run the observational `post_bash` hooks after a shell command attempted to run.
     pub fn post_bash(&self, command: &str, exit_code: i32, duration_s: f64) {
-        let mut payload = Map::new();
-        payload.insert("command".into(), Value::String(command.to_owned()));
-        payload.insert("exit_code".into(), Value::from(exit_code));
-        payload.insert(
-            "duration_s".into(),
-            Value::from(round_to(duration_s, 3)),
-        );
-        self.run_event("post_bash", &payload, false);
+        self.run_event(HookEvent::PostBash {
+            command,
+            exit_code,
+            duration_s: round_to(duration_s, 3),
+        });
     }
 
     /// Run the observational `post_turn` hooks after a turn.
     pub fn post_turn(&self, status: &str, elapsed_s: f64) {
-        let mut payload = Map::new();
-        payload.insert("status".into(), Value::String(status.to_owned()));
-        payload.insert("elapsed_s".into(), Value::from(round_to(elapsed_s, 1)));
-        self.run_event("post_turn", &payload, false);
+        self.run_event(HookEvent::PostTurn {
+            status,
+            elapsed_s: round_to(elapsed_s, 1),
+        });
     }
 
-    fn run_event(
-        &self,
-        event: &str,
-        payload: &Map<String, Value>,
-        blocking: bool,
-    ) -> Option<String> {
-        let specs = self.hooks.event(event);
+    fn run_event(&self, event: HookEvent<'_>) -> Option<String> {
+        let specs = match event {
+            HookEvent::OnSessionStart => &self.hooks.on_session_start,
+            HookEvent::PreBash { .. } => &self.hooks.pre_bash,
+            HookEvent::PostBash { .. } => &self.hooks.post_bash,
+            HookEvent::PostTurn { .. } => &self.hooks.post_turn,
+        };
         if specs.is_empty() {
             return None;
         }
-        let body = self.event_body(event, payload);
+        let blocking = matches!(event, HookEvent::PreBash { .. });
+        let body = self.event_body(event);
         for spec in specs {
-            let outcome = run_hook(spec, &body, &self.cwd);
+            let outcome = run_hook(spec, &body, &self.cwd, blocking);
             if !blocking {
                 continue;
             }
             let reason = match outcome {
-                HookOutcome::Exited {
-                    code, stdout, stderr, ..
-                } if code != 0 => {
-                    let stderr = stderr.trim();
-                    let text = if !stderr.is_empty() {
-                        stderr
-                    } else {
-                        stdout.trim()
-                    };
-                    let text = truncate_reason(text);
-                    if text.is_empty() {
-                        Some(format!("hook exited with status {code}"))
-                    } else {
-                        Some(text)
-                    }
-                }
-                HookOutcome::TimedOut => Some(format!(
-                    "hook timed out after {}s",
-                    seconds_text(bounded_timeout(spec))
-                )),
-                HookOutcome::CouldNotRun(error) => {
-                    Some(format!("hook could not run ({error})"))
-                }
-                _ => None,
+                HookOutcome::Failed(reason) => Some(reason),
+                HookOutcome::TimedOut => Some(format!("hook timed out after {}s", seconds_text(bounded_timeout(spec)))),
+                HookOutcome::CouldNotRun(error) => Some(format!("hook could not run ({error})")),
+                HookOutcome::Finished => None,
             };
             if let Some(reason) = reason {
                 return Some(reason);
@@ -122,34 +114,33 @@ impl HookRunner {
         None
     }
 
-    fn event_body(&self, event: &str, payload: &Map<String, Value>) -> Vec<u8> {
-        let mut object = Map::new();
-        object.insert("event".into(), Value::String(event.to_owned()));
-        object.insert("session".into(), Value::String(self.session.clone()));
-        object.insert(
-            "cwd".into(),
-            Value::String(self.cwd.to_string_lossy().into_owned()),
-        );
-        for (key, value) in payload {
-            object.insert(key.clone(), value.clone());
+    fn event_body(&self, event: HookEvent<'_>) -> Vec<u8> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            session: &'a str,
+            cwd: &'a str,
+            #[serde(flatten)]
+            event: HookEvent<'a>,
         }
-        let mut bytes = serde_json::to_vec(&Value::Object(object)).unwrap_or_else(|_| b"{}".to_vec());
+        let mut bytes = serde_json::to_vec(&Body {
+            session: &self.session,
+            cwd: &self.cwd.to_string_lossy(),
+            event,
+        })
+        .expect("hook events contain only JSON scalar fields");
         bytes.push(b'\n');
         bytes
     }
 }
 
 enum HookOutcome {
-    Exited {
-        code: i32,
-        stdout: String,
-        stderr: String,
-    },
+    Finished,
+    Failed(String),
     TimedOut,
     CouldNotRun(String),
 }
 
-fn run_hook(spec: &HookSpec, body: &[u8], cwd: &Path) -> HookOutcome {
+fn run_hook(spec: &HookSpec, body: &[u8], cwd: &Path, blocking: bool) -> HookOutcome {
     let Ok(files) = TempFiles::new() else {
         return HookOutcome::CouldNotRun("could not create temporary files".into());
     };
@@ -160,22 +151,25 @@ fn run_hook(spec: &HookSpec, body: &[u8], cwd: &Path) -> HookOutcome {
         Ok(file) => file,
         Err(error) => return HookOutcome::CouldNotRun(format!("could not open stdin: {error}")),
     };
-    let stdout = match File::create(&files.stdout) {
-        Ok(file) => file,
-        Err(error) => return HookOutcome::CouldNotRun(format!("could not open stdout: {error}")),
-    };
-    let stderr = match File::create(&files.stderr) {
-        Ok(file) => file,
-        Err(error) => return HookOutcome::CouldNotRun(format!("could not open stderr: {error}")),
-    };
     let mut command = shell_command(&spec.command);
     if cwd.is_dir() {
         command.current_dir(cwd);
     }
-    command
-        .stdin(Stdio::from(stdin))
-        .stdout(Stdio::from(stdout))
-        .stderr(Stdio::from(stderr));
+    command.stdin(stdin);
+    if blocking {
+        let stdout = match File::create(&files.stdout) {
+            Ok(file) => file,
+            Err(error) => return HookOutcome::CouldNotRun(format!("could not open stdout: {error}")),
+        };
+        let stderr = match File::create(&files.stderr) {
+            Ok(file) => file,
+            Err(error) => return HookOutcome::CouldNotRun(format!("could not open stderr: {error}")),
+        };
+        command.stdout(stdout).stderr(stderr);
+    } else {
+        // Observational output is never consumed. Don't spool it to disk.
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+    }
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => return HookOutcome::CouldNotRun(error.to_string()),
@@ -199,13 +193,16 @@ fn run_hook(spec: &HookSpec, body: &[u8], cwd: &Path) -> HookOutcome {
             }
         }
     };
-    let stdout = read_head(&files.stdout);
-    let stderr = read_head(&files.stderr);
-    HookOutcome::Exited {
-        code,
-        stdout,
-        stderr,
+    if code == 0 || !blocking {
+        return HookOutcome::Finished;
     }
+    let reason = [&files.stderr, &files.stdout]
+        .into_iter()
+        .map(|path| read_head(path))
+        .find(|text| !text.trim().is_empty())
+        .map(|text| truncate_reason(text.trim()))
+        .unwrap_or_else(|| format!("hook exited with status {code}"));
+    HookOutcome::Failed(reason)
 }
 
 #[cfg(windows)]
@@ -233,7 +230,7 @@ fn read_head(path: &Path) -> String {
     let mut buf = Vec::new();
     let mut head = file.take(READ_LIMIT);
     let _ = head.read_to_end(&mut buf);
-    String::from_utf8_lossy(&buf).into_owned()
+    String::from_utf8_lossy_owned(buf)
 }
 
 fn truncate_reason(text: &str) -> String {
@@ -322,6 +319,27 @@ mod tests {
     }
 
     #[test]
+    fn event_body_keeps_the_flat_json_contract_and_escapes_command_newlines() {
+        let runner = HookRunner::new(HooksConfig::default(), "s", Path::new("."));
+        let body = runner.event_body(HookEvent::PostBash {
+            command: "one\n二",
+            exit_code: 7,
+            duration_s: 1.25,
+        });
+        assert_eq!(body.last(), Some(&b'\n'));
+        assert_eq!(body.iter().filter(|&&b| b == b'\n').count(), 1);
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "session": "s", "cwd": ".", "event": "post_bash", "command": "one\n二", "exit_code": 7, "duration_s": 1.25
+            })
+        );
+        let start: serde_json::Value = serde_json::from_slice(&runner.event_body(HookEvent::OnSessionStart)).unwrap();
+        assert_eq!(start["event"], "on_session_start");
+    }
+
+    #[test]
     fn no_hooks_do_nothing() {
         let runner = HookRunner::new(HooksConfig::default(), "s", Path::new("."));
         assert!(runner.is_empty());
@@ -331,18 +349,11 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn blocking_hooks_return_their_stderr_or_exit_status() {
-        let dir = std::env::temp_dir().join(format!(
-            "barehand-hook-runner-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("barehand-hook-runner-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let script = dir.join("hook.cmd");
-        fs::write(
-            &script,
-            "@echo off\r\nfindstr \"^\" 1>&2\r\nexit /b 2\r\n",
-        )
-        .unwrap();
+        fs::write(&script, "@echo off\r\nfindstr \"^\" 1>&2\r\nexit /b 2\r\n").unwrap();
         let runner = HookRunner::new(
             config("pre_bash", format!("call \"{}\"", script.display())),
             "session-one",
@@ -353,21 +364,10 @@ mod tests {
         assert!(reason.contains("\"session\":\"session-one\""), "{reason}");
         assert!(reason.contains("\"command\":\"echo hi\""), "{reason}");
 
-        let runner = HookRunner::new(
-            config("pre_bash", "exit /b 9".into()),
-            "session-one",
-            &dir,
-        );
-        assert_eq!(
-            runner.pre_bash("echo hi").as_deref(),
-            Some("hook exited with status 9")
-        );
+        let runner = HookRunner::new(config("pre_bash", "exit /b 9".into()), "session-one", &dir);
+        assert_eq!(runner.pre_bash("echo hi").as_deref(), Some("hook exited with status 9"));
 
-        let runner = HookRunner::new(
-            config("pre_bash", "exit /b 0".into()),
-            "session-one",
-            &dir,
-        );
+        let runner = HookRunner::new(config("pre_bash", "exit /b 0".into()), "session-one", &dir);
         assert!(runner.pre_bash("echo hi").is_none());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -375,23 +375,12 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn observational_hooks_never_report_a_failure() {
-        let dir = std::env::temp_dir().join(format!(
-            "barehand-hook-observe-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("barehand-hook-observe-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let runner = HookRunner::new(
-            config("post_turn", "exit /b 4".into()),
-            "session-one",
-            &dir,
-        );
+        let runner = HookRunner::new(config("post_turn", "exit /b 4".into()), "session-one", &dir);
         runner.post_turn("replied", 1.25);
-        let runner = HookRunner::new(
-            config("post_bash", "exit /b 5".into()),
-            "session-one",
-            &dir,
-        );
+        let runner = HookRunner::new(config("post_bash", "exit /b 5".into()), "session-one", &dir);
         runner.post_bash("echo hi", 0, 0.25);
         let _ = fs::remove_dir_all(&dir);
     }

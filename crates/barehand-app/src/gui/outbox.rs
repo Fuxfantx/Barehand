@@ -1,9 +1,9 @@
 //! Messages typed while a turn is still working. Queue entries wait for the turn to finish;
 //! steering entries wait for the next model call. Both live above the composer, not in the log.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::Path;
 
 use barehand_core::config::Language;
 use barehand_ui::fonts;
@@ -13,7 +13,7 @@ use barehand_ui::widgets::{layout_text, line};
 use barehand_ui::{motion, widgets};
 use egui::{Color32, Context, CursorIcon, FontId, Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 
-use super::attachments::AttachmentImages;
+use super::attachments::{AttachmentImages, PendingAudio, PendingFile};
 use crate::gui::i18n::t;
 
 const SUMMARY_HEIGHT: f32 = 22.0;
@@ -33,32 +33,21 @@ const ATTACHMENT_GAP: f32 = 6.0;
 /// What the person asked the running turn to do with this message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaitingMode {
+    /// Reserve the FIFO position while images are being written to the session.
+    Storing,
     /// Send as a separate follow-up once the current turn finishes.
     Queue,
     /// Place in the transcript before the running turn's next model call.
     Steer,
 }
 
-/// A file attached to a message waiting above the composer.
-#[derive(Clone, Debug)]
-pub struct QueuedFile {
-    pub name: String,
-    pub size: u64,
-    pub content: QueuedFileContent,
-}
-
-#[derive(Clone, Debug)]
-pub enum QueuedFileContent {
-    Text(String),
-    Path(PathBuf),
-}
-
 /// An attachment kept with a queued message. Images are already stored in the session's images
 /// folder so their thumbnails can be drawn while they wait.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum WaitingAttachment {
-    File(Arc<QueuedFile>),
+    File(PendingFile),
     Image { name: String, stored: String },
+    Audio(PendingAudio),
 }
 
 impl WaitingAttachment {
@@ -66,12 +55,13 @@ impl WaitingAttachment {
         match self {
             Self::File(file) => &file.name,
             Self::Image { name, .. } => name,
+            Self::Audio(audio) => &audio.name,
         }
     }
 }
 
 /// One message waiting above the composer.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct WaitingMessage {
     /// Stable host id, echoed by the agent when a steering message is injected.
     pub id: u64,
@@ -130,15 +120,11 @@ fn action_widths(ctx: &Context, language: Language) -> [f32; 2] {
 }
 
 fn summary_layout(row: Rect, message: &WaitingMessage, widths: [f32; 2]) -> SummaryLayout {
-    let can_take = message.mode == WaitingMode::Queue;
-    let can_send = can_take;
-    let actions_width = if can_take {
-        widths[0] + if can_send { widths[1] + 6.0 } else { 0.0 }
-    } else {
-        0.0
-    };
-    let stacked = can_take && row.width() < BODY_LEFT + 80.0 + 6.0 + actions_width;
-    let summary_right = if stacked || !can_take {
+    // A queued row offers both "take back" and "send now"; a steering row offers neither.
+    let queued = message.mode == WaitingMode::Queue;
+    let actions_width = if queued { widths[0] + widths[1] + 6.0 } else { 0.0 };
+    let stacked = queued && row.width() < BODY_LEFT + 80.0 + 6.0 + actions_width;
+    let summary_right = if stacked || !queued {
         row.right()
     } else {
         row.right() - actions_width - 6.0
@@ -154,11 +140,11 @@ fn summary_layout(row: Rect, message: &WaitingMessage, widths: [f32; 2]) -> Summ
         ),
         Vec2::new(actions_width.min(row.width()).max(0.0), SUMMARY_HEIGHT),
     );
-    let (send, take) = if can_send {
+    let (send, take) = if queued {
         let columns = widgets::fitted_columns(action_row, &[widths[1], widths[0]], 6.0);
         (Some(columns[0]), Some(columns[1]))
     } else {
-        (None, can_take.then_some(action_row))
+        (None, None)
     };
     SummaryLayout {
         summary,
@@ -169,18 +155,35 @@ fn summary_layout(row: Rect, message: &WaitingMessage, widths: [f32; 2]) -> Summ
 }
 
 fn row_height(ctx: &Context, width: f32, message: &WaitingMessage, expanded: bool, widths: [f32; 2]) -> f32 {
+    row_layout(ctx, width, message, expanded, widths).0
+}
+
+/// The eased row height and the fraction of the body it shows (0 = collapsed, 1 = fully open).
+/// The body's height eases on the row clock, so the chevron, the row, the list and the dock all
+/// move together instead of the row jumping open under its own icon. `height` (the dock
+/// measurement) and `draw` both go through this one layout, so the two never disagree, and the
+/// body and the preview crossfade in step with the same fraction.
+fn row_layout(ctx: &Context, width: f32, message: &WaitingMessage, expanded: bool, widths: [f32; 2]) -> (f32, f32) {
     let header = summary_layout(
         Rect::from_min_size(Pos2::ZERO, Vec2::new(width, SUMMARY_HEIGHT)),
         message,
         widths,
     )
     .height;
-    header
-        + if expanded {
-            BODY_GAP + body_height(ctx, width, message) + BODY_GAP
-        } else {
-            0.0
-        }
+    let full_height = || BODY_GAP + body_height(ctx, width, message) + BODY_GAP;
+    let target = if expanded { full_height() } else { 0.0 };
+    let opened = motion::scalar_with(
+        ctx,
+        Id::unique(("outbox-body", message.id)),
+        target,
+        motion::SLIDE_SECONDS,
+    );
+    if opened <= 0.0 {
+        return (header, 0.0);
+    }
+    // Only a closing animation needs the otherwise-hidden message's wrapped body.
+    let body = if expanded { target } else { full_height() };
+    (header + opened, (opened / body).clamp(0.0, 1.0))
 }
 
 fn body_height(ctx: &Context, width: f32, message: &WaitingMessage) -> f32 {
@@ -205,7 +208,7 @@ fn body_height(ctx: &Context, width: f32, message: &WaitingMessage) -> f32 {
         }
         height += image_rows_height(images, inner);
     }
-    let files = file_count(message);
+    let files = message.attachments.len() - images;
     if files > 0 {
         if height > 0.0 {
             height += ATTACHMENT_GAP;
@@ -223,14 +226,6 @@ fn image_count(message: &WaitingMessage) -> usize {
         .count()
 }
 
-fn file_count(message: &WaitingMessage) -> usize {
-    message
-        .attachments
-        .iter()
-        .filter(|attachment| matches!(attachment, WaitingAttachment::File(_)))
-        .count()
-}
-
 fn images_per_row(width: f32) -> usize {
     (((width + IMAGE_GAP) / (IMAGE_SIZE + IMAGE_GAP)).floor().max(1.0)) as usize
 }
@@ -241,10 +236,13 @@ fn image_rows_height(count: usize, width: f32) -> f32 {
 }
 
 /// The line shown when a queued message is collapsed.
-pub fn preview(message: &WaitingMessage, language: Language) -> String {
+pub fn preview(message: &WaitingMessage, language: Language) -> Cow<'_, str> {
+    if message.mode == WaitingMode::Storing {
+        return t(language, "Preparing attachments…", "正在准备附件…").into();
+    }
     let first = message.text.lines().next().unwrap_or("").trim();
     if !first.is_empty() {
-        return first.to_owned();
+        return first.into();
     }
     let mut names = Vec::new();
     for attachment in &message.attachments {
@@ -257,33 +255,46 @@ pub fn preview(message: &WaitingMessage, language: Language) -> String {
             names.push(attachment.name());
         }
     }
+    for attachment in &message.attachments {
+        if matches!(attachment, WaitingAttachment::Audio(_)) {
+            names.push(attachment.name());
+        }
+    }
     if names.is_empty() {
-        t(language, "Attached files", "已附加文件").to_owned()
+        t(language, "Attached files", "已附加文件").into()
     } else {
-        names.join(", ")
+        names.join(", ").into()
     }
 }
 
+pub(super) struct QueueView<'a> {
+    pub session_id: &'a str,
+    pub messages: &'a [WaitingMessage],
+    pub expanded: &'a HashSet<u64>,
+    pub images_dir: &'a Path,
+}
+
 /// Paint the waiting list and return the one action a click requested this frame.
-#[allow(clippy::too_many_arguments)]
 pub fn draw(
     ui: &mut Ui,
-    ctx: &Context,
     rect: Rect,
-    session_id: &str,
-    messages: &[WaitingMessage],
-    expanded: &HashSet<u64>,
+    view: QueueView<'_>,
     icons: &mut IconCache,
     palette: Palette,
     language: Language,
-    images_dir: &Path,
     images: &mut AttachmentImages,
 ) -> OutboxAction {
+    let QueueView {
+        session_id,
+        messages,
+        expanded,
+        images_dir,
+    } = view;
     if messages.is_empty() || rect.height() <= 0.0 {
         return OutboxAction::None;
     }
     let mut action = OutboxAction::None;
-    let widths = action_widths(ctx, language);
+    let widths = action_widths(ui.ctx(), language);
     ui.scope_builder(
         UiBuilder::new()
             .max_rect(rect)
@@ -301,6 +312,7 @@ pub fn draw(
                 .auto_shrink([false, false])
                 .scroll_bar_visibility(barehand_ui::widgets::scroll_bar_visibility(ui.ctx()))
                 .show(ui, |ui| {
+                    let ctx = &ui.ctx().clone();
                     ui.spacing_mut().item_spacing.y = 0.0;
                     let width = (rect.width() - SCROLL_GUTTER).max(0.0);
                     for (index, message) in messages.iter().enumerate() {
@@ -308,7 +320,7 @@ pub fn draw(
                             ui.add_space(ROW_GAP);
                         }
                         let expanded = expanded.contains(&message.id);
-                        let height = row_height(ctx, width, message, expanded, widths);
+                        let (height, opened) = row_layout(ctx, width, message, expanded, widths);
                         let (row, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
                         if !ui.is_rect_visible(row) {
                             continue;
@@ -334,12 +346,19 @@ pub fn draw(
                         summary
                             .on_hover_cursor(CursorIcon::PointingHand)
                             .on_hover_text(match message.mode {
+                                WaitingMode::Storing => t(language, "Preparing attachments…", "正在准备附件…"),
                                 WaitingMode::Queue => {
                                     t(language, "Queued for after this turn", "已排队，本轮结束后发送")
                                 }
                                 WaitingMode::Steer => t(language, "Waiting to be sent", "等待发送"),
                             });
-                        if !expanded {
+                        // The collapsed preview and the opened body cross-fade on the row's own
+                        // eased fraction: the preview leaves as the body arrives, so the switch
+                        // never happens in one frame at the expand/collapse click. The body is
+                        // clipped to the eased height, so it is revealed from the top rather than
+                        // painted at full height while the row is still growing.
+                        let preview_alpha = 1.0 - opened;
+                        if preview_alpha > 0.0 {
                             let text = widgets::truncated_line(
                                 ctx,
                                 &preview(message, language),
@@ -352,17 +371,22 @@ pub fn draw(
                                 row.left() + BODY_LEFT,
                                 layout.summary.center().y,
                             );
-                            painter
-                                .with_clip_rect(layout.summary.intersect(ui.clip_rect()))
-                                .galley_with_override_text_color(
-                                    position,
-                                    text,
-                                    palette.muted.lerp_to_gamma(palette.ink, tint),
-                                );
-                        } else {
+                            let mut preview_painter = painter.with_clip_rect(layout.summary.intersect(ui.clip_rect()));
+                            preview_painter.set_opacity(preview_alpha);
+                            preview_painter.galley_with_override_text_color(
+                                position,
+                                text,
+                                palette.muted.lerp_to_gamma(palette.ink, tint),
+                            );
+                        }
+                        if opened > 0.0 {
+                            let body_top = row.top() + layout.height + BODY_GAP;
+                            let body_clip = Rect::from_min_max(row.min, Pos2::new(row.right(), row.top() + height))
+                                .intersect(ui.clip_rect());
+                            let mut body_painter = painter.with_clip_rect(body_clip);
+                            body_painter.set_opacity(opened);
                             let inner_left = row.left() + BODY_LEFT;
                             let inner_width = (row.width() - BODY_LEFT).max(0.0);
-                            let body_top = row.top() + layout.height + BODY_GAP;
                             let mut y = body_top;
                             if !message.text.is_empty() {
                                 let galley = layout_text(
@@ -374,7 +398,7 @@ pub fn draw(
                                     Some(LINE_HEIGHT),
                                 );
                                 y += galley.size().y;
-                                painter.galley(Pos2::new(inner_left, body_top), galley, Color32::PLACEHOLDER);
+                                body_painter.galley(Pos2::new(inner_left, body_top), galley, Color32::PLACEHOLDER);
                             }
                             let images_count = image_count(message);
                             if images_count > 0 {
@@ -402,9 +426,9 @@ pub fn draw(
                                         ),
                                         Vec2::splat(size),
                                     );
-                                    if painter.clip_rect().intersects(tile) {
+                                    if body_painter.clip_rect().intersects(tile) {
                                         draw_queued_image(
-                                            &painter,
+                                            &body_painter,
                                             ctx,
                                             QueuedImage {
                                                 images: &mut *images,
@@ -419,21 +443,23 @@ pub fn draw(
                                 }
                                 y += image_rows_height(images_count, inner_width);
                             }
-                            if file_count(message) > 0 {
+                            if message.attachments.len() > images_count {
                                 if y > body_top {
                                     y += ATTACHMENT_GAP;
                                 }
                                 for attachment in &message.attachments {
-                                    let WaitingAttachment::File(file) = attachment else {
-                                        continue;
+                                    let (name, icon) = match attachment {
+                                        WaitingAttachment::File(file) => (file.name.as_str(), "file"),
+                                        WaitingAttachment::Audio(audio) => (audio.name.as_str(), "microphone"),
+                                        WaitingAttachment::Image { .. } => continue,
                                     };
                                     let tile = Rect::from_min_size(
                                         Pos2::new(inner_left, y),
                                         Vec2::new(inner_width, FILE_HEIGHT),
                                     );
-                                    if painter.clip_rect().intersects(tile) {
+                                    if body_painter.clip_rect().intersects(tile) {
                                         widgets::card(
-                                            &painter,
+                                            &body_painter,
                                             tile,
                                             barehand_ui::theme::control_radius(FILE_HEIGHT),
                                             palette.side,
@@ -441,8 +467,8 @@ pub fn draw(
                                         );
                                         icons.paint_optical(
                                             ctx,
-                                            &painter,
-                                            "file",
+                                            &body_painter,
+                                            icon,
                                             Rect::from_center_size(
                                                 Pos2::new(tile.left() + 15.0, tile.center().y),
                                                 Vec2::splat(14.0),
@@ -451,13 +477,13 @@ pub fn draw(
                                         );
                                         let name = widgets::truncated_line(
                                             ctx,
-                                            &file.name,
+                                            name,
                                             FontId::new(12.5, fonts::regular()),
                                             palette.soft,
                                             (inner_width - 36.0).max(0.0),
                                         );
                                         widgets::paint_galley_text_band_centered(
-                                            &painter.with_clip_rect(tile.intersect(ui.clip_rect())),
+                                            &body_painter.with_clip_rect(tile.intersect(ui.clip_rect())),
                                             tile.left() + 28.0,
                                             tile.center().y,
                                             name,
@@ -650,15 +676,16 @@ mod tests {
                         assert_eq!(
                             draw(
                                 ui,
-                                &ctx,
                                 rect,
-                                "fixture",
-                                &messages,
-                                &expanded,
+                                QueueView {
+                                    session_id: "fixture",
+                                    messages: &messages,
+                                    expanded: &expanded,
+                                    images_dir: Path::new(".")
+                                },
                                 &mut IconCache::new(),
                                 Palette::dark(),
                                 language,
-                                Path::new("."),
                                 &mut AttachmentImages::default()
                             ),
                             OutboxAction::None
@@ -672,6 +699,78 @@ mod tests {
     }
 
     #[test]
+    fn expanding_a_queued_message_eases_its_row_height() {
+        let ctx = Context::default();
+        fonts::install(&ctx);
+        motion::set_enabled(&ctx, true);
+        let message = WaitingMessage {
+            id: 11,
+            text: "a queue item whose body takes a few lines to paint".into(),
+            mode: WaitingMode::Queue,
+            attachments: vec![],
+        };
+        let mut widths = [0.0, 0.0];
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {
+            widths = action_widths(&ctx, Language::English);
+        });
+        output.textures_delta.clear();
+        let row = |expanded: bool, time: f64, ctx: &Context| {
+            let mut height = 0.0;
+            let mut opened = 0.0;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |_| {
+                    (height, opened) = row_layout(ctx, 320.0, &message, expanded, widths);
+                },
+            );
+            output.textures_delta.clear();
+            (height, opened)
+        };
+        let (collapsed, opened_collapsed) = row(false, 0.0, &ctx);
+        assert_eq!(
+            opened_collapsed, 0.0,
+            "a collapsed row shows no body and a full preview"
+        );
+        // The frame that flips the state starts the transition from the collapsed height; the
+        // following frames ease toward the full body.
+        let (started, opened_started) = row(true, 0.02, &ctx);
+        assert!((started - collapsed).abs() < 0.01);
+        assert!(opened_started <= 0.05, "the body has not appeared on the click frame");
+        let (early, opened_early) = row(true, 0.06, &ctx);
+        assert!(early > collapsed, "the body starts growing");
+        assert!(
+            opened_early > 0.0 && opened_early < 1.0,
+            "the preview/body crossfade is under way"
+        );
+        let (mid, opened_mid) = row(true, 0.10, &ctx);
+        assert!(mid > early, "the row height eases over the slide clock");
+        assert!(
+            opened_mid > opened_early,
+            "the crossfade advances with the eased height"
+        );
+        let (settled, opened_settled) = row(true, 1.0, &ctx);
+        assert!(settled > mid);
+        assert_eq!(opened_settled, 1.0, "a settled row shows the full body and no preview");
+        // A settled row is exactly the header plus the measured body: no residual offset.
+        let mut measured_body = 0.0;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {
+            measured_body = body_height(&ctx, 320.0, &message);
+        });
+        output.textures_delta.clear();
+        assert!((settled - collapsed - (BODY_GAP * 2.0 + measured_body)).abs() < 0.01);
+        // Collapsing reverses on the same clock and ends back at the header only.
+        let (closing, opened_closing) = row(false, 1.06, &ctx);
+        assert!(closing < settled && closing >= collapsed);
+        assert!(opened_closing < 1.0, "the body fades as the preview returns");
+        let (closed, opened_closed) = row(false, 2.0, &ctx);
+        assert!((closed - collapsed).abs() < 0.01);
+        assert_eq!(opened_closed, 0.0);
+    }
+
+    #[test]
     fn preview_uses_file_names_then_image_names_when_text_is_empty() {
         let message = WaitingMessage {
             id: 1,
@@ -682,11 +781,11 @@ mod tests {
                     name: "photo.png".to_owned(),
                     stored: "0001.png".to_owned(),
                 },
-                WaitingAttachment::File(Arc::new(QueuedFile {
+                WaitingAttachment::File(PendingFile {
                     name: "notes.txt".to_owned(),
                     size: 12,
-                    content: QueuedFileContent::Text("hello".to_owned()),
-                })),
+                    content: super::super::attachments::PendingFileContent::Text("hello".to_owned()),
+                }),
             ],
         };
         assert_eq!(preview(&message, Language::English), "notes.txt, photo.png");

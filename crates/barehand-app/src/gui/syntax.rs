@@ -1,8 +1,6 @@
 //! A small language-aware lexer for fenced code blocks.
 //!
-//! It follows the reference highlighter's shape: per-language keyword sets, line and block
-//! comments, strings, numbers, function calls and type-like names. Unknown languages and very long
-//! blocks are left plain. Spans borrow the source line; only the owned conversions allocate.
+//! Both the renderer and HTML export consume the same borrowed UTF-8 runs.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SyntaxKind {
@@ -61,7 +59,7 @@ const YAML: &[&str] = &["false", "no", "null", "off", "on", "true", "yes"];
 #[rustfmt::skip]
 const TOML: &[&str] = &["false", "true"];
 #[rustfmt::skip]
-const INI: &[&str] = &["false", "true"];
+const INI: &[&str] = TOML;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Language {
@@ -191,8 +189,12 @@ impl Language {
         matches!(self, Self::Json | Self::Jsonc | Self::Yaml | Self::Toml | Self::Ini)
     }
 
-    fn key_colon(self) -> bool {
-        self.data_language()
+    fn is_key(self, after: &str) -> bool {
+        match after.trim_start().as_bytes().first() {
+            Some(b':') => true,
+            Some(b'=') => !matches!(self, Self::Json | Self::Css),
+            _ => false,
+        }
     }
 
     fn backtick(self) -> bool {
@@ -221,9 +223,8 @@ impl Language {
             Self::Sql => CommentStyle::Sql,
             Self::Lua => CommentStyle::Lua,
             Self::Css => CommentStyle::Css,
-            Self::Markup => CommentStyle::Markup,
             Self::Latex | Self::Bibtex => CommentStyle::Latex,
-            Self::Json => CommentStyle::None,
+            Self::Json | Self::Markup => CommentStyle::None,
             _ => CommentStyle::C,
         }
     }
@@ -236,16 +237,19 @@ enum CommentStyle {
     Sql,
     Lua,
     Css,
-    Markup,
     Latex,
     None,
 }
 
 #[derive(Default, Clone, Copy)]
-pub(crate) struct LexState {
-    pub(crate) block_end: Option<&'static str>,
-    pub(crate) in_tag: bool,
-    pub(crate) expect_tag: bool,
+pub(crate) enum LexState {
+    #[default]
+    Normal,
+    Comment(&'static str),
+    RustComment(usize),
+    TagName,
+    Tag,
+    Attribute(char),
 }
 
 /// The lexer for a fenced block, or `None` when the block stays plain (unknown language or too
@@ -259,1054 +263,285 @@ impl Highlighter {
         (code.len() <= LONGEST_HIGHLIGHTED).then_some(Self(language))
     }
 
-    /// Append the UTF-8 byte lengths of one line's spans. `state` carries
-    /// an unterminated block comment or markup tag into the next line.
-    pub(crate) fn spans(&self, line: &str, state: &mut LexState, spans: &mut Vec<(u32, SyntaxKind)>) {
-        if self.0 == Language::Markup {
-            lex_markup(line, state, spans)
-        } else {
-            lex_line(line, self.0, state, spans)
+    /// Emit complete UTF-8 slices, merging adjacent runs of the same color within this line only.
+    pub(crate) fn spans<'a>(self, line: &'a str, state: &mut LexState, mut emit: impl FnMut(&'a str, SyntaxKind)) {
+        let mut start = 0;
+        let mut at = 0;
+        let mut kind = SyntaxKind::Plain;
+        while let Some(ch) = line[at..].chars().next() {
+            let rest = &line[at..];
+            let (len, next) = match *state {
+                LexState::Comment(end) => state.comment(rest, 0, end),
+                LexState::RustComment(depth) => state.rust_comment(rest, depth),
+                LexState::Attribute(quote) => state.attribute(rest, 0, quote),
+                _ if self.0 == Language::Markup => state.markup(rest, ch),
+                _ => self.token(rest, ch, state),
+            };
+            debug_assert!(len > 0 && rest.is_char_boundary(len));
+            if next != kind {
+                if start != at {
+                    emit(&line[start..at], kind);
+                }
+                (start, kind) = (at, next);
+            }
+            at += len;
+        }
+        if start != at {
+            emit(&line[start..], kind);
+        }
+    }
+
+    fn token(self, rest: &str, ch: char, state: &mut LexState) -> (usize, SyntaxKind) {
+        let lang = self.0;
+        let tail = &rest[ch.len_utf8()..];
+        match (lang.comment_style(), ch) {
+            (CommentStyle::C | CommentStyle::Sql | CommentStyle::Css, '/') if tail.starts_with('*') => {
+                if lang == Language::Rust {
+                    return state.rust_comment(rest, 0);
+                }
+                return state.comment(rest, 2, "*/");
+            }
+            (CommentStyle::Lua, '-') if tail.starts_with("-[[") => return state.comment(rest, 4, "]]"),
+            (CommentStyle::C, '/') if tail.starts_with('/') => return (rest.len(), SyntaxKind::Comment),
+            (CommentStyle::Lua | CommentStyle::Sql, '-') if tail.starts_with('-') => {
+                return (rest.len(), SyntaxKind::Comment);
+            }
+            (CommentStyle::Hash, '#') | (CommentStyle::Latex, '%') => return (rest.len(), SyntaxKind::Comment),
+            _ => {}
+        }
+        match ch {
+            '\\' if lang == Language::Latex => {
+                let len = prefix_len(tail, char::is_alphabetic);
+                (
+                    1 + len.max(tail.chars().next().map_or(0, char::len_utf8)),
+                    SyntaxKind::Keyword,
+                )
+            }
+            '\'' if lang == Language::Rust && is_lifetime(tail) => (
+                1 + prefix_len(tail, |c| c.is_alphanumeric() || c == '_'),
+                SyntaxKind::Type,
+            ),
+            '"' | '\'' | '`' if ch != '`' || lang.backtick() => {
+                let len = quoted_len(rest, ch);
+                let kind = if lang.data_language() && lang.is_key(&rest[len..]) {
+                    SyntaxKind::Type
+                } else {
+                    SyntaxKind::String
+                };
+                (len, kind)
+            }
+            '$' if matches!(lang, Language::Bash | Language::Php | Language::Make) => {
+                let count = match tail.as_bytes().first() {
+                    Some(b'{') => through(tail, '}'),
+                    Some(b'(') => through(tail, ')'),
+                    _ => prefix_len(tail, |c| {
+                        c.is_alphanumeric() || matches!(c, '_' | '@' | '#' | '?' | '$' | '*' | '!' | '-')
+                    }),
+                };
+                (1 + count, SyntaxKind::Type)
+            }
+            '@' if lang == Language::Python => (
+                1 + prefix_len(tail, |c| c.is_alphanumeric() || matches!(c, '_' | '.')),
+                SyntaxKind::Type,
+            ),
+            '@' if lang == Language::Bibtex => (1 + prefix_len(tail, char::is_alphabetic), SyntaxKind::Keyword),
+            '#' if lang == Language::Css => (1 + prefix_len(tail, |c| c.is_ascii_hexdigit()), SyntaxKind::Number),
+            '0'..='9' => (number_len(rest), SyntaxKind::Number),
+            _ if ch.is_alphabetic() || ch == '_' || (lang.dollar_identifier() && ch == '$') => {
+                let after = tail.trim_start_matches(|c: char| {
+                    c.is_alphanumeric()
+                        || c == '_'
+                        || (lang.dollar_identifier() && c == '$')
+                        || (lang.identifier_dash() && c == '-')
+                });
+                let len = rest.len() - after.len();
+                let word = &rest[..len];
+                let kind = if ((lang.data_language() && lang != Language::Json) || lang == Language::Css)
+                    && lang.is_key(after)
+                {
+                    SyntaxKind::Type
+                } else if lang.is_keyword(word) {
+                    SyntaxKind::Keyword
+                } else if lang.data_language() {
+                    SyntaxKind::Plain
+                } else if after.trim_start().starts_with('(') {
+                    SyntaxKind::Function
+                } else if ch.is_ascii_uppercase()
+                    && word.bytes().all(|b| b.is_ascii_alphanumeric())
+                    && word.bytes().any(|b| b.is_ascii_lowercase())
+                {
+                    SyntaxKind::Type
+                } else {
+                    SyntaxKind::Plain
+                };
+                (len, kind)
+            }
+            _ => (ch.len_utf8(), SyntaxKind::Plain),
         }
     }
 }
 
-/// Longer blocks are not tokenised at all.
 const LONGEST_HIGHLIGHTED: usize = 60_000;
 
-pub(crate) fn highlight_lines(code: &str, lang: &str) -> Vec<Vec<(String, SyntaxKind)>> {
-    let mut state = LexState::default();
-    match Highlighter::new(lang, code) {
-        Some(highlighter) => code
-            .split('\n')
-            .map(|line| {
-                let mut spans = Vec::new();
-                highlighter.spans(line, &mut state, &mut spans);
-                text_lines(line, spans)
-            })
-            .collect(),
-        None => plain_lines(code),
-    }
+fn prefix_len(text: &str, matches: impl Fn(char) -> bool) -> usize {
+    text.len() - text.trim_start_matches(matches).len()
 }
 
-fn plain_lines(code: &str) -> Vec<Vec<(String, SyntaxKind)>> {
-    code.split('\n')
-        .map(|line| {
-            if line.is_empty() {
-                Vec::new()
-            } else {
-                vec![(line.to_owned(), SyntaxKind::Plain)]
-            }
-        })
-        .collect()
+fn through(text: &str, end: char) -> usize {
+    text.find(end).map_or(text.len(), |at| at + end.len_utf8())
 }
 
-// Count bytes once, when the lexer already knows each disjoint span. This
-// needs neither a per-token String nor a repeated walk from the line start.
-fn push_range(spans: &mut Vec<(u32, SyntaxKind)>, kind: SyntaxKind, chars: &[char], start: usize, end: usize) {
-    if start >= end {
-        return;
-    }
-    let bytes: usize = chars[start..end].iter().map(|ch| ch.len_utf8()).sum();
-    spans.push((bytes as u32, kind));
+fn is_lifetime(tail: &str) -> bool {
+    let mut chars = tail.chars();
+    chars.next().is_some_and(|c| c.is_alphabetic() || c == '_') && chars.next() != Some('\'')
 }
 
-// The owned tokens of one line, rebuilt from the spans and the text pieces in line order. Adjacent
-// spans of one kind merge across the separator they spanned, which is what the old lexer did.
-fn text_lines(mut line: &str, spans: Vec<(u32, SyntaxKind)>) -> Vec<(String, SyntaxKind)> {
-    let mut out: Vec<(String, SyntaxKind)> = Vec::with_capacity(spans.len());
-    for (bytes, kind) in spans {
-        let (text, rest) = line.split_at(bytes as usize);
-        line = rest;
-        match out.last_mut() {
-            Some((last, last_kind)) if *last_kind == kind => last.push_str(text),
-            _ => out.push((text.into(), kind)),
-        }
-    }
-    assert!(line.is_empty());
-    out
-}
-
-fn slice(chars: &[char], start: usize, end: usize) -> String {
-    chars[start.min(chars.len())..end.min(chars.len())].iter().collect()
-}
-
-// All lexer markers are ASCII: do not allocate a Vec<char> for every test.
-fn starts_with(chars: &[char], at: usize, pattern: &str) -> bool {
-    chars.get(at..at.saturating_add(pattern.len())).is_some_and(|slice| {
-        slice
-            .iter()
-            .zip(pattern.bytes())
-            .all(|(&ch, byte)| ch == char::from(byte))
-    })
-}
-
-fn find_pattern(chars: &[char], from: usize, pattern: &str) -> Option<usize> {
-    if pattern.is_empty() || from > chars.len() {
-        return None;
-    }
-    chars[from..]
-        .windows(pattern.len())
-        .position(|window| {
-            window
-                .iter()
-                .zip(pattern.bytes())
-                .all(|(&ch, byte)| ch == char::from(byte))
-        })
-        .map(|at| from + at)
-}
-
-fn next_nonspace(chars: &[char], mut at: usize) -> Option<char> {
-    while at < chars.len() {
-        if !chars[at].is_whitespace() {
-            return Some(chars[at]);
-        }
-        at += 1;
-    }
-    None
-}
-
-fn looks_like_type(word: &str) -> bool {
-    let mut chars = word.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    first.is_ascii_uppercase()
-        && word.chars().all(|ch| ch.is_ascii_alphanumeric())
-        && word.chars().any(|ch| ch.is_ascii_lowercase())
-}
-
-fn is_identifier_start(ch: char, language: Language) -> bool {
-    ch.is_alphabetic()
-        || ch == '_'
-        || (language.dollar_identifier() && ch == '$')
-        || (language == Language::Bibtex && ch == '@')
-}
-
-fn is_identifier_continue(ch: char, language: Language) -> bool {
-    ch.is_alphanumeric()
-        || ch == '_'
-        || (language.dollar_identifier() && ch == '$')
-        || (language.identifier_dash() && ch == '-')
-}
-
-fn flush_plain(spans: &mut Vec<(u32, SyntaxKind)>, chars: &[char], start: &mut usize, end: usize) {
-    if *start < end {
-        push_range(spans, SyntaxKind::Plain, chars, *start, end);
-    }
-    *start = end;
-}
-
-fn lex_line(line: &str, language: Language, state: &mut LexState, spans: &mut Vec<(u32, SyntaxKind)>) {
-    let chars: Vec<char> = line.chars().collect();
-    let mut i = 0;
-    let mut plain_start = 0;
-    let style = language.comment_style();
-
-    while i < chars.len() {
-        if let Some(end) = state.block_end {
-            if let Some(at) = find_pattern(&chars, i, end) {
-                flush_plain(spans, &chars, &mut plain_start, i);
-                push_range(spans, SyntaxKind::Comment, &chars, i, at + end.len());
-                i = at + end.len();
-                plain_start = i;
-                state.block_end = None;
-                continue;
-            }
-            flush_plain(spans, &chars, &mut plain_start, i);
-            push_range(spans, SyntaxKind::Comment, &chars, i, chars.len());
-            plain_start = chars.len();
+fn quoted_len(text: &str, quote: char) -> usize {
+    let mut chars = text[1..].chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            chars.next();
+        } else if ch == quote {
             break;
         }
+    }
+    text.len() - chars.as_str().len()
+}
 
-        let ch = chars[i];
-        let comment_start = match style {
-            CommentStyle::C => starts_with(&chars, i, "//") || starts_with(&chars, i, "/*"),
-            CommentStyle::Hash => ch == '#',
-            CommentStyle::Sql => starts_with(&chars, i, "--") || starts_with(&chars, i, "/*"),
-            CommentStyle::Lua => starts_with(&chars, i, "--") || starts_with(&chars, i, "--[["),
-            CommentStyle::Css => starts_with(&chars, i, "/*"),
-            CommentStyle::Latex => ch == '%',
-            CommentStyle::Markup | CommentStyle::None => false,
+fn number_len(text: &str) -> usize {
+    if matches!(text.as_bytes(), [b'0', b'x' | b'X' | b'b' | b'B' | b'o' | b'O', ..]) {
+        return prefix_len(text, |c| c.is_ascii_alphanumeric() || c == '_');
+    }
+    let digit = |c: char| c.is_ascii_digit() || c == '_';
+    let mut rest = text.trim_start_matches(digit);
+    if let Some(fraction) = rest.strip_prefix('.')
+        && fraction.as_bytes().first().is_some_and(u8::is_ascii_digit)
+    {
+        rest = fraction.trim_start_matches(digit);
+    }
+    if let Some(exponent) = rest.strip_prefix(['e', 'E']) {
+        let exponent = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+        if exponent.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            rest = exponent.trim_start_matches(digit);
+        }
+    }
+    text.len() - rest.len()
+}
+
+impl LexState {
+    fn comment(&mut self, text: &str, skip: usize, end: &'static str) -> (usize, SyntaxKind) {
+        let len = if let Some(at) = text[skip..].find(end) {
+            *self = Self::Normal;
+            skip + at + end.len()
+        } else {
+            *self = Self::Comment(end);
+            text.len()
         };
-        if comment_start {
-            flush_plain(spans, &chars, &mut plain_start, i);
-            let (line_comment, block) = match style {
-                CommentStyle::C => (
-                    starts_with(&chars, i, "//"),
-                    starts_with(&chars, i, "/*").then_some("*/"),
-                ),
-                CommentStyle::Hash => (true, None),
-                CommentStyle::Sql => (
-                    starts_with(&chars, i, "--"),
-                    starts_with(&chars, i, "/*").then_some("*/"),
-                ),
-                CommentStyle::Lua => (
-                    starts_with(&chars, i, "--") && !starts_with(&chars, i, "--[["),
-                    starts_with(&chars, i, "--[[").then_some("]]"),
-                ),
-                CommentStyle::Css => (false, Some("*/")),
-                CommentStyle::Latex => (true, None),
-                CommentStyle::Markup | CommentStyle::None => (false, None),
-            };
-            if let Some(end) = block {
-                if let Some(at) = find_pattern(&chars, i + 2, end) {
-                    push_range(spans, SyntaxKind::Comment, &chars, i, at + end.len());
-                    i = at + end.len();
-                } else {
-                    push_range(spans, SyntaxKind::Comment, &chars, i, chars.len());
-                    state.block_end = Some(end);
-                    i = chars.len();
-                }
-            } else if line_comment {
-                push_range(spans, SyntaxKind::Comment, &chars, i, chars.len());
-                i = chars.len();
-            }
-            plain_start = i;
-            continue;
-        }
-
-        if language == Language::Latex && ch == '\\' {
-            flush_plain(spans, &chars, &mut plain_start, i);
-            let start = i;
-            i += 1;
-            if i < chars.len() && chars[i].is_alphabetic() {
-                while i < chars.len() && chars[i].is_alphabetic() {
-                    i += 1;
-                }
-            } else if i < chars.len() {
-                i += 1;
-            }
-            push_range(spans, SyntaxKind::Keyword, &chars, start, i);
-            plain_start = i;
-            continue;
-        }
-
-        let quote_ok = ch == '"' || ch == '\'' || (ch == '`' && language.backtick());
-        if quote_ok {
-            flush_plain(spans, &chars, &mut plain_start, i);
-            let start = i;
-            i += 1;
-            while i < chars.len() {
-                if chars[i] == '\\' {
-                    i = (i + 2).min(chars.len());
-                    continue;
-                }
-                if chars[i] == ch {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            let key = language.key_colon()
-                && matches!(
-                    next_nonspace(&chars, i),
-                    Some(':') | Some('=') if language != Language::Json
-                )
-                || (language == Language::Json && next_nonspace(&chars, i) == Some(':'));
-            push_range(
-                spans,
-                if key { SyntaxKind::Type } else { SyntaxKind::String },
-                &chars,
-                start,
-                i,
-            );
-            plain_start = i;
-            continue;
-        }
-
-        if matches!(language, Language::Bash | Language::Php | Language::Make) && ch == '$' {
-            flush_plain(spans, &chars, &mut plain_start, i);
-            let start = i;
-            i += 1;
-            if i < chars.len() && (chars[i] == '{' || chars[i] == '(') {
-                let close = if chars[i] == '{' { '}' } else { ')' };
-                i += 1;
-                while i < chars.len() && chars[i] != close {
-                    i += 1;
-                }
-                if i < chars.len() {
-                    i += 1;
-                }
-            } else {
-                while i < chars.len()
-                    && (chars[i].is_alphanumeric() || matches!(chars[i], '_' | '@' | '#' | '?' | '$' | '*' | '!' | '-'))
-                {
-                    i += 1;
-                }
-            }
-            push_range(spans, SyntaxKind::Type, &chars, start, i);
-            plain_start = i;
-            continue;
-        }
-
-        if language == Language::Python && ch == '@' {
-            flush_plain(spans, &chars, &mut plain_start, i);
-            let start = i;
-            i += 1;
-            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '.') {
-                i += 1;
-            }
-            push_range(spans, SyntaxKind::Type, &chars, start, i);
-            plain_start = i;
-            continue;
-        }
-
-        if language == Language::Css && ch == '#' {
-            flush_plain(spans, &chars, &mut plain_start, i);
-            let start = i;
-            i += 1;
-            while i < chars.len() && chars[i].is_ascii_hexdigit() {
-                i += 1;
-            }
-            push_range(spans, SyntaxKind::Number, &chars, start, i);
-            plain_start = i;
-            continue;
-        }
-
-        if is_identifier_start(ch, language) && !(language == Language::Bibtex && ch == '@') {
-            flush_plain(spans, &chars, &mut plain_start, i);
-            let start = i;
-            i += 1;
-            while i < chars.len() && is_identifier_continue(chars[i], language) {
-                i += 1;
-            }
-            let word = slice(&chars, start, i);
-            let keyword = language.is_keyword(&word);
-            let kind = if language == Language::Bibtex && ch == '@' {
-                SyntaxKind::Keyword
-            } else if (language.data_language()
-                && !matches!(language, Language::Json)
-                && matches!(next_nonspace(&chars, i), Some(':') | Some('=')))
-                || (language == Language::Css && next_nonspace(&chars, i) == Some(':'))
-            {
-                SyntaxKind::Type
-            } else if keyword {
-                SyntaxKind::Keyword
-            } else if language.data_language() {
-                SyntaxKind::Plain
-            } else if next_nonspace(&chars, i) == Some('(') {
-                SyntaxKind::Function
-            } else if looks_like_type(&word) {
-                SyntaxKind::Type
-            } else {
-                SyntaxKind::Plain
-            };
-            push_range(spans, kind, &chars, start, i);
-            plain_start = i;
-            continue;
-        }
-
-        if language == Language::Bibtex && ch == '@' {
-            flush_plain(spans, &chars, &mut plain_start, i);
-            let start = i;
-            i += 1;
-            while i < chars.len() && chars[i].is_alphabetic() {
-                i += 1;
-            }
-            push_range(spans, SyntaxKind::Keyword, &chars, start, i);
-            plain_start = i;
-            continue;
-        }
-
-        if ch.is_ascii_digit() {
-            flush_plain(spans, &chars, &mut plain_start, i);
-            let start = i;
-            if ch == '0' && i + 1 < chars.len() && matches!(chars[i + 1], 'x' | 'X' | 'b' | 'B' | 'o' | 'O') {
-                i += 2;
-                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
-                    i += 1;
-                }
-            } else {
-                while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '_') {
-                    i += 1;
-                }
-                if i + 1 < chars.len() && chars[i] == '.' && chars[i + 1].is_ascii_digit() {
-                    i += 1;
-                    while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '_') {
-                        i += 1;
-                    }
-                }
-                if i < chars.len() && matches!(chars[i], 'e' | 'E') {
-                    let mut exponent = i + 1;
-                    if exponent < chars.len() && matches!(chars[exponent], '+' | '-') {
-                        exponent += 1;
-                    }
-                    if exponent < chars.len() && chars[exponent].is_ascii_digit() {
-                        i = exponent + 1;
-                        while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '_') {
-                            i += 1;
-                        }
-                    }
-                }
-            }
-            let before = chars[..start].iter().rev().find(|ch| !ch.is_whitespace());
-            push_range(
-                spans,
-                if before.is_some_and(|ch| ch.is_alphabetic() || *ch == '_') {
-                    SyntaxKind::Plain
-                } else {
-                    SyntaxKind::Number
-                },
-                &chars,
-                start,
-                i,
-            );
-            plain_start = i;
-            continue;
-        }
-
-        i += 1;
+        (len, SyntaxKind::Comment)
     }
-    flush_plain(spans, &chars, &mut plain_start, chars.len());
-}
 
-fn lex_markup(line: &str, state: &mut LexState, spans: &mut Vec<(u32, SyntaxKind)>) {
-    let chars: Vec<char> = line.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if let Some(end) = state.block_end {
-            if let Some(at) = find_pattern(&chars, i, end) {
-                push_range(spans, SyntaxKind::Comment, &chars, i, at + end.len());
-                i = at + end.len();
-                state.block_end = None;
-                continue;
-            }
-            push_range(spans, SyntaxKind::Comment, &chars, i, chars.len());
-            break;
-        }
-        if starts_with(&chars, i, "<!--") {
-            if let Some(at) = find_pattern(&chars, i + 4, "-->") {
-                push_range(spans, SyntaxKind::Comment, &chars, i, at + 3);
-                i = at + 3;
+    fn rust_comment(&mut self, text: &str, mut depth: usize) -> (usize, SyntaxKind) {
+        let mut rest = text;
+        while let Some(i) = rest.find(['/', '*']) {
+            let marker = &rest.as_bytes()[i..];
+            if marker.starts_with(b"/*") {
+                depth += 1;
+            } else if marker.starts_with(b"*/") {
+                depth -= 1;
+                if depth == 0 {
+                    *self = Self::Normal;
+                    return (text.len() - rest.len() + i + 2, SyntaxKind::Comment);
+                }
             } else {
-                push_range(spans, SyntaxKind::Comment, &chars, i, chars.len());
-                state.block_end = Some("-->");
-                break;
+                rest = &rest[i + 1..];
+                continue;
             }
-            continue;
+            rest = &rest[i + 2..];
         }
-        let ch = chars[i];
-        if state.in_tag {
-            if ch == '>' {
-                push_range(spans, SyntaxKind::Punctuation, &chars, i, i + 1);
-                state.in_tag = false;
-                state.expect_tag = false;
-                i += 1;
-                continue;
-            }
-            if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '>' {
-                push_range(spans, SyntaxKind::Punctuation, &chars, i, i + 2);
-                state.in_tag = false;
-                state.expect_tag = false;
-                i += 2;
-                continue;
-            }
-            if ch.is_whitespace() {
-                let start = i;
-                while i < chars.len() && chars[i].is_whitespace() {
-                    i += 1;
+        *self = Self::RustComment(depth);
+        (text.len(), SyntaxKind::Comment)
+    }
+
+    fn attribute(&mut self, text: &str, skip: usize, quote: char) -> (usize, SyntaxKind) {
+        let len = if let Some(at) = text[skip..].find(quote) {
+            *self = Self::Tag;
+            skip + at + 1
+        } else {
+            *self = Self::Attribute(quote);
+            text.len()
+        };
+        (len, SyntaxKind::String)
+    }
+
+    fn markup(&mut self, text: &str, ch: char) -> (usize, SyntaxKind) {
+        if matches!(self, Self::Normal) {
+            return match ch {
+                '<' if text.starts_with("<!--") => self.comment(text, 4, "-->"),
+                '<' => {
+                    *self = Self::TagName;
+                    (1 + usize::from(text.starts_with("</")), SyntaxKind::Punctuation)
                 }
-                push_range(spans, SyntaxKind::Plain, &chars, start, i);
-                continue;
-            }
-            if ch == '"' || ch == '\'' {
-                let start = i;
-                i += 1;
-                while i < chars.len() {
-                    if chars[i] == ch {
-                        i += 1;
-                        break;
+                '&' => {
+                    let name = text[1..].strip_prefix('#').unwrap_or(&text[1..]);
+                    let len = prefix_len(name, |c| c.is_ascii_alphanumeric());
+                    if len > 0 && name[len..].starts_with(';') {
+                        (text.len() - name.len() + len + 1, SyntaxKind::Number)
+                    } else {
+                        (1, SyntaxKind::Plain)
                     }
-                    i += 1;
                 }
-                push_range(spans, SyntaxKind::String, &chars, start, i);
-                continue;
-            }
-            if ch.is_alphabetic() || matches!(ch, '_' | '-' | ':' | '.') {
-                let start = i;
-                i += 1;
-                while i < chars.len() && (chars[i].is_alphanumeric() || matches!(chars[i], '_' | '-' | ':' | '.')) {
-                    i += 1;
-                }
-                let kind = if state.expect_tag {
-                    state.expect_tag = false;
+                _ => (text.find(['<', '&']).unwrap_or(text.len()), SyntaxKind::Plain),
+            };
+        }
+        if ch == '>' || text.starts_with("/>") {
+            *self = Self::Normal;
+            return (if ch == '>' { 1 } else { 2 }, SyntaxKind::Punctuation);
+        }
+        match ch {
+            '"' | '\'' => self.attribute(text, 1, ch),
+            _ if ch.is_whitespace() => (prefix_len(text, char::is_whitespace), SyntaxKind::Plain),
+            _ if ch.is_alphabetic() || matches!(ch, '_' | '-' | ':' | '.') => {
+                let len = prefix_len(text, |c| c.is_alphanumeric() || matches!(c, '_' | '-' | ':' | '.'));
+                let kind = if matches!(self, Self::TagName) {
                     SyntaxKind::Keyword
                 } else {
                     SyntaxKind::Type
                 };
-                // The attribute name is its own span; punctuation stays transparent to it.
-                push_range(spans, kind, &chars, start, i);
-                continue;
+                *self = Self::Tag;
+                (len, kind)
             }
-            push_range(
-                spans,
-                if ch.is_ascii_punctuation() {
-                    SyntaxKind::Punctuation
-                } else {
-                    SyntaxKind::Plain
-                },
-                &chars,
-                i,
-                i + 1,
-            );
-            i += 1;
-            continue;
+            _ if ch.is_ascii_punctuation() => (1, SyntaxKind::Punctuation),
+            _ => (ch.len_utf8(), SyntaxKind::Plain),
         }
-        if ch == '<' {
-            if i + 1 < chars.len() && chars[i + 1] == '/' {
-                push_range(spans, SyntaxKind::Punctuation, &chars, i, i + 2);
-                i += 2;
-            } else {
-                push_range(spans, SyntaxKind::Punctuation, &chars, i, i + 1);
-                i += 1;
-            }
-            state.in_tag = true;
-            state.expect_tag = true;
-            continue;
-        }
-        if ch == '&' {
-            let start = i;
-            i += 1;
-            while i < chars.len() && chars[i] != ';' && i - start < 12 {
-                i += 1;
-            }
-            if i < chars.len() && chars[i] == ';' {
-                i += 1;
-            }
-            push_range(spans, SyntaxKind::Number, &chars, start, i);
-            continue;
-        }
-        let start = i;
-        while i < chars.len() && chars[i] != '<' && chars[i] != '&' {
-            i += 1;
-        }
-        push_range(spans, SyntaxKind::Plain, &chars, start, i);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    // The original owner-based lexer, kept verbatim as the reference of the borrowed one.
-    #[allow(clippy::if_same_then_else, clippy::collapsible_if)]
-    fn reference_push_span(spans: &mut Vec<(String, SyntaxKind)>, kind: SyntaxKind, text: String) {
-        if text.is_empty() {
-            return;
-        }
-        if let Some((last, last_kind)) = spans.last_mut()
-            && *last_kind == kind
-        {
-            last.push_str(&text);
-            return;
-        }
-        spans.push((text, kind));
-    }
 
-    fn reference_push_range(
-        spans: &mut Vec<(String, SyntaxKind)>,
-        kind: SyntaxKind,
-        chars: &[char],
-        start: usize,
-        end: usize,
-    ) {
-        if start >= end {
-            return;
-        }
-        let text = &chars[start..end];
-        if let Some((last, last_kind)) = spans.last_mut()
-            && *last_kind == kind
-        {
-            last.extend(text.iter());
-        } else {
-            spans.push((text.iter().collect(), kind));
-        }
-    }
-
-    fn slice(chars: &[char], start: usize, end: usize) -> String {
-        chars[start.min(chars.len())..end.min(chars.len())].iter().collect()
-    }
-
-    fn starts_with(chars: &[char], at: usize, pattern: &str) -> bool {
-        chars.get(at..at.saturating_add(pattern.len())).is_some_and(|slice| {
-            slice
-                .iter()
-                .zip(pattern.bytes())
-                .all(|(&ch, byte)| ch == char::from(byte))
-        })
-    }
-
-    fn find_pattern(chars: &[char], from: usize, pattern: &str) -> Option<usize> {
-        if pattern.is_empty() || from > chars.len() {
-            return None;
-        }
-        chars[from..]
-            .windows(pattern.len())
-            .position(|window| {
-                window
-                    .iter()
-                    .zip(pattern.bytes())
-                    .all(|(&ch, byte)| ch == char::from(byte))
+    fn highlight_lines(code: &str, lang: &str) -> Vec<Vec<(String, SyntaxKind)>> {
+        let lexer = Highlighter::new(lang, code);
+        let mut state = LexState::default();
+        code.split('\n')
+            .map(|line| {
+                let mut spans = Vec::new();
+                if let Some(lexer) = lexer {
+                    lexer.spans(line, &mut state, |text, kind| spans.push((text.to_owned(), kind)));
+                } else if !line.is_empty() {
+                    spans.push((line.to_owned(), SyntaxKind::Plain));
+                }
+                spans
             })
-            .map(|at| from + at)
-    }
-
-    fn next_nonspace(chars: &[char], mut at: usize) -> Option<char> {
-        while at < chars.len() {
-            if !chars[at].is_whitespace() {
-                return Some(chars[at]);
-            }
-            at += 1;
-        }
-        None
-    }
-
-    fn looks_like_type(word: &str) -> bool {
-        let mut chars = word.chars();
-        let Some(first) = chars.next() else {
-            return false;
-        };
-        first.is_ascii_uppercase()
-            && word.chars().all(|ch| ch.is_ascii_alphanumeric())
-            && word.chars().any(|ch| ch.is_ascii_lowercase())
-    }
-
-    fn is_identifier_start(ch: char, language: Language) -> bool {
-        ch.is_alphabetic()
-            || ch == '_'
-            || (language.dollar_identifier() && ch == '$')
-            || (language == Language::Bibtex && ch == '@')
-    }
-
-    fn is_identifier_continue(ch: char, language: Language) -> bool {
-        ch.is_alphanumeric()
-            || ch == '_'
-            || (language.dollar_identifier() && ch == '$')
-            || (language.identifier_dash() && ch == '-')
-    }
-
-    fn reference_lex_line(line: &str, language: Language, state: &mut LexState) -> Vec<(String, SyntaxKind)> {
-        let chars: Vec<char> = line.chars().collect();
-        let mut spans = Vec::new();
-        let mut i = 0;
-        let mut plain_start = 0;
-        let style = language.comment_style();
-
-        let flush_plain = |spans: &mut Vec<(String, SyntaxKind)>, chars: &[char], start: &mut usize, end: usize| {
-            if *start < end {
-                reference_push_range(spans, SyntaxKind::Plain, chars, *start, end);
-            }
-            *start = end;
-        };
-
-        while i < chars.len() {
-            if let Some(end) = state.block_end {
-                if let Some(at) = find_pattern(&chars, i, end) {
-                    flush_plain(&mut spans, &chars, &mut plain_start, i);
-                    reference_push_span(&mut spans, SyntaxKind::Comment, slice(&chars, i, at + end.len()));
-                    i = at + end.len();
-                    plain_start = i;
-                    state.block_end = None;
-                    continue;
-                }
-                flush_plain(&mut spans, &chars, &mut plain_start, i);
-                reference_push_range(&mut spans, SyntaxKind::Comment, &chars, i, chars.len());
-                plain_start = chars.len();
-                break;
-            }
-
-            let ch = chars[i];
-            let comment_start = match style {
-                CommentStyle::C => starts_with(&chars, i, "//") || starts_with(&chars, i, "/*"),
-                CommentStyle::Hash => ch == '#',
-                CommentStyle::Sql => starts_with(&chars, i, "--") || starts_with(&chars, i, "/*"),
-                CommentStyle::Lua => starts_with(&chars, i, "--") || starts_with(&chars, i, "--[["),
-                CommentStyle::Css => starts_with(&chars, i, "/*"),
-                CommentStyle::Latex => ch == '%',
-                CommentStyle::Markup | CommentStyle::None => false,
-            };
-            if comment_start {
-                flush_plain(&mut spans, &chars, &mut plain_start, i);
-                let (line_comment, block) = match style {
-                    CommentStyle::C => (
-                        starts_with(&chars, i, "//"),
-                        starts_with(&chars, i, "/*").then_some("*/"),
-                    ),
-                    CommentStyle::Hash => (true, None),
-                    CommentStyle::Sql => (
-                        starts_with(&chars, i, "--"),
-                        starts_with(&chars, i, "/*").then_some("*/"),
-                    ),
-                    CommentStyle::Lua => (
-                        starts_with(&chars, i, "--") && !starts_with(&chars, i, "--[["),
-                        starts_with(&chars, i, "--[[").then_some("]]"),
-                    ),
-                    CommentStyle::Css => (false, Some("*/")),
-                    CommentStyle::Latex => (true, None),
-                    CommentStyle::Markup | CommentStyle::None => (false, None),
-                };
-                if let Some(end) = block {
-                    if let Some(at) = find_pattern(&chars, i + 2, end) {
-                        reference_push_span(&mut spans, SyntaxKind::Comment, slice(&chars, i, at + end.len()));
-                        i = at + end.len();
-                    } else {
-                        reference_push_range(&mut spans, SyntaxKind::Comment, &chars, i, chars.len());
-                        state.block_end = Some(end);
-                        i = chars.len();
-                    }
-                } else if line_comment {
-                    reference_push_range(&mut spans, SyntaxKind::Comment, &chars, i, chars.len());
-                    i = chars.len();
-                }
-                plain_start = i;
-                continue;
-            }
-
-            if language == Language::Latex && ch == '\\' {
-                flush_plain(&mut spans, &chars, &mut plain_start, i);
-                let start = i;
-                i += 1;
-                if i < chars.len() && chars[i].is_alphabetic() {
-                    while i < chars.len() && chars[i].is_alphabetic() {
-                        i += 1;
-                    }
-                } else if i < chars.len() {
-                    i += 1;
-                }
-                reference_push_range(&mut spans, SyntaxKind::Keyword, &chars, start, i);
-                plain_start = i;
-                continue;
-            }
-
-            let quote_ok = ch == '"' || ch == '\'' || (ch == '`' && language.backtick());
-            if quote_ok {
-                flush_plain(&mut spans, &chars, &mut plain_start, i);
-                let start = i;
-                i += 1;
-                while i < chars.len() {
-                    if chars[i] == '\\' {
-                        i = (i + 2).min(chars.len());
-                        continue;
-                    }
-                    if chars[i] == ch {
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-                let text = slice(&chars, start, i);
-                let key = language.key_colon()
-                    && matches!(
-                        next_nonspace(&chars, i),
-                        Some(':') | Some('=') if language != Language::Json
-                    )
-                    || (language == Language::Json && next_nonspace(&chars, i) == Some(':'));
-                reference_push_span(
-                    &mut spans,
-                    if key { SyntaxKind::Type } else { SyntaxKind::String },
-                    text,
-                );
-                plain_start = i;
-                continue;
-            }
-
-            if (language == Language::Bash || language == Language::Php || language == Language::Make) && ch == '$' {
-                flush_plain(&mut spans, &chars, &mut plain_start, i);
-                let start = i;
-                i += 1;
-                if i < chars.len() && (chars[i] == '{' || chars[i] == '(') {
-                    let close = if chars[i] == '{' { '}' } else { ')' };
-                    i += 1;
-                    while i < chars.len() && chars[i] != close {
-                        i += 1;
-                    }
-                    if i < chars.len() {
-                        i += 1;
-                    }
-                } else {
-                    while i < chars.len()
-                        && (chars[i].is_alphanumeric()
-                            || matches!(chars[i], '_' | '@' | '#' | '?' | '$' | '*' | '!' | '-'))
-                    {
-                        i += 1;
-                    }
-                }
-                reference_push_range(&mut spans, SyntaxKind::Type, &chars, start, i);
-                plain_start = i;
-                continue;
-            }
-
-            if language == Language::Python && ch == '@' {
-                flush_plain(&mut spans, &chars, &mut plain_start, i);
-                let start = i;
-                i += 1;
-                while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '.') {
-                    i += 1;
-                }
-                reference_push_range(&mut spans, SyntaxKind::Type, &chars, start, i);
-                plain_start = i;
-                continue;
-            }
-
-            if language == Language::Css && ch == '#' {
-                flush_plain(&mut spans, &chars, &mut plain_start, i);
-                let start = i;
-                i += 1;
-                while i < chars.len() && chars[i].is_ascii_hexdigit() {
-                    i += 1;
-                }
-                reference_push_range(&mut spans, SyntaxKind::Number, &chars, start, i);
-                plain_start = i;
-                continue;
-            }
-
-            if is_identifier_start(ch, language) && !(language == Language::Bibtex && ch == '@') {
-                flush_plain(&mut spans, &chars, &mut plain_start, i);
-                let start = i;
-                i += 1;
-                while i < chars.len() && is_identifier_continue(chars[i], language) {
-                    i += 1;
-                }
-                let word = slice(&chars, start, i);
-                let keyword = language.is_keyword(&word);
-                let kind = if language == Language::Bibtex && ch == '@' {
-                    SyntaxKind::Keyword
-                } else if (language.data_language()
-                    && !matches!(language, Language::Json)
-                    && matches!(next_nonspace(&chars, i), Some(':') | Some('=')))
-                    || (language == Language::Css && next_nonspace(&chars, i) == Some(':'))
-                {
-                    SyntaxKind::Type
-                } else if keyword {
-                    SyntaxKind::Keyword
-                } else if language.data_language() {
-                    SyntaxKind::Plain
-                } else if next_nonspace(&chars, i) == Some('(') {
-                    SyntaxKind::Function
-                } else if looks_like_type(&word) {
-                    SyntaxKind::Type
-                } else {
-                    SyntaxKind::Plain
-                };
-                reference_push_span(&mut spans, kind, word);
-                plain_start = i;
-                continue;
-            }
-
-            if language == Language::Bibtex && ch == '@' {
-                flush_plain(&mut spans, &chars, &mut plain_start, i);
-                let start = i;
-                i += 1;
-                while i < chars.len() && chars[i].is_alphabetic() {
-                    i += 1;
-                }
-                reference_push_range(&mut spans, SyntaxKind::Keyword, &chars, start, i);
-                plain_start = i;
-                continue;
-            }
-
-            if ch.is_ascii_digit() {
-                flush_plain(&mut spans, &chars, &mut plain_start, i);
-                let start = i;
-                if ch == '0' && i + 1 < chars.len() && matches!(chars[i + 1], 'x' | 'X' | 'b' | 'B' | 'o' | 'O') {
-                    i += 2;
-                    while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
-                        i += 1;
-                    }
-                } else {
-                    while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '_') {
-                        i += 1;
-                    }
-                    if i + 1 < chars.len() && chars[i] == '.' && chars[i + 1].is_ascii_digit() {
-                        i += 1;
-                        while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '_') {
-                            i += 1;
-                        }
-                    }
-                    if i < chars.len() && matches!(chars[i], 'e' | 'E') {
-                        let mut exponent = i + 1;
-                        if exponent < chars.len() && matches!(chars[exponent], '+' | '-') {
-                            exponent += 1;
-                        }
-                        if exponent < chars.len() && chars[exponent].is_ascii_digit() {
-                            i = exponent + 1;
-                            while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '_') {
-                                i += 1;
-                            }
-                        }
-                    }
-                }
-                let text = slice(&chars, start, i);
-                let before = chars[..start].iter().rev().find(|ch| !ch.is_whitespace());
-                reference_push_span(
-                    &mut spans,
-                    if before.is_some_and(|ch| ch.is_alphabetic() || *ch == '_') {
-                        SyntaxKind::Plain
-                    } else {
-                        SyntaxKind::Number
-                    },
-                    text,
-                );
-                plain_start = i;
-                continue;
-            }
-
-            i += 1;
-        }
-        flush_plain(&mut spans, &chars, &mut plain_start, chars.len());
-        spans
-    }
-
-    fn reference_lex_markup(line: &str, state: &mut LexState) -> Vec<(String, SyntaxKind)> {
-        let chars: Vec<char> = line.chars().collect();
-        let mut spans = Vec::new();
-        let mut i = 0;
-        while i < chars.len() {
-            if let Some(end) = state.block_end {
-                if let Some(at) = find_pattern(&chars, i, end) {
-                    reference_push_span(&mut spans, SyntaxKind::Comment, slice(&chars, i, at + end.len()));
-                    i = at + end.len();
-                    state.block_end = None;
-                    continue;
-                }
-                reference_push_range(&mut spans, SyntaxKind::Comment, &chars, i, chars.len());
-                break;
-            }
-            if starts_with(&chars, i, "<!--") {
-                if let Some(at) = find_pattern(&chars, i + 4, "-->") {
-                    reference_push_range(&mut spans, SyntaxKind::Comment, &chars, i, at + 3);
-                    i = at + 3;
-                } else {
-                    reference_push_range(&mut spans, SyntaxKind::Comment, &chars, i, chars.len());
-                    state.block_end = Some("-->");
-                    break;
-                }
-                continue;
-            }
-            let ch = chars[i];
-            if state.in_tag {
-                if ch == '>' {
-                    reference_push_span(&mut spans, SyntaxKind::Punctuation, ">".to_owned());
-                    state.in_tag = false;
-                    state.expect_tag = false;
-                    i += 1;
-                    continue;
-                }
-                if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '>' {
-                    reference_push_span(&mut spans, SyntaxKind::Punctuation, "/>".to_owned());
-                    state.in_tag = false;
-                    state.expect_tag = false;
-                    i += 2;
-                    continue;
-                }
-                if ch.is_whitespace() {
-                    let start = i;
-                    while i < chars.len() && chars[i].is_whitespace() {
-                        i += 1;
-                    }
-                    reference_push_range(&mut spans, SyntaxKind::Plain, &chars, start, i);
-                    continue;
-                }
-                if ch == '"' || ch == '\'' {
-                    let start = i;
-                    i += 1;
-                    while i < chars.len() {
-                        if chars[i] == ch {
-                            i += 1;
-                            break;
-                        }
-                        i += 1;
-                    }
-                    reference_push_range(&mut spans, SyntaxKind::String, &chars, start, i);
-                    continue;
-                }
-                if ch.is_alphabetic() || matches!(ch, '_' | '-' | ':' | '.') {
-                    let start = i;
-                    i += 1;
-                    while i < chars.len() && (chars[i].is_alphanumeric() || matches!(chars[i], '_' | '-' | ':' | '.')) {
-                        i += 1;
-                    }
-                    let word = slice(&chars, start, i);
-                    let kind = if state.expect_tag {
-                        state.expect_tag = false;
-                        SyntaxKind::Keyword
-                    } else {
-                        SyntaxKind::Type
-                    };
-                    reference_push_span(&mut spans, kind, word);
-                    continue;
-                }
-                reference_push_range(
-                    &mut spans,
-                    if ch.is_ascii_punctuation() {
-                        SyntaxKind::Punctuation
-                    } else {
-                        SyntaxKind::Plain
-                    },
-                    &chars,
-                    i,
-                    i + 1,
-                );
-                i += 1;
-                continue;
-            }
-            if ch == '<' {
-                if i + 1 < chars.len() && chars[i + 1] == '/' {
-                    reference_push_span(&mut spans, SyntaxKind::Punctuation, "</".to_owned());
-                    i += 2;
-                } else {
-                    reference_push_span(&mut spans, SyntaxKind::Punctuation, "<".to_owned());
-                    i += 1;
-                }
-                state.in_tag = true;
-                state.expect_tag = true;
-                continue;
-            }
-            if ch == '&' {
-                let start = i;
-                i += 1;
-                while i < chars.len() && chars[i] != ';' && i - start < 12 {
-                    i += 1;
-                }
-                if i < chars.len() && chars[i] == ';' {
-                    i += 1;
-                }
-                reference_push_range(&mut spans, SyntaxKind::Number, &chars, start, i);
-                continue;
-            }
-            let start = i;
-            while i < chars.len() && chars[i] != '<' && chars[i] != '&' {
-                i += 1;
-            }
-            reference_push_range(&mut spans, SyntaxKind::Plain, &chars, start, i);
-        }
-        spans
+            .collect()
     }
 
     fn kinds(spans: &[(String, SyntaxKind)]) -> Vec<SyntaxKind> {
         spans.iter().map(|(_, kind)| *kind).collect()
     }
 
-    fn reference_lines(code: &str, lang: &str) -> Vec<Vec<(String, SyntaxKind)>> {
-        let Some(language) = Language::parse(lang) else {
-            return plain_lines(code);
-        };
-        if code.len() > 60_000 {
-            return plain_lines(code);
-        }
-        let mut state = LexState::default();
-        code.split('\n')
-            .map(|line| {
-                if language == Language::Markup {
-                    reference_lex_markup(line, &mut state)
-                } else {
-                    reference_lex_line(line, language, &mut state)
-                }
-            })
-            .collect()
-    }
-
     #[test]
-    fn borrowed_tokens_match_the_original_lexer_across_languages_and_constructs() {
+    fn tokens_cover_each_source_line_once_across_languages_and_constructs() {
         let samples = [
             "fn main() { let x = 1; // note\n/* a\nb */ let y = \"s\"; }",
             "def f(x):\n    return x # c\n@dec\nclass A: pass",
@@ -1365,11 +600,16 @@ mod tests {
         ];
         for lang in langs {
             for sample in samples {
-                assert_eq!(
-                    highlight_lines(sample, lang),
-                    reference_lines(sample, lang),
-                    "{lang}: {sample:?}"
-                );
+                let actual = highlight_lines(sample, lang);
+                assert_eq!(actual.len(), sample.split('\n').count());
+                for (line, spans) in sample.split('\n').zip(actual) {
+                    assert!(spans.windows(2).all(|pair| pair[0].1 != pair[1].1));
+                    assert!(spans.iter().all(|(text, _)| !text.is_empty()));
+                    assert!(
+                        spans.iter().flat_map(|(text, _)| text.bytes()).eq(line.bytes()),
+                        "{lang}: {line:?}"
+                    );
+                }
             }
         }
     }
@@ -1425,12 +665,6 @@ mod tests {
 
     #[test]
     fn ascii_marker_scans_work_at_unicode_and_end_boundaries() {
-        let chars: Vec<_> = "日本<!-- note -->".chars().collect();
-        assert!(starts_with(&chars, 2, "<!--"));
-        assert!(!starts_with(&chars, chars.len(), "<!--"));
-        assert_eq!(find_pattern(&chars, 2, "-->"), Some(chars.len() - 3));
-        assert_eq!(find_pattern(&chars, chars.len() + 1, "-->"), None);
-        assert_eq!(find_pattern(&chars, 0, ""), None);
         for (lang, code) in [
             ("rust", "let 日本 = 2; /*中文*/ fn x() {}"),
             ("html", "<日本 data-x='語'>日本&amp;日本</日本>"),
@@ -1446,6 +680,29 @@ mod tests {
         }
         let long = "日".repeat(20_001);
         assert_eq!(highlight_lines(&long, "rust"), vec![vec![(long, SyntaxKind::Plain)]]);
+    }
+
+    #[test]
+    fn lifetimes_chars_nested_rust_comments_and_numeric_returns() {
+        let lines = highlight_lines(
+            "fn f<'a>(x: &'a str) -> char { '日' }\n/* /* nested */\nstill */ return 42;",
+            "rs",
+        );
+        let has = |i: usize, text: &str, kind| lines[i].iter().any(|(s, k)| s == text && *k == kind);
+        assert!(has(0, "'a", SyntaxKind::Type));
+        assert!(has(0, "'日'", SyntaxKind::String));
+        assert!(has(2, "still */", SyntaxKind::Comment));
+        assert!(has(2, "return", SyntaxKind::Keyword));
+        assert!(has(2, "42", SyntaxKind::Number));
+    }
+
+    #[test]
+    fn bare_ampersand_cannot_eat_a_tag_and_quoted_attributes_cross_lines() {
+        let lines = highlight_lines("A & <b title='one\n> two'>&#123;</b>", "html");
+        assert_eq!(lines[0][0], ("A & ".into(), SyntaxKind::Plain));
+        assert_eq!(lines[1][0], ("> two'".into(), SyntaxKind::String));
+        assert!(lines[1].contains(&("&#123;".into(), SyntaxKind::Number)));
+        assert!(lines[1].contains(&("b".into(), SyntaxKind::Keyword)));
     }
 
     #[test]
@@ -1540,28 +797,5 @@ mod tests {
         let plain = highlight_lines("fn main() {}", "not-a-language");
         assert_eq!(plain.len(), 1);
         assert_eq!(kinds(&plain[0]), vec![SyntaxKind::Plain]);
-    }
-
-    #[test]
-    fn every_language_preserves_its_text_and_line_count() {
-        let samples = [
-            ("rust", "fn main() { let x = 1; }"),
-            ("python", "def f(x):\n    return \"é\" # 注释"),
-            ("javascript", "const s = `x ${y}`;"),
-            ("bash", "echo \"$HOME\" # hi"),
-            ("sql", "SELECT 'it''s' FROM t -- x"),
-            ("markup", "<a href=\"/x\">é</a>"),
-        ];
-        for (lang, code) in samples {
-            let lines = highlight_lines(code, lang);
-            assert_eq!(lines.len(), code.split('\n').count(), "{lang}");
-            let joined: String = lines
-                .iter()
-                .flatten()
-                .map(|(text, _)| text.as_str())
-                .collect::<Vec<_>>()
-                .join("");
-            assert_eq!(joined, code.replace('\n', ""), "{lang}");
-        }
     }
 }
