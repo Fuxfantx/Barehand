@@ -1,31 +1,62 @@
-//! One small model call after the first reply to give a conversation a short name.
+//! Bounded title prompts and guarded title updates.
 
+use barehand_core::config::AutoTitles;
 use barehand_core::journal::JournalReader;
-use barehand_core::session::JournalEvent;
+use barehand_core::session::{JournalEvent, SessionMeta, TitleSource};
 
-pub(crate) const PROMPT: &str = "You name conversations. Given the start of one, reply with a title for it and nothing else: at most six words, in the language the person writes in, without quotes, Markdown or a full stop. Do not call a tool.";
+pub(crate) const PROMPT: &str = "You name conversations. Given a conversation excerpt, reply with a title for it and nothing else: at most six words, in the language the person writes in, without quotes, Markdown or a full stop. Do not call a tool.";
 const MAX_TITLE_CHARS: usize = 80;
 const ASKED_CHARS: usize = 2_000;
 const SAID_CHARS: usize = 1_000;
 
+pub(super) fn eligible(source: TitleSource, mode: AutoTitles) -> bool {
+    match mode {
+        AutoTitles::Off => false,
+        AutoTitles::FirstMessage => source == TitleSource::Fallback,
+        AutoTitles::PerMessage => source != TitleSource::Manual,
+    }
+}
+
+pub(super) fn excerpt(text: &str) -> &str {
+    let text = text.trim();
+    &text[..text.char_indices().nth(ASKED_CHARS).map_or(text.len(), |(i, _)| i)]
+}
+
+pub(super) fn latest(current: &str, input: &str) -> Option<String> {
+    let input = excerpt(input);
+    if input.is_empty() {
+        return None;
+    }
+    let current = excerpt(current);
+    Some(if input == current {
+        format!("The person wrote:\n{input}")
+    } else {
+        format!("Current conversation title:\n{current}\n\nThe person now wrote:\n{input}")
+    })
+}
+
 /// Read only through the first public exchange. Never construct UI rows for the rest of the log.
 pub(crate) fn request_text(path: &std::path::Path) -> Option<String> {
-    let mut asked = String::new();
+    let mut asked = None;
     let mut said = String::new();
     JournalReader::open(path).visit(|event| {
         match event {
             JournalEvent::User {
                 text, queued: false, ..
-            } if asked.is_empty() => {
-                asked.extend(text.trim().chars().take(ASKED_CHARS));
+            } => {
+                if asked.is_some() {
+                    return false;
+                }
+                asked = Some(excerpt(&text).to_owned());
             }
-            JournalEvent::Assistant { text, .. } if said.is_empty() => {
+            JournalEvent::Assistant { text, .. } if asked.is_some() => {
                 said.extend(text.trim().chars().take(SAID_CHARS));
             }
             _ => {}
         }
-        asked.is_empty() || said.is_empty()
+        said.is_empty()
     });
+    let asked = asked?;
     if asked.is_empty() {
         return None;
     }
@@ -39,14 +70,17 @@ pub(crate) fn request_text(path: &std::path::Path) -> Option<String> {
     Some(request)
 }
 
-/// Replace a still-derived title, but never a title the person changed, and never a title from a
-/// different generated request.
-pub(crate) fn apply(meta: &mut barehand_core::session::SessionMeta, expected_title: &str, title: &str) -> bool {
-    if !meta.title_auto || meta.title != expected_title || title.trim().is_empty() {
+/// Compare again inside the metadata writer: another window can rename the session.
+pub(super) fn apply(meta: &mut SessionMeta, expected: &str, title: &str) -> bool {
+    if meta.title_source == TitleSource::Manual
+        || meta.title != expected
+        || title.trim().is_empty()
+        || (meta.title_source == TitleSource::Generated && meta.title == title)
+    {
         return false;
     }
     title.clone_into(&mut meta.title);
-    meta.title_auto = false;
+    meta.title_source = TitleSource::Generated;
     true
 }
 
@@ -174,19 +208,40 @@ mod tests {
     }
 
     #[test]
+    fn each_mode_uses_only_eligible_titles_and_a_bounded_current_message() {
+        for source in [TitleSource::Fallback, TitleSource::Generated, TitleSource::Manual] {
+            assert!(!eligible(source, AutoTitles::Off));
+            assert_eq!(
+                eligible(source, AutoTitles::FirstMessage),
+                source == TitleSource::Fallback
+            );
+            assert_eq!(eligible(source, AutoTitles::PerMessage), source != TitleSource::Manual);
+        }
+        assert!(latest("prior", "  ").is_none());
+        let prompt = latest("prior", &"北".repeat(5000)).unwrap();
+        assert!(prompt.contains("prior"));
+        assert_eq!(prompt.matches('北').count(), ASKED_CHARS);
+    }
+
+    #[test]
     fn generated_titles_do_not_overwrite_manual_names() {
         let mut meta = barehand_core::session::SessionMeta {
             id: "s".into(),
             title: "derived first line".into(),
-            title_auto: true,
+            title_source: TitleSource::Fallback,
             ..barehand_core::session::SessionMeta::default()
         };
         assert!(!apply(&mut meta, "another title", "Generated"));
         assert_eq!(meta.title, "derived first line");
         assert!(apply(&mut meta, "derived first line", "Generated"));
         assert_eq!(meta.title, "Generated");
-        assert!(!meta.title_auto);
-        assert!(!apply(&mut meta, "Generated", "Second name"));
+        assert_eq!(meta.title_source, TitleSource::Generated);
+        assert!(!eligible(meta.title_source, AutoTitles::FirstMessage));
+        assert!(eligible(meta.title_source, AutoTitles::PerMessage));
+        assert!(apply(&mut meta, "Generated", "Second name"));
+        assert!(meta.rename("Second name", 1.0));
+        assert!(!eligible(meta.title_source, AutoTitles::PerMessage));
+        assert!(!apply(&mut meta, "Second name", "Stale"));
 
         let mut manual = barehand_core::session::SessionMeta {
             id: "s2".into(),

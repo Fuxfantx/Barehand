@@ -20,7 +20,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -67,6 +67,8 @@ windows = { version = "0.62", default-features = false, features = [
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_Data_Xml_XmlLite",
+    "Win32_Storage_Packaging_Opc",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Console",
     "Win32_System_DataExchange",

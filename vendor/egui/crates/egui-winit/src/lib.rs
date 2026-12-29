@@ -1001,9 +1001,10 @@ impl State {
                 None => None,
             },
         });
-        // If we're not yet translating a touch or we're translating this very
-        // touch …
-        if self.pointer_touch_id.is_none() || self.pointer_touch_id.unwrap_or_default() == touch.id
+        // Only a new press can acquire the emulated pointer. A second finger
+        // still on screen after the owner lifted must not emit a stray up.
+        if self.pointer_touch_id == Some(touch.id)
+            || (self.pointer_touch_id.is_none() && touch.phase == winit::event::TouchPhase::Started)
         {
             // … emit PointerButton resp. PointerMoved events to emulate mouse
             match touch.phase {
@@ -1020,6 +1021,7 @@ impl State {
                     self.on_cursor_moved(window, touch.location);
                 }
                 winit::event::TouchPhase::Ended => {
+                    self.on_cursor_moved(window, touch.location);
                     self.pointer_touch_id = None;
                     self.on_mouse_button_input(
                         winit::event::ElementState::Released,
@@ -1031,6 +1033,9 @@ impl State {
                     self.egui_input.events.push(egui::Event::PointerGone);
                 }
                 winit::event::TouchPhase::Cancelled => {
+                    self.egui_input
+                        .events
+                        .push(egui::Event::PointerCancelled(egui::PointerButton::Primary));
                     self.pointer_touch_id = None;
                     self.pointer_pos_in_points = None;
                     self.egui_input.events.push(egui::Event::PointerGone);
@@ -1067,19 +1072,35 @@ impl State {
             // Win11 already recognizes and integrates the glide. Mark the
             // direct part too, so egui never races it with a synthetic tail.
             let explicit_source = stream_source.map(|s| match s {
-                winit::event::TouchpadWheelSource::Touchpad => egui::MouseWheelSource::NativeTrackpad,
+                winit::event::TouchpadWheelSource::Touchpad => {
+                    egui::MouseWheelSource::NativeTrackpad
+                }
                 winit::event::TouchpadWheelSource::Momentum => egui::MouseWheelSource::Momentum,
             });
-            let source = explicit_source.unwrap_or_else(|| cfg_select! {
-                target_os = "macos" => {
-                    if self
-                        .scroll_momentum_monitor
-                        .as_ref()
-                        .is_some_and(|monitor| monitor.latest_scroll_event_is_momentum())
-                    {
-                        egui::MouseWheelSource::Momentum
-                    } else {
-                        // On macOS, only trackpads (and the Magic Mouse) report precise deltas:
+            let source = explicit_source.unwrap_or_else(|| {
+                cfg_select! {
+                    target_os = "macos" => {
+                        if self
+                            .scroll_momentum_monitor
+                            .as_ref()
+                            .is_some_and(|monitor| monitor.latest_scroll_event_is_momentum())
+                        {
+                            egui::MouseWheelSource::Momentum
+                        } else {
+                            // On macOS, only trackpads (and the Magic Mouse) report precise deltas:
+                            match unit {
+                                egui::MouseWheelUnit::Point => egui::MouseWheelSource::Trackpad,
+                                egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
+                                    egui::MouseWheelSource::Wheel
+                                }
+                            }
+                        }
+                    }
+                    target_os = "windows" => {
+                        // The Windows winit fork converts precision-touchpad wheel messages to
+                        // pixel deltas (after the event loop registered its thread as
+                        // touchpad-capable). Ordinary wheel messages are still line deltas, so
+                        // this fork can report the real source even though upstream winit cannot.
                         match unit {
                             egui::MouseWheelUnit::Point => egui::MouseWheelSource::Trackpad,
                             egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
@@ -1087,20 +1108,8 @@ impl State {
                             }
                         }
                     }
+                    _ => egui::MouseWheelSource::Unknown,
                 }
-                target_os = "windows" => {
-                    // The Windows winit fork converts precision-touchpad wheel messages to
-                    // pixel deltas (after the event loop registered its thread as
-                    // touchpad-capable). Ordinary wheel messages are still line deltas, so
-                    // this fork can report the real source even though upstream winit cannot.
-                    match unit {
-                        egui::MouseWheelUnit::Point => egui::MouseWheelSource::Trackpad,
-                        egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
-                            egui::MouseWheelSource::Wheel
-                        }
-                    }
-                }
-                _ => egui::MouseWheelSource::Unknown,
             });
 
             self.egui_input.events.push(egui::Event::MouseWheel {
@@ -1199,11 +1208,7 @@ impl State {
             });
         }
 
-        if let Some(text) = text
-            .as_ref()
-            .map(|t| t.as_str())
-            .or_else(|| winit_logical_key.to_text())
-        {
+        if let Some(text) = keyboard_text(text.as_deref(), winit_logical_key) {
             // Make sure there is text, and that it is not control characters
             // (e.g. delete is sent as "\u{f728}" on macOS).
             if !text.is_empty() && text.chars().all(is_printable_char) {
@@ -1592,6 +1597,17 @@ fn is_printable_char(chr: char) -> bool {
         || '\u{100000}' <= chr && chr <= '\u{10fffd}';
 
     !is_in_private_use_area && !chr.is_ascii_control()
+}
+
+// Windows reports text separately from the key's layout mapping. An IME switch can
+// leave a printable logical key (e.g. Space) but no WM_CHAR. Never invent that text;
+// composition results have their own Ime::Commit path.
+fn keyboard_text<'a>(text: Option<&'a str>, key: &'a winit::keyboard::Key) -> Option<&'a str> {
+    if cfg!(target_os = "windows") {
+        text
+    } else {
+        text.or_else(|| key.to_text())
+    }
 }
 
 fn is_cut_command(modifiers: egui::Modifiers, keycode: egui::Key) -> bool {
@@ -2793,6 +2809,17 @@ pub fn short_window_event_description(event: &winit::event::WindowEvent) -> &'st
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn switching_ime_does_not_type_the_logical_key() {
+        use winit::keyboard::{Key, NamedKey};
+        let space = Key::Named(NamedKey::Space);
+        assert_eq!(super::keyboard_text(None, &space), None);
+        assert_eq!(super::keyboard_text(None, &Key::Character("a".into())), None);
+        assert_eq!(super::keyboard_text(Some(" "), &space), Some(" "));
+        assert_eq!(super::keyboard_text(Some("\u{5b57}"), &space), Some("\u{5b57}"));
+    }
+
     #[test]
     fn a_minimized_window_does_not_adopt_its_reported_client_size() {
         use super::laid_out_screen_rect;

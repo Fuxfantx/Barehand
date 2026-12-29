@@ -986,6 +986,23 @@ impl Ui {
         sense: Sense,
         options: crate::InteractOptions,
     ) -> Response {
+        self.interact_enabled_opt(rect, id, sense, true, options)
+    }
+
+    /// Register a custom-painted control with its actual enabled state. Like
+    /// `add_enabled`, this cannot enable a child of a disabled parent.
+    pub fn interact_enabled(&self, rect: Rect, id: Id, sense: Sense, enabled: bool) -> Response {
+        self.interact_enabled_opt(rect, id, sense, enabled, Default::default())
+    }
+
+    fn interact_enabled_opt(
+        &self,
+        rect: Rect,
+        id: Id,
+        sense: Sense,
+        enabled: bool,
+        options: crate::InteractOptions,
+    ) -> Response {
         self.ctx().register_accesskit_parent(id, self.unique_id);
 
         self.ctx().create_widget(
@@ -996,7 +1013,7 @@ impl Ui {
                 rect,
                 interact_rect: self.clip_rect().intersect(rect),
                 sense,
-                enabled: self.enabled,
+                enabled: self.enabled && enabled,
                 visible: self.is_visible(),
             },
             true,

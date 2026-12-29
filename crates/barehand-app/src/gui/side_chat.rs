@@ -78,6 +78,7 @@ enum Phase {
     Idle,
     Working {
         progress: String,
+        retry: Option<super::conversation::RetryInfo>,
         cancel: CancelToken,
         unconfirmed: String,
     },
@@ -89,6 +90,7 @@ impl Chat {
         self.scroll = 0.0;
         self.phase = Phase::Working {
             progress: String::new(),
+            retry: None,
             cancel,
             unconfirmed,
         };
@@ -96,15 +98,27 @@ impl Chat {
 
     pub fn apply_event(&mut self, event: AgentEvent) {
         let Phase::Working {
-            progress, unconfirmed, ..
+            progress,
+            retry,
+            unconfirmed,
+            ..
         } = &mut self.phase
         else {
             return;
         };
         match event {
             AgentEvent::InputAccepted => *unconfirmed = String::new(),
-            AgentEvent::ReasoningDelta { text } => progress.push_str(&text),
+            AgentEvent::ReasoningDelta { text } => {
+                *retry = None;
+                progress.push_str(&text);
+            }
+            AgentEvent::TurnStarted { .. }
+            | AgentEvent::TextDelta { .. }
+            | AgentEvent::ReasoningSummaryDelta { .. }
+            | AgentEvent::OutputTokens { .. }
+            | AgentEvent::ToolPreparing { .. } => *retry = None,
             AgentEvent::ToolCall { name, args, .. } => {
+                *retry = None;
                 if !progress.is_empty() && !progress.ends_with('\n') {
                     progress.push('\n');
                 }
@@ -112,7 +126,17 @@ impl Chat {
                 progress.push_str(&crate::tool_description(&name, &args));
                 progress.push('\n');
             }
-            AgentEvent::Retrying { .. } => progress.clear(),
+            AgentEvent::Retrying {
+                retry: attempt,
+                started_at,
+                delay_ms,
+                message,
+            } => {
+                progress.clear();
+                *retry = Some(super::conversation::RetryInfo::new(
+                    attempt, started_at, delay_ms, message,
+                ));
+            }
             _ => {}
         }
     }
@@ -177,6 +201,13 @@ impl Chat {
 
     pub fn is_final(&self) -> bool {
         matches!(self.phase, Phase::Finished(..))
+    }
+
+    pub fn retry_note(&self, ctx: &Context, language: Language) -> Option<String> {
+        match &self.phase {
+            Phase::Working { retry: Some(retry), .. } => Some(retry.note(ctx, language)),
+            _ => None,
+        }
     }
 
     pub fn display(&self) -> Option<(&str, Tone)> {
@@ -659,6 +690,25 @@ mod tests {
     }
 
     #[test]
+    fn retry_note_is_live_only_until_side_chat_resumes() {
+        let mut chat = Chat::default();
+        chat.begin_turn(CancelToken::new(), String::new());
+        chat.apply_event(AgentEvent::Retrying {
+            started_at: std::time::Instant::now(),
+            retry: 1,
+            delay_ms: 0,
+            message: "Busy".into(),
+        });
+        let ctx = Context::default();
+        assert_eq!(
+            chat.retry_note(&ctx, Language::English).as_deref(),
+            Some("Retrying now — Busy")
+        );
+        chat.apply_event(AgentEvent::TextDelta { text: "ok".into() });
+        assert!(chat.retry_note(&ctx, Language::English).is_none());
+    }
+
+    #[test]
     fn the_placeholder_streams_reasoning_and_tool_descriptions_only() {
         let mut chat = Chat::default();
         assert!(chat.display().is_none());
@@ -668,6 +718,7 @@ mod tests {
             text: "looks useful".into(),
         });
         chat.apply_event(AgentEvent::ToolCall {
+            started_at: std::time::Instant::now(),
             id: "call".into(),
             name: "shell".into(),
             arguments: "{}".into(),

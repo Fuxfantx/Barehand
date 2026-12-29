@@ -13,13 +13,12 @@ struct PartialCall {
     // Response item identity is not the call_id used in subsequent tool results.
     /// Explicit `output_index`, or the arrival position for an item that had no index.
     position: u64,
-    /// Insertion order, so indexed and unindexed items that share a position stay in arrival order.
-    order: u64,
     item_id: Option<std::sync::Arc<str>>,
     id: String,
     name: String,
     arguments: String,
     announced: bool,
+    confirmed: bool,
 }
 
 /// One response item's identity. A missing index may not replace an indexed item.
@@ -46,11 +45,20 @@ pub(crate) struct ResponsesState {
     message_indices: BTreeMap<String, u64>,
     usage: Usage,
     final_response: Option<Value>,
+    // Sparse output_index values are server-controlled. Never resize a Vec to fit one.
+    replay: Option<BTreeMap<u64, Value>>,
     terminal: Option<String>,
 }
 
 impl ResponsesState {
-    /// Fresh accumulator.
+    pub(crate) fn for_request(persistent: bool) -> Self {
+        Self {
+            replay: persistent.then(BTreeMap::new),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
         Self::default()
     }
@@ -70,12 +78,18 @@ impl ResponsesState {
             // substitute for a Responses terminal object or authorize partial tools.
             return Err(Self::truncated());
         }
-        let mut value = crate::event_json(crate::ApiStyle::Responses, event, data)?;
-        let kind = value
-            .get("type")
-            .and_then(Value::as_str)
-            .or(event.event.as_deref())
-            .unwrap_or("");
+        let event = event.event.as_deref();
+        let value = crate::event_json(crate::ApiStyle::Responses, event, data)?;
+        self.handle_value(value, event, sink)
+    }
+
+    pub(super) fn handle_value(
+        &mut self,
+        mut value: Value,
+        event: Option<&str>,
+        sink: &mut dyn StreamSink,
+    ) -> Result<(), ProviderError> {
+        let kind = value.get("type").and_then(Value::as_str).or(event).unwrap_or("");
         match kind {
             "response.output_text.delta" => {
                 let part = self.text_part(&value);
@@ -159,14 +173,27 @@ impl ResponsesState {
                         }
                         Some("message") => self.remember_message_item(&value, item),
                         Some("function_call") => {
+                            if kind == "response.output_item.done" {
+                                check_call_status(item)?;
+                            }
                             let call = self.call_for_event(&value, item.get("id").and_then(Value::as_str))?;
-                            apply_call_item(call, item);
+                            apply_call_item(call, item)?;
+                            call.confirmed |= kind == "response.output_item.done";
                             announce(call, sink);
-                            if !call.announced && !call.arguments.is_empty() {
+                            if !call.announced {
                                 sink.on_partial_output();
                             }
                         }
+                        Some("clock_call" | "clock_call_output") => sink.on_partial_output(),
                         _ => {}
+                    }
+                    // Function items are assembled from their argument fragments below.
+                    if kind == "response.output_item.done"
+                        && item["type"] != "function_call"
+                        && let Some(replay) = &mut self.replay
+                    {
+                        let index = value["output_index"].as_u64().unwrap_or(replay.len() as u64);
+                        replay.insert(index, value["item"].take());
                     }
                 }
             }
@@ -184,6 +211,7 @@ impl ResponsesState {
                     if done && !text.is_empty() {
                         call.arguments.clear();
                     }
+                    call.confirmed |= done;
                     call.arguments.push_str(text);
                     if !text.is_empty() {
                         sink.on_partial_output();
@@ -204,11 +232,7 @@ impl ResponsesState {
                 self.final_response = value.get_mut("response").map(Value::take);
             }
             "response.failed" => {
-                let response = value
-                    .get("response")
-                    .filter(|r| r.get("error").is_some())
-                    .unwrap_or(&value);
-                return Err(crate::stream_error(crate::ApiStyle::Responses, Some(kind), response));
+                return Err(crate::stream_error(crate::ApiStyle::Responses, Some(kind), &value));
             }
             _ => {}
         }
@@ -427,12 +451,6 @@ impl ResponsesState {
     /// A gateway can supply the index later than the item id. Promote the
     /// existing call rather than announcing or running it a second time.
     fn call_for_event(&mut self, event: &Value, item_id: Option<&str>) -> Result<&mut PartialCall, ProviderError> {
-        let conflict = || {
-            ProviderError::new(
-                ProviderErrorKind::MalformedResponse,
-                "conflicting Responses tool identities",
-            )
-        };
         let item_id = item_id.filter(|id| !id.is_empty());
         let known = item_id.and_then(|id| self.tool_indices.get(id)).copied();
         let explicit = event.get("output_index").and_then(Value::as_u64).map(CallKey::Indexed);
@@ -442,9 +460,9 @@ impl ResponsesState {
             && old != key
         {
             if matches!(old, CallKey::Indexed(_)) || self.tools.contains_key(&key) {
-                return Err(conflict());
+                return Err(conflicting_call());
             }
-            let mut call = self.tools.remove(&old).ok_or_else(conflict)?;
+            let mut call = self.tools.remove(&old).ok_or_else(conflicting_call)?;
             call.position = index;
             self.tools.insert(key, call);
         }
@@ -453,19 +471,62 @@ impl ResponsesState {
                 CallKey::Indexed(index) => index,
                 CallKey::Unindexed(_) => next,
             },
-            order: next,
             ..PartialCall::default()
         });
         if let Some(id) = item_id
             && known != Some(key)
         {
             if call.item_id.as_deref().is_some_and(|previous| previous != id) {
-                return Err(conflict());
+                return Err(conflicting_call());
             }
             let id = call.item_id.get_or_insert_with(|| id.into());
             self.tool_indices.insert(id.clone(), key);
         }
         Ok(call)
+    }
+
+    /// Only item.done, arguments.done or the terminal item itself confirms a call.
+    /// A sparse terminal may omit the first two, but an added item alone is not enough.
+    fn resolve_calls(&mut self, terminal: &mut [Value], incomplete: bool) -> Result<Vec<(u64, Value)>, ProviderError> {
+        if self.tools.is_empty() {
+            return Ok(Vec::new());
+        }
+        for (index, item) in terminal.iter_mut().enumerate() {
+            if item["type"] != "function_call" {
+                continue;
+            }
+            let id = nonempty(&item["id"]);
+            let call_id = nonempty(&item["call_id"]);
+            let key = id
+                .and_then(|id| self.tool_indices.get(id).copied())
+                .or_else(|| call_id.and_then(|id| self.tools.iter().find_map(|(&k, c)| (c.id == id).then_some(k))))
+                .or_else(|| {
+                    let key = CallKey::Indexed(index as u64);
+                    let call = self.tools.get(&key)?;
+                    (call.item_id.is_none() && call.id.is_empty() || id.is_none() && call_id.is_none()).then_some(key)
+                });
+            let Some(mut call) = key.and_then(|key| self.tools.remove(&key)) else {
+                continue;
+            };
+            if let (Some(a), Some(b)) = (call.item_id.as_deref(), id)
+                && a != b
+            {
+                return Err(conflicting_call());
+            }
+            if !incomplete {
+                check_call_status(item)?;
+            }
+            apply_call_item(&mut call, item)?;
+            *item = call.into_item();
+        }
+        let mut missing = Vec::with_capacity(self.tools.len());
+        for call in std::mem::take(&mut self.tools).into_values() {
+            if !incomplete && !call.confirmed {
+                return Err(unfinished_call());
+            }
+            missing.push((call.position, call.into_item()));
+        }
+        Ok(missing)
     }
 
     fn truncated() -> ProviderError {
@@ -479,9 +540,26 @@ impl ResponsesState {
     /// Finalize; without a terminal event this is a retryable truncation.
     pub(crate) fn finish(mut self) -> Result<Completion, ProviderError> {
         let terminal = self.terminal.take().ok_or_else(Self::truncated)?;
-        if let Some(response) = self.final_response.take().filter(Value::is_object) {
+        if let Some(mut response) = self.final_response.take().filter(Value::is_object) {
+            // A terminal array can be a subset, with new positions. Resolve by identity,
+            // then parse the very same ordered items that will be replayed.
+            let persistent = self.replay.is_some();
+            if !self.tools.is_empty() || self.replay.as_ref().is_some_and(|done| !done.is_empty()) {
+                let mut terminal_items = crate::persistent::output(&mut response);
+                let incomplete = terminal == "response.incomplete" || response["status"] == "incomplete";
+                let missing = self.resolve_calls(&mut terminal_items, incomplete)?;
+                response["output"] = Value::Array(crate::persistent::merge(
+                    self.replay.take().unwrap_or_default(),
+                    missing,
+                    terminal_items,
+                ));
+            }
             let parsed = parse_response_object(&response, self.usage, true)?;
-            drop(response);
+            let replay = if persistent {
+                crate::persistent::output(&mut response)
+            } else {
+                Vec::new()
+            };
             // Streaming gateways commonly send the text/tool deltas and item.done events, then
             // a terminal response with an empty `output` list or an empty message. Only final
             // text/tools that actually carry content may replace what was streamed; a final
@@ -491,11 +569,7 @@ impl ResponsesState {
             } else {
                 parsed.text
             };
-            let tools = if parsed.tools.is_empty() {
-                finish_tools(self.tools)
-            } else {
-                parsed.tools
-            };
+            let tools = parsed.tools;
             let refusal = if !parsed.refusal.is_empty() {
                 parsed.refusal
             } else {
@@ -520,6 +594,7 @@ impl ResponsesState {
                 parsed.summary
             };
             return Ok(Completion {
+                replay,
                 text,
                 reasoning: self.reasoning,
                 reasoning_summary: summary.text,
@@ -544,7 +619,12 @@ impl ResponsesState {
                 format!("the provider refused: {}", parsed.refusal.trim()),
             ));
         }
-        if !parsed.has_output {
+        if !parsed.has_output
+            && !parsed
+                .incomplete_reason
+                .as_deref()
+                .is_some_and(crate::context_exhausted)
+        {
             return Err(ProviderError::new(
                 ProviderErrorKind::MalformedResponse,
                 "the Responses body has no output",
@@ -567,6 +647,7 @@ impl ResponsesState {
             FinishReason::ToolCalls
         };
         Ok(Completion {
+            replay: Vec::new(),
             text: parsed.text,
             reasoning: String::new(),
             reasoning_summary: parsed.summary.text,
@@ -634,29 +715,68 @@ impl Summary {
     }
 }
 
-fn apply_call_item(call: &mut PartialCall, item: &Value) {
-    if let Some(id) = item
-        .get("call_id")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-        .or_else(|| call.id.is_empty().then_some(call.item_id.as_deref()).flatten())
-        && id != call.id
-    {
-        call.id = id.to_owned();
+fn conflicting_call() -> ProviderError {
+    ProviderError::new(
+        ProviderErrorKind::MalformedResponse,
+        "conflicting Responses tool identities",
+    )
+}
+
+fn unfinished_call() -> ProviderError {
+    ProviderError::new(
+        ProviderErrorKind::MalformedResponse,
+        "the provider returned an unfinished tool call; no tools were run",
+    )
+}
+
+fn check_call_status(item: &Value) -> Result<(), ProviderError> {
+    if !item["status"].is_null() && item["status"] != "completed" {
+        return Err(unfinished_call());
     }
-    // A namespaced tool call (for example `namespace: "clock"`, `name: "curr_time"`) is stored
-    // in the transcript under its dotted name (`clock.curr_time`). A model that already wrote
-    // the dotted name is kept as is; the `namespace` field is joined only when it is present
-    // and the name is bare.
-    if let Some(name) = item.get("name").and_then(Value::as_str)
-        && !name.is_empty()
-    {
-        call.name = crate::convert::namespaced_name(item.get("namespace").and_then(Value::as_str), name);
+    Ok(())
+}
+
+fn nonempty(value: &Value) -> Option<&str> {
+    value.as_str().filter(|s| !s.trim().is_empty())
+}
+
+fn apply_call_item(call: &mut PartialCall, item: &Value) -> Result<(), ProviderError> {
+    if let Some(id) = nonempty(&item["call_id"]) {
+        if !call.id.is_empty() && id != call.id {
+            return Err(conflicting_call());
+        }
+        if call.id.is_empty() {
+            id.clone_into(&mut call.id);
+        }
     }
-    if let Some(arguments) = item.get("arguments").and_then(Value::as_str)
-        && !arguments.is_empty()
-    {
-        call.arguments = arguments.to_owned();
+    if let Some(name) = nonempty(&item["name"]) {
+        let name = crate::convert::namespaced_name(item["namespace"].as_str(), name);
+        if !call.name.is_empty() && call.name != name {
+            return Err(conflicting_call());
+        }
+        call.name = name;
+    }
+    match &item["arguments"] {
+        Value::String(text) if !text.trim().is_empty() => text.clone_into(&mut call.arguments),
+        args @ Value::Object(_) => call.arguments = args.to_string(),
+        Value::Null | Value::String(_) => (),
+        _ => return Err(unfinished_call()),
+    }
+    Ok(())
+}
+
+impl PartialCall {
+    fn into_item(self) -> Value {
+        let mut item = Value::Object(serde_json::Map::new());
+        item["type"] = Value::from("function_call");
+        item["call_id"] = Value::String(if self.id.is_empty() {
+            self.item_id.as_deref().unwrap_or_default().into()
+        } else {
+            self.id
+        });
+        item["name"] = Value::String(self.name);
+        item["arguments"] = Value::String(self.arguments);
+        item
     }
 }
 
@@ -673,28 +793,11 @@ fn announce(call: &mut PartialCall, sink: &mut dyn StreamSink) {
 /// and safety filter keep their own meanings.
 fn incomplete_finish(reason: Option<&str>) -> FinishReason {
     match reason {
+        Some(reason) if crate::context_exhausted(reason) => FinishReason::ContextFull,
         Some("content_filter") => FinishReason::ContentFilter,
         Some("max_output_tokens") | None => FinishReason::Length,
         Some(other) => FinishReason::Other(other.to_owned()),
     }
-}
-
-fn finish_tools(tools: BTreeMap<CallKey, PartialCall>) -> Vec<ToolCall> {
-    let mut out = Vec::with_capacity(tools.len());
-    let mut calls: Vec<PartialCall> = tools.into_values().collect();
-    calls.sort_unstable_by_key(|call| (call.position, call.order));
-    for call in calls {
-        out.push(ToolCall {
-            id: if call.id.is_empty() {
-                crate::fallback_call_id()
-            } else {
-                call.id
-            },
-            name: call.name,
-            arguments: crate::tool_arguments(call.arguments),
-        });
-    }
-    out
 }
 
 struct ParsedResponse {
@@ -817,22 +920,21 @@ fn parse_response_object(value: &Value, usage: Usage, terminal_event: bool) -> R
                 }
             }
             "function_call" => {
-                let id = item
-                    .get("call_id")
-                    .or_else(|| item.get("id"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(crate::fallback_call_id);
-                let name = crate::convert::namespaced_name(
-                    item.get("namespace").and_then(Value::as_str),
-                    item.get("name").and_then(Value::as_str).unwrap_or(""),
-                );
-                let arguments = match item.get("arguments") {
-                    Some(Value::String(text)) => text.clone(),
-                    Some(Value::Null) | None => "{}".into(),
-                    Some(other) => other.to_string(),
+                if status != Some("incomplete") {
+                    check_call_status(item)?;
+                }
+                let id = nonempty(&item["call_id"]).or_else(|| nonempty(&item["id"]));
+                let name = nonempty(&item["name"]);
+                let arguments = match &item["arguments"] {
+                    Value::String(text) => text.trim().to_owned(),
+                    args @ Value::Object(_) => args.to_string(),
+                    _ => String::new(),
                 };
+                if status != Some("incomplete") && (id.is_none() || name.is_none() || arguments.is_empty()) {
+                    return Err(unfinished_call());
+                }
+                let id = id.unwrap_or_default().to_owned();
+                let name = crate::convert::namespaced_name(item["namespace"].as_str(), name.unwrap_or_default());
                 tools.push(ToolCall { id, name, arguments });
             }
             _ => {}
@@ -961,6 +1063,31 @@ mod tests {
         let error = state.handle(&delta("b"), &mut sink).unwrap_err();
         assert_eq!(error.kind, ProviderErrorKind::MalformedResponse);
         assert!(!error.is_retryable());
+    }
+
+    #[test]
+    fn complete_envelope_never_authorizes_explicitly_unfinished_calls() {
+        for status in ["incomplete", "cancelled", "in_progress"] {
+            let item = json!({"type":"function_call","name":"sleep","call_id":"wait","arguments":"{}","status":status});
+            let body = json!({"status":"completed","output":[item]});
+            let mut sink = Collect::default();
+            let bad = ResponsesState::from_json(&body, &mut sink).unwrap_err();
+            assert_eq!(bad.kind, ProviderErrorKind::MalformedResponse);
+            assert!(!bad.retryable);
+            for val in [
+                json!({"type":"response.completed","response":body}),
+                json!({"type":"response.output_item.done","item":item}),
+            ] {
+                let mut state = ResponsesState::new();
+                let bad = state
+                    .handle(&event(val), &mut sink)
+                    .and_then(|()| state.finish())
+                    .unwrap_err();
+                assert_eq!(bad.kind, ProviderErrorKind::MalformedResponse);
+                assert!(!bad.retryable);
+            }
+            assert!(sink.announced.is_empty());
+        }
     }
 
     #[test]
@@ -1442,6 +1569,122 @@ mod tests {
         assert_eq!(done.usage.input_tokens, 5);
         assert_eq!(done.usage.output_tokens, 1);
         assert_eq!(sink.announced, [("call_1".to_owned(), "shell".to_owned())]);
+    }
+
+    #[test]
+    fn a_sparse_terminal_keeps_the_same_completed_batch_for_execution_and_replay() {
+        let clock =
+            json!({"id":"dt", "type":"reasoning_deadline", "reason":"activated", "deadline":"2026-01-01T00:00:00Z"});
+        let first = json!({"type":"function_call", "id":"fa", "call_id":"a", "name":"sleep", "status":"completed", "arguments":"{\"duration_ms\":2}"});
+        let second = json!({"type":"function_call", "id":"fb", "call_id":"b", "name":"lookup", "status":"completed", "arguments":"{}"});
+        let message = |id, phase, text| json!({"id":id, "type":"message", "role":"assistant", "phase":phase, "content":[{"type":"output_text","text":text}]});
+        let intro = message("m1", "commentary", "Starting. ");
+        let progress = message("m2", "commentary", "Working.");
+        for output in [
+            json!([second]),
+            json!([intro, first, progress]),
+            json!([progress, second]),
+            json!([]),
+        ] {
+            let mut state = ResponsesState::for_request(true);
+            let mut sink = Collect::default();
+            for (i, item) in [&clock, &intro, &first, &progress, &second].into_iter().enumerate() {
+                state
+                    .handle(
+                        &event(json!({"type":"response.output_item.done","output_index":i,"item":item})),
+                        &mut sink,
+                    )
+                    .unwrap();
+            }
+            state
+                .handle(
+                    &event(json!({"type":"response.completed","response":{"status":"completed", "output":output}})),
+                    &mut sink,
+                )
+                .unwrap();
+            let mut done = state.finish().unwrap();
+            crate::persistent::finish(&mut done, "local");
+            assert_eq!(done.finish, FinishReason::ToolCalls);
+            assert_eq!(
+                done.tool_calls.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+                ["a", "b"]
+            );
+            assert_eq!(done.tool_calls[0].arguments, r#"{"duration_ms":2}"#);
+            assert_eq!(done.text, "Starting. Working.");
+            assert_eq!(done.replay.len(), 5);
+            assert_eq!(done.replay[0]["id"], "dt");
+            assert_eq!(done.replay[1]["phase"], "commentary");
+            assert_eq!(done.replay[2]["call_id"], "a");
+            assert_eq!(done.replay[3]["phase"], "commentary");
+            assert_eq!(done.replay[4]["call_id"], "b");
+        }
+    }
+
+    #[test]
+    fn a_partial_terminal_does_not_replace_streamed_arguments_with_empty_placeholders() {
+        for persistent in [false, true] {
+            let mut state = ResponsesState::for_request(persistent);
+            let mut sink = Collect::default();
+            let call = |id| json!({"type":"function_call", "id":id,"call_id":id,"name":"read","arguments":""});
+            for id in ["a", "b"] {
+                for value in [
+                    json!({"type":"response.output_item.added","item":call(id)}),
+                    json!({"type":"response.function_call_arguments.delta","item_id":id,"delta":"{\"x\":1}"}),
+                    json!({"type":"response.output_item.done","item":call(id)}),
+                ] {
+                    state.handle(&event(value), &mut sink).unwrap();
+                }
+            }
+            state
+                .handle(
+                    &event(json!({"type":"response.completed","response":{"output":[call("b")]}})),
+                    &mut sink,
+                )
+                .unwrap();
+            let mut result = state.finish().unwrap();
+            assert_eq!(result.tool_calls.len(), 2);
+            assert_eq!(result.tool_calls[0].id, "a");
+            assert_eq!(result.tool_calls[1].id, "b");
+            assert!(result.tool_calls.iter().all(|c| c.arguments == r#"{"x":1}"#));
+            if persistent {
+                crate::persistent::finish(&mut result, "s");
+                assert_eq!(result.replay.len(), 2);
+            } else {
+                assert!(result.replay.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn empty_or_unconfirmed_argument_streams_never_release_tools() {
+        for args in [Value::Null, json!(""), json!("   ")] {
+            let call = json!({"type":"function_call","id":"a","call_id":"c","name":"lookup","arguments":args});
+            let mut sink = Collect::default();
+            let body = json!({"status":"completed","output":[call]});
+            assert!(ResponsesState::from_json(&body, &mut sink).is_err());
+            for done in [true, false] {
+                let mut state = ResponsesState::for_request(true);
+                state
+                    .handle(
+                        &event(json!({"type":"response.output_item.added","item":call})),
+                        &mut sink,
+                    )
+                    .unwrap();
+                let next = if done {
+                    json!({"type":"response.output_item.done","item":call})
+                } else {
+                    json!({"type":"response.function_call_arguments.delta","item_id":"a","delta":"{}"})
+                };
+                state.handle(&event(next), &mut sink).unwrap();
+                state
+                    .handle(
+                        &event(json!({"type":"response.completed","response":{"output":[]}})),
+                        &mut sink,
+                    )
+                    .unwrap();
+                assert_eq!(state.finish().unwrap_err().kind, ProviderErrorKind::MalformedResponse);
+            }
+        }
     }
 
     #[test]

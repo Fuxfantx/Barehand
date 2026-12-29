@@ -67,9 +67,20 @@ impl CancelToken {
         }
     }
 
+    /// Match an asynchronous receipt to the exact operation, including after a timeout.
+    pub fn same_operation(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// Signal every holder. Idempotent and callable from any thread.
     pub fn cancel(&self) {
         self.inner.cancelled.store(true, Ordering::SeqCst);
+        self.wake();
+    }
+
+    /// Recheck external predicates on this token without cancelling its operation.
+    /// Update and unlock the predicate's state before waking the token.
+    pub fn wake(&self) {
         let _guard = self.inner.lock.lock().unwrap_or_else(|e| e.into_inner());
         self.inner.wake.notify_all();
     }
@@ -93,6 +104,12 @@ impl CancelToken {
 
     /// Wait up to `timeout` for a cancellation. Returns true when cancelled.
     pub fn wait_timeout(&self, timeout: Duration) -> bool {
+        self.wait_while(timeout, || true)
+    }
+
+    /// Wait until cancelled (true), the predicate becomes false, or the timeout expires.
+    /// Checking under the same lock used by `wake` prevents a lost notification.
+    pub fn wait_while(&self, timeout: Duration, mut pending: impl FnMut() -> bool) -> bool {
         if self.is_cancelled() {
             return true;
         }
@@ -103,7 +120,7 @@ impl CancelToken {
                 return true;
             }
             let remaining = self.limit_wait(timeout.saturating_sub(started.elapsed()));
-            if remaining.is_zero() {
+            if remaining.is_zero() || !pending() {
                 return self.is_cancelled();
             }
             // A child has its own condvar (so it can be stopped independently). Poll its parent
@@ -116,7 +133,7 @@ impl CancelToken {
             let (next, _) = self
                 .inner
                 .wake
-                .wait_timeout_while(guard, wait, |_| !self.is_cancelled())
+                .wait_timeout(guard, wait)
                 .unwrap_or_else(|e| e.into_inner());
             guard = next;
         }

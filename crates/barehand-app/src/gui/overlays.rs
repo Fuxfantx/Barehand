@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
 
 use barehand_core::config::{Language, Project};
@@ -12,8 +11,7 @@ use barehand_ui::fonts;
 use barehand_ui::theme::Palette;
 use barehand_ui::widgets::{layout_text, line};
 use egui::{
-    Align, Color32, Context, CursorIcon, FontId, Id, Layout, Modifiers, Order, Pos2, Rect, Sense, Stroke, StrokeKind,
-    Ui, Vec2,
+    Align, Color32, Context, FontId, Id, Layout, Modifiers, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
 use crate::gui::git_panel::{QuickAction, QuickKind, menu_separator};
@@ -538,18 +536,11 @@ fn draw_palette(app: &mut App, ctx: &Context, screen: Rect) {
         .constrain(false)
         .interactable(true)
         .show(ctx, |ui| {
-            ui.multiply_opacity(barehand_ui::motion::appear(
-                ctx,
-                Id::unique(("overlay-enter", "command-palette-area")),
-            ));
-            ui.set_min_size(screen.size());
-            ui.set_clip_rect(screen);
+            let (backdrop, pop) = begin_sheet(ui, screen, Id::unique("command-palette-area"));
             let painter = ui.painter().clone();
-            let backdrop = sheet_backdrop(ui, screen, "command-palette");
-            let pop = SheetPop::begin(ui, "command-palette-area");
             paint_panel_shadow(&painter, panel, 14.0, app.dark, palette.raised);
             painter.rect_stroke(panel, 14.0, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
-            let _ = ui.interact(panel, Id::unique("command-palette-panel"), Sense::click());
+            let _ = ui.interact(panel, Id::unique("command-palette-panel"), Sense::CLICK);
             let title = line(
                 ctx,
                 t(language, "Go anywhere", "快速跳转"),
@@ -1012,9 +1003,9 @@ pub(super) struct SheetPop {
 }
 
 impl SheetPop {
-    pub(super) fn begin(ui: &egui::Ui, name: &str) -> Self {
+    fn begin(ui: &Ui, entrance: barehand_ui::motion::Entrance) -> Self {
         Self {
-            entrance: barehand_ui::motion::Entrance::swift(Id::unique(("overlay-enter", name))),
+            entrance,
             layer: ui.layer_id(),
             mark: barehand_ui::motion::mark(ui.ctx(), ui.layer_id()),
         }
@@ -1031,21 +1022,18 @@ impl SheetPop {
     }
 }
 
-/// Dim the page behind one sheet and return the click target that closes it.
-///
-/// Every sheet dims by the same amount over the same area; only the interaction id differs, so the
-/// fill and the id suffix live here instead of being repeated in each `draw_*` function. The dim
-/// eases in on the sheet's own swift entrance clock (`overlay-enter` + `name`, the id the sheet's
-/// whole-layer fade already uses), so the backdrop, the sheet's lift and its fade share one clock
-/// and one curve; the window behind a sheet never darkens at full strength on its first frame.
-pub(super) fn sheet_backdrop(ui: &Ui, screen: Rect, name: &str) -> egui::Response {
-    let dim = barehand_ui::motion::appear(ui.ctx(), Id::unique(("overlay-enter", name)));
-    if dim > 0.0 {
-        let alpha = (102.0 * dim).round() as u8;
-        ui.painter()
-            .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(10, 10, 14, alpha));
-    }
-    ui.interact(screen, Id::unique(("backdrop", name)), Sense::click())
+/// The backdrop shares the layer's opacity, not a second independent fade. Mark the
+/// foreground *after* it, so the shade itself never shrinks. Shields are not Tab stops.
+pub(super) fn begin_sheet(ui: &mut Ui, screen: Rect, id: Id) -> (egui::Response, SheetPop) {
+    let entrance = barehand_ui::motion::Entrance::swift(id.with("enter"));
+    ui.set_min_size(screen.size());
+    ui.set_clip_rect(screen);
+    ui.memory_mut(|m| m.set_modal_layer(ui.layer_id()));
+    ui.multiply_opacity(entrance.opacity(ui.ctx()));
+    ui.painter()
+        .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(10, 10, 14, 102));
+    let backdrop = ui.interact(screen, id.with("backdrop"), Sense::CLICK);
+    (backdrop, SheetPop::begin(ui, entrance))
 }
 
 fn session_menu_entries(
@@ -1250,19 +1238,17 @@ fn draw_menu(app: &mut App, ctx: &Context, screen: Rect) {
         .constrain(false)
         .interactable(true)
         .show(ctx, |ui| {
-            ui.multiply_opacity(barehand_ui::motion::appear(
-                ctx,
-                Id::unique(("overlay-enter", "menu-area")),
-            ));
+            let entrance = barehand_ui::motion::Entrance::swift(Id::unique(("overlay-enter", "menu-area")));
+            ui.multiply_opacity(entrance.opacity(ctx));
             ui.set_min_size(screen.size());
             ui.set_clip_rect(screen);
             let painter = ui.painter().clone();
-            let backdrop = ui.interact(screen, Id::unique("menu-backdrop"), Sense::click());
-            let pop = SheetPop::begin(ui, "menu-area");
+            let backdrop = ui.interact(screen, Id::unique("menu-backdrop"), Sense::CLICK);
+            let pop = SheetPop::begin(ui, entrance);
             painter.add(barehand_ui::theme::popup_shadow(app.dark).as_shape(panel, 10.0));
             painter.rect_filled(panel, 10.0, palette.raised);
             painter.rect_stroke(panel, 10.0, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
-            let _ = ui.interact(panel, Id::unique("menu-panel"), Sense::click());
+            let _ = ui.interact(panel, Id::unique("menu-panel"), Sense::CLICK);
             context_menu::menu_rows(ui, panel, Id::unique("sidebar-menu-list"), |ui| {
                 if suppress {
                     ui.scroll_to_cursor_animation(Some(Align::Min), egui::style::ScrollAnimation::none());
@@ -1378,88 +1364,80 @@ const SHEET_GUTTER: f32 = 12.0;
 pub(super) struct SheetLayout {
     pub panel: Rect,
     pub body: Rect,
-    pub buttons: Vec<Rect>,
+    pub buttons: [Rect; 2],
     pub text_width: f32,
 }
 
 impl SheetLayout {
     pub fn width(screen: Rect, preferred: f32) -> f32 {
-        (screen.width() - 32.0).max(0.0).min(preferred)
+        (screen.width() - (screen.width() * 0.2).min(32.0))
+            .min(preferred)
+            .max(0.0)
+    }
+
+    fn inset(width: f32) -> f32 {
+        (width * 0.125).min(20.0)
     }
 
     pub fn text_width(screen: Rect, preferred: f32) -> f32 {
-        (Self::width(screen, preferred) - 40.0 - SHEET_GUTTER).max(1.0)
+        let width = Self::width(screen, preferred);
+        (width - 2.0 * Self::inset(width) - SHEET_GUTTER).max(1.0)
     }
 
-    pub fn new(ctx: &Context, screen: Rect, preferred: f32, content_height: f32, labels: &[&str]) -> Self {
+    /// Reserve the action row first, without ever consuming the scrollable body. Normal
+    /// size controls keep their hit area until even the compact margins no longer fit.
+    pub fn new(ctx: &Context, screen: Rect, preferred: f32, content_height: f32, labels: Option<[&str; 2]>) -> Self {
         let width = Self::width(screen, preferred);
-        let inner_width = (width - 40.0).max(0.0);
-        let widths: Vec<_> = labels
-            .iter()
-            .map(|label| {
-                line(
-                    ctx,
-                    label,
-                    FontId::new(13.0, fonts::named(fonts::SEMIBOLD)),
-                    Color32::WHITE,
-                )
-                .size()
-                .x + 24.0
-            })
-            .collect();
-        let wanted_width = widths.iter().sum::<f32>() + 8.0 * labels.len().saturating_sub(1) as f32;
-        let stacked = wanted_width > inner_width;
-        let footer_height = if labels.is_empty() {
-            0.0
-        } else if stacked {
-            labels.len() as f32 * 42.0 - 8.0
-        } else {
+        let inset = Self::inset(width);
+        let inner = width - 2.0 * inset;
+        let widths =
+            labels.map(|pair| pair.map(|label| widgets::button_label_width(ctx, label, widgets::button_font())));
+        let stacked = widths.is_some_and(|[a, b]| a + b + 8.0 > inner);
+        let h = screen.height().max(0.0);
+        let wanted = if stacked {
+            76.0
+        } else if labels.is_some() {
             34.0
-        }
-        .max(0.0);
-        // A sheet without buttons has nothing to separate the body from: its content gets the
-        // same 20 px above and below instead of the footer's 16 px gap plus 20 px bottom.
-        let body_gap = if labels.is_empty() { 0.0 } else { 16.0 };
-        let height = (40.0 + content_height + body_gap + footer_height).min((screen.height() - 32.0).max(0.0));
-        let panel = Rect::from_center_size(screen.center(), Vec2::new(width, height));
-        let footer = Rect::from_min_max(
-            Pos2::new(
-                panel.left() + 20.0,
-                (panel.bottom() - 20.0 - footer_height).max(panel.top()),
-            ),
-            Pos2::new(
-                (panel.right() - 20.0).max(panel.left() + 20.0),
-                (panel.bottom() - 20.0).max(panel.top()),
-            ),
-        );
-        let buttons = if stacked {
-            widths
-                .iter()
-                .enumerate()
-                .map(|(index, _)| {
-                    Rect::from_min_size(
-                        footer.min + Vec2::new(0.0, index as f32 * 42.0),
-                        Vec2::new(inner_width, 34.0),
-                    )
-                })
-                .collect()
         } else {
-            let row = Rect::from_min_size(
-                Pos2::new(footer.right() - wanted_width, footer.top()),
-                Vec2::new(wanted_width, 34.0),
-            );
-            widgets::fitted_columns(row, &widths, 8.0)
+            0.0
         };
-        let body_top = panel.top() + 20.0;
-        let body = Rect::from_min_max(
-            Pos2::new(panel.left() + 20.0, body_top),
-            Pos2::new(panel.right() - 20.0, (footer.top() - body_gap).max(body_top)),
+        let footer = (h * 0.65).min(wanted);
+        let remaining = h - footer;
+        let body_gap = if labels.is_some() {
+            (remaining * 0.12).min(16.0)
+        } else {
+            0.0
+        };
+        let margin = (remaining * 0.1).min(16.0);
+        let pad = (remaining * 0.13).min(20.0);
+        let body_height = content_height.max(0.0).min(remaining - 2.0 * (margin + pad) - body_gap);
+        let panel = Rect::from_center_size(
+            screen.center(),
+            Vec2::new(width, 2.0 * pad + body_height + body_gap + footer),
         );
+        let body = Rect::from_min_size(panel.min + Vec2::new(inset, pad), Vec2::new(inner, body_height));
+        let mut buttons = [Rect::NOTHING; 2];
+        if let Some([a, b]) = widths {
+            let top = body.bottom() + body_gap;
+            if stacked {
+                let gap = (footer * 0.125).min(8.0);
+                let size = Vec2::new(inner, (footer - gap) * 0.5);
+                buttons = [
+                    Rect::from_min_size(Pos2::new(body.left(), top), size),
+                    Rect::from_min_size(Pos2::new(body.left(), top + size.y + gap), size),
+                ];
+            } else {
+                buttons = [
+                    Rect::from_min_size(Pos2::new(body.right() - b - 8.0 - a, top), Vec2::new(a, footer)),
+                    Rect::from_min_size(Pos2::new(body.right() - b, top), Vec2::new(b, footer)),
+                ];
+            }
+        }
         Self {
             panel,
             body,
+            text_width: Self::text_width(screen, preferred),
             buttons,
-            text_width: (inner_width - SHEET_GUTTER).max(1.0),
         }
     }
 }
@@ -1547,7 +1525,7 @@ fn draw_rename(app: &mut App, ctx: &Context, screen: Rect) {
         Some(13.0 * 1.55),
     );
     let content_height = title.size().y + 6.0 + body.size().y + 8.0 + 40.0;
-    let layout = SheetLayout::new(ctx, screen, 480.0, content_height, &[cancel, rename]);
+    let layout = SheetLayout::new(ctx, screen, 480.0, content_height, Some([cancel, rename]));
     let panel = layout.panel;
     let cancel_rect = layout.buttons[0];
     let rename_rect = layout.buttons[1];
@@ -1563,18 +1541,11 @@ fn draw_rename(app: &mut App, ctx: &Context, screen: Rect) {
         .constrain(false)
         .interactable(true)
         .show(ctx, |ui| {
-            ui.multiply_opacity(barehand_ui::motion::appear(
-                ctx,
-                Id::unique(("overlay-enter", "rename-area")),
-            ));
-            ui.set_min_size(screen.size());
-            ui.set_clip_rect(screen);
+            let (backdrop, pop) = begin_sheet(ui, screen, Id::unique("rename-area"));
             let painter = ui.painter().clone();
-            let backdrop = sheet_backdrop(ui, screen, "rename");
-            let pop = SheetPop::begin(ui, "rename-area");
             paint_panel_shadow(&painter, panel, 14.0, app.dark, palette.raised);
             painter.rect_stroke(panel, 14.0, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
-            let _ = ui.interact(panel, Id::unique("rename-panel"), Sense::click());
+            let _ = ui.interact(panel, Id::unique("rename-panel"), Sense::CLICK);
             sheet_content(ui, layout.body, input_id.with("body"), content_height, |ui, origin| {
                 ui.painter().galley(origin, title.clone(), Color32::PLACEHOLDER);
                 let body_top = origin.y + title.size().y + 6.0;
@@ -1685,7 +1656,7 @@ fn draw_new_branch(app: &mut App, ctx: &Context, screen: Rect) {
         Some(13.0 * 1.55),
     );
     let content_height = title.size().y + 6.0 + body.size().y + 8.0 + 40.0;
-    let layout = SheetLayout::new(ctx, screen, 480.0, content_height, &[cancel_label, create_label]);
+    let layout = SheetLayout::new(ctx, screen, 480.0, content_height, Some([cancel_label, create_label]));
     let panel = layout.panel;
     let cancel_rect = layout.buttons[0];
     let create_rect = layout.buttons[1];
@@ -1703,18 +1674,11 @@ fn draw_new_branch(app: &mut App, ctx: &Context, screen: Rect) {
         .constrain(false)
         .interactable(true)
         .show(ctx, |ui| {
-            ui.multiply_opacity(barehand_ui::motion::appear(
-                ctx,
-                Id::unique(("overlay-enter", "new-branch-area")),
-            ));
-            ui.set_min_size(screen.size());
-            ui.set_clip_rect(screen);
+            let (backdrop, pop) = begin_sheet(ui, screen, Id::unique("new-branch-area"));
             let painter = ui.painter().clone();
-            let backdrop = sheet_backdrop(ui, screen, "new-branch");
-            let pop = SheetPop::begin(ui, "new-branch-area");
             paint_panel_shadow(&painter, panel, 14.0, app.dark, palette.raised);
             painter.rect_stroke(panel, 14.0, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
-            let _ = ui.interact(panel, Id::unique("new-branch-panel"), Sense::click());
+            let _ = ui.interact(panel, Id::unique("new-branch-panel"), Sense::CLICK);
             sheet_content(ui, layout.body, input_id.with("body"), content_height, |ui, origin| {
                 ui.painter().galley(origin, title.clone(), Color32::PLACEHOLDER);
                 let body_top = origin.y + title.size().y + 6.0;
@@ -1745,7 +1709,15 @@ fn draw_new_branch(app: &mut App, ctx: &Context, screen: Rect) {
             if dialog_button(ui, cancel_rect, cancel_label, ButtonKind::Secondary, palette) {
                 close = true;
             }
-            if dialog_button(ui, create_rect, create_label, ButtonKind::Primary, palette) {
+            if widgets::button_at_enabled(
+                ui,
+                create_rect,
+                create_label,
+                ButtonKind::Primary,
+                input_id.with("create"),
+                palette,
+                !busy,
+            ) {
                 confirm = true;
             }
             if !suppress
@@ -1780,10 +1752,12 @@ fn draw_delete(app: &mut App, ctx: &Context, screen: Rect) {
         return;
     };
     let suppress = app.overlay_suppress;
-    let panel_w = SheetLayout::width(screen, 480.0);
+    let language = app.cfg.language;
+    let cancel = t(language, "Cancel", "取消");
+    let delete = t(language, "Delete", "删除");
     let heading = layout_text(
         ctx,
-        "Delete this session?",
+        t(language, "Delete this session?", "删除此会话？"),
         FontId::new(15.5, fonts::named(fonts::SEMIBOLD)),
         palette.ink,
         SheetLayout::text_width(screen, 480.0),
@@ -1791,23 +1765,26 @@ fn draw_delete(app: &mut App, ctx: &Context, screen: Rect) {
     );
     let title_line = heading.size().y;
     let title = if state.title.trim().is_empty() {
-        "(no title)".to_owned()
+        t(language, "(no title)", "（无标题）")
     } else {
-        state.title.clone()
+        &state.title
     };
-    let body_text = format!(
-        "\u{201c}{title}\u{201d}\nIt is moved to the trash folder in Barehand's home, not erased. The files it changed stay as they are."
-    );
+    let body_text = match language {
+        Language::English => format!(
+            "“{title}”\nThe session moves to the trash folder in Barehand’s home. Files it changed stay as they are."
+        ),
+        Language::Chinese => format!("“{title}”\n会话将移到 Barehand 主目录下的回收站。此会话更改过的文件将保持原样。"),
+    };
     let body_galley = layout_text(
         ctx,
         &body_text,
         FontId::new(13.0, fonts::regular()),
         palette.muted,
-        (panel_w - 40.0 - SHEET_GUTTER).max(1.0),
+        SheetLayout::text_width(screen, 480.0),
         Some(13.0 * 1.55),
     );
     let content_height = title_line + 6.0 + body_galley.size().y;
-    let layout = SheetLayout::new(ctx, screen, 480.0, content_height, &["Cancel", "Delete"]);
+    let layout = SheetLayout::new(ctx, screen, 480.0, content_height, Some([cancel, delete]));
     let panel = layout.panel;
     let cancel_rect = layout.buttons[0];
     let delete_rect = layout.buttons[1];
@@ -1821,36 +1798,29 @@ fn draw_delete(app: &mut App, ctx: &Context, screen: Rect) {
         .constrain(false)
         .interactable(true)
         .show(ctx, |ui| {
-            ui.multiply_opacity(barehand_ui::motion::appear(
-                ctx,
-                Id::unique(("overlay-enter", "delete-area")),
-            ));
-            ui.set_min_size(screen.size());
-            ui.set_clip_rect(screen);
+            let (backdrop, pop) = begin_sheet(ui, screen, Id::unique("delete-area"));
             let painter = ui.painter().clone();
-            let backdrop = sheet_backdrop(ui, screen, "delete");
-            let pop = SheetPop::begin(ui, "delete-area");
             paint_panel_shadow(&painter, panel, 14.0, app.dark, palette.raised);
             painter.rect_stroke(panel, 14.0, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
-            let _ = ui.interact(panel, Id::unique("delete-panel"), Sense::click());
+            let _ = ui.interact(panel, Id::unique("delete-panel"), Sense::CLICK);
             sheet_content(
                 ui,
                 layout.body,
                 Id::unique(("delete-body", state.session_id.as_str())),
                 content_height,
                 |ui, origin| {
-                    ui.painter().galley(origin, heading.clone(), Color32::PLACEHOLDER);
+                    ui.painter().galley(origin, heading, Color32::PLACEHOLDER);
                     ui.painter().galley(
                         origin + Vec2::new(0.0, title_line + 6.0),
-                        body_galley.clone(),
+                        body_galley,
                         Color32::PLACEHOLDER,
                     );
                 },
             );
-            if dialog_button(ui, cancel_rect, "Cancel", ButtonKind::Secondary, palette) {
+            if dialog_button(ui, cancel_rect, cancel, ButtonKind::Secondary, palette) {
                 close = true;
             }
-            if dialog_button(ui, delete_rect, "Delete", ButtonKind::DangerPrimary, palette) {
+            if dialog_button(ui, delete_rect, delete, ButtonKind::DangerPrimary, palette) {
                 confirm = true;
             }
             if !suppress
@@ -1864,7 +1834,7 @@ fn draw_delete(app: &mut App, ctx: &Context, screen: Rect) {
             pop.dialog(ui, panel.center());
         });
     if confirm {
-        if app.delete_session(&state.session_id) {
+        if app.delete_session(ctx, &state.session_id) {
             app.delete_dialog = None;
         } else {
             app.delete_dialog = Some(state);
@@ -1895,17 +1865,7 @@ pub(super) fn dialog_button_with_id(
     palette: Palette,
     id: Id,
 ) -> bool {
-    let response = ui
-        .interact(rect, id, Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), label));
-    let family = if matches!(kind, ButtonKind::DangerPrimary | ButtonKind::Primary) {
-        fonts::named(fonts::SEMIBOLD)
-    } else {
-        fonts::regular()
-    };
-    widgets::paint_button_label(ui, rect, &response, label, FontId::new(13.0, family), kind, palette);
-    response.clicked()
+    widgets::button_at(ui, rect, label, kind, id, palette)
 }
 
 enum ActivityTarget<'a> {
@@ -2005,12 +1965,9 @@ fn delegate_detail(delegate: &barehand_platform::instance_cap::ActiveDelegate, n
         )
         .into(),
         DelegatePhase::Retrying => {
-            let delay = progress.retry_delay_ms / 1000;
-            match language {
-                Language::English => format!("Retry {} ({delay}s delay)", progress.retry),
-                Language::Chinese => format!("第 {} 次重试（等待 {delay} 秒）", progress.retry),
-            }
-            .into()
+            let remaining = progress.retry_at_ms.saturating_sub((now * 1000.0) as u64);
+            let label = super::conversation::retry_label(language, remaining.div_ceil(1000));
+            format!("{label} · {} {}", t(language, "Retry", "重试"), progress.retry).into()
         }
         DelegatePhase::Finishing => t(language, "Finishing", "正在收尾").into(),
     };
@@ -2037,7 +1994,7 @@ fn delegate_transcript_label(path: &str) -> String {
     }
 }
 
-fn activity_entry(app: &App, source: ActivitySource, now: f64) -> ActivityEntry<'_> {
+fn activity_entry<'a>(app: &'a App, ctx: &Context, source: ActivitySource, now: f64) -> ActivityEntry<'a> {
     use barehand_agent::TurnStatus;
     let language = app.cfg.language;
     match source {
@@ -2046,7 +2003,7 @@ fn activity_entry(app: &App, source: ActivitySource, now: f64) -> ActivityEntry<
             let live = app.workers.contains_key(&session.id);
             let detail = if live {
                 if let Some(retry) = app.live.get(&session.id).and_then(|turn| turn.retry.as_ref()) {
-                    format!("GUI · {} {}", t(language, "Retry", "重试"), retry.retry).into()
+                    format!("GUI · {}", retry.label(ctx, language)).into()
                 } else {
                     Cow::Borrowed(t(language, "GUI · Working", "GUI · 正在处理"))
                 }
@@ -2170,18 +2127,11 @@ fn draw_activity(app: &mut App, ctx: &Context, screen: Rect) {
         .constrain(false)
         .interactable(true)
         .show(ctx, |ui| {
-            ui.multiply_opacity(barehand_ui::motion::appear(
-                ctx,
-                Id::unique(("overlay-enter", "activity-area")),
-            ));
-            ui.set_min_size(screen.size());
-            ui.set_clip_rect(screen);
+            let (backdrop, pop) = begin_sheet(ui, screen, Id::unique("activity-area"));
             let painter = ui.painter().clone();
-            let backdrop = sheet_backdrop(ui, screen, "activity");
-            let pop = SheetPop::begin(ui, "activity-area");
             paint_panel_shadow(&painter, panel, 14.0, app.dark, palette.raised);
             painter.rect_stroke(panel, 14.0, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
-            let _ = ui.interact(panel, Id::unique("activity-panel"), Sense::click());
+            let _ = ui.interact(panel, Id::unique("activity-panel"), Sense::CLICK);
             painter.galley(Pos2::new(panel.left() + 20.0, title_top), title, Color32::PLACEHOLDER);
             if entries.is_empty() {
                 let empty = line(
@@ -2209,7 +2159,7 @@ fn draw_activity(app: &mut App, ctx: &Context, screen: Rect) {
                             .show_rows(ui, row_height, entries.len(), |ui, range| {
                                 let row_width = ui.available_width();
                                 for &source in &entries[range] {
-                                    let entry = activity_entry(app, source, now);
+                                    let entry = activity_entry(app, ctx, source, now);
                                     let (rect, _) =
                                         ui.allocate_exact_size(Vec2::new(row_width, row_height), Sense::hover());
                                     let response = ui.interact(rect, entry.id, Sense::click());
@@ -2374,14 +2324,16 @@ mod activity_tests {
                 model: "provider/model".into(),
                 phase: DelegatePhase::Retrying,
                 retry: 3,
-                retry_delay_ms: 5000,
+                retry_at_ms: 230_000,
                 ..DelegateProgress::default()
             },
         };
         let detail = delegate_detail(&delegate, 225.0, Language::English);
-        for expected in ["Retry 3", "5s delay", "provider/model", "2m 05s", "PID 42"] {
+        for expected in ["Retry 3", "Retrying in 5s", "provider/model", "2m 05s", "PID 42"] {
             assert!(detail.contains(expected), "{detail}");
         }
+        assert!(delegate_detail(&delegate, 228.4, Language::English).contains("Retrying in 2s"));
+        assert!(delegate_detail(&delegate, 231.0, Language::Chinese).contains("正在重试"));
         delegate.progress.phase = DelegatePhase::Tool;
         delegate.progress.tool_description = "Run tests".into();
         assert!(delegate_detail(&delegate, 225.0, Language::English).contains("Running: Run tests"));
@@ -2431,7 +2383,7 @@ fn draw_workspace(app: &mut App, ctx: &Context, screen: Rect) {
         .as_ref()
         .and_then(|choice| {
             let (offered, effort) = app.effort_options(choice);
-            effort.map(|effort| super::effort_label(&effort, &offered))
+            effort.map(|effort| super::effort_label(&effort, &offered).to_owned())
         })
         .unwrap_or_else(|| t(language, "Set by the model", "由模型决定").to_owned());
     let folder_value = folder.unwrap_or_else(|| t(language, "No working folder yet.", "还没有工作文件夹。"));
@@ -2500,11 +2452,7 @@ fn draw_workspace(app: &mut App, ctx: &Context, screen: Rect) {
         Language::English => format!("Open in {editor_label}"),
     };
     let explorer_button = t(language, "Open in Explorer", "在资源管理器中打开");
-    let labels: &[&str] = if folder.is_some() {
-        &[explorer_button, &editor_button]
-    } else {
-        &[]
-    };
+    let labels = folder.is_some().then_some([explorer_button, editor_button.as_str()]);
     let layout = SheetLayout::new(ctx, screen, 540.0, content_height, labels);
     let panel = layout.panel;
     let mut close = false;
@@ -2519,18 +2467,11 @@ fn draw_workspace(app: &mut App, ctx: &Context, screen: Rect) {
         .constrain(false)
         .interactable(true)
         .show(ctx, |ui| {
-            ui.multiply_opacity(barehand_ui::motion::appear(
-                ctx,
-                Id::unique(("overlay-enter", "workspace-area")),
-            ));
-            ui.set_min_size(screen.size());
-            ui.set_clip_rect(screen);
+            let (backdrop, pop) = begin_sheet(ui, screen, Id::unique("workspace-area"));
             let painter = ui.painter().clone();
-            let backdrop = sheet_backdrop(ui, screen, "workspace");
-            let pop = SheetPop::begin(ui, "workspace-area");
             paint_panel_shadow(&painter, panel, 14.0, app.dark, palette.raised);
             painter.rect_stroke(panel, 14.0, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
-            let _ = ui.interact(panel, Id::unique("workspace-panel"), Sense::click());
+            let _ = ui.interact(panel, Id::unique("workspace-panel"), Sense::CLICK);
             sheet_content(
                 ui,
                 layout.body,
@@ -2558,12 +2499,10 @@ fn draw_workspace(app: &mut App, ctx: &Context, screen: Rect) {
                         ui.painter()
                             .galley(Pos2::new(origin.x, git_action_top), hint.clone(), Color32::PLACEHOLDER);
                     } else {
-                        let label_width = line(ctx, action_label, FontId::new(13.0, fonts::regular()), palette.ink)
-                            .size()
-                            .x;
+                        let label_width = widgets::button_label_width(ctx, action_label, widgets::button_font());
                         let quick_rect = Rect::from_min_size(
                             Pos2::new(origin.x, git_action_top),
-                            Vec2::new((label_width + 28.0).min(layout.text_width), 34.0),
+                            Vec2::new(label_width.min(layout.text_width), 34.0),
                         );
                         if dialog_button(ui, quick_rect, action_label, ButtonKind::Secondary, palette) {
                             start_quick = Some(quick.clone());
@@ -2598,7 +2537,15 @@ fn draw_workspace(app: &mut App, ctx: &Context, screen: Rect) {
     } else if (open_explorer || open_editor)
         && let Some(folder) = folder.map(str::to_owned)
     {
-        open_workspace_path(app, &folder, open_editor);
+        if open_editor {
+            app.open_in_editor(ctx, folder.into());
+        } else {
+            let language = app.cfg.language;
+            app.start_shell_action(ctx, move |_| {
+                barehand_platform::system::open_folder(folder.as_ref())?;
+                Ok(Some(t(language, "Opening the folder", "正在打开文件夹").to_owned()))
+            });
+        }
         app.workspace_open = false;
     } else if close {
         app.workspace_open = false;
@@ -2638,7 +2585,7 @@ fn draw_git_quick(app: &mut App, ctx: &Context, screen: Rect) {
         Some(13.0 * 1.55),
     );
     let content_height = title.size().y + 6.0 + body.size().y + if needs_message { 10.0 + 40.0 } else { 0.0 };
-    let layout = SheetLayout::new(ctx, screen, 500.0, content_height, &[cancel_label, confirm_label]);
+    let layout = SheetLayout::new(ctx, screen, 500.0, content_height, Some([cancel_label, confirm_label]));
     let panel = layout.panel;
     let cancel_rect = layout.buttons[0];
     let confirm_rect = layout.buttons[1];
@@ -2662,18 +2609,11 @@ fn draw_git_quick(app: &mut App, ctx: &Context, screen: Rect) {
         .constrain(false)
         .interactable(true)
         .show(ctx, |ui| {
-            ui.multiply_opacity(barehand_ui::motion::appear(
-                ctx,
-                Id::unique(("overlay-enter", "git-quick-area")),
-            ));
-            ui.set_min_size(screen.size());
-            ui.set_clip_rect(screen);
+            let (backdrop, pop) = begin_sheet(ui, screen, Id::unique("git-quick-area"));
             let painter = ui.painter().clone();
-            let backdrop = sheet_backdrop(ui, screen, "git-quick");
-            let pop = SheetPop::begin(ui, "git-quick-area");
             paint_panel_shadow(&painter, panel, 14.0, app.dark, palette.raised);
             painter.rect_stroke(panel, 14.0, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
-            let _ = ui.interact(panel, Id::unique("git-quick-panel"), Sense::click());
+            let _ = ui.interact(panel, Id::unique("git-quick-panel"), Sense::CLICK);
             sheet_content(ui, layout.body, input_id.with("body"), content_height, |ui, origin| {
                 ui.painter().galley(origin, title.clone(), Color32::PLACEHOLDER);
                 let body_top = origin.y + title.size().y + 6.0;
@@ -2756,45 +2696,13 @@ fn draw_git_quick(app: &mut App, ctx: &Context, screen: Rect) {
     }
 }
 
-fn editor_label(editor: &str) -> &'static str {
+pub(super) fn editor_label(editor: &str) -> &'static str {
     match editor {
         "code" => "VS Code",
         "cursor" => "Cursor",
         "windsurf" => "Windsurf",
         "zed" => "Zed",
         _ => "editor",
-    }
-}
-
-fn open_workspace_path(app: &mut App, folder: &str, editor: bool) {
-    let result = if editor {
-        let program = app.cfg.editor.as_str();
-        barehand_platform::system::open_with(program, Path::new(folder))
-    } else {
-        barehand_platform::system::open_path(Path::new(folder))
-    };
-    match result {
-        Ok(()) => app.notify(
-            if editor {
-                format!("Opening in {}", editor_label(&app.cfg.editor))
-            } else {
-                "Opening the folder".to_owned()
-            },
-            4.0,
-            None,
-        ),
-        Err(error) => app.notify(
-            match app.cfg.language {
-                barehand_core::config::Language::Chinese => {
-                    format!("无法打开该文件夹：{error}")
-                }
-                barehand_core::config::Language::English => {
-                    format!("The folder could not be opened: {error}")
-                }
-            },
-            5.0,
-            None,
-        ),
     }
 }
 
@@ -2815,6 +2723,7 @@ fn read_archive(app: &mut App, ctx: &Context, project: Option<(&str, &str)>) {
     app.archive_rows.update(ctx, move |_, cancel| {
         let mut rows: Vec<_> = store
             .list_cancellable(cancel)
+            .map_err(std::io::Error::other)?
             .into_iter()
             .take_while(|_| !cancel.is_cancelled())
             .filter(|session| {
@@ -2904,18 +2813,11 @@ fn draw_archived(app: &mut App, ctx: &Context, screen: Rect) {
         .constrain(false)
         .interactable(true)
         .show(ctx, |ui| {
-            ui.multiply_opacity(barehand_ui::motion::appear(
-                ctx,
-                Id::unique(("overlay-enter", "archived-area")),
-            ));
-            ui.set_min_size(screen.size());
-            ui.set_clip_rect(screen);
+            let (backdrop, pop) = begin_sheet(ui, screen, Id::unique("archived-area"));
             let painter = ui.painter().clone();
-            let backdrop = sheet_backdrop(ui, screen, "archived");
-            let pop = SheetPop::begin(ui, "archived-area");
             paint_panel_shadow(&painter, panel, 14.0, app.dark, palette.raised);
             painter.rect_stroke(panel, 14.0, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
-            let _ = ui.interact(panel, Id::unique("archived-panel"), Sense::click());
+            let _ = ui.interact(panel, Id::unique("archived-panel"), Sense::CLICK);
             painter.galley(Pos2::new(panel.left() + 20.0, title_top), title, Color32::PLACEHOLDER);
             painter.galley(Pos2::new(panel.left() + 20.0, lede_top), lede, Color32::PLACEHOLDER);
             if archived.is_empty() {
@@ -3221,15 +3123,24 @@ mod tests {
         let ctx = Context::default();
         fonts::install(&ctx);
         let mut output = ctx.run_ui(Default::default(), |_| {
-            for width in [240.0, 280.0, 420.0, 720.0] {
-                let screen = Rect::from_min_size(Pos2::new(35.0, 60.0), Vec2::new(width, 180.0));
-                let sheet = SheetLayout::new(&ctx, screen, 540.0, 2000.0, &["Open in Explorer", "Open in Windsurf"]);
-                assert!(screen.contains_rect(sheet.panel));
-                assert!(sheet.panel.contains_rect(sheet.body));
-                for button in &sheet.buttons {
-                    assert!(sheet.panel.contains_rect(*button));
+            for width in [80.0, 142.0, 240.0, 280.0, 420.0, 720.0] {
+                for height in [72.0, 96.0, 132.0, 180.0, 300.0] {
+                    let screen = Rect::from_min_size(Pos2::new(35.0, 60.0), Vec2::new(width, height));
+                    let sheet = SheetLayout::new(
+                        &ctx,
+                        screen,
+                        540.0,
+                        2000.0,
+                        Some(["Open in Explorer", "Open in Windsurf"]),
+                    );
+                    assert!(screen.contains_rect(sheet.panel));
+                    assert!(sheet.panel.contains_rect(sheet.body));
+                    for button in &sheet.buttons {
+                        assert!(sheet.panel.contains_rect(*button));
+                    }
+                    assert!(!sheet.buttons[0].intersects(sheet.buttons[1]));
+                    assert!(sheet.body.height() > 0.0 && sheet.body.bottom() < sheet.buttons[0].top());
                 }
-                assert!(!sheet.buttons[0].intersects(sheet.buttons[1]));
             }
         });
         output.textures_delta.clear();
@@ -3242,7 +3153,7 @@ mod tests {
         let mut output = ctx.run_ui(Default::default(), |_| {
             let screen = Rect::from_min_size(Pos2::new(35.0, 60.0), Vec2::new(720.0, 500.0));
             let content = 120.0;
-            let sheet = SheetLayout::new(&ctx, screen, 560.0, content, &[]);
+            let sheet = SheetLayout::new(&ctx, screen, 560.0, content, None);
             let above = sheet.body.top() - sheet.panel.top();
             let below = sheet.panel.bottom() - sheet.body.bottom();
             assert!((above - below).abs() < 0.01, "top {above} vs bottom {below}");
@@ -3250,7 +3161,7 @@ mod tests {
                 (above - 20.0).abs() < 0.01,
                 "a buttonless sheet keeps only its 20 px inset"
             );
-            assert!(sheet.buttons.is_empty());
+            assert_eq!(sheet.buttons, [Rect::NOTHING; 2]);
         });
         output.textures_delta.clear();
     }
@@ -3292,16 +3203,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    // The sheet's whole-layer fade uses the same `overlay-enter` id the backdrop
-                    // resolves; the interaction id differs.
-                    let fade_id = if name == "sheet-pop-test" {
-                        Id::unique(("overlay-enter", "sheet-pop-test-area"))
-                    } else {
-                        Id::unique(("overlay-enter", name))
-                    };
-                    ui.multiply_opacity(barehand_ui::motion::appear(ui.ctx(), fade_id));
-                    let _backdrop = sheet_backdrop(ui, screen, name);
-                    let pop = SheetPop::begin(ui, "sheet-pop-test-area");
+                    let (_backdrop, pop) = begin_sheet(ui, screen, Id::unique(name));
                     ui.painter().rect_filled(panel, 12.0, palette.raised);
                     pop.dialog(ui, panel.center());
                 },
@@ -3347,9 +3249,9 @@ mod tests {
             alphas.iter().all(|alpha| *alpha == 102),
             "settled backdrop is the shared 102 alpha: {alphas:?}"
         );
-        // The backdrop and the sheet share one entrance: the same `overlay-enter` id resolves to
+        // The backdrop and the sheet share one entrance: the same layer-specific id resolves to
         // the same opacity for both the fade and the backdrop dim.
-        let one = barehand_ui::motion::appear(&ctx, Id::unique(("overlay-enter", "sheet-pop-test-area")));
+        let one = barehand_ui::motion::appear(&ctx, Id::unique(name).with("enter"));
         assert_eq!(one, 1.0, "settled entrance is at rest");
     }
 }

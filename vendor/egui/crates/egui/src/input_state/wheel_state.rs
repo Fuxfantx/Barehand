@@ -3,10 +3,8 @@ use std::collections::VecDeque;
 use emath::{Rect, Vec2, vec2};
 
 use crate::{
-    InputOptions, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase,
-    scroll_kinematics::{
-        coast_is_finished, integrate_exponential_decay, remaining_coast_distance,
-    },
+    Event, InputOptions, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase,
+    scroll_kinematics::{coast_is_finished, integrate_exponential_decay, remaining_coast_distance},
     style::KineticScrollStyle,
 };
 
@@ -30,10 +28,6 @@ const RESTING_FINGER_TIMEOUT: f64 = 1.0;
 /// frame-shaped pause into inertia; higher would visibly postpone a real flick's coast. When
 /// phases *are* available (the winit touchpad path now supplies them), this timer is not used.
 const RELEASE_IDLE_SECONDS: f64 = 0.040;
-
-/// How much recent motion is averaged to obtain the release velocity. A short window keeps a
-/// coalesced final batch from inventing a second gesture's worth of momentum.
-const RELEASE_VELOCITY_WINDOW: f64 = 0.080;
 
 /// Upper bound on the tiny sample ring. The time window normally evicts entries much sooner.
 const MAX_VELOCITY_SAMPLES: usize = 32;
@@ -126,6 +120,9 @@ pub struct WheelState {
     /// the smoothing tail and kinetic clock must advance only once for that displayed frame.
     last_update_time: f64,
 
+    /// Detents received since the last paint have not aged with the previous tail.
+    fresh_notches: Vec2,
+
     /// Discrete wheel notches still to be released.
     pub unprocessed_wheel_delta: Vec2,
 
@@ -176,6 +173,7 @@ impl Default for WheelState {
             modifiers: Default::default(),
             last_wheel_event: f64::NEG_INFINITY,
             last_update_time: f64::NEG_INFINITY,
+            fresh_notches: Vec2::ZERO,
             unprocessed_wheel_delta: Vec2::ZERO,
             smooth_wheel_delta: Vec2::ZERO,
             gesture: None,
@@ -195,45 +193,56 @@ impl WheelState {
     pub(super) fn begin_frame(&mut self, time: f64) {
         self.steps.clear();
         self.absorbed = false;
-        let pending = std::mem::take(&mut self.pending_momentum);
-        self.smooth_wheel_delta = if time - self.last_wheel_event < RELEASE_IDLE_SECONDS {
-            pending
-        } else {
-            Vec2::ZERO
-        };
+        self.released_trackpad_delta = false;
+        self.smooth_wheel_delta = Vec2::ZERO;
+        if time > self.last_update_time {
+            let pending = std::mem::take(&mut self.pending_momentum);
+            if time - self.last_wheel_event < RELEASE_IDLE_SECONDS {
+                self.smooth_wheel_delta = pending;
+            }
+        }
     }
 
-    fn start_gesture(&mut self, source: MouseWheelSource, modifiers: Modifiers, has_phases: bool) {
-        if source != MouseWheelSource::Momentum {
-            self.direction = Some(Vec2::ZERO);
-            self.steps.clear();
-        }
-        self.gesture = Some(Gesture {
-            source,
-            has_phases,
-            ended: false,
-            zoom: false,
-        });
-        self.modifiers = modifiers;
-        self.unprocessed_wheel_delta = Vec2::ZERO;
+    pub(super) fn cancel(&mut self) {
+        self.gesture = None;
         self.cancel_coast();
+        self.direction = Some(Vec2::ZERO);
+        self.modifiers = Modifiers::NONE;
+        self.steps.clear();
         self.velocity_samples.clear();
         self.smooth_wheel_delta = Vec2::ZERO;
+        self.released_trackpad_delta = false;
+        self.fresh_notches = Vec2::ZERO;
+        self.unprocessed_wheel_delta = Vec2::ZERO;
         self.pending_momentum = Vec2::ZERO;
     }
 
-    #[expect(clippy::too_many_arguments)]
-    pub fn on_wheel_event(
+    fn start_gesture(&mut self, source: MouseWheelSource, modifiers: Modifiers, has_phases: bool) {
+        if source == MouseWheelSource::Momentum {
+            self.cancel_coast();
+            self.velocity_samples.clear();
+            self.smooth_wheel_delta = Vec2::ZERO;
+        } else {
+            self.cancel();
+        }
+        self.gesture = Some(Gesture { source, has_phases, ended: false, zoom: false });
+        self.modifiers = modifiers;
+    }
+
+    pub(super) fn on_wheel_event(
         &mut self,
         viewport_rect: Rect,
         options: &InputOptions,
-        time: f64,
-        unit: MouseWheelUnit,
-        delta: Vec2,
-        phase: TouchPhase,
-        source: MouseWheelSource,
-        latest_modifiers: Modifiers,
+        now: f64,
+        event: &Event,
     ) {
+        let Event::MouseWheel { time, unit, delta, phase, source, modifiers: latest_modifiers } = *event else {
+            return;
+        };
+        if !delta.is_finite() {
+            return;
+        }
+        let time = time.filter(|t| t.is_finite() && *t <= now).unwrap_or(now);
         self.finish_stale_gesture(time);
         if phase == TouchPhase::Move && source == MouseWheelSource::Momentum {
             let contact = self.gesture.as_ref().filter(|g| g.source != MouseWheelSource::Momentum);
@@ -256,42 +265,44 @@ impl WheelState {
                 return;
             }
             if self.gesture.is_none() {
-                self.start_gesture(source, latest_modifiers, false);
+                self.start_gesture(source, self.modifiers, false);
             }
             self.last_wheel_event = time;
             self.source = source;
             self.smooth_wheel_delta += motion;
             return;
         }
+        if phase == TouchPhase::End && self.gesture.as_ref().is_none_or(|g| g.source != source) {
+            return;
+        }
         self.last_wheel_event = time;
         self.source = source;
 
         match phase {
-            TouchPhase::Start => {
-                self.start_gesture(source, latest_modifiers, true);
-            }
-
+            TouchPhase::Start => self.start_gesture(source, latest_modifiers, true),
             TouchPhase::Move => {
                 let point = matches!(unit, MouseWheelUnit::Point);
-                let fresh = self.gesture.as_ref().is_none_or(|g| g.ended || g.source == MouseWheelSource::Momentum);
-                if fresh && point && matches!(source, MouseWheelSource::Trackpad | MouseWheelSource::NativeTrackpad) {
-                    // Backends without an explicit momentum tag may continue a
-                    // released gesture without Start. A reversal is new input.
-                    let tail = source == MouseWheelSource::Trackpad && self.coast_from_end && self.coast_velocity.dot(delta) > 0.0;
-                    self.start_gesture(if tail { MouseWheelSource::Momentum } else { source }, latest_modifiers, false);
-                } else if !fresh {
+                let continuing = self.gesture.as_ref().is_some_and(|g| !g.ended && g.source == source);
+                if continuing {
                     self.modifiers |= latest_modifiers;
-                } else {
-                    // A discrete wheel interrupts inertia; don't let an old OS
-                    // stream turn its notches into momentum or direct motion.
-                    if self.gesture.take().is_some() {
-                        self.smooth_wheel_delta = Vec2::ZERO;
-                        self.pending_momentum = Vec2::ZERO;
-                        self.steps.clear();
-                        self.velocity_samples.clear();
+                } else if point && matches!(source, MouseWheelSource::Trackpad | MouseWheelSource::NativeTrackpad) {
+                    // An untagged continuation in the direction of a released coast is OS momentum.
+                    let tail = source == MouseWheelSource::Trackpad
+                        && self.coast_from_end && self.coast_velocity.dot(delta) > 0.0;
+                    if tail {
+                        self.start_gesture(MouseWheelSource::Momentum, self.modifiers, false);
+                    } else {
+                        self.start_gesture(source, latest_modifiers, false);
                     }
-                    self.direction = None;
-                    self.cancel_coast();
+                } else {
+                    // A detent takes ownership from a touch or glide. A modifier change
+                    // must not reinterpret an old scroll tail as zoom (or vice versa).
+                    if self.gesture.is_some() || self.coast_velocity != Vec2::ZERO
+                        || self.modifiers != latest_modifiers
+                    {
+                        self.cancel();
+                    }
+                    self.direction = Some(Vec2::ZERO);
                     self.modifiers = latest_modifiers;
                 }
 
@@ -320,31 +331,17 @@ impl WheelState {
                     // A detent has no finger velocity. Release it over a few frames; it never
                     // enters the inertial tail.
                     self.steps.push(delta);
-                    self.unprocessed_wheel_delta += delta;
+                    self.fresh_notches += delta;
                 }
             }
 
             TouchPhase::End => {
-                if let Some(gesture) = self.gesture.as_mut() {
+                if let Some(gesture) = &mut self.gesture {
                     gesture.ended = true;
-                } else {
-                    self.modifiers = Default::default();
                 }
             }
-
-            TouchPhase::Cancel => {
-                self.gesture = None;
-                self.cancel_coast();
-                self.direction = Some(Vec2::ZERO);
-                self.steps.clear();
-                self.velocity_samples.clear();
-                self.unprocessed_wheel_delta = Vec2::ZERO;
-                self.smooth_wheel_delta = Vec2::ZERO;
-                self.pending_momentum = Vec2::ZERO;
-                self.modifiers = Default::default();
-            }
+            TouchPhase::Cancel => self.cancel(),
         }
-
     }
 
     fn map_delta(&self, options: &InputOptions, viewport: Rect, unit: MouseWheelUnit, delta: Vec2) -> Vec2 {
@@ -373,7 +370,6 @@ impl WheelState {
         };
         if time - self.last_wheel_event > gesture.timeout() {
             self.gesture = None;
-            self.modifiers = Default::default();
             self.velocity_samples.clear();
         }
     }
@@ -395,15 +391,7 @@ impl WheelState {
                 MouseWheelSource::Trackpad | MouseWheelSource::Unknown
             )
         {
-            let mut velocity = self.release_velocity(time, period);
-            if let Some(last) = self.velocity_samples.back() {
-                // The finger may have stopped producing events some time before End (or before
-                // the inferred end). Let the velocity age by that quiet time.
-                let age = (time - last.time).max(0.0) as f32;
-                if 0.0 < style.decay_time {
-                    velocity *= (-age / style.decay_time).exp();
-                }
-            }
+            let velocity = self.release_velocity(time, period);
             if !coast_is_finished(velocity.x, style.decay_time, style.stop_distance)
                 || !coast_is_finished(velocity.y, style.decay_time, style.stop_distance)
             {
@@ -413,37 +401,26 @@ impl WheelState {
             }
         }
 
-        // The last Move may share this paint with End. Keep its zoom modifier
-        // until InputState has consumed the delta; never send it to the log.
-        if !gesture.zoom || self.smooth_wheel_delta == Vec2::ZERO {
-            self.modifiers = Default::default();
+        if gesture.zoom {
+            self.direction = Some(Vec2::ZERO);
         }
+        // Momentum inherits the finger's axis. A new gesture or wheel takes fresh modifiers.
         self.velocity_samples.clear();
         started
     }
 
     fn release_velocity(&self, time: f64, period: f32) -> Vec2 {
-        let window_start = time - RELEASE_VELOCITY_WINDOW;
-        let mut velocity = Vec2::ZERO;
-        for axis in 0..2 {
-            let mut total = 0.0;
-            let mut oldest = None;
-            for sample in self.velocity_samples.iter().rev() {
-                // A fast reversal can leave more distance in the old direction than the new
-                // one. Do not launch the coast back against the finger on release.
-                if sample.time < window_start || sample.delta[axis] * total < 0.0 {
-                    break;
-                }
-                total += sample.delta[axis];
-                oldest = Some(sample.time);
-            }
-            if let (Some(first), Some(last)) = (oldest, self.velocity_samples.back()) {
-                // Only the first packet lacks an interval. Use the nominal
-                // period once, then the measured span, not the repaint gap.
-                velocity[axis] = total / (period + (last.time - first).max(0.0) as f32);
-            }
-        }
-        velocity
+        // Backends may deliver a batch stamped with one instant. Count the
+        // nominal interval once, never use time since an idle repaint.
+        let mut previous = None;
+        let packets = self.velocity_samples.iter().map(|sample| {
+            let start = previous
+                .replace(sample.time)
+                .filter(|t| sample.time - t >= 1.0 / 240.0)
+                .unwrap_or(sample.time - f64::from(period));
+            (start, sample.time, sample.delta)
+        });
+        crate::scroll_kinematics::fling_velocity(time, packets)
     }
 
     // Only free motion after leaving the rubber band can contribute to a
@@ -464,6 +441,15 @@ impl WheelState {
     pub(super) fn absorb_coast(&mut self, axis: usize, both: bool) {
         self.absorbed |= both || self.smooth_wheel_delta[1 - axis] == 0.0;
         self.stop_axis(axis, both);
+    }
+
+    pub(super) fn stop_at_limit(&mut self, axis: usize) {
+        self.unprocessed_wheel_delta[axis] = 0.0;
+        if self.scroll_source() == Some(MouseWheelSource::Momentum) {
+            self.absorb_coast(axis, false);
+        } else {
+            self.forget_edge_velocity(axis, false);
+        }
     }
 
     fn stop_axis(&mut self, axis: usize, both: bool) {
@@ -519,15 +505,19 @@ impl WheelState {
             }
         }
 
-        if self.unprocessed_wheel_delta != Vec2::ZERO {
-            let t = crate::emath::exponential_smooth_factor(WHEEL_NOTCH_SETTLE, WHEEL_NOTCH_SECONDS, elapsed_dt);
+        if self.fresh_notches != Vec2::ZERO || self.unprocessed_wheel_delta != Vec2::ZERO {
+            let fraction = |dt| crate::emath::exponential_smooth_factor(WHEEL_NOTCH_SETTLE, WHEEL_NOTCH_SECONDS, dt);
+            let fresh = std::mem::take(&mut self.fresh_notches);
+            let mut applied = Vec2::ZERO;
+            if fresh != Vec2::ZERO {
+                applied += fresh * fraction(dt);
+            }
+            if self.unprocessed_wheel_delta != Vec2::ZERO {
+                applied += self.unprocessed_wheel_delta * fraction(elapsed_dt);
+            }
+            self.smooth_wheel_delta += applied;
+            self.unprocessed_wheel_delta += fresh - applied;
             for d in 0..2 {
-                // Do not dump the last <1 px into one frame: that made the tail tick back
-                // upward after it had decayed monotonically. Keep decaying asymptotically and
-                // drop only a sub-visible remainder.
-                let applied = t * self.unprocessed_wheel_delta[d];
-                self.smooth_wheel_delta[d] += applied;
-                self.unprocessed_wheel_delta[d] -= applied;
                 if self.unprocessed_wheel_delta[d].abs() < 0.02 {
                     self.unprocessed_wheel_delta[d] = 0.0;
                 }
@@ -551,7 +541,6 @@ impl WheelState {
                 self.coast_from_end = false;
             }
         }
-
     }
 
     fn status(&self) -> Status {
@@ -559,7 +548,7 @@ impl WheelState {
             Status::InTouch
         } else if self.coast_velocity != Vec2::ZERO {
             Status::Coasting
-        } else if self.unprocessed_wheel_delta != Vec2::ZERO {
+        } else if self.fresh_notches != Vec2::ZERO || self.unprocessed_wheel_delta != Vec2::ZERO {
             Status::Smoothing
         } else {
             Status::Static
@@ -597,6 +586,7 @@ impl WheelState {
     pub fn wheel_intent_delta(&self) -> Vec2 {
         let style = KineticScrollStyle::default();
         self.smooth_wheel_delta
+            + self.fresh_notches
             + self.unprocessed_wheel_delta
             + vec2(
                 remaining_coast_distance(self.coast_velocity.x, style.decay_time),
@@ -608,7 +598,8 @@ impl WheelState {
     pub fn wants_immediate_repaint(&self) -> bool {
         // Let the spring take over even when the final finger delta was too small to coast.
         self.released_trackpad_delta
-            || self.unprocessed_wheel_delta.abs().max_elem() > 0.2
+            || self.fresh_notches != Vec2::ZERO
+            || self.unprocessed_wheel_delta != Vec2::ZERO
             || self.coast_velocity != Vec2::ZERO
     }
 
@@ -750,6 +741,136 @@ mod tests {
         });
         output.drop_without_applying_deltas();
         result.expect("one pass")
+    }
+
+    #[test]
+    fn a_replayed_pass_cannot_take_the_next_frames_native_momentum() {
+        use MouseWheelSource::{Momentum, NativeTrackpad};
+        let ctx = Context::default();
+        let direct = run_frame(&ctx, 0.0, vec![
+            begin(NativeTrackpad),
+            point(TouchPhase::Move, NativeTrackpad, vec2(0.0, -18.0)),
+            end(NativeTrackpad),
+            point(TouchPhase::Move, Momentum, vec2(0.0, -9.0)),
+        ]);
+        assert_eq!(direct.scroll.y, -18.0);
+        assert_eq!(run_frame(&ctx, 0.0, vec![]).scroll, Vec2::ZERO);
+        assert_eq!(run_frame(&ctx, FRAME, vec![]).scroll.y, -9.0);
+        assert_eq!(run_frame(&ctx, 2.0 * FRAME, vec![]).scroll, Vec2::ZERO);
+    }
+
+    #[test]
+    fn a_detent_has_the_same_onset_after_idle_or_a_recent_paint() {
+        let detent = || vec![line(vec2(0.0, -1.0))];
+        let fresh = run_frame(&Context::default(), 0.0, detent());
+        for gap in [0.0001, 2.0] {
+            let ctx = Context::default();
+            run_frame(&ctx, 0.0, vec![]);
+            let first = run_frame(&ctx, gap, detent());
+            assert_eq!(first.scroll, fresh.scroll, "gap {gap}");
+            assert_eq!(first.intent, fresh.intent);
+        }
+    }
+
+    #[test]
+    fn a_reactive_view_does_not_sleep_with_a_notch_pending() {
+        let ctx = Context::default();
+        run_frame(&ctx, 0.0, vec![line(vec2(0.0, -1.0))]);
+        for i in 1..40 {
+            let frame = run_frame(&ctx, f64::from(i) * FRAME, vec![]);
+            if !frame.scrolling {
+                return;
+            }
+            assert_eq!(frame.wake, Some(Duration::ZERO), "{frame:?}");
+        }
+        panic!("notch did not settle");
+    }
+
+    #[test]
+    fn a_detent_does_not_inherit_contact_modifiers_or_velocity() {
+        use MouseWheelSource::{NativeTrackpad, Wheel};
+        let ctx = Context::default();
+        run_frame(&ctx, 0.0, vec![begin(NativeTrackpad),
+            wheel_event(TouchPhase::Move, POINT, vec2(0.0, 20.0), NativeTrackpad, Modifiers::SHIFT)]);
+        let detent = run_frame(&ctx, FRAME, vec![line(vec2(0.0, -1.0))]);
+        assert_eq!(detent.source, Some(Wheel));
+        assert_eq!(detent.scroll.x, 0.0);
+        assert!(detent.intent.y < detent.scroll.y && detent.scroll.y < 0.0);
+        let tail = run_frame(&ctx, 2.0 * FRAME, vec![end(NativeTrackpad)]);
+        assert_eq!(tail.source, Some(Wheel));
+        assert!(tail.scroll.y < 0.0);
+    }
+
+    #[test]
+    fn a_zoom_notch_does_not_convert_unfinished_scrolling_to_zoom() {
+        let zoom = || vec![wheel_event(TouchPhase::Move, LINE, vec2(0.0, 1.0),
+            MouseWheelSource::Wheel, Modifiers::CTRL)];
+        let ctx = Context::default();
+        run_frame(&ctx, 0.0, vec![line(vec2(0.0, -3.0))]);
+        let actual = run_frame(&ctx, FRAME, zoom());
+        let expected = run_frame(&Context::default(), 0.0, zoom());
+        assert!(expected.zoom > 1.0);
+        assert_eq!(actual.zoom, expected.zoom);
+        assert_eq!(actual.scroll, Vec2::ZERO);
+    }
+
+    #[test]
+    fn a_native_glide_retains_the_axis_until_the_next_touch() {
+        use MouseWheelSource::{Momentum, NativeTrackpad};
+        let ctx = Context::default();
+        run_frame(&ctx, 0.0, vec![begin(NativeTrackpad),
+            wheel_event(TouchPhase::Move, POINT, vec2(0.0, -24.0), NativeTrackpad, Modifiers::SHIFT),
+            end(NativeTrackpad)]);
+        for i in 1..=3 {
+            let next = run_frame(&ctx, f64::from(i) * FRAME, vec![point(TouchPhase::Move, Momentum, vec2(0.0, -5.0))]);
+            assert_eq!(next.scroll, vec2(-5.0, 0.0));
+        }
+        let new = run_frame(&ctx, 4.0 * FRAME, vec![begin(NativeTrackpad),
+            point(TouchPhase::Move, NativeTrackpad, vec2(0.0, 4.0))]);
+        assert_eq!(new.scroll, vec2(0.0, 4.0));
+    }
+
+    #[test]
+    fn hard_limits_consume_ordered_packets_once_and_stop_a_detent_at_the_edge() {
+        use MouseWheelSource::NativeTrackpad;
+        let ctx = Context::default();
+        run_frame(&ctx, 0.0, vec![begin(NativeTrackpad),
+            point(TouchPhase::Move, NativeTrackpad, vec2(2.0, 8.0)),
+            point(TouchPhase::Move, NativeTrackpad, vec2(3.0, -8.0))]);
+        ctx.input_mut(|input| {
+            let mut offset = 0.0;
+            assert!(input.scroll_vertical(&mut offset, 100.0));
+            assert_eq!(offset, 8.0);
+            assert!(!input.scroll_vertical(&mut offset, 100.0));
+            assert_eq!(input.smooth_scroll_delta, vec2(5.0, 0.0));
+        });
+        run_frame(&ctx, FRAME, vec![line(vec2(0.0, -1.0))]);
+        ctx.input_mut(|input| {
+            let mut offset = 99.0;
+            assert!(input.scroll_vertical(&mut offset, 100.0));
+            assert_eq!(offset, 100.0);
+            assert!(!input.is_scrolling());
+        });
+        assert_eq!(run_frame(&ctx, 2.0 * FRAME, vec![]).scroll, Vec2::ZERO);
+    }
+
+    #[test]
+    fn losing_focus_releases_keyboard_and_wheel_ownership_together() {
+        let ctx = Context::default();
+        run_frame(&ctx, 0.0, vec![Event::Key { key: crate::Key::ArrowDown, physical_key: None,
+            pressed: true, repeat: false, modifiers: Modifiers::CTRL }, line(vec2(0.0, -1.0))]);
+        assert!(ctx.input(|i| i.key_down(crate::Key::ArrowDown)));
+        run_frame(&ctx, FRAME, vec![Event::WindowFocused(false)]);
+        ctx.input(|i| assert!(i.keys_down.is_empty() && !i.is_scrolling()));
+    }
+
+    #[test]
+    fn focus_loss_stops_coast_and_pending_notches() {
+        let ctx = Context::default();
+        run_frame(&ctx, 0.0, vec![line(vec2(0.0, -3.0))]);
+        let blur = run_frame(&ctx, FRAME, vec![Event::WindowFocused(false)]);
+        assert!(!blur.scrolling && blur.scroll == Vec2::ZERO);
+        assert_eq!(run_frame(&ctx, 2.0 * FRAME, vec![]).scroll, Vec2::ZERO);
     }
 
     #[test]
@@ -1520,7 +1641,7 @@ mod tests {
         wheel.after_events(10.05, 1.0 / 60.0);
         let after_second = wheel.smooth_wheel_delta.y;
 
-        // An exact 0.05s integral with tau = 1/ln(20) is ~29.2 px vs ~8.9 px for 0.016s.
+        // Even allowing for decay, the longer frame should travel more than twice as far.
         assert!(
             after_second.abs() > after_first.abs() * 2.0,
             "coast used stale dt instead of the 50 ms elapsed time: first={after_first}, second={after_second}"

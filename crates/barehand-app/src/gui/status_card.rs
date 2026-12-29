@@ -76,7 +76,17 @@ pub(super) fn draw(
     };
     let rect = Rect::from_min_size(button_pos, Vec2::new(button_width, ACTION_H));
     let response = ui.interact(rect, id.with("again"), Sense::click());
-    widgets::paint_button_label(ui, rect, &response, label, font, ButtonKind::Secondary, palette);
+    // Unlike a row of sibling actions, this one shares the message and SVG ink axis.
+    let color = widgets::paint_button(ui, rect, &response, ButtonKind::Secondary, palette);
+    let line = widgets::truncated_line(
+        ui.ctx(),
+        label,
+        font,
+        color,
+        (button_width - widgets::BUTTON_LABEL_PADDING).max(0.0),
+    );
+    let left = rect.center().x - line.size().x * 0.5;
+    widgets::paint_galley_ink_centered(&ui.painter().with_clip_rect(rect), left, rect.center().y, line);
     response
         .on_hover_text(t(
             language,
@@ -185,12 +195,13 @@ mod tests {
                         _ => None,
                     })
                     .expect("alert SVG");
+                let atlas = ctx.fonts(|fonts| fonts.image());
                 let mut labels = 0;
                 for shape in &output.shapes {
                     if let Shape::Text(text) = &shape.shape {
-                        let center = text.pos.y + text.galley.mesh_bounds.center().y;
+                        let center = crate::test_support::text_axis(text, &atlas, scale);
                         assert!(
-                            (center - axis).abs() < 0.01,
+                            (center - axis * scale).abs() <= 0.51,
                             "{scale}x {:?}: {center} vs {axis}",
                             text.galley.text()
                         );

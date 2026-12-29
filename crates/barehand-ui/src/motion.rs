@@ -1,15 +1,6 @@
 //! Short, interruptible transitions. Idle controls never schedule repaint work.
 //!
-//! One clock and one curve for everything that moves: things arrive decelerating and leave faster
-//! than they came. Controls answer on the quick clock, rows and sheets on the swift clock, and
-//! surfaces that travel on the calm clock. Entrances fade and move on the same clock, so a panel
-//! never scales while its opacity is already settled.
-//!
-//! The four clocks below are the interface's primitives. A few one-off surface classes (a settled
-//! reply, a toast, and the usage chart's staggered bars) keep their own named durations here so no
-//! screen invents a speed in points or seconds. The opening splash film is the one surface whose
-//! schedule stays with its renderer (`brand_motion`): its phase table mirrors upstream FreeHand's
-//! opening film verbatim, and it borrows this module's curve and the host's input time.
+//! Controls respond immediately; large vertical moves ease in before decelerating.
 
 /// One turn of a working indicator (the composer's attachment ring). A cadence, not a transition
 /// clock: the ring is an indefinite wait, and a turn a second is what the eye reads as "working".
@@ -28,6 +19,8 @@ use egui::{Color32, Context, Id, Pos2, Rect, Shape, Vec2};
 pub const CONTROL_SECONDS: f32 = 0.12;
 /// Rows, plates and sheets.
 pub const SLIDE_SECONDS: f32 = 0.18;
+/// A group of timeline nodes unfolding together.
+pub const WORK_SECONDS: f32 = 0.34;
 /// A surface appearing in place.
 pub const ENTER_SECONDS: f32 = 0.18;
 /// Surfaces that travel: the drawer, the overlay sidebar, a fresh message.
@@ -153,9 +146,14 @@ pub fn bezier(t: f32, (x1, y1): (f32, f32), (x2, y2): (f32, f32)) -> f32 {
     (3.0 * (1.0 - s) * (1.0 - s) * s * y1 + 3.0 * (1.0 - s) * s * s * y2 + s * s * s).clamp(0.0, 1.5)
 }
 
-/// The reference's one curve for things that arrive: `cubic-bezier(.2, .8, .2, 1)`.
+/// The reference's arrival curve: `cubic-bezier(.2, .8, .2, 1)`.
 pub fn ease(t: f32) -> f32 {
     bezier(t, (0.2, 0.8), (0.2, 1.0))
+}
+
+/// A softer takeoff for large vertical displacements, retaining the long landing of `ease`.
+pub fn glide(t: f32) -> f32 {
+    bezier(t, (0.32, 0.06), (0.24, 1.0))
 }
 
 /// A toast's arrival, which overshoots its resting place by a hair: `cubic-bezier(.2, .9, .25, 1.08)`.
@@ -255,12 +253,16 @@ struct Toggle {
 }
 
 impl Toggle {
-    fn value(self) -> f32 {
+    fn value(self, kind: ToggleKind) -> f32 {
         let target = f32::from(self.on);
         if self.progress >= 1.0 {
             target
         } else {
-            self.from + (target - self.from) * ease(self.progress)
+            let t = match kind {
+                ToggleKind::Glow => glide(self.progress),
+                _ => ease(self.progress),
+            };
+            self.from + (target - self.from) * t
         }
     }
 }
@@ -269,8 +271,8 @@ impl Toggle {
 struct MotionCache {
     toggles: HashMap<Id, Tracked<Toggle>>,
     rectangles: HashMap<Id, Tracked<RectTransition>>,
-    fractions: HashMap<Id, Tracked<FractionTransition>>,
-    scalars: HashMap<Id, Tracked<ScalarTransition>>,
+    fractions: HashMap<Id, Tracked<Transition>>,
+    scalars: HashMap<Id, Tracked<Transition>>,
     appearances: HashMap<Id, Tracked<f64>>,
 }
 
@@ -278,6 +280,7 @@ struct MotionCache {
 enum ToggleKind {
     Control,
     Hover,
+    Glow,
     SlideHover,
     RowHover,
     RowSelection,
@@ -287,7 +290,7 @@ impl MotionCache {
     /// A row lights up at once and fades out behind the pointer; a control eases both ways.
     fn boolean(&mut self, id: Id, on: bool, clock: Clock, kind: ToggleKind) -> f32 {
         use ToggleKind::*;
-        let hover = matches!(kind, Hover | SlideHover | RowHover);
+        let hover = matches!(kind, Hover | Glow | SlideHover | RowHover);
         let row = matches!(kind, RowHover | RowSelection);
         let (now, dt, frame) = (clock.now, clock.dt, clock.frame);
         // Rows enter instantly: an untouched, unselected row has no state to remember.
@@ -317,7 +320,7 @@ impl MotionCache {
         // parameter changes luminance even when no time has elapsed.
         if entry.state.on != on {
             entry.state = Toggle {
-                from: entry.state.value(),
+                from: entry.state.value(kind),
                 progress: 0.0,
                 on,
             };
@@ -327,13 +330,15 @@ impl MotionCache {
         } else {
             let seconds = match kind {
                 Control | Hover => CONTROL_SECONDS,
+                Glow if on => SETTLE_SECONDS,
+                Glow => CALM_SECONDS,
                 SlideHover | RowHover | RowSelection => SLIDE_SECONDS,
             };
             entry.state.progress = (entry.state.progress + elapsed / seconds).min(1.0);
         }
         entry.last_seen = now;
         entry.last_frame = frame;
-        let value = entry.state.value();
+        let value = entry.state.value(kind);
         if transient && !on && value == 0.0 {
             self.toggles.remove(&id);
         }
@@ -370,6 +375,12 @@ pub fn hover(ctx: &Context, id: Id, on: bool) -> f32 {
     boolean(ctx, id, on, ToggleKind::Hover)
 }
 
+/// Reading surfaces: no flash as the pointer crosses a line of text. Lift the ink
+/// gently, then let it trail the pointer a little longer on release.
+pub fn glow(ctx: &Context, id: Id, on: bool) -> f32 {
+    boolean(ctx, id, on, ToggleKind::Glow)
+}
+
 /// Contents that travel within a row ease in both directions on the slide clock.
 pub fn slide_hover(ctx: &Context, id: Id, on: bool) -> f32 {
     boolean(ctx, id, on, ToggleKind::SlideHover)
@@ -386,19 +397,20 @@ pub fn row_selected(ctx: &Context, id: Id, on: bool) -> f32 {
 }
 
 #[derive(Clone, Copy)]
-struct FractionTransition {
+struct Transition {
+    curve: fn(f32) -> f32,
     from: f32,
     target: f32,
     seconds: f32,
     started: f64,
 }
 
-impl FractionTransition {
+impl Transition {
     fn sample(self, now: f64) -> f32 {
-        if now - self.started >= f64::from(self.seconds) {
+        if self.from == self.target || now - self.started >= f64::from(self.seconds) {
             return self.target;
         }
-        self.from + (self.target - self.from) * ease(((now - self.started) / f64::from(self.seconds)) as f32)
+        self.from + (self.target - self.from) * (self.curve)(((now - self.started) / f64::from(self.seconds)) as f32)
     }
 }
 
@@ -415,42 +427,12 @@ pub fn fraction_with(ctx: &Context, id: Id, target: f32, seconds: f32) -> f32 {
     } else {
         0.0
     };
-    if !enabled(ctx) {
-        return target;
-    }
-    let clock = input_clock(ctx);
-    let now = clock.now;
-    let value = ctx.data_mut(|data| {
-        let cache = data.get_temp_mut_or_default::<MotionCache>(cache_id());
-        let entry = track(
-            &mut cache.fractions,
-            id,
-            clock,
-            FractionTransition {
-                from: target,
-                target,
-                seconds,
-                started: now,
-            },
-        );
-        let state = &mut entry.state;
-        let current = state.sample(now);
-        if state.target != target || state.seconds != seconds {
-            *state = FractionTransition {
-                from: current,
-                target,
-                seconds,
-                started: now,
-            };
-        }
-        entry.last_seen = clock.now;
-        entry.last_frame = clock.frame;
-        state.sample(now)
-    });
-    if value != target {
-        ctx.request_repaint();
-    }
-    value
+    interpolate(ctx, id, target, target, seconds, Channel::Fraction)
+}
+
+pub fn fold_progress(ctx: &Context, id: Id, origin: f32, open: bool, seconds: f32) -> f32 {
+    let target = f32::from(open);
+    interpolate(ctx, id, origin, target, seconds, Channel::Fold)
 }
 
 /// Whether a fraction transition has reached `target`, without starting or retaining one.
@@ -479,23 +461,6 @@ pub fn fraction_at_rest(ctx: &Context, id: Id, target: f32) -> bool {
     })
 }
 
-#[derive(Clone, Copy)]
-struct ScalarTransition {
-    from: f32,
-    target: f32,
-    seconds: f32,
-    started: f64,
-}
-
-impl ScalarTransition {
-    fn sample(self, now: f64) -> f32 {
-        if now - self.started >= f64::from(self.seconds) {
-            return self.target;
-        }
-        self.from + (self.target - self.from) * ease(((now - self.started) / f64::from(self.seconds)) as f32)
-    }
-}
-
 /// A reversible eased scalar for layout measurements (a composer's height, a section's measured
 /// extent). Call it every frame so a closed value can start from zero when it is reopened.
 pub fn scalar(ctx: &Context, id: Id, target: f32) -> f32 {
@@ -505,42 +470,7 @@ pub fn scalar(ctx: &Context, id: Id, target: f32) -> f32 {
 /// [`scalar`] with an explicit clock.
 pub fn scalar_with(ctx: &Context, id: Id, target: f32, seconds: f32) -> f32 {
     let target = if target.is_finite() { target.max(0.0) } else { 0.0 };
-    if !enabled(ctx) {
-        return target;
-    }
-    let clock = input_clock(ctx);
-    let now = clock.now;
-    let value = ctx.data_mut(|data| {
-        let cache = data.get_temp_mut_or_default::<MotionCache>(cache_id());
-        let entry = track(
-            &mut cache.scalars,
-            id,
-            clock,
-            ScalarTransition {
-                from: target,
-                target,
-                seconds,
-                started: now,
-            },
-        );
-        let state = &mut entry.state;
-        let current = state.sample(now);
-        if state.target != target || state.seconds != seconds {
-            *state = ScalarTransition {
-                from: current,
-                target,
-                seconds,
-                started: now,
-            };
-        }
-        entry.last_seen = now;
-        entry.last_frame = clock.frame;
-        state.sample(now)
-    });
-    if value != target {
-        ctx.request_repaint();
-    }
-    value
+    interpolate(ctx, id, target, target, seconds, Channel::Scalar)
 }
 
 /// A reversible eased scalar whose first sample starts at `origin` rather than at its target.
@@ -554,37 +484,45 @@ pub fn scalar_with(ctx: &Context, id: Id, target: f32, seconds: f32) -> f32 {
 pub fn travel(ctx: &Context, id: Id, origin: f32, target: f32, seconds: f32) -> f32 {
     let target = if target.is_finite() { target } else { origin };
     let origin = if origin.is_finite() { origin } else { target };
-    if !enabled(ctx) {
+    interpolate(ctx, id, origin, target, seconds, Channel::Scalar)
+}
+
+enum Channel {
+    Fraction,
+    Fold,
+    Scalar,
+}
+
+fn interpolate(ctx: &Context, id: Id, origin: f32, target: f32, seconds: f32, channel: Channel) -> f32 {
+    if !enabled(ctx) || seconds <= 0.0 {
         return target;
     }
     let clock = input_clock(ctx);
-    let now = clock.now;
     let value = ctx.data_mut(|data| {
         let cache = data.get_temp_mut_or_default::<MotionCache>(cache_id());
-        let entry = track(
-            &mut cache.scalars,
-            id,
-            clock,
-            ScalarTransition {
-                from: origin,
-                target: origin,
-                seconds,
-                started: now,
-            },
-        );
-        let state = &mut entry.state;
-        let current = state.sample(now);
-        if state.target != target || state.seconds != seconds {
-            *state = ScalarTransition {
+        let (tracks, curve): (_, fn(f32) -> f32) = match channel {
+            Channel::Fraction => (&mut cache.fractions, ease),
+            Channel::Fold => (&mut cache.fractions, glide),
+            Channel::Scalar => (&mut cache.scalars, ease),
+        };
+        let initial = Transition {
+            from: origin,
+            target,
+            seconds,
+            started: clock.now,
+            curve,
+        };
+        let entry = track(tracks, id, clock, initial);
+        let current = entry.state.sample(clock.now);
+        if entry.state.target != target || entry.state.seconds != seconds {
+            entry.state = Transition {
                 from: current,
-                target,
-                seconds,
-                started: now,
+                ..initial
             };
         }
-        entry.last_seen = now;
+        entry.last_seen = clock.now;
         entry.last_frame = clock.frame;
-        state.sample(now)
+        current
     });
     if value != target {
         ctx.request_repaint();
@@ -697,7 +635,7 @@ impl Entrance {
     }
 }
 
-fn scale_around(t: f32, anchor: Pos2, from: f32) -> TSTransform {
+pub fn scale_around(t: f32, anchor: Pos2, from: f32) -> TSTransform {
     let scale = from + (1.0 - from) * t;
     TSTransform {
         scaling: scale,
@@ -1566,8 +1504,8 @@ mod tests {
     use egui::{Color32, pos2, vec2};
 
     #[test]
-    fn easing_is_bounded_monotone_and_shares_one_curve() {
-        for curve in [smoothstep, ease_out, ease] {
+    fn easing_is_bounded_monotone_and_large_moves_take_off_gently() {
+        for curve in [smoothstep, ease_out, ease, glide] {
             assert_eq!(curve(-1.0), 0.0);
             assert_eq!(curve(2.0), 1.0);
             let mut previous = 0.0;
@@ -1582,7 +1520,7 @@ mod tests {
             let t = step as f32 / 100.0;
             assert!((smoothstep(t) - (1.0 - smoothstep(1.0 - t))).abs() < 0.00001);
         }
-        // Control hover/toggle, bounded fractions, entrances and target scrolls all sample `ease`.
+        assert!(glide(0.1) < 0.08 && glide(0.5) > 0.5 && glide(0.9) > 0.98);
         assert!((ease(0.5) - emath_curve(0.5)).abs() < 1e-4);
     }
 
@@ -1661,6 +1599,38 @@ mod tests {
     }
 
     #[test]
+    fn reading_glow_lifts_gently_reverses_from_painted_ink_and_retires() {
+        let id = Id::unique("title");
+        let mut cache = MotionCache::default();
+        let mut sample =
+            |frame: u64, on| cache.boolean(id, on, Clock::new(frame as f64 * 0.016, 0.016, frame), ToggleKind::Glow);
+        assert_eq!(sample(0, false), 0.0);
+        let first = sample(1, true);
+        assert!(first > 0.0 && first < 0.06);
+        for frame in 2..6 {
+            sample(frame, true);
+        }
+        let mid = sample(6, true);
+        assert!(mid > 6.0 * first && mid < 0.9);
+        assert_eq!(sample(6, false), mid);
+        let released = sample(7, false);
+        assert!(released < mid && released > mid * 0.94);
+        assert_eq!(sample(7, true), released);
+        for frame in 8..23 {
+            sample(frame, true);
+        }
+        assert_eq!(sample(23, true), 1.0);
+        for frame in 24..37 {
+            sample(frame, false);
+        }
+        assert!(sample(37, false) > 0.0);
+        for frame in 38..42 {
+            sample(frame, false);
+        }
+        assert!(cache.toggles.is_empty());
+    }
+
+    #[test]
     fn rows_light_up_at_once_and_release_on_the_row_clock() {
         let mut cache = MotionCache::default();
         let id = Id::unique("row");
@@ -1690,7 +1660,8 @@ mod tests {
 
     #[test]
     fn scalar_easing_retargets_continuously_and_settles_exactly() {
-        let first = FractionTransition {
+        let first = Transition {
+            curve: ease,
             from: 0.0,
             target: 1.0,
             seconds: SLIDE_SECONDS,
@@ -1698,7 +1669,8 @@ mod tests {
         };
         let middle = first.sample(1.05);
         assert!(middle > 0.0 && middle < 1.0);
-        let reversed = FractionTransition {
+        let reversed = Transition {
+            curve: ease,
             from: middle,
             target: 0.0,
             seconds: SLIDE_SECONDS,
@@ -1710,7 +1682,8 @@ mod tests {
 
     #[test]
     fn scalar_eases_layout_measures_and_reverses_without_a_jump() {
-        let forward = ScalarTransition {
+        let forward = Transition {
+            curve: ease,
             from: 34.0,
             target: 88.0,
             seconds: SLIDE_SECONDS,
@@ -1720,7 +1693,8 @@ mod tests {
         assert_eq!(forward.sample(2.0), 88.0);
         let middle = forward.sample(1.05);
         assert!(middle > 34.0 && middle < 88.0);
-        let reversed = ScalarTransition {
+        let reversed = Transition {
+            curve: ease,
             from: middle,
             target: 34.0,
             seconds: SLIDE_SECONDS,

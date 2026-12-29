@@ -89,15 +89,15 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// The layout upstream uses (`snapshots.py:92-95`): the session's own index, and the shared
-    /// per-work-folder repository.
+    pub const INDEX_NAME: &str = "snapshots.json";
+
     #[must_use]
     pub fn for_session(session_dir: impl Into<PathBuf>, work_dir: &Path) -> Self {
         let session_dir = session_dir.into();
         let repo_dir = repo_for_workdir(&shared_root(&session_dir), work_dir);
         Self {
             repo_dir,
-            index_path: session_dir.join("snapshots.json"),
+            index_path: session_dir.join(Self::INDEX_NAME),
             session_dir,
         }
     }

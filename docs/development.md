@@ -70,4 +70,4 @@ The workspace depends on local SolidCraft crates by path. It patches egui and wi
 
 The [dependency policy](../deny.toml) rejects wildcard requirements, unapproved sources and licenses, and native OpenSSL and SQLite dependencies. Run `cargo deny check` with a current advisory database, or `cargo deny --offline --locked check licenses bans sources` for the checks that do not require one. Multiple versions of a transitive dependency are warnings to review, not a reason to replace a fork automatically.
 
-Barehand no longer accepts external pull requests. You can [report a bug](../CONTRIBUTING.md#reporting-a-bug) or [work on your own copy](../CONTRIBUTING.md#working-on-your-own-copy).
+Barehand is not currently accepting external pull requests. You can [report a bug](../CONTRIBUTING.md#reporting-a-bug) or [work on your own copy](../CONTRIBUTING.md#working-on-your-own-copy).

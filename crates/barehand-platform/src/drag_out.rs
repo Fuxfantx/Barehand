@@ -50,17 +50,6 @@ const DRAGDROP_S_DROP: HRESULT = HRESULT(0x0004_0100);
 const DRAGDROP_S_CANCEL: HRESULT = HRESULT(0x0004_0101);
 const DRAGDROP_S_USEDEFAULTCURSORS: HRESULT = HRESULT(0x0004_0102);
 
-fn drag_log(line: std::fmt::Arguments<'_>) {
-    if std::env::var_os("BAREHAND_SELECTION_LOG").is_none() {
-        return;
-    }
-    use std::io::Write as _;
-    let path = std::env::temp_dir().join("barehand-selection.log");
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(file, "{line}");
-    }
-}
-
 /// Colors the drag card uses so its native copy matches the in-window egui ghost.
 #[derive(Clone, Copy, Debug)]
 pub struct DragStyle {
@@ -110,11 +99,6 @@ pub fn drag_text(text: String, preview: String, style: DragStyle) -> Result<(), 
     if text.is_empty() {
         return Err("There is no selected text to drag.".to_owned());
     }
-    drag_log(format_args!("[ole] start bytes={}", text.len()));
-    drag_log(format_args!(
-        "[ole] style raised={:#06x} ink={:#06x} hair={:#06x} violet={:#06x}",
-        style.raised, style.ink, style.hair, style.violet
-    ));
 
     // SAFETY: `drag_text` runs on the UI thread. OleInitialize enables OLE drag and drop and
     // selects the single-threaded apartment; every successful call (including S_FALSE, when the
@@ -146,7 +130,6 @@ pub fn drag_text(text: String, preview: String, style: DragStyle) -> Result<(), 
             &mut effect,
         )
     };
-    drag_log(format_args!("[ole] outcome={outcome:?} effect={effect:?}"));
 
     // DRAGDROP_S_DROP and DRAGDROP_S_CANCEL are both success codes; any failure is reported.
     if outcome.is_ok() {
@@ -310,9 +293,6 @@ impl GhostWindow {
             .name("barehand-drag-ghost".to_owned())
             .spawn(move || ghost_thread(&preview, style, &thread_stop))
             .ok();
-        if thread.is_none() {
-            drag_log(format_args!("[ghost] thread could not start"));
-        }
         Self { stop, thread }
     }
 }
@@ -383,7 +363,6 @@ fn ghost_thread(preview: &str, style: DragStyle, stop: &AtomicBool) {
         let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
         let _ = UpdateWindow(window);
     }
-    drag_log(format_args!("[ghost] shown {}x{}", size.cx, size.cy));
 
     let mut message = MSG::default();
     'pump: while !stop.load(Ordering::Relaxed) {
@@ -413,7 +392,6 @@ fn ghost_thread(preview: &str, style: DragStyle, stop: &AtomicBool) {
     unsafe {
         let _ = DestroyWindow(window);
     }
-    drag_log(format_args!("[ghost] closed"));
 }
 
 unsafe extern "system" fn ghost_window_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -691,7 +669,6 @@ impl IDataObject_Impl for TextDataObject_Impl {
         }
         // SAFETY: OLE passes a valid FORMATETC for this call; it is only read here.
         let format = unsafe { *pformatetcin };
-        drag_log(format_args!("[ole] GetData fmt={}", format.cfFormat));
         if is_text_format(&format) {
             let memory = allocate_text(&self.text)?;
             return Ok(STGMEDIUM {
@@ -731,7 +708,6 @@ impl IDataObject_Impl for TextDataObject_Impl {
         }
         // SAFETY: the caller passes a valid FORMATETC; it is only read here.
         let format = unsafe { *pformatetc };
-        drag_log(format_args!("[ole] QueryGetData fmt={}", format.cfFormat));
         if is_text_format(&format)
             || self
                 .drag_data
@@ -751,7 +727,6 @@ impl IDataObject_Impl for TextDataObject_Impl {
         }
         // SAFETY: the caller passes a valid input FORMATETC; it is only read here.
         let mut format = unsafe { *pformatectin };
-        drag_log(format_args!("[ole] Canonical fmt={}", format.cfFormat));
         if !is_text_format(&format)
             && self
                 .drag_data
@@ -775,10 +750,6 @@ impl IDataObject_Impl for TextDataObject_Impl {
         // SAFETY: both structures are supplied by the caller of SetData and are only read.
         let tymed = unsafe { (*pmedium).tymed };
         let format = unsafe { (*pformatetc).cfFormat };
-        drag_log(format_args!(
-            "[ole] SetData fmt={format} tymed={tymed} release={}",
-            frelease.as_bool()
-        ));
         if ![TYMED_HGLOBAL, TYMED_GDI, TYMED_MFPICT, TYMED_ISTREAM]
             .iter()
             .any(|t| t.0 as u32 == tymed)
@@ -814,7 +785,6 @@ impl IDataObject_Impl for TextDataObject_Impl {
     }
 
     fn EnumFormatEtc(&self, dwdirection: u32) -> WinResult<IEnumFORMATETC> {
-        drag_log(format_args!("[ole] EnumFormatEtc dir={dwdirection}"));
         let mut formats = Vec::new();
         if dwdirection == DATADIR_GET.0 as u32 {
             formats.push(text_format());

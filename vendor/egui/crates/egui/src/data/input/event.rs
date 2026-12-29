@@ -124,6 +124,10 @@ pub enum Event {
     /// On touch-up first send `PointerButton{pressed: false, …}` followed by `PointerLeft`.
     PointerGone,
 
+    /// Capture was cancelled without a release. Follow with `PointerGone` if
+    /// this was the last contact. Must not activate the pressed widget.
+    PointerCancelled(PointerButton),
+
     /// Zoom scale factor this frame (e.g. from a pinch gesture).
     ///
     /// * `zoom = 1`: no change.

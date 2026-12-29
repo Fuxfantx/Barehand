@@ -1,6 +1,6 @@
 # Giving feedback on Barehand
 
-Barehand no longer accepts external pull requests. If you find a bug, please [open an issue](https://github.com/Fuxfantx/Barehand/issues). For security concerns, [contact a maintainer privately](SECURITY.md) instead.
+Barehand is not currently accepting external pull requests. If you find a bug, please [open an issue](https://github.com/Fuxfantx/Barehand/issues). For security concerns, [contact a maintainer privately](SECURITY.md) instead.
 
 ## Reporting a bug
 

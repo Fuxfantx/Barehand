@@ -271,6 +271,7 @@ pub fn run(args: &DelegateArgs, config: &Config, paths: &Paths, console: &mut Co
     turn.api_key = api_key;
     turn.effort = effort;
     turn.extra_body = extra_body_for(connection);
+    turn.supports_websockets = connection.websockets(turn.style, &turn.base_url);
     turn.prompt_cache_key = Some(prompt_cache_key(&turn.session_id));
     progress.phase(DelegatePhase::Connecting);
     if let Err(error) = connection.authenticate(&mut turn, cancel) {
@@ -377,7 +378,7 @@ impl ProgressReporter {
             state.0.phase = phase;
             state.0.tool_description.clear();
             state.0.retry = 0;
-            state.0.retry_delay_ms = 0;
+            state.0.retry_at_ms = 0;
         }
     }
 
@@ -403,9 +404,16 @@ impl Drop for ProgressReporter {
 fn update_progress_event(progress: &mut DelegateProgress, event: &AgentEvent) {
     let phase = match event {
         AgentEvent::TurnStarted { .. } => DelegatePhase::Working,
-        AgentEvent::Retrying { retry, delay_ms, .. } => {
+        AgentEvent::Retrying {
+            retry,
+            delay_ms,
+            started_at,
+            ..
+        } => {
             progress.retry = *retry;
-            progress.retry_delay_ms = *delay_ms;
+            let now = (barehand_core::time::now_unix() * 1000.0) as u64;
+            let remaining = delay_ms.saturating_sub(started_at.elapsed().as_millis() as u64);
+            progress.retry_at_ms = now.saturating_add(remaining);
             DelegatePhase::Retrying
         }
         AgentEvent::ReasoningDelta { .. } | AgentEvent::ReasoningSummaryDelta { .. } => DelegatePhase::Thinking,
@@ -427,7 +435,7 @@ fn update_progress_event(progress: &mut DelegateProgress, event: &AgentEvent) {
     };
     if phase != DelegatePhase::Retrying {
         progress.retry = 0;
-        progress.retry_delay_ms = 0;
+        progress.retry_at_ms = 0;
     }
     if phase != DelegatePhase::Tool {
         progress.tool_description.clear();
@@ -669,6 +677,7 @@ mod tests {
         update_progress_event(
             &mut progress,
             &AgentEvent::ToolCall {
+                started_at: std::time::Instant::now(),
                 id: "call".into(),
                 name: "shell".into(),
                 arguments: "SECRET args".into(),
@@ -697,7 +706,8 @@ mod tests {
         );
         assert_eq!(progress.phase, DelegatePhase::Retrying);
         assert_eq!(progress.retry, 4);
-        assert_eq!(progress.retry_delay_ms, 5000);
+        let now = (barehand_core::time::now_unix() * 1000.0) as u64;
+        assert!((now..=now + 5000).contains(&progress.retry_at_ms));
         update_progress_event(
             &mut progress,
             &AgentEvent::TextDelta {

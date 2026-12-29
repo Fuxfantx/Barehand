@@ -4,6 +4,7 @@
 
 use core::ops::{Add, AddAssign, BitOr, BitOrAssign};
 
+use emath::GuiRounding as _;
 use epaint::{Color32, Direction, Margin, Shape};
 
 use crate::{
@@ -374,8 +375,14 @@ impl WheelPolicy {
                     let mut apply = |motion: f32| {
                         let returning = p.is_rubber_banding(*offset);
                         let used = p.wheel(
-                            offset, vel,
-                            WheelScroll { delta: -motion, source, can_chain_to_parent: self.chain, dt },
+                            offset,
+                            vel,
+                            WheelScroll {
+                                delta: -motion,
+                                source,
+                                can_chain_to_parent: self.chain,
+                                dt,
+                            },
                             edge_owned,
                         );
                         if used && source == Some(MouseWheelSource::Trackpad) {
@@ -1438,40 +1445,43 @@ impl ScrollArea {
             state.user_scrolled = Vec2b::FALSE;
         }
 
-        if background_drag_response
+        let dragging = background_drag_response
             .as_ref()
-            .is_some_and(|response| response.dragged())
-        {
-            let pointer_delta = ui.input(|input| input.pointer.delta());
+            .is_some_and(|r| r.dragged());
+        let release = background_drag_response
+            .as_ref()
+            .filter(|r| r.drag_stopped())
+            .and_then(|_| ui.input(|input| input.pointer.scroll_release));
+        if dragging || release.is_some() {
+            // Include the final finger displacement exactly once. Only the *next*
+            // frame belongs to inertia; dt so far still belonged to the drag.
+            let (delta, velocity) =
+                release.unwrap_or_else(|| (ui.input(|input| input.pointer.delta()), Vec2::ZERO));
             for d in 0..2 {
                 if direction_enabled[d] {
-                    let physics = &axis_physics[d];
-                    // Offset has an inverted coordinate system compared to the pointer:
-                    if !frame_replay {
-                        state.move_axis(d, *physics, |p, offset, vel, _| {
-                            *offset = p.drag(*offset, -pointer_delta[d]);
-                            *vel = 0.0;
+                    let physics = axis_physics[d];
+                    if !frame_replay && (dragging || delta[d] != 0.0 || velocity[d] != 0.0) {
+                        state.move_axis(d, physics, |p, offset, vel, _| {
+                            *offset = p.drag(*offset, -delta[d]);
+                            // A stretched edge is already storing the finger's
+                            // energy. Do not give it an additional outward kick.
+                            *vel = if p.is_overscrolled(*offset) {
+                                0.0
+                            } else {
+                                -velocity[d]
+                            };
                         });
                         state.scroll_stuck_to_end[d] = false;
                         state.wheel_away[d] = false;
                         state.offset_target[d] = None;
                     }
                     rubber_banding[d] = physics.is_rubber_banding(state.offset[d]);
+                    if release.is_some() && (rubber_banding[d] || state.vel[d] != 0.0) {
+                        ctx.request_repaint();
+                    }
                 }
             }
         } else {
-            // Apply the cursor velocity to the scroll area when the user releases the drag.
-            if !frame_replay
-                && background_drag_response
-                    .as_ref()
-                    .is_some_and(|response| response.drag_stopped())
-            {
-                // Offset has an inverted coordinate system compared to the pointer:
-                state.vel =
-                    -(direction_enabled.to_vec2() * ui.input(|input| input.pointer.velocity()));
-                state.wheel_away = Vec2b::FALSE;
-            }
-
             // While the fingers are still on the trackpad,
             // hold the overscroll instead of springing back, like macOS does.
             // Advance the existing spring before the wheel can kick off a new bounce.
@@ -1570,12 +1580,11 @@ impl ScrollArea {
         }
         state.frame_advanced = Some(frame_nr);
 
-        // Build the layout cursor AFTER spring, drag and target animation have settled for this
-        // frame, so the content is laid out at this frame's offset (not the previous frame's).
-        // Fractional offsets are kept unrounded here and snapped per-geometry at tessellation,
-        // which keeps sub-pixel rubber-band motion smooth instead of stair-stepping.
-        let layout_offset = state.offset;
-        let content_max_rect = Rect::from_min_size(inner_rect.min - state.offset, content_max_size);
+        // Keep input, inertia and springs continuous. Move the whole viewport in device
+        // pixels so text and geometry cannot cross different rounding thresholds as we scroll.
+        let layout_offset = state.offset.round_to_pixels(ui.pixels_per_point());
+        let content_max_rect =
+            Rect::from_min_size(inner_rect.min - layout_offset, content_max_size);
 
         let mut content_ui = ui.new_child(
             UiBuilder::new()
@@ -1600,7 +1609,7 @@ impl ScrollArea {
             content_ui.set_clip_rect(content_clip_rect);
         }
 
-        let viewport = Rect::from_min_size(Pos2::ZERO + state.offset, inner_size);
+        let viewport = Rect::from_min_size(Pos2::ZERO + layout_offset, inner_size);
 
         let saved_scroll_target = content_ui
             .ctx()
@@ -1780,9 +1789,17 @@ impl Prepared {
         let mut had_explicit_scroll_adjustment = explicit_offset;
         // Which axes did the user move this frame, and which did the application move without a
         // user gesture? Only these decide the follow state; content-size changes do not.
-        let dragging_background = background_drag_response
-            .as_ref()
-            .is_some_and(|response| response.dragged());
+        let drag_motion = background_drag_response.as_ref().and_then(|response| {
+            if response.dragged() {
+                Some(ui.input(|input| input.pointer.delta()))
+            } else if response.drag_stopped() {
+                ui.input(|i| i.pointer.scroll_release.map(|(delta, _)| delta))
+                    .filter(|d| *d != Vec2::ZERO)
+            } else {
+                None
+            }
+        });
+        let dragging_background = drag_motion.is_some();
         let mut user_activity = Vec2b::new(dragging_background, dragging_background);
         // Which way a user gesture moved the offset: toward the end (increasing) or away from it?
         // A gesture that points away must not re-arm follow just because a shorter reflow clamped
@@ -2357,7 +2374,7 @@ impl Prepared {
         // programmatic move that lands at the end leaves the state alone, so find/timeline jumps
         // cannot be mistaken for the user asking to follow. The application arms follow explicitly
         // with [`ScrollArea::rearm_stick_to_end`].
-        let drag_direction = ui.input(|input| input.pointer.delta());
+        let drag_direction = drag_motion.unwrap_or_default();
         for d in 0..2 {
             let at_end = state.offset[d] >= available_offset[d] - 0.01;
             // A gesture toward the end only arms follow when the gesture itself reaches the end.
@@ -2647,6 +2664,71 @@ mod tests {
     }
 
     #[test]
+    fn a_touch_release_applies_the_final_segment_once_and_cancel_never_flings() {
+        use crate::{Event, PointerButton, TouchPhase};
+        for cancel in [false, true] {
+            let ctx = Context::default();
+            let frame =
+                |t, events| scroll_frame(&ctx, t, events, 1500.0, false, false, None, false);
+            let touch = |phase, y| {
+                let pos = Pos2::new(100.0, y);
+                let mut events = vec![Event::Touch {
+                    device_id: crate::TouchDeviceId(1),
+                    id: crate::TouchId(1),
+                    phase,
+                    pos,
+                    force: None,
+                }];
+                if phase != TouchPhase::Cancel {
+                    events.push(Event::PointerMoved(pos));
+                }
+                if matches!(phase, TouchPhase::Start | TouchPhase::End) {
+                    events.push(Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: phase == TouchPhase::Start,
+                        modifiers: Default::default(),
+                    });
+                }
+                if phase == TouchPhase::Cancel {
+                    events.push(Event::PointerCancelled(PointerButton::Primary));
+                }
+                if matches!(phase, TouchPhase::Cancel | TouchPhase::End) {
+                    events.push(Event::PointerGone);
+                }
+                events
+            };
+            frame(0.0, vec![]);
+            frame(0.01, vec![]);
+            frame(0.02, touch(TouchPhase::Start, 200.0));
+            frame(0.04, touch(TouchPhase::Move, 180.0));
+            let drag = frame(0.06, touch(TouchPhase::Move, 160.0));
+            assert!(drag.offset > 0.0);
+            let release = frame(
+                0.08,
+                touch(
+                    if cancel {
+                        TouchPhase::Cancel
+                    } else {
+                        TouchPhase::End
+                    },
+                    140.0,
+                ),
+            );
+            assert!(!ctx.input(|i| i.pointer.any_down() || i.pointer.any_click()));
+            let next = frame(0.10, vec![]);
+            if cancel {
+                assert_eq!(drag.offset, release.offset);
+                assert_eq!(drag.offset, next.offset);
+            } else {
+                assert_eq!(release.offset, drag.offset + 20.0);
+                assert!(release.user_scrolled);
+                assert!((release.offset + 18.0..release.offset + 20.0).contains(&next.offset));
+            }
+        }
+    }
+
+    #[test]
     fn a_pull_and_reversal_take_the_same_path_across_paint_boundaries() {
         use crate::MouseWheelSource::NativeTrackpad;
         use crate::TouchPhase::{End, Start};
@@ -2654,7 +2736,9 @@ mod tests {
             for back in [15.0, 15.125, 100.0] {
                 let run = |split: bool| {
                     let ctx = Context::default();
-                    let frame = |t, events| scroll_frame(&ctx, t, events, 550.0, sign < 0.0, false, None, false);
+                    let frame = |t, events| {
+                        scroll_frame(&ctx, t, events, 550.0, sign < 0.0, false, None, false)
+                    };
                     frame(0.0, vec![pointer()]);
                     let mut events = vec![wheel_phase_from(NativeTrackpad, Start, 0.0), wheel_from(NativeTrackpad, sign * 100.0)];
                     if split { frame(0.01, core::mem::take(&mut events)); }
@@ -2692,7 +2776,9 @@ mod tests {
             for excess in [0.0, 0.125, -0.125] {
                 for external in [false, true] {
                     let ctx = Context::default();
-                    let frame = |t, events| scroll_frame(&ctx, t, events, 550.0, sign < 0.0, false, None, false);
+                    let frame = |t, events| {
+                        scroll_frame(&ctx, t, events, 550.0, sign < 0.0, false, None, false)
+                    };
                     let edge = frame(0.0, vec![pointer()]).offset;
                     let pull = frame(0.016, vec![wheel_phase_from(Trackpad, Start, 0.0), wheel_from(Trackpad, sign * 100.0)]);
                     let stretch = (pull.raw_offset - edge).abs();
@@ -2717,7 +2803,9 @@ mod tests {
     #[test]
     fn a_discarded_pass_cannot_hand_a_finger_scroll_back_to_find() {
         let ctx = Context::default();
-        let frame = |t, events, target, discard| scroll_frame(&ctx, t, events, 3000.0, true, false, target, discard);
+        let frame = |t, events, target, discard| {
+            scroll_frame(&ctx, t, events, 3000.0, true, false, target, discard)
+        };
         let old = frame(0.0, vec![pointer()], None, false);
         let pan = frame(0.016, vec![wheel_from(MouseWheelSource::NativeTrackpad, 27.0)], Some(5.0), true);
         assert!(pan.passes >= 2 && pan.user_scrolled && !pan.stuck, "{pan:?}");
@@ -2768,7 +2856,9 @@ mod tests {
         use crate::TouchPhase::{End, Start};
         for sign in [-1.0, 1.0] {
             let ctx = Context::default();
-            let frame = |time, events| scroll_frame(&ctx, time, events, 550.0, sign < 0.0, false, None, false);
+            let frame = |time, events| {
+                scroll_frame(&ctx, time, events, 550.0, sign < 0.0, false, None, false)
+            };
             let max = frame(0.0, vec![pointer()]).max;
             let edge = if sign > 0.0 { 0.0 } else { max };
             for i in 1..=12 {
@@ -3554,21 +3644,16 @@ mod tests {
         );
     }
 
-    /// Content must be laid out at the exact offset reported by `state` on the same frame.
-    ///
-    /// Previously `content_ui` was built with `begin()`'s pre-physics offset, then spring steps in
-    /// `begin()` and wheel deltas in `end()` mutated `state.offset` afterwards. Every bounce or
-    /// wheel frame therefore painted the content one step behind the offset state that callers
-    /// (anchors, sticky bars, scrollbars) read, which reads as picture misalignment and twitch.
+    /// Wheel and spring physics must feed this frame's pixel-aligned layout, not the next.
     #[test]
-    fn painted_content_position_matches_final_offset_during_wheel_and_bounce() {
+    fn painted_content_tracks_pixel_aligned_offset_during_wheel_and_bounce() {
         let ctx = Context::default();
         let mut t = 0.0;
         let fingers = crate::MouseWheelSource::Trackpad;
 
         let mut run = |events: Vec<crate::Event>| -> (f32, f32, f32) {
             t += 0.016;
-            let mut state_offset = 0.0;
+            let mut layout_offset = 0.0;
             let mut inner_top = 0.0;
             let output = ctx.run_ui(
                 crate::RawInput {
@@ -3595,7 +3680,10 @@ mod tests {
                                     );
                                     ui.add_space(4000.0);
                                 });
-                            state_offset = out.state.unclamped_offset().y;
+                            let continuous = out.state.unclamped_offset().y;
+                            let scale = ui.pixels_per_point();
+                            assert_eq!(out.layout_offset.y, (continuous * scale).round() / scale);
+                            layout_offset = out.layout_offset.y;
                             inner_top = out.inner_rect.top();
                         },
                     );
@@ -3611,7 +3699,7 @@ mod tests {
                 })
                 .expect("marker rect painted");
             output.drop_without_applying_deltas();
-            (marker_screen_top, state_offset, inner_top)
+            (marker_screen_top, layout_offset, inner_top)
         };
 
         // Warm up.
@@ -3649,7 +3737,7 @@ mod tests {
                 let painted_offset = inner_top - top;
                 assert!(
                     (painted_offset - offset).abs() < 0.05,
-                    "cycle {cycle} {label}: content painted at offset {painted_offset}, but state reports {offset}"
+                    "cycle {cycle} {label}: content painted at offset {painted_offset}, but layout reports {offset}"
                 );
             }
         }

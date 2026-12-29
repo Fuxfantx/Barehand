@@ -3290,6 +3290,8 @@ impl ContextImpl {
         };
 
         core::mem::swap(&mut viewport.prev_pass, &mut viewport.this_pass);
+        // Between passes, read_response must not see the recycled buffer ahead of the latest one.
+        viewport.this_pass.widgets.clear();
 
         if repaint_needed {
             self.request_repaint(ended_viewport_id, RepaintCause::new());
@@ -5491,6 +5493,30 @@ mod test {
             [Duration::from_secs(1), Duration::from_secs(2)],
             "The observer sees every request"
         );
+    }
+
+    #[test]
+    fn read_response_prefers_the_latest_registration_and_forgets_removed_widgets() {
+        let ctx = Context::default();
+        let id = crate::Id::unique("transient");
+        let rect = crate::Rect::from_min_size(crate::Pos2::ZERO, crate::vec2(140.0, 28.0));
+        let mut previous = None;
+        for current in [Some(true), Some(false), None, Some(true)] {
+            ctx.run_ui(Default::default(), |ui| {
+                let state = || ctx.read_response(id).map(|response| response.enabled());
+                assert_eq!(state(), previous);
+                if let Some(enabled) = current {
+                    ui.interact_enabled(rect, id, crate::Sense::click(), enabled);
+                    assert_eq!(state(), current);
+                }
+            })
+            .drop_without_applying_deltas();
+            assert_eq!(
+                ctx.read_response(id).map(|response| response.enabled()),
+                current
+            );
+            previous = current;
+        }
     }
 
     /// Between passes, `widget_hits_at` finds the widgets the next pass's own hit test finds.

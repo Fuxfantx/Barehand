@@ -905,19 +905,26 @@ impl Dock {
             // delta for whatever the host has in mind rather than swallowing it.
             return;
         }
-        let delta = ui.input(|i| i.smooth_scroll_delta()).y;
-        if delta == 0.0 {
-            return;
-        }
-        let step = geom::Scroll {
+        let mut scroll = geom::Scroll {
             top: term.screen().scroll_top(),
             rest: self.wheel_rest,
+        };
+        let moved = ui.input_mut(|input| {
+            input.consume_vertical_wheel(|delta| {
+                scroll = scroll.tick(delta, self.cell.y, max);
+                if delta > 0.0 {
+                    scroll.top == max
+                } else {
+                    scroll.top == 0
+                }
+            })
+        });
+        if moved {
+            self.wheel_rest = scroll.rest;
+            term.screen_mut().set_scroll_top(scroll.top);
+            self.follow = scroll.top == 0;
+            self.drop_selection_outside_view(term);
         }
-        .tick(delta, self.cell.y, max);
-        self.wheel_rest = step.rest;
-        term.screen_mut().set_scroll_top(step.top);
-        self.follow = step.top == 0 || !step.rest.is_finite();
-        self.drop_selection_outside_view(term);
     }
 
     /// A selection whose rows have scrolled away is not a selection. Dropping it beats copying the wrong
@@ -1276,7 +1283,7 @@ impl Look {
             pad_x: 8.0,
             screen_pad_x: 10.0,
             screen_pad_y: 6.0,
-            capsule: Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+            capsule: Color32::from_rgb(0x1e, 0x1e, 0x20),
             mark: 12.0,
             button: 20.0,
             radius_sm: 6.0,

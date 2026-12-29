@@ -6,6 +6,58 @@ use barehand_core::paths::Paths;
 use barehand_core::session::{append_journal, read_journal};
 
 #[test]
+fn single_line_overflow_follows_caret_motion_and_retargets_without_snapping() {
+    use egui::text::{CCursor, CCursorRange};
+    let ctx = Context::default();
+    fonts::install(&ctx);
+    motion::set_enabled(&ctx, true);
+    let id = Id::unique("test-overflow");
+    let seconds = f64::from(motion::CONTROL_SECONDS);
+    let frame = |time: f64, cursor: Option<usize>| {
+        let mut offset = 0.0;
+        let input = egui::RawInput {
+            time: Some(time * seconds),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            let mut value = "流动 text ".repeat(16);
+            if let Some(index) = cursor {
+                let mut state = egui::text_edit::TextEditState::load(&ctx, id).unwrap_or_default();
+                let pos = index.min(value.chars().count());
+                state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(pos))));
+                state.store(&ctx, id);
+                ctx.memory_mut(|m| m.request_focus(id));
+            } else {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
+            let out = egui::TextEdit::singleline(&mut value)
+                .id(id)
+                .desired_width(100.0)
+                .show(ui);
+            offset = out.text_clip_rect.left() - out.galley_pos.x;
+        });
+        output.textures_delta.clear();
+        offset
+    };
+    let end = Some(usize::MAX);
+    assert_eq!(frame(0.0, Some(0)), 0.0);
+    assert_eq!(frame(1.0, end), 0.0);
+    let mid = frame(1.5, end);
+    let full = frame(2.1, end);
+    assert!(full > 100.0 && mid < full);
+    assert!((mid / full - motion::ease(0.5)).abs() < 0.001);
+    assert_eq!(frame(3.0, None), full);
+    let returning = frame(3.5, None);
+    assert!(returning > 0.0 && returning < mid);
+    assert!((frame(3.5, end) - returning).abs() < 0.01);
+    assert!(frame(3.75, end) > returning);
+    motion::set_enabled(&ctx, false);
+    assert_eq!(frame(3.8, Some(0)), 0.0);
+    assert_eq!(frame(3.9, end), full);
+    assert_eq!(frame(4.0, None), 0.0);
+}
+
+#[test]
 fn label_drag_distinguishes_cross_paragraph_selection_from_dragging_existing_text() {
     use egui::{Event, Modifiers, PointerButton};
     let ctx = Context::default();
@@ -237,7 +289,7 @@ fn both_header_title_blocks_are_bottom_anchored_on_one_type_scale() {
     assert_eq!(crumb.x, 24.0);
     assert_eq!(title.x, 24.0);
     assert_eq!(title.y - crumb.y, 16.0);
-    let safe_bottom = HEADER_HEIGHT - HEADER_FADE - 2.0;
+    let safe_bottom = HEADER_HEIGHT - widgets::EDGE_FADE - 2.0;
     assert!((title.y + HEADER_TITLE_LINE - safe_bottom).abs() < 0.001);
     assert_eq!(HEADER_CRUMB_SIZE, 11.0);
     assert_eq!(HEADER_TITLE_SIZE, 14.0);
@@ -593,7 +645,10 @@ fn a_drafts_undo_history_never_leaks_into_another_draft() {
     app.composer.clear();
     app.adopt_draft_edit_state(&ctx, id, String::new());
     assert!(app.draft_edit_states.contains_key("new-id"));
-    assert_eq!(app.composer_history(&ctx), (false, false));
+    assert_eq!(
+        editor_history(&ctx, Id::unique("composer-input"), &app.composer),
+        (false, false)
+    );
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -1058,17 +1113,6 @@ fn composer_uses_one_continuous_blurred_shadow() {
 }
 
 #[test]
-fn character_offsets_cover_utf8_and_exact_end_without_extra_scans() {
-    let text = "A\u{4e2d}\u{1f642}";
-    assert_eq!(
-        (0..=4).map(|i| char_offset(text, i)).collect::<Vec<_>>(),
-        vec![Some(0), Some(1), Some(4), Some(8), None]
-    );
-    assert_eq!(char_offset("", 0), Some(0));
-    assert_eq!(char_offset("", 1), None);
-}
-
-#[test]
 fn text_only_image_fallback_is_acknowledged_as_a_single_user_row() {
     let mut ready = SendPrepared::default();
     ready.image_names.push("0001.png".into());
@@ -1467,26 +1511,7 @@ fn sidebar_cache_refreshes_badges_in_place_and_reuses_titles() {
     assert_eq!(rows.loose.len(), 3);
 }
 
-// Sample actual atlas coverage after pixel snapping, independently of the layout bounds.
-fn rendered_body_axis(text: &egui::epaint::TextShape, atlas: &egui::ColorImage, scale: f32) -> f32 {
-    let row = &text.galley.rows[0];
-    let mut top = f32::INFINITY;
-    let mut bottom = f32::NEG_INFINITY;
-    for glyph in &row.glyphs {
-        let uv = glyph.uv_rect;
-        let base = (text.pos.y * scale).round() + (row.pos.y + glyph.pos.y) * scale;
-        for y in uv.min[1]..uv.max[1] {
-            let dy = (uv.offset.y * scale).round() + f32::from(y - uv.min[1]);
-            if (dy < 0.0 || !glyph.chr.is_ascii())
-                && (uv.min[0]..uv.max[0]).any(|x| atlas[(x as usize, y as usize)].a() >= 96)
-            {
-                top = top.min(base + dy);
-                bottom = bottom.max(base + dy + 1.0);
-            }
-        }
-    }
-    (top + bottom) * 0.5
-}
+use crate::test_support::text_body;
 
 #[test]
 fn activity_packs_only_visible_badges_against_the_shortcut_edge() {
@@ -1509,7 +1534,8 @@ fn activity_packs_only_visible_badges_against_the_shortcut_edge() {
                     id.clone(),
                     WorkerHandle {
                         cancel: CancelToken::new(),
-                        steer: mpsc::channel().0,
+                        steer: Weak::new(),
+                        trim_requests: Default::default(),
                         model_updates: Arc::new(Mutex::new(None)),
                         unconfirmed: None,
                     },
@@ -1615,7 +1641,102 @@ fn activity_packs_only_visible_badges_against_the_shortcut_edge() {
 }
 
 #[test]
-fn sidebar_navigation_aligns_visible_ink_and_session_hover_reuses_the_age_slot() {
+fn sidebar_navigation_optical_axes() {
+    let (mut app, root) = test_app("sidebar-navigation");
+    for language in [Language::English, Language::Chinese] {
+        app.cfg.language = language;
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25] {
+            let ctx = Context::default();
+            barehand_ui::install(&ctx, false);
+            fonts::install(&ctx);
+            motion::set_enabled(&ctx, false);
+            ctx.set_pixels_per_point(scale);
+            app.icons = IconCache::default();
+            let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(264., 680.));
+            let mut draw = |pointer| {
+                ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(area),
+                        events: vec![egui::Event::PointerMoved(pointer)],
+                        ..Default::default()
+                    },
+                    |ui| app.draw_sidebar_layer(ui, sidebar_docked_layer(), area, 1.0, true),
+                )
+            };
+            let frame = draw(Pos2::ZERO);
+            let atlas = ctx.fonts(|f| f.image());
+            let mut reference = None;
+            for id in ["sidebar-new", "sidebar-search", "sidebar-activity"] {
+                let row = ctx.read_response(Id::unique(id)).unwrap().rect;
+                let icon = frame
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Mesh(mesh) if row.contains(mesh.calc_bounds().center()) => {
+                            Some(crate::test_support::icon_ink(mesh, &frame, scale))
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                let axis = row.center().y * scale;
+                let mut gap = f32::INFINITY;
+                for shape in &frame.shapes {
+                    if let egui::Shape::Text(t) = &shape.shape
+                        && row.contains(t.pos)
+                    {
+                        let ink = crate::test_support::text_body(t, &atlas, scale);
+                        assert!(
+                            (ink.center().y - axis).abs() <= 0.51,
+                            "{scale}x {id} {} {ink:?} vs {axis}",
+                            t.galley.text()
+                        );
+                        gap = gap.min(t.pos.x * scale - icon.right());
+                    }
+                }
+                assert!((gap - 12.0 * scale).abs() <= 0.51, "{scale}x {id}: {gap}");
+                assert!((icon.center().y - axis).abs() < 0.01);
+                let metrics = [
+                    row.left() * scale,
+                    row.width() * scale,
+                    row.height() * scale,
+                    icon.center().x,
+                ];
+                let first = *reference.get_or_insert(metrics);
+                assert!(
+                    metrics.iter().zip(first).all(|(a, b)| (a - b).abs() < 0.01),
+                    "{id}: {metrics:?} vs {first:?}"
+                );
+                let surface = |frame: &egui::FullOutput| {
+                    frame
+                        .shapes
+                        .iter()
+                        .find_map(|shape| match &shape.shape {
+                            egui::Shape::Rect(r) if r.rect == row => {
+                                assert_eq!(
+                                    r.corner_radius,
+                                    egui::CornerRadius::same(barehand_ui::theme::ROW_RADIUS as u8)
+                                );
+                                Some(r.fill)
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or(Color32::TRANSPARENT)
+                };
+                let idle = surface(&frame);
+                assert_eq!(idle.a() > 0, id == "sidebar-new");
+                let hovered = draw(row.center());
+                assert_ne!(idle, surface(&hovered), "{id} hover");
+                hovered.drop_without_applying_deltas();
+            }
+            frame.drop_without_applying_deltas();
+        }
+    }
+    drop(app);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn sidebar_session_hover_reuses_the_age_slot() {
     let (mut app, root) = test_app("sidebar-axes");
     let ctx = Context::default();
     barehand_ui::install(&ctx, false);
@@ -1688,7 +1809,7 @@ fn sidebar_navigation_aligns_visible_ink_and_session_hover_reuses_the_age_slot()
             let button = ctx.read_response(row_id.with("more")).unwrap().rect;
             let axis = (row.center().y * scale).round();
             let texts = |shape: &egui::epaint::ClippedShape| match &shape.shape {
-                egui::Shape::Text(t) if row.contains(t.pos) => Some((t.pos, rendered_body_axis(t, &atlas, scale))),
+                egui::Shape::Text(t) if row.contains(t.pos) => Some((t.pos, text_body(t, &atlas, scale).center().y)),
                 _ => None,
             };
             let mut idle = frame.shapes.iter().filter_map(texts);
@@ -1724,20 +1845,6 @@ fn sidebar_navigation_aligns_visible_ink_and_session_hover_reuses_the_age_slot()
                 egui::Shape::Mesh(m) if m.calc_bounds().center() == button.center()
                     && (m.calc_bounds().center().y * scale - axis).abs() < 0.001)));
             assert_eq!(ctx.read_response(row_id.with("more")).unwrap().rect, button);
-        }
-        for (id, labels) in [
-            ("sidebar-new", &["New Conversation", "Ctrl+N"][..]),
-            ("sidebar-search", &["Search", "Ctrl+K"][..]),
-            ("sidebar-activity", &["Activity"][..]),
-        ] {
-            let axis = ctx.read_response(Id::unique(id)).unwrap().rect.center().y;
-            for label in labels {
-                let ink = text(&frame, label).unwrap_or_else(|| panic!("missing {label}"));
-                assert!(
-                    (ink.center().y - axis).abs() < 0.01,
-                    "{label} at {scale}x: {ink:?} vs {axis}"
-                );
-            }
         }
     }
     let row = sidebar_session_row_id("slot");
@@ -1897,7 +2004,7 @@ fn sidebar_drags_move_only_siblings_and_leave_history_ranked() {
 
 #[cfg(windows)]
 #[test]
-fn sidebar_history_transfers_focus_only_for_keyboard_navigation() {
+fn sidebar_history_focus_and_view_all_session_activation() {
     use egui::{Event, Key, Modifiers};
     let (mut app, root) = test_app("sidebar-history-focus");
     let path = root.to_string_lossy().into_owned();
@@ -1906,15 +2013,11 @@ fn sidebar_history_transfers_focus_only_for_keyboard_navigation() {
         path: path.clone(),
     });
     app.cfg.sidebar_limits.sessions = 1;
-    for id in ["a", "b"] {
-        app.sessions.push(SessionMeta {
-            id: id.into(),
-            title: id.into(),
-            cwd: path.clone(),
-            ..Default::default()
-        });
-    }
-    app.invalidate_session_index();
+    let active = app.store.create(&path).unwrap();
+    let other = app.store.create(&path).unwrap();
+    app.index_session(active.clone());
+    app.index_session(other.clone());
+    app.open_session(&active.id);
     let ctx = Context::default();
     barehand_ui::install(&ctx, false);
     fonts::install(&ctx);
@@ -1963,6 +2066,35 @@ fn sidebar_history_transfers_focus_only_for_keyboard_navigation() {
     assert_eq!(activate(&mut app, back(2), Some(Key::Escape)), Some(all));
     assert_eq!(activate(&mut app, all, Some(Key::Space)), Some(back(3)));
     assert_eq!(activate(&mut app, back(3), Some(Key::Enter)), Some(all));
+
+    // Exercise the actual View all sessions row, not just open_session directly.
+    assert_eq!(activate(&mut app, all, None), None);
+    let click_session = |app: &mut App, id: &str| {
+        let row = ctx.read_response(sidebar_session_row_id(id)).unwrap();
+        frame(app, click_at(row.rect.center()));
+        frame(app, vec![]);
+    };
+    app.mark_session_unread(&active.id);
+    app.composer = "Draft · 保留".into();
+    app.conversation_scroll_to_bottom = false;
+    app.conversation_scroll_override = Some(87.5);
+    app.conversation_ui.open_rise = false;
+    app.focus_composer = false;
+    let revision = app.view_items_revision;
+    let items = Arc::clone(&app.view_items);
+    click_session(&mut app, &active.id);
+    assert!(app.focus_composer && !app.manual_unread.contains(&active.id));
+    assert!(Arc::ptr_eq(&app.view_items, &items));
+    assert_eq!(app.view_items_revision, revision);
+    assert!(!app.conversation_ui.open_rise && !app.conversation_scroll_to_bottom);
+    assert_eq!(app.conversation_scroll_override, Some(87.5));
+    assert_eq!(app.composer, "Draft · 保留");
+    click_session(&mut app, &other.id);
+    assert_eq!(app.view_session.as_ref(), Some(&other.id));
+    assert_ne!(app.view_items_revision, revision);
+    click_session(&mut app, &active.id);
+    assert_eq!(app.composer, "Draft · 保留");
+    app.shutdown();
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -2546,7 +2678,7 @@ fn branching_copies_the_prefix_meta_files_and_snapshot_history() {
     assert_ne!(id, meta.id);
     let new_meta = store.load(&id).unwrap();
     assert_eq!(new_meta.title, "Original (branch)");
-    assert!(!new_meta.title_auto);
+    assert_eq!(new_meta.title_source, TitleSource::Manual);
     assert_eq!(new_meta.project.as_deref(), Some("QA"));
     assert_eq!(new_meta.provider.as_deref(), Some("provider"));
     assert_eq!(new_meta.model.as_deref(), Some("model"));
@@ -2603,7 +2735,7 @@ fn a_stale_reply_does_not_create_a_branch() {
         text: "other".into(),
     };
     assert!(branch_session(&store, &meta, &request).is_err());
-    assert_eq!(store.list().len(), 1);
+    assert_eq!(store.list().unwrap().len(), 1);
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -3015,9 +3147,10 @@ fn unacknowledged_attachments_stay_in_recovery_without_overwriting_new_input() {
         session.id.clone(),
         WorkerHandle {
             cancel: CancelToken::new(),
-            steer: mpsc::channel().0,
+            steer: Weak::new(),
+            trim_requests: Default::default(),
             model_updates: Arc::default(),
-            unconfirmed: Some(Submitted::Draft(original)),
+            unconfirmed: Some(Submitted::Draft(original, None)),
         },
     );
     let before = app.stored_drafts();
@@ -3044,12 +3177,16 @@ fn confirmed_close_keeps_only_unacknowledged_input_and_does_not_start_followups(
             key.into(),
             WorkerHandle {
                 cancel: CancelToken::new(),
-                steer: mpsc::channel().0,
+                steer: Weak::new(),
+                trim_requests: Default::default(),
                 model_updates: Arc::default(),
-                unconfirmed: Some(Submitted::Draft(ComposerDraft {
-                    text: "direct".into(),
-                    ..Default::default()
-                })),
+                unconfirmed: Some(Submitted::Draft(
+                    ComposerDraft {
+                        text: "direct".into(),
+                        ..Default::default()
+                    },
+                    None,
+                )),
             },
         );
         app.waiting.insert(
@@ -3115,6 +3252,15 @@ fn saving_window_geometry_does_not_replace_an_external_config_edit() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+pub(super) fn finish_transfer(app: &mut App) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.transfer.is_some() {
+        app.poll_session_transfer();
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+}
+
 #[test]
 fn startup_index_preserves_live_edits_archive_delete_and_unread_without_reopening_the_view() {
     let root = test_app_root("initial-index");
@@ -3138,10 +3284,16 @@ fn startup_index_preserves_live_edits_archive_delete_and_unread_without_reopenin
     assert_eq!(app.view_session.as_deref(), Some(open.id.as_str()));
     assert!(app.unread.contains(&unread.id));
     app.rename_session(&open.id, "new title");
+    assert_eq!(store.load(&open.id).unwrap().title, open.title);
+    assert_eq!(
+        app.sessions.iter().find(|m| m.id == open.id).unwrap().title,
+        "new title"
+    );
     app.open_session(&archived.id);
     app.archive_session(&archived.id);
     app.open_session(&deleted.id);
-    assert!(app.delete_session(&deleted.id));
+    assert!(app.delete_session(&ctx, &deleted.id));
+    finish_transfer(&mut app);
     app.composer = "new draft".into();
     let deadline = Instant::now() + Duration::from_secs(10);
     while app.initial_index.is_some() {
@@ -3154,10 +3306,12 @@ fn startup_index_preserves_live_edits_archive_delete_and_unread_without_reopenin
     assert_eq!(app.manual_unread, HashSet::from([unread.id.clone()]));
     assert_eq!(app.unread, app.manual_unread);
     assert_eq!(app.sessions.len(), 2);
+    drain_profile(&mut app, &ctx);
     assert_eq!(
         app.sessions,
         store
             .list()
+            .unwrap()
             .into_iter()
             .filter(|meta| !meta.archived)
             .collect::<Vec<_>>()
@@ -3171,23 +3325,205 @@ fn startup_index_preserves_live_edits_archive_delete_and_unread_without_reopenin
     let _ = std::fs::remove_dir_all(root);
 }
 
+fn drain_profile(app: &mut App, ctx: &Context) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        app.flush_profile(ctx);
+        if app.profile_writes.pending.is_none() {
+            return;
+        }
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+}
+
+#[test]
+fn pin_and_rename_coalesce_keep_unrelated_fields_and_survive_an_older_ack() {
+    let (mut app, root) = test_app("coalesced-meta");
+    let ctx = Context::default();
+    let meta = app.store.create("work").unwrap();
+    let id = &meta.id;
+    app.index_session(meta.clone());
+    app.store
+        .update_meta(id, |m| {
+            m.project = Some("updated outside this view".into());
+            m.model = Some("new model".into());
+            m.updated += 600.0;
+            true
+        })
+        .unwrap();
+    app.pin_session(id, true);
+    app.rename_session(id, "older");
+    assert_eq!(app.profile_writes.edits.len(), 1);
+    let before = app.store.load(id).unwrap();
+    assert!(!before.pinned && before.title == meta.title);
+    app.flush_profile(&ctx);
+    app.pin_session(id, false);
+    app.rename_session(id, "newer");
+    app.index_session(before.clone());
+    let row = app.sessions.iter().find(|m| m.id == *id).unwrap();
+    assert_eq!(row.title, "newer");
+    assert!(!row.pinned);
+    app.shutdown();
+    let saved = app.store.load(id).unwrap();
+    assert_eq!(saved.title, "newer");
+    assert!(!saved.pinned && saved.title_source == TitleSource::Manual);
+    assert_eq!(saved.model, before.model);
+    assert_eq!(saved.project, before.project);
+    assert_eq!(saved.updated, before.updated);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_failed_profile_row_can_retry_on_exit_without_replaying_successful_edits() {
+    let (mut app, root) = test_app("retry-meta");
+    let ctx = Context::default();
+    let ok = app.store.create("work").unwrap();
+    let bad = app.store.create("work").unwrap();
+    app.index_session(ok.clone());
+    app.index_session(bad.clone());
+    app.pin_session(&bad.id, true);
+    app.rename_session(&bad.id, "retry");
+    app.rename_session(&ok.id, "written");
+    let file = app.store.files(&bad.id).unwrap().meta();
+    let original = std::fs::read(&file).unwrap();
+    std::fs::write(&file, b"{invalid").unwrap();
+    drain_profile(&mut app, &ctx);
+    assert_eq!(app.profile_writes.unconfirmed.len(), 1);
+    assert!(app.profile_writes.unconfirmed.contains_key(&bad.id));
+    assert_eq!(app.store.load(&ok.id).unwrap().title, "written");
+    app.store
+        .update_meta(&ok.id, |row| row.rename("outside", now_unix()))
+        .unwrap();
+    std::fs::write(file, original).unwrap();
+    app.composer = "unrelated draft".into();
+    app.persist_drafts();
+    drain_profile(&mut app, &ctx);
+    assert_eq!(app.profile_writes.unconfirmed.len(), 1);
+    app.rename_session(&bad.id, "after failure");
+    app.shutdown();
+    let saved = app.store.load(&bad.id).unwrap();
+    assert!(saved.pinned);
+    assert_eq!(saved.title, "after failure");
+    assert_eq!(app.store.load(&ok.id).unwrap().title, "outside");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn reselecting_the_active_conversation_preserves_the_reading_and_edit_state() {
+    let (mut app, root) = test_app("active-session");
+    let meta = app.store.create("work").unwrap();
+    let id = meta.id.clone();
+    app.index_session(meta);
+    app.open_session(&id);
+    app.conversation_scroll_override = Some(175.5);
+    app.conversation_scroll_to_bottom = false;
+    app.conversation_ui.open_rise = false;
+    app.focus_composer = false;
+    app.nav_open = true;
+    app.composer = "keep 🦀".into();
+    let revision = app.view_items_revision;
+    app.open_session(&id);
+    assert!(app.focus_composer && !app.nav_open);
+    assert_eq!(app.view_items_revision, revision);
+    assert_eq!(app.conversation_scroll_override, Some(175.5));
+    assert!(!app.conversation_scroll_to_bottom && !app.conversation_ui.open_rise);
+    assert_eq!(app.composer, "keep 🦀");
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn changing_only_effort_keeps_the_latest_connection_and_pending_rename() {
+    let (mut app, root) = test_app("effort-edit");
+    let mut meta = app.store.create("work").unwrap();
+    meta.model = Some("model".into());
+    meta.provider = Some("provider".into());
+    let id = &meta.id;
+    app.index_session(meta.clone());
+    app.open_session(id);
+    app.rename_session(id, "queued");
+    meta.connection = Some(barehand_core::session::SessionConnection {
+        id: "provider".into(),
+        base_url: "https://new.invalid/v1".into(),
+        ..Default::default()
+    });
+    app.store.save_meta(&meta).unwrap();
+    app.pending_picker_model = Some(PendingPickerModel {
+        provider: "provider".into(),
+        model: "model".into(),
+        effort: Some("high".into()),
+    });
+    app.commit_pending_picker_model();
+    let row = app.current_meta().unwrap();
+    assert_eq!(row.title, "queued");
+    assert_eq!(row.connection, meta.connection);
+    assert_eq!(row.effort.as_deref(), Some("high"));
+    app.shutdown();
+    let row = app.store.load(id).unwrap();
+    assert_eq!(row.title, "queued");
+    assert_eq!(row.connection, meta.connection);
+    assert_eq!(row.effort.as_deref(), Some("high"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn already_applied_archive_and_restore_still_synchronize_the_index() {
+    let (mut app, root) = test_app("archive-repeat");
+    let mut meta = app.store.create("work").unwrap();
+    app.index_session(meta.clone());
+    app.open_session(&meta.id);
+    meta.archived = true;
+    app.store.save_meta(&meta).unwrap();
+    app.archive_session(&meta.id);
+    assert!(app.view_new && app.sessions.is_empty());
+    meta.archived = false;
+    meta.title = "restored elsewhere".into();
+    app.store.save_meta(&meta).unwrap();
+    assert!(app.unarchive_session(&meta.id));
+    assert!(app.unarchive_session(&meta.id));
+    assert_eq!(app.sessions, [meta]);
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn archiving_and_restoring_never_publishes_an_obsolete_row() {
+    let (mut app, root) = test_app("archive-meta");
+    let meta = app.store.create("work").unwrap();
+    let id = &meta.id;
+    app.index_session(meta.clone());
+    app.store
+        .update_meta(id, |row| row.rename("outside", now_unix()))
+        .unwrap();
+    app.pin_session(id, true);
+    app.archive_session(id);
+    assert!(app.sessions.iter().all(|m| m.id != *id));
+    let row = app.store.load(id).unwrap();
+    assert!(row.archived);
+    assert_eq!(row.title, "outside");
+    assert!(app.unarchive_session(id));
+    let restored = app.sessions.iter().find(|m| m.id == *id).unwrap();
+    assert!(restored.pinned && !restored.archived);
+    assert_eq!(restored.title, "outside");
+    app.shutdown();
+    assert!(app.store.load(id).unwrap().pinned);
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 fn delayed_activity_writes_keep_a_newer_title_and_never_resurrect_deleted_metadata() {
     let (mut app, root) = test_app("late-activity");
     let mut meta = app.store.create("work").unwrap();
     let deleted = app.store.create("work").unwrap();
     let newer = meta.updated + 60.0;
-    app.profile_writes.derived.entry(meta.id.clone()).or_default().updated = Some(newer);
-    app.profile_writes
-        .derived
-        .entry(deleted.id.clone())
-        .or_default()
-        .updated = Some(newer);
+    app.profile_writes.edits.entry(meta.id.clone()).or_default().updated = Some(newer);
+    app.profile_writes.edits.entry(deleted.id.clone()).or_default().updated = Some(newer);
     meta.title = "newer name".into();
     app.store.save_meta(&meta).unwrap();
     app.store.trash(&deleted.id).unwrap();
     app.flush_profile(&Context::default());
-    app.profile_writes.derived.entry(meta.id.clone()).or_default().updated = Some(newer - 10.0);
+    app.profile_writes.edits.entry(meta.id.clone()).or_default().updated = Some(newer - 10.0);
     app.shutdown();
     let saved = app.store.load(&meta.id).unwrap();
     assert_eq!(saved.title, "newer name");
@@ -3197,16 +3533,61 @@ fn delayed_activity_writes_keep_a_newer_title_and_never_resurrect_deleted_metada
 }
 
 #[test]
+fn per_message_titles_ignore_stale_jobs_merge_pending_results_and_keep_manual_names() {
+    let (mut app, root) = test_app("titles-order");
+    app.cfg.auto_titles = AutoTitles::PerMessage;
+    let mut meta = app.store.create(".").unwrap();
+    meta.title = "Initial".into();
+    meta.title_source = TitleSource::Fallback;
+    app.store.save_meta(&meta).unwrap();
+    app.index_session(meta.clone());
+    let old = CancelToken::new();
+    let current = CancelToken::new();
+    app.title_workers.insert(meta.id.clone(), current.clone());
+    app.finish_title(&meta.id, "Initial".into(), &old, Some("Stale".into()));
+    assert!(app.title_workers.contains_key(&meta.id));
+    app.finish_title(&meta.id, "Initial".into(), &current, Some("Fresh".into()));
+    app.apply_auto_title(&meta.id, "Fresh".into(), "Freshest".into());
+    assert!(app.sessions.iter().any(|s| s.id == meta.id && s.title == "Freshest"));
+    app.shutdown();
+    let saved = app.store.load(&meta.id).unwrap();
+    assert_eq!(saved.title, "Freshest");
+    assert_eq!(saved.title_source, TitleSource::Generated);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_manual_rename_to_the_same_text_locks_the_title_and_cancels_the_worker() {
+    let (mut app, root) = test_app("titles-manual-same");
+    app.cfg.auto_titles = AutoTitles::PerMessage;
+    let mut meta = app.store.create(".").unwrap();
+    meta.title = "Same".into();
+    meta.title_source = TitleSource::Generated;
+    app.store.save_meta(&meta).unwrap();
+    app.index_session(meta.clone());
+    let cancel = CancelToken::new();
+    app.title_workers.insert(meta.id.clone(), cancel.clone());
+    app.rename_session(&meta.id, "Same");
+    assert!(cancel.is_cancelled());
+    app.finish_title(&meta.id, "Same".into(), &cancel, Some("Changed".into()));
+    app.shutdown();
+    let saved = app.store.load(&meta.id).unwrap();
+    assert_eq!(saved.title, "Same");
+    assert_eq!(saved.title_source, TitleSource::Manual);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn an_automatic_title_waits_for_the_writer_and_never_replaces_a_manual_edit() {
     let (mut app, root) = test_app("deferred-title");
-    app.cfg.auto_titles = true;
+    app.cfg.auto_titles = AutoTitles::FirstMessage;
     let mut ids = Vec::new();
     for _ in 0..2 {
         let mut meta = app.store.create("work").unwrap();
-        meta.title_auto = true;
+        meta.title_source = TitleSource::Fallback;
         app.store.save_meta(&meta).unwrap();
         app.index_session(meta.clone());
-        app.apply_auto_title(&meta.id, &meta.title, "generated".into());
+        app.apply_auto_title(&meta.id, meta.title.clone(), "generated".into());
         assert_eq!(app.store.load(&meta.id).unwrap().title, meta.title);
         ids.push(meta.id);
     }
@@ -3541,7 +3922,7 @@ fn removing_a_project_detaches_archived_sessions_before_a_same_named_folder_is_a
     app.check_project(&ctx, b.clone(), ProjectAction::Add);
     finish_project_check(&mut app, &ctx);
     assert!(app.cfg.projects.iter().any(|p| Path::new(&p.path) == b));
-    let listed = store.list();
+    let listed = store.list().unwrap();
     let row = listed.iter().find(|session| session.id == archived.id).unwrap();
     assert!(!session_belongs_to_project(row, "Demo", &b.to_string_lossy()));
     assert!(session_belongs_to_project(row, "Demo", &a.to_string_lossy()));
@@ -3678,27 +4059,39 @@ fn finish_project_check(app: &mut App, ctx: &Context) {
 }
 
 #[test]
-fn local_program_menu_action_preserves_the_path() {
+fn local_file_and_directory_menus_preserve_the_target() {
     use crate::gui::context_menu::ContextRow;
-    use crate::gui::markdown::LinkMenuRequest;
-    let (mut app, root) = test_app("exe-link");
+    let (mut app, root) = test_app("local-link");
     let ctx = Context::default();
     app.cfg.language = Language::English;
-    let path = root.join("folder with spaces").join("程序.ExE");
-    let target = LinkTarget::Local { path, explicit: true };
-    app.open_link_menu(
-        &ctx,
-        LinkMenuRequest {
-            target: target.clone(),
-            anchor: Pos2::ZERO,
-        },
-    );
-    let menu = app.context_menu.take().unwrap();
-    let action = menu.rows.into_iter().find_map(|row| match row {
-        ContextRow::Item(item) if item.label == "Open in default app" => item.action,
-        _ => None,
-    });
-    assert!(matches!(action, Some(ContextAction::OpenLinkExternal(ref link)) if *link == target));
+    let folder = root.join("folder with spaces");
+    std::fs::create_dir_all(&folder).unwrap();
+    for path in [folder.join("程序.ExE"), folder] {
+        let target = LinkTarget::Local {
+            path: path.clone(),
+            explicit: true,
+        };
+        app.open_link_menu(
+            &ctx,
+            LinkMenuRequest {
+                target: target.clone(),
+                anchor: Pos2::ZERO,
+            },
+        );
+        let menu = app.context_menu.take().unwrap();
+        let action = |label: &str| {
+            menu.rows.iter().find_map(|row| match row {
+                ContextRow::Item(item) if item.label == label => item.action.as_ref(),
+                _ => None,
+            })
+        };
+        assert!(
+            matches!(action("Show in Explorer"), Some(ContextAction::RevealFileLocation { path: reveal, explicit: true }) if *reveal == path)
+        );
+        assert!(
+            matches!(action("Open in default app"), Some(ContextAction::OpenLinkExternal(link)) if *link == target)
+        );
+    }
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -3709,7 +4102,7 @@ fn explorer_capacity_is_checked_before_another_resolver_starts() {
     let (started, rx) = mpsc::channel();
     for i in 0..9 {
         let started = started.clone();
-        app.start_shell_action(&ctx, barehand_platform::system::reveal_path, move || {
+        app.start_shell_action(&ctx, move |_| {
             started.send(i).unwrap();
             Err("test only".to_owned())
         });
@@ -4147,6 +4540,52 @@ fn foreground_overlays_own_pointer_input_over_the_main_page() {
 }
 
 #[test]
+fn toasts_use_the_bottom_gap_until_the_measured_label_hits_the_composer() {
+    let (mut app, dir) = test_app("toast-bottom");
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 680.0));
+    let now = Instant::now();
+    let toast = |text: &str| Toast {
+        text: text.to_owned(),
+        started: now - Duration::from_secs(1),
+        until: now + Duration::from_secs(60),
+        mark: None,
+        session: None,
+    };
+    let mut positions = |base: f32, labels: &[&str]| {
+        app.toasts = labels.iter().map(|text| toast(text)).collect();
+        app.toast_obstacle = Rect::from_min_size(Pos2::new(160.0, base - 140.0), Vec2::new(580.0, 140.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| app.draw_toasts(ui.ctx(), screen),
+        );
+        out.textures_delta.clear();
+        out.shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(label) => Some(label.pos.y + label.galley.size().y * 0.5),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let bottom = positions(420.0, &["One"]);
+    assert_eq!(bottom.len(), 1);
+    assert!(bottom[0] > 630.0);
+    assert_eq!(positions(600.0, &["One"]), bottom);
+    let stack = positions(600.0, &["Two", "One"]);
+    assert_eq!(stack.len(), 2);
+    assert_eq!(stack[0], bottom[0]);
+    assert!(stack[1] < 460.0);
+    assert!(positions(600.0, &["A\nlonger\nnotice"])[0] < 460.0);
+    assert!(positions(648.0, &["One"])[0] < 508.0);
+    drop(app);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn toast_motion_sleeps_on_the_readable_plateau_and_respects_reduced_motion() {
     let started = Instant::now();
     let toast = Toast {
@@ -4156,42 +4595,42 @@ fn toast_motion_sleeps_on_the_readable_plateau_and_respects_reduced_motion() {
         mark: None,
         session: None,
     };
-    let (alpha, _, delay) = toast_pose(&toast, started, true);
-    assert_eq!((alpha, delay), (0.0, Duration::ZERO));
-    // The arrival's opacity, scale and lift share the toast curve on the toast clock.
-    let early = started + Duration::from_millis(80);
-    let (alpha, pose, delay) = toast_pose(&toast, early, true);
-    assert_eq!(delay, Duration::ZERO);
-    let t = barehand_ui::motion::toast_ease(0.08 / barehand_ui::motion::TOAST_SECONDS);
-    assert!((alpha - t).abs() < 1e-6, "opacity follows toast_ease: {alpha} vs {t}");
-    assert!((pose.scaling - (0.96 + 0.04 * t)).abs() < 1e-6);
-    assert!((pose.translation.y - 10.0 * (1.0 - t)).abs() < 1e-4);
-    // Settled: fully opaque and exactly untransformed, so the glyphs do not re-tessellate.
-    let (alpha, pose, delay) = toast_pose(&toast, started + Duration::from_secs(1), true);
-    assert_eq!(alpha, 1.0);
-    assert_eq!(pose, egui::emath::TSTransform::IDENTITY);
-    assert!(delay > Duration::from_secs(2));
-    // The exit fades and moves on the shared curve, from the resting place.
-    let leaving = toast.until - Duration::from_millis(80);
-    let (alpha, pose, delay) = toast_pose(&toast, leaving, true);
-    assert_eq!(delay, Duration::ZERO);
-    let out = barehand_ui::motion::ease(1.0 - 0.08 / barehand_ui::motion::ENTER_SECONDS);
-    assert!((alpha - (1.0 - out)).abs() < 1e-6);
-    assert!((pose.translation.y - 4.0 * out).abs() < 1e-4);
-    assert!((pose.scaling - (1.0 - 0.02 * out)).abs() < 1e-6);
-    let (alpha, pose, delay) = toast_pose(&toast, started, false);
-    assert_eq!(
-        (alpha, pose, delay),
-        (1.0, egui::emath::TSTransform::IDENTITY, Duration::from_secs(4))
-    );
-    assert_eq!(toast_pose(&toast, toast.until, true).0, 0.0);
-    let (alpha, pose, _) = toast_pose(&toast, toast.until, true);
-    assert_eq!(alpha, 0.0);
-    assert!(pose.translation.y < 4.0 + 1e-4);
+    for center in [Pos2::new(160.0, 280.0), Pos2::new(1860.0, 1930.0)] {
+        let (alpha, _, delay) = toast_pose(&toast, started, center, true);
+        assert_eq!((alpha, delay), (0.0, Duration::ZERO));
+        let early = started + Duration::from_millis(80);
+        let (alpha, pose, delay) = toast_pose(&toast, early, center, true);
+        assert_eq!(delay, Duration::ZERO);
+        let t = barehand_ui::motion::toast_ease(0.08 / barehand_ui::motion::TOAST_SECONDS);
+        assert!((alpha - t).abs() < 1e-6, "opacity follows toast_ease: {alpha} vs {t}");
+        assert!((pose.scaling - (0.96 + 0.04 * t)).abs() < 1e-6);
+        assert!((pose * center - center - Vec2::splat(-10.0 * (1.0 - t))).length() < 0.001);
+        // Settled: fully opaque and exactly untransformed, so the glyphs do not re-tessellate.
+        let (alpha, pose, delay) = toast_pose(&toast, started + Duration::from_secs(1), center, true);
+        assert_eq!(alpha, 1.0);
+        assert_eq!(pose, egui::emath::TSTransform::IDENTITY);
+        assert!(delay > Duration::from_secs(2));
+        // The exit fades and moves on the shared curve, from the resting place.
+        let leaving = toast.until - Duration::from_millis(80);
+        let (alpha, pose, delay) = toast_pose(&toast, leaving, center, true);
+        assert_eq!(delay, Duration::ZERO);
+        let out = barehand_ui::motion::ease(1.0 - 0.08 / barehand_ui::motion::ENTER_SECONDS);
+        assert!((alpha - (1.0 - out)).abs() < 1e-6);
+        assert!((pose * center - center - Vec2::splat(6.0 * out)).length() < 0.001);
+        assert!((pose.scaling - (1.0 - 0.02 * out)).abs() < 1e-6);
+        let (alpha, pose, delay) = toast_pose(&toast, started, center, false);
+        assert_eq!(
+            (alpha, pose, delay),
+            (1.0, egui::emath::TSTransform::IDENTITY, Duration::from_secs(4))
+        );
+        let (alpha, pose, _) = toast_pose(&toast, toast.until, center, true);
+        assert_eq!(alpha, 0.0);
+        assert!((pose * center - center - Vec2::splat(6.0)).length() < 0.001);
+    }
 }
 
 #[test]
-fn finished_turn_text_names_success_and_outcome_detail() {
+fn turn_notification_pairs_the_outcome_with_its_mark_and_detail() {
     let outcome = |status: TurnStatus, summary: &str| TurnOutcome {
         status,
         summary: summary.to_owned(),
@@ -4199,26 +4638,40 @@ fn finished_turn_text_names_success_and_outcome_detail() {
         model_calls: 0,
     };
     assert_eq!(
-        turn_done_text(Language::English, "Plan", &outcome(TurnStatus::Replied, "")),
-        "“Plan” is done"
+        turn_notification(Language::English, "Plan", &outcome(TurnStatus::Replied, "")),
+        ("“Plan” is done".into(), Some(ToastMark::Success))
     );
     assert_eq!(
-        turn_done_text(
+        turn_notification(
             Language::English,
             "Plan",
             &outcome(TurnStatus::Error, "rate limited\nretry later")
         ),
-        "“Plan” failed: rate limited retry later"
+        (
+            "“Plan” failed: rate limited retry later".into(),
+            Some(ToastMark::Failure)
+        )
     );
     assert_eq!(
-        turn_done_text(Language::English, "Plan", &outcome(TurnStatus::Interrupted, "")),
-        "“Plan” was stopped"
+        turn_notification(Language::English, "Plan", &outcome(TurnStatus::Interrupted, "")),
+        ("“Plan” was stopped".into(), None)
     );
     assert_eq!(
-        turn_done_text(Language::Chinese, "计划", &outcome(TurnStatus::Error, "稍后再试")),
-        "“计划”失败：稍后再试"
+        turn_notification(Language::Chinese, "计划", &outcome(TurnStatus::Error, "稍后再试")),
+        ("“计划”失败：稍后再试".into(), Some(ToastMark::Failure))
     );
-    let long = turn_done_text(
+    for palette in [Palette::dark(), Palette::light()] {
+        assert_eq!(ToastMark::Success.appearance(palette), ("check", palette.ok));
+        assert_eq!(ToastMark::Failure.appearance(palette), ("close", palette.red));
+        assert_eq!(ToastMark::Warning.appearance(palette), ("alert", palette.amber));
+    }
+    for status in [TurnStatus::ContextFull, TurnStatus::Refused] {
+        assert_eq!(
+            turn_notification(Language::English, "Plan", &outcome(status, "")).1,
+            Some(ToastMark::Failure)
+        );
+    }
+    let (long, _) = turn_notification(
         Language::English,
         "Plan",
         &outcome(TurnStatus::Error, &"word ".repeat(60)),
@@ -4293,7 +4746,7 @@ fn composer_keycaps_and_actions_share_the_same_visible_axis() {
                                 t.galley.text()
                             );
                         }
-                        let delta = rendered_body_axis(t, &atlas, scale) - axis.unwrap();
+                        let delta = text_body(t, &atlas, scale).center().y - axis.unwrap();
                         assert!(delta.abs() <= 0.501, "{} at {scale}x: {delta} px", t.galley.text());
                         labels += 1;
                     }
@@ -4583,12 +5036,103 @@ fn model_chip_falls_only_the_icon_and_name_before_it_returns() {
 }
 
 #[test]
-fn model_chip_effort_becomes_hide_and_hover_is_a_highlight() {
-    assert_eq!(model_chip_tail_label(false, Some("High"), "Hide"), "High");
-    assert_eq!(model_chip_tail_label(true, Some("High"), "Hide"), "Hide");
-    assert_eq!(model_chip_tail_label(true, None, "Hide"), "Hide");
-    assert_eq!(model_chip_tail_label(false, None, "Hide"), "");
+fn model_chip_optical_axes() {
+    let (mut app, root) = test_app("model-chip-axis");
+    for (name, effort, mark) in [
+        ("GPT-5 推理", "High", "openai"),
+        ("GPT-5", "∞", "openai"),
+        ("o4-mini", "中", "openai"),
+        ("Gemini 3 Pro", "最高", "openai"),
+        ("智谱GLM-4.7", "Extra High", "openai"),
+        ("gpt-oss", "低", "openai"),
+        ("DeepSeek-V4.1-Flash-1214", "medium", "deepseek"),
+        ("深度求索-V4.1-Flash", "低", "deepseek"),
+        ("深度求索", "最高", "deepseek"),
+        ("Kimi K2", "high", "openai"),
+    ] {
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25] {
+            let ctx = Context::default();
+            fonts::install(&ctx);
+            ctx.set_pixels_per_point(scale);
+            app.icons = IconCache::default();
+            app.next_model = Some(ModelRef {
+                provider: "openai".into(),
+                model: "gpt-5".into(),
+            });
+            let key = egui::util::hash((app.draft_id(), app.session_revision, &app.next_model, &app.next_effort));
+            let chip = ChipInfo {
+                provider: "openai".into(),
+                model: "gpt-5".into(),
+                mark: mark.into(),
+                context_window: Default::default(),
+                label: name.into(),
+                efforts: vec![effort.to_owned()],
+                effort: Some(effort.to_owned()),
+                initial: Default::default(),
+                available: true,
+            };
+            let effort = effort_label(effort, &chip.efforts);
+            app.model_chip = Some((key, chip));
+            let frame = ctx.run_ui(Default::default(), |ui| {
+                let layout =
+                    app.composer_layout(&ctx, Rect::from_min_size(Pos2::ZERO, Vec2::new(960., 760.)), 620.0, 0.0);
+                app.draw_composer(
+                    ui,
+                    Rect::from_min_size(Pos2::new(80., 480.), Vec2::new(620., 120.)),
+                    layout,
+                    0.,
+                );
+            });
+            let slot = ctx.read_response(Id::unique("composer-model-chip")).unwrap().rect;
+            let bounds = |label| {
+                frame
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == label => {
+                            Some(Rect::from_min_size(text.pos, text.galley.size()))
+                        }
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            let (model, tail) = (bounds(name), bounds(effort));
+            assert!(
+                (slot.right() - 28.0 - tail.right()).abs() * scale <= 0.51,
+                "{scale}x {effort}: {tail:?} in {slot:?}"
+            );
+            assert!((tail.left() - model.right() - 5.0).abs() * scale <= 1.01);
+            let atlas = ctx.fonts(|f| f.image());
+            let axes: Vec<_> = frame
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if [name, effort].contains(&text.galley.text()) => {
+                        Some(crate::test_support::text_body(text, &atlas, scale).center().y)
+                    }
+                    egui::Shape::Mesh(mesh)
+                        if slot.contains(mesh.calc_bounds().center()) && mesh.vertices.len() == 4 =>
+                    {
+                        Some(crate::test_support::icon_axis(mesh, &frame, scale))
+                    }
+                    _ => None,
+                })
+                .collect();
+            frame.drop_without_applying_deltas();
 
+            assert_eq!(axes.len(), 4, "{scale}x {axes:?}");
+            assert!(
+                axes.iter().all(|y| (y - slot.center().y * scale).abs() <= 0.51),
+                "{scale}x {slot:?}: {axes:?}"
+            );
+        }
+    }
+    drop(app);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn model_chip_hover_is_a_highlight() {
     let ink = Color32::from_rgb(0x18, 0x18, 0x1b);
     let accent = Color32::from_rgb(0x2f, 0x6f, 0xed);
     assert_eq!(model_chip_color(ink, accent, 0.0), ink);
@@ -4999,6 +5543,8 @@ fn ctrl_f_scope_toggle_end_to_end_finds_unfolds_and_scrolls_to_work_matches() {
             name: "run_command".into(),
             args: serde_json::json!({"command": "echo toolneedleunique"}),
             result: Some(conversation::ToolResultInfo {
+                sleep_end: None,
+                duration_ms: 0,
                 exit_code: Some(0),
                 killed: false,
                 cancelled: false,
@@ -5780,7 +6326,7 @@ fn a_timeline_jump_travels_once_and_never_past_an_edge() {
         step(&mut app, Vec::new());
     }
     let inner = app.conversation_viewport.expect("log viewport");
-    let composer_top = app.composer_card_top.expect("composer top");
+    let composer_top = app.toast_obstacle.top();
     let max_offset = (app.conversation_content_height - inner.height()).max(0.0);
     assert!(
         max_offset > 1000.0,
@@ -6038,6 +6584,162 @@ pub(super) fn test_app(name: &str) -> (App, PathBuf) {
 }
 
 #[test]
+fn additional_folder_check_is_bound_to_the_original_project_and_removal_needs_no_disk() {
+    let (mut app, root) = test_app("check-completion-folder");
+    let ctx = Context::default();
+    let folder = root.join("library");
+    std::fs::create_dir_all(&folder).unwrap();
+    app.pending_folder = Some(root.to_string_lossy().into_owned());
+    app.view_session = None;
+    app.view_new = true;
+    let key = mentions::folder_key(&root.to_string_lossy());
+    app.edit_completion_folders(&ctx, true, "library");
+    assert!(app.completion_folder.is_some());
+    app.pending_folder = Some(folder.to_string_lossy().into_owned());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while app.completion_folder.is_some() {
+        app.poll_completion_folder();
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert_eq!(app.cfg.completion_folders[&key], [folder.to_string_lossy()]);
+    std::fs::remove_dir_all(folder).unwrap();
+    app.pending_folder = Some(root.to_string_lossy().into_owned());
+    app.edit_completion_folders(&ctx, false, "library");
+    assert!(!app.cfg.completion_folders.contains_key(&key));
+    drop(app);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn restore_feedback_distinguishes_conflicts_failures_and_background_sessions() {
+    use barehand_snapshot::restore::Counts;
+    let (mut app, root) = test_app("restore-receipt");
+    app.view_session = Some("current".into());
+    for language in [Language::English, Language::Chinese] {
+        app.cfg.language = language;
+        let source = app.paths.session_dir("original").unwrap();
+        for (outcome, mark) in [
+            (
+                Ok(Some(Counts {
+                    merged: 1,
+                    conflicts: 1,
+                    ..Counts::default()
+                })),
+                ToastMark::Warning,
+            ),
+            (
+                Ok(Some(Counts {
+                    merged: 1,
+                    ..Counts::default()
+                })),
+                ToastMark::Success,
+            ),
+            (Err("error".to_owned()), ToastMark::Failure),
+        ] {
+            app.report_restore(crate::gui::changes_panel::RestoreReceipt {
+                session: source.clone(),
+                result: outcome,
+            });
+            let toast = app.toasts.pop().unwrap();
+            assert_eq!(toast.session.as_deref(), Some("original"));
+            assert_eq!(toast.mark, Some(mark));
+            assert_eq!(
+                toast.text.contains(t(language, "conflicts", "冲突")),
+                mark == ToastMark::Warning
+            );
+        }
+        app.report_restore(crate::gui::changes_panel::RestoreReceipt {
+            session: app.paths.session_dir("current").unwrap(),
+            result: Ok(Some(Counts::default())),
+        });
+        assert!(app.toasts.pop().unwrap().session.is_none());
+    }
+    drop(app);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn trim_receipts_link_to_the_originating_session_only_in_the_background() {
+    let (mut app, root) = test_app("trim-receipt");
+    app.view_session = Some("other".into());
+    app.report_trim("first", &Ok(true));
+    assert_eq!(app.toasts.last().unwrap().session.as_deref(), Some("first"));
+    app.report_trim("other", &Ok(false));
+    assert!(app.toasts.last().unwrap().session.is_none());
+    drop(app);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn composer_menu_cut_keeps_the_selection_across_press_and_release() {
+    let (mut app, root) = test_app("menu-cut");
+    let ctx = Context::default();
+    barehand_ui::install(&ctx, false);
+    fonts::install(&ctx);
+    barehand_ui::motion::set_enabled(&ctx, false);
+    app.splash = None;
+    app.splash_considered = true;
+    app.composer = "A中🦀B".into();
+    let frame = |app: &mut App, events| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(980.0, 760.0))),
+                ..Default::default()
+            },
+            |ui| app.ui(ui),
+        );
+        output.textures_delta.clear();
+        output.platform_output.commands
+    };
+    for _ in 0..3 {
+        let _ = frame(&mut app, vec![]);
+    }
+    let id = Id::unique("composer-input");
+    let mut state = egui::text_edit::TextEditState::load(&ctx, id).unwrap();
+    use egui::text::{CCursor, CCursorRange};
+    state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(3))));
+    state.store(&ctx, id);
+    ctx.memory_mut(|memory| memory.request_focus(id));
+    let left = egui::Event::Key {
+        key: egui::Key::ArrowLeft,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::SHIFT,
+    };
+    let _ = frame(&mut app, vec![left.clone(), left]);
+    assert_eq!(app.composer_selection(&ctx).unwrap(), "中🦀");
+    app.open_composer_context(&ctx, Pos2::new(360.0, 390.0));
+    for _ in 0..3 {
+        let _ = frame(&mut app, vec![]);
+    }
+    let index = app.context_menu.as_ref().unwrap().rows.iter().position(|row| matches!(row, crate::gui::context_menu::ContextRow::Item(item) if matches!(item.action, Some(ContextAction::ComposerCut)) && !item.disabled)).unwrap();
+    let cut = ctx.read_response(Id::unique(("context-menu-item", index))).unwrap();
+    let mut press = click_at(cut.rect.center());
+    let release = press.pop().unwrap();
+    let _ = frame(&mut app, press);
+    let output = frame(&mut app, vec![release]);
+    assert!(app.context_menu.is_none());
+    assert_eq!(app.composer, "AB");
+    assert!(
+        output
+            .iter()
+            .any(|command| { matches!(command, egui::OutputCommand::CopyText(text) if text == "中🦀") })
+    );
+    let _ = frame(&mut app, vec![]);
+    app.composer_history_step(&ctx, false);
+    assert_eq!(app.composer, "A中🦀B");
+    app.composer_select_all(&ctx);
+    let _ = frame(&mut app, vec![]);
+    assert_eq!(app.composer_selection(&ctx), Some("A中🦀B"));
+    app.composer_insert_text(&ctx, "替换");
+    assert_eq!(app.composer, "替换");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn archive_refuses_while_a_worker_runs_or_an_import_is_pending() {
     let (mut app, root) = test_app("archive-gate");
     let meta = app.store.create("C:\\work").unwrap();
@@ -6047,7 +6749,8 @@ fn archive_refuses_while_a_worker_runs_or_an_import_is_pending() {
         meta.id.clone(),
         WorkerHandle {
             cancel: CancelToken::new(),
-            steer: mpsc::channel().0,
+            steer: Weak::new(),
+            trim_requests: Default::default(),
             model_updates: Arc::new(Mutex::new(None)),
             unconfirmed: None,
         },
@@ -6085,7 +6788,8 @@ fn catalogue_edits_reach_background_turns_without_losing_a_pending_switch() {
         meta.id.clone(),
         WorkerHandle {
             cancel: CancelToken::new(),
-            steer: mpsc::channel().0,
+            steer: Weak::new(),
+            trim_requests: Default::default(),
             model_updates: Arc::clone(&slot),
             unconfirmed: None,
         },
@@ -6430,7 +7134,7 @@ fn a_background_followup_survives_navigation_and_cannot_be_started_twice() {
     assert!(app.start_next_waiting(&ctx, &session.id));
     app.archive_session(&session.id);
     assert!(!app.store.load(&session.id).unwrap().archived);
-    assert!(!app.delete_session(&session.id));
+    assert!(!app.delete_session(&ctx, &session.id));
     app.connections.clear();
     drain_send_preps(&mut app, &ctx);
     assert_eq!(app.drafts[&session.id].text, "follow-up");
@@ -6444,12 +7148,13 @@ fn taking_back_a_preparing_steer_cannot_send_it_later() {
     let (ctx, root, mut app, session, _) = audio_send_app("media-take-back");
     app.view_session = Some(session.id.clone());
     app.view_new = false;
-    let (steer, rx) = mpsc::channel();
+    let queue = Arc::new(SteerQueue::default());
     app.workers.insert(
         session.id.clone(),
         WorkerHandle {
             cancel: CancelToken::new(),
-            steer,
+            steer: Arc::downgrade(&queue),
+            trim_requests: Default::default(),
             model_updates: Arc::default(),
             unconfirmed: None,
         },
@@ -6468,7 +7173,7 @@ fn taking_back_a_preparing_steer_cannot_send_it_later() {
     };
     app.take_back_waiting(&session.id, 7, &ctx);
     app.complete_steer_prep(&ctx, send, Ok(SendPrepared::default()));
-    assert!(rx.try_recv().is_err());
+    assert!(queue.is_empty());
     assert_eq!(app.composer, "mine");
     assert!(!app.waiting.contains_key(&session.id));
     app.wait_current(&ctx, &session.id, "only once".into());
@@ -6482,9 +7187,9 @@ fn taking_back_a_preparing_steer_cannot_send_it_later() {
         },
         Ok(SendPrepared::default()),
     );
-    let payload = rx.try_recv().unwrap();
-    assert_eq!(payload.text, "only once");
-    assert!(payload.attachments_text.is_empty());
+    assert!(!queue.is_empty());
+    assert_eq!(app.waiting[&session.id][0].mode, outbox::WaitingMode::Steer);
+    assert_eq!(app.waiting[&session.id][0].text, "only once");
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -6725,12 +7430,12 @@ fn a_stale_audio_preparation_generation_is_dropped_after_cancel() {
 fn queued_audio_preparation_defers_when_the_session_is_occupied() {
     let (_, root, mut app, session, _clip) = audio_send_app("queued-audio-busy");
     // Pretend another turn owns the session.
-    let (steer_tx, _steer_rx) = mpsc::channel();
     app.workers.insert(
         session.id.clone(),
         WorkerHandle {
             cancel: CancelToken::new(),
-            steer: steer_tx,
+            steer: Weak::new(),
+            trim_requests: Default::default(),
             model_updates: Arc::new(Mutex::new(None)),
             unconfirmed: None,
         },
@@ -6795,7 +7500,7 @@ fn cancelling_a_new_conversation_audio_prep_removes_the_unsent_session() {
     drop(ready);
     assert!(app.send_preps.is_empty());
     assert!(!workspace.exists());
-    assert!(!app.store.trashed().contains(&id));
+    assert!(!app.paths.trash_dir().join(&id).exists());
     assert_eq!(app.composer, "keep this");
     let _ = std::fs::remove_dir_all(root);
 }
@@ -6825,7 +7530,7 @@ fn selecting_a_session_in_a_project_does_not_keep_the_project_plate() {
     });
     let mut meta = app.store.create(&project_dir.to_string_lossy()).unwrap();
     meta.title = "Plate session".to_owned();
-    meta.title_auto = false;
+    meta.title_source = TitleSource::Manual;
     meta.project = Some("Plate".to_owned());
     meta.updated = now_unix();
     app.store.save_meta(&meta).unwrap();
@@ -6893,5 +7598,43 @@ fn selecting_a_session_in_a_project_does_not_keep_the_project_plate() {
         selected_plate(session),
         "the selected conversation still carries the rounded selection plate"
     );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn near_latest_eases_to_a_moving_tail_then_rearms_sticky_scrolling() {
+    let (mut app, root) = test_app("latest-motion");
+    let ctx = Context::default();
+    barehand_ui::motion::set_enabled(&ctx, true);
+    let mut frame = |time: f64, bottom: f32, start: bool| {
+        let mut offset = None;
+        ctx.run_ui(
+            egui::RawInput {
+                time: Some(time),
+                ..Default::default()
+            },
+            |_| {
+                if start {
+                    app.start_reading_jump(&ctx, "session", ReadingJumpKind::Latest { origin: 100.0 });
+                }
+                offset = app.reading_jump_offset(
+                    &ctx,
+                    "session",
+                    Rect::from_min_size(Pos2::ZERO, Vec2::splat(480.0)),
+                    bottom,
+                );
+            },
+        )
+        .textures_delta
+        .clear();
+        offset
+    };
+    assert_eq!(frame(0.0, 300.0, true), Some(100.0));
+    let early = frame(0.04, 300.0, false).unwrap();
+    assert!((100.0..116.0).contains(&early));
+    assert!((300.0..360.0).contains(&frame(0.32, 360.0, false).unwrap()));
+    assert_eq!(frame(0.5, 370.0, false), None);
+    assert!(app.reading_jump.is_none() && app.conversation_scroll_to_bottom);
+    drop(app);
     let _ = std::fs::remove_dir_all(root);
 }

@@ -5,7 +5,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::TryRecvError;
 
+use super::super::confirmation::{
+    Actions, CONFIRMATION_PAD, CONFIRMATION_WIDTH, Choice, confirmation_card, confirmation_popup,
+};
 use crate::format_count;
+use crate::gui::app::ToastMark;
 use crate::gui::background::Worker;
 use crate::gui::storage::{self, Change, WorkspaceItem, WorkspaceOpen};
 use barehand_core::models::{ConnectionConfig, SERVICES};
@@ -22,75 +26,15 @@ use crate::plan_limits::{PlanLimit, PlanLimitState, RateWindow};
 use barehand_core::config::Language;
 
 use super::{
-    App, ButtonKind, CARD_RADIUS, CONTROL_HEIGHT, ROW_MIN, ROW_PAD_X, RowSpec, SECTION_GAP, SectionLead, SegControl,
-    SegMetrics, SettingsState, UsagePeriod, allocate_run, button_at, button_at_enabled, button_width, control_rect,
-    draw_rows, empty_card, layout_text, section_head, seg_at, seg_width, select_at, text_input_at, text_segment,
+    App, ButtonKind, CARD_RADIUS, CONTROL_HEIGHT, RowSpec, SECTION_GAP, SectionLead, SegControl, SegMetrics,
+    SettingsState, UsagePeriod, button_at, button_at_enabled, button_width, draw_rows, empty_card, layout_text,
+    section_head, seg_at, seg_width, select_at, text_input_at, text_segment,
 };
 
 /// Every settings card anchors its button row to the same inner-footer line, so wrapped text or an
 /// inline error can never push the buttons over the page content below the card.
 fn card_footer_top(card: Rect, pad: f32, button_h: f32) -> f32 {
     card.bottom() - pad - button_h
-}
-
-/// Keep workspace and Trash confirmations in step with the other sheet dialogs.
-const CONFIRMATION_WIDTH: f32 = 560.0;
-const CONFIRMATION_PAD: f32 = 20.0;
-const CONFIRMATION_TITLE_FONT: f32 = 15.5;
-const CONFIRMATION_TITLE_LINE: f32 = CONFIRMATION_TITLE_FONT * 1.4;
-
-/// Show a card body as a Rename-style modal. The body is laid out in a centred, auto-sized Area on
-/// top of a dimmed interactable backdrop, so its own card becomes the popup panel.
-fn confirmation_popup<T>(ctx: &Context, id: &str, body: impl FnOnce(&mut Ui) -> T) -> (T, bool) {
-    let screen = ctx.content_rect();
-    let mut backdrop_clicked = false;
-    let opacity = barehand_ui::motion::appear(ctx, Id::unique((id, "enter")));
-    egui::Area::new(Id::unique((id, "backdrop-area")))
-        .fade_in(false)
-        .order(Order::Foreground)
-        .fixed_pos(screen.min)
-        .interactable(true)
-        .show(ctx, |ui| {
-            ui.multiply_opacity(opacity);
-            let _ = ui.allocate_exact_size(screen.size(), Sense::hover());
-            ui.painter()
-                .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(10, 10, 14, 102));
-            let backdrop = ui.interact(screen, Id::unique((id, "backdrop")), Sense::click());
-            backdrop_clicked = backdrop.clicked();
-        });
-    let shown = egui::Area::new(Id::unique((id, "panel-area")))
-        .fade_in(false)
-        .order(Order::Tooltip)
-        .pivot(egui::Align2::CENTER_CENTER)
-        .fixed_pos(screen.center())
-        .interactable(true)
-        .show(ctx, |ui| {
-            ui.multiply_opacity(opacity);
-            // Area remembers its previous content height; don't let that become this frame's
-            // scroll limit when validation text grows the card or the viewport is resized.
-            ui.set_max_height((screen.height() - 24.0).max(0.0));
-            let inner = egui::ScrollArea::vertical()
-                .id_salt((id, "scroll"))
-                .max_height((screen.height() - 24.0).max(0.0))
-                .min_scrolled_height(0.0)
-                .scroll_bar_visibility(barehand_ui::widgets::scroll_bar_visibility(ui.ctx()))
-                .show(ui, body)
-                .inner;
-            // A dialog rises from 8 px below and scale(0.98) to rest on the shared swift clock
-            // (same motion grammar as sheet dialogs, never a bare opacity cut).
-            barehand_ui::motion::Entrance::swift(Id::unique((id, "enter"))).dialog_layer(
-                ctx,
-                ui.layer_id(),
-                ui.min_rect().center(),
-            );
-            inner
-        });
-    let escape = ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-    let outside = backdrop_clicked
-        && !ctx
-            .pointer_interact_pos()
-            .is_some_and(|position| shown.response.rect.contains(position));
-    (shown.inner, escape || outside)
 }
 
 /// The window a form popup opens in: its area, inner width and body maximum height.
@@ -450,7 +394,7 @@ fn draw_usage_limits(
                 limit,
                 inner_width,
                 now,
-                language,
+                app,
                 palette,
             )
         })
@@ -466,9 +410,10 @@ fn draw_usage_limit_group(
     limit: &PlanLimit,
     width: f32,
     now: f64,
-    language: Language,
+    app: &mut App,
     palette: Palette,
 ) -> bool {
+    let language = app.cfg.language;
     draw_usage_limit_header(ui, limit, width, palette);
     let refresh = if limit.state == PlanLimitState::Ok {
         for window in &limit.windows {
@@ -494,7 +439,9 @@ fn draw_usage_limit_group(
         }
         draw_usage_limit_check_again(ui, checking, limit, width, language, palette)
     };
-    draw_usage_limit_footer(ui, limit, width, language, palette);
+    if let Some(url) = draw_usage_limit_footer(ui, limit, width, language, palette) {
+        app.open_browser(ui.ctx(), url);
+    }
     refresh
 }
 
@@ -605,13 +552,14 @@ fn draw_usage_limit_window(
     } else {
         row.center().y - left_height * 0.5
     };
-    ui.painter()
-        .galley(Pos2::new(row.left(), top), title, Color32::PLACEHOLDER);
+    let title_height = title.size().y;
+    barehand_ui::widgets::paint_galley_text_band_centered(ui.painter(), row.left(), top + title_height * 0.5, title);
     if let Some(reset) = reset {
-        ui.painter().galley(
-            Pos2::new(row.left(), top + left_height - reset.size().y),
+        barehand_ui::widgets::paint_galley_text_band_centered(
+            ui.painter(),
+            row.left(),
+            top + title_height + reset.size().y * 0.5 + 2.0,
             reset,
-            Color32::PLACEHOLDER,
         );
     }
     let axis = if stacked {
@@ -700,9 +648,15 @@ fn draw_usage_limit_check_again(
     )
 }
 
-fn draw_usage_limit_footer(ui: &mut Ui, limit: &PlanLimit, width: f32, language: Language, palette: Palette) {
+fn draw_usage_limit_footer(
+    ui: &mut Ui,
+    limit: &PlanLimit,
+    width: f32,
+    language: Language,
+    palette: Palette,
+) -> Option<String> {
     if limit.manage.is_none() && limit.state != PlanLimitState::Ok {
-        return;
+        return None;
     }
     ui.add_space(12.0);
     let link = limit.manage.as_deref().map(|url| {
@@ -745,8 +699,12 @@ fn draw_usage_limit_footer(ui: &mut Ui, limit: &PlanLimit, width: f32, language:
     };
     let (row, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     if let Some(galley) = reported_galley {
-        ui.painter()
-            .galley(Pos2::new(row.left(), row.top()), galley, Color32::PLACEHOLDER);
+        let axis = if stacked {
+            row.top() + report_h * 0.5
+        } else {
+            row.center().y
+        };
+        barehand_ui::widgets::paint_galley_text_band_centered(ui.painter(), row.left(), axis, galley);
     }
     if let Some((url, link)) = link {
         let top = if stacked {
@@ -762,11 +720,17 @@ fn draw_usage_limit_footer(ui: &mut Ui, limit: &PlanLimit, width: f32, language:
                 Sense::click(),
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand);
+        barehand_ui::widgets::paint_galley_text_band_centered(
+            ui.painter(),
+            link_rect.left(),
+            link_rect.center().y,
+            link,
+        );
         if response.clicked() {
-            let _ = barehand_platform::system::open_url(url);
+            return Some(url.to_owned());
         }
-        ui.painter().galley(link_rect.min, link, Color32::PLACEHOLDER);
     }
+    None
 }
 
 fn usage_limit_hint(limit: &PlanLimit, language: Language) -> String {
@@ -1749,6 +1713,11 @@ impl App {
     pub(in crate::gui::app) fn poll_storage(&mut self, ctx: &Context) {
         let Some(result) = self.storage.poll() else { return };
         match result {
+            Ok(Change::Restored(meta)) => {
+                self.index_session(*meta);
+                self.storage.clear_inventories();
+                self.notify_l("Conversation restored", "对话已恢复", 3.0, Some(ToastMark::Success));
+            }
             Ok(Change::Trimmed(report)) => {
                 if report.skipped > 0 {
                     let (done, skipped) = (report.trimmed, report.skipped);
@@ -1761,7 +1730,7 @@ impl App {
                 } else if report.trimmed == 0 {
                     self.notify_l("No snapshots to trim", "没有需要整理的快照", 3.0, None);
                 } else {
-                    self.notify_l("Snapshot storage trimmed", "快照已整理", 4.0, Some("check"));
+                    self.notify_l("Snapshot storage trimmed", "快照已整理", 4.0, Some(ToastMark::Success));
                 }
             }
             Ok(Change::MoveReady { source, target }) => {
@@ -1792,7 +1761,9 @@ impl App {
                 self.refresh_workbench_files();
                 self.check_project(ctx, target, super::super::ProjectAction::Promote);
             }
-            Ok(Change::Cleaned(true)) => self.notify_l("Workspace removed", "工作区已删除", 4.0, Some("check")),
+            Ok(Change::Cleaned(true)) => {
+                self.notify_l("Workspace removed", "工作区已删除", 4.0, Some(ToastMark::Success))
+            }
             Ok(Change::Cleaned(false)) => self.notice_l(
                 "This workspace is now in use and was kept.",
                 "此工作区正在使用，已保留。",
@@ -1943,6 +1914,7 @@ pub(super) fn draw_workspaces_page(
                 ButtonKind::Primary,
             )
         });
+        let trim = trim.clicked();
         if cancel || close || trim {
             state.workspace_trim = false;
         }
@@ -1993,44 +1965,51 @@ pub(super) fn draw_workspaces_page(
                 continue;
             }
             section_head(app, ui, width, heading, None, SectionLead::BetweenSections, palette);
-            let rows = allocate_run(ui, width, std::iter::repeat_n(ROW_MIN, count), palette);
-            let group = items.iter().filter(|item| (item.owners > 0) == in_use);
-            for (row, item) in rows.into_iter().zip(group) {
-                let actions = [
-                    (in_use && item.open.is_some()).then_some((WorkspaceAction::Open, open_w)),
-                    (in_use && item.can_promote).then_some((WorkspaceAction::Promote, promote_w)),
-                    (!in_use).then_some((WorkspaceAction::Cleanup, cleanup_w)),
-                ];
-                let control_width = 60.0 + actions.iter().flatten().map(|(_, width)| width + 8.0).sum::<f32>();
-                let control = control_rect(row, control_width);
-                let joined;
-                let title = match item.labels.as_slice() {
-                    [] => &item.id,
-                    [label] => label,
-                    labels => {
-                        joined = labels.join(", ");
-                        &joined
-                    }
-                };
-                let suffix = if item.partial { "+" } else { "" };
-                let noun = match language {
-                    Language::Chinese => "个文件",
-                    Language::English if item.files == 1 => "file",
-                    Language::English => "files",
-                };
-                let detail = format!(
-                    "{count}{suffix} {noun} · {path}",
-                    count = format_count(item.files),
-                    path = shorten_path(&item.path)
-                );
-                draw_workspace_row_text(ui, row, control.left(), title, &detail, palette);
-                let size_rect = Rect::from_min_size(control.min, Vec2::new(60.0, CONTROL_HEIGHT));
-                draw_right_value(ui, size_rect, &format_size(item.bytes), palette);
-                let mut x = size_rect.right() + 8.0;
-                for (action, button_w) in actions.into_iter().flatten() {
-                    let button_rect =
-                        Rect::from_min_size(Pos2::new(x, control.top()), Vec2::new(button_w, CONTROL_HEIGHT));
-                    x += button_w + 8.0;
+            let group: Vec<_> = items
+                .iter()
+                .filter(|item| (item.owners > 0) == in_use)
+                .map(|item| {
+                    let actions = [
+                        (in_use && item.open.is_some()).then_some((WorkspaceAction::Open, open_w)),
+                        (in_use && item.can_promote).then_some((WorkspaceAction::Promote, promote_w)),
+                        (!in_use).then_some((WorkspaceAction::Cleanup, cleanup_w)),
+                    ];
+                    let widths: Vec<_> = std::iter::once(60.0)
+                        .chain(actions.iter().flatten().map(|(_, width)| *width))
+                        .collect();
+                    let title = if item.labels.is_empty() {
+                        item.id.clone()
+                    } else {
+                        item.labels.join(", ")
+                    };
+                    let suffix = if item.partial { "+" } else { "" };
+                    let noun = match language {
+                        Language::Chinese => "个文件",
+                        Language::English if item.files == 1 => "file",
+                        Language::English => "files",
+                    };
+                    let detail = format!(
+                        "{count}{suffix} {noun} · {path}",
+                        count = format_count(item.files),
+                        path = shorten_path(&item.path)
+                    );
+                    (item, title, detail, actions, widths)
+                })
+                .collect();
+            let specs: Vec<_> = group
+                .iter()
+                .map(|(_, title, detail, _, widths)| RowSpec {
+                    title,
+                    desc: Some(detail),
+                    control_width: super::section_actions_width(widths),
+                    extra_height: 0.0,
+                })
+                .collect();
+            let rows = super::draw_measured_rows(ui, width, &specs, palette, measure_workspace_row);
+            for (control, (item, _, _, actions, widths)) in rows.into_iter().zip(&group) {
+                let slots = super::section_action_rects(control, widths, false);
+                draw_right_value(ui, slots[0], &format_size(item.bytes), palette);
+                for ((action, _), &button_rect) in actions.iter().flatten().zip(&slots[1..]) {
                     let (label, kind, salt) = match action {
                         WorkspaceAction::Open => (open_label, ButtonKind::Secondary, "settings-workspace-open"),
                         WorkspaceAction::Promote => {
@@ -2103,6 +2082,7 @@ pub(super) fn draw_workspaces_page(
                     "工作区 ID 不匹配，请完全按原样输入。",
                 ),
                 action: t(language, "Remove workspace", "删除工作区"),
+                rapid_delete: false,
             },
         )
     {
@@ -2147,26 +2127,26 @@ pub(super) fn draw_workspaces_page(
 
 /// Paint a workspace row's label column on one midline: a single-line title and a single-line
 /// (middle-elided where needed) path/size line so long folder paths never wrap to three lines.
-fn draw_workspace_row_text(ui: &Ui, row: Rect, control_left: f32, title: &str, detail: &str, palette: Palette) {
-    let ctx = ui.ctx();
-    let max_w = (control_left - super::ROW_GAP - (row.left() + ROW_PAD_X)).max(40.0);
-    let title_galley = barehand_ui::widgets::truncated_line(
-        ctx,
-        title,
+/// Keep the path to a single line, but reserve the same stacked action row as other settings.
+fn measure_workspace_row(ui: &Ui, width: f32, spec: &RowSpec, palette: Palette) -> super::RowLayout {
+    let max_w = super::row_text_width(width, spec.control_width);
+    let title = widgets::truncated_line(
+        ui.ctx(),
+        spec.title,
         FontId::new(14.0, fonts::named(fonts::SEMIBOLD)),
         palette.ink,
         max_w,
     );
-    let detail_galley =
-        barehand_ui::widgets::truncated_line(ctx, detail, FontId::new(13.0, fonts::regular()), palette.muted, max_w);
-    let content_h = title_galley.size().y + 3.0 + detail_galley.size().y;
-    let top = row.center().y - content_h * 0.5;
-    let x = row.left() + ROW_PAD_X;
-    let painter = ui.painter();
-    let title_h = title_galley.size().y;
-    let title_top = barehand_ui::widgets::text_band_centered_top(&title_galley, top, top + title_h * 0.5).y;
-    painter.galley(Pos2::new(x, title_top), title_galley, Color32::PLACEHOLDER);
-    painter.galley(Pos2::new(x, top + title_h + 3.0), detail_galley, Color32::PLACEHOLDER);
+    let detail = spec.desc.map(|text| {
+        widgets::truncated_line(
+            ui.ctx(),
+            text,
+            FontId::new(13.0, fonts::regular()),
+            palette.muted,
+            max_w,
+        )
+    });
+    super::row_layout(width, spec, title, detail)
 }
 
 #[derive(Clone, Copy)]
@@ -2176,12 +2156,16 @@ enum WorkspaceAction {
     Cleanup,
 }
 
+const RAPID_DELETE_WINDOW: f64 = 0.85;
+
 /// A draft and its error belong to exactly one destructive action and target.
 pub(super) struct IdConfirmation {
     id: String,
     draft: String,
     error: bool,
     focus: bool,
+    rapid_taps: u8,
+    rapid_until: f64,
 }
 
 impl IdConfirmation {
@@ -2191,7 +2175,30 @@ impl IdConfirmation {
             draft: String::new(),
             error: false,
             focus: true,
+            rapid_taps: 0,
+            rapid_until: 0.0,
         }
+    }
+
+    fn rapid_ready(&mut self, now: f64) -> bool {
+        if now >= self.rapid_until {
+            self.rapid_taps = 0;
+            return false;
+        }
+        self.rapid_taps >= 2
+    }
+
+    fn rapid_click(&mut self, now: f64) -> bool {
+        if now >= self.rapid_until {
+            self.rapid_taps = 0;
+        }
+        self.rapid_taps = self.rapid_taps.saturating_add(1);
+        self.rapid_until = now + RAPID_DELETE_WINDOW;
+        if self.rapid_taps >= 3 {
+            self.rapid_taps = 0;
+            return true;
+        }
+        false
     }
 
     fn confirmed(&mut self, submitted: bool) -> bool {
@@ -2208,63 +2215,52 @@ struct Removal<'a> {
     id_label: &'a str,
     mismatch: &'a str,
     action: &'a str,
+    rapid_delete: bool,
 }
 
-/// Reserve the measured fields and footer below the wrapped title and description.
-fn confirmation_card(app: &App, ui: &mut Ui, width: f32, title: &str, desc: &str, body_h: f32) -> (Rect, f32) {
-    let palette = app.palette;
-    let pad = CONFIRMATION_PAD;
-    let inner_w = (width - pad * 2.0).max(20.0);
-    let title = layout_text(
-        ui.ctx(),
-        title,
-        FontId::new(CONFIRMATION_TITLE_FONT, fonts::named(fonts::SEMIBOLD)),
-        palette.ink,
-        inner_w,
-        Some(CONFIRMATION_TITLE_LINE),
-    );
-    let desc = layout_text(
-        ui.ctx(),
-        desc,
-        FontId::new(13.0, fonts::regular()),
-        palette.muted,
-        inner_w,
-        Some(20.15),
-    );
-    let desc_y = pad + title.size().y + 5.0;
-    let fields_y = desc_y + desc.size().y + 14.0;
-    let card_h = fields_y + body_h + pad;
-    let (card, _) = ui.allocate_exact_size(Vec2::new(width, card_h), Sense::hover());
-    let painter = ui.painter();
-    super::super::overlays::paint_panel_shadow(painter, card, 14.0, app.dark, palette.raised);
-    painter.rect_stroke(card, 14.0, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
-    painter.galley(card.min + Vec2::splat(pad), title, Color32::PLACEHOLDER);
-    painter.galley(card.min + Vec2::new(pad, desc_y), desc, Color32::PLACEHOLDER);
-    (card, card.top() + fields_y)
-}
-
-fn confirmation_actions(app: &App, ui: &Ui, card: Rect, id: Id, action: &str, kind: ButtonKind) -> (bool, bool) {
+fn confirmation_actions(
+    app: &App,
+    ui: &Ui,
+    card: Rect,
+    id: Id,
+    action: &str,
+    kind: ButtonKind,
+) -> (bool, egui::Response) {
     let cancel = t(app.cfg.language, "Cancel", "取消");
     let y = card_footer_top(card, CONFIRMATION_PAD, CONTROL_HEIGHT);
-    let rect = |right: f32, label: &str| {
-        let w = button_width(ui, label, None);
-        Rect::from_min_size(Pos2::new(right - w, y), Vec2::new(w, CONTROL_HEIGHT))
-    };
-    let submit = rect(card.right() - CONFIRMATION_PAD, action);
-    let back = rect(submit.left() - 8.0, cancel);
+    let row = Rect::from_min_size(
+        Pos2::new(card.left() + CONFIRMATION_PAD, y),
+        Vec2::new((card.width() - 2.0 * CONFIRMATION_PAD).max(0.0), CONTROL_HEIGHT),
+    );
+    let widths = [button_width(ui, cancel, None), button_width(ui, action, None)];
+    let slots = super::section_action_rects(row, &widths, false);
     (
-        button_at(ui, back, cancel, ButtonKind::Secondary, id.with("cancel"), app.palette),
-        button_at(ui, submit, action, kind, id.with("confirm"), app.palette),
+        button_at(
+            ui,
+            slots[0],
+            cancel,
+            ButtonKind::Secondary,
+            id.with("cancel"),
+            app.palette,
+        ),
+        super::button_response(ui, slots[1], action, kind, id.with("confirm"), app.palette, true),
     )
 }
 
-/// Only a matching, explicitly submitted ID authorizes the caller to start its operation.
+/// Submit the typed ID explicitly, or use the optional pointer shortcut on an empty field.
 /// Keep the draft if starting the operation fails; cancel and dismissal discard it together.
 fn confirm_removal(app: &App, ctx: &Context, state: &mut Option<IdConfirmation>, copy: Removal<'_>) -> bool {
     let Some(form) = state.as_mut() else { return false };
     let width = super::form_width(ctx.content_rect().width(), CONFIRMATION_WIDTH);
     let palette = app.palette;
-    let ((cancel, submit), close) = confirmation_popup(ctx, copy.popup, |ui| {
+    let now = ctx.input(|input| input.time);
+    let rapid_ready = copy.rapid_delete && form.rapid_ready(now);
+    if rapid_ready {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64((form.rapid_until - now).max(0.0)));
+    }
+    let dialog_id = Id::unique((copy.popup, form.id.as_str()));
+    let input_id = dialog_id.with("input");
+    let ((cancel, submit, enter), close) = confirmation_popup(ctx, copy.popup, |ui| {
         let pad = CONFIRMATION_PAD;
         let inner_w = (width - pad * 2.0).max(20.0);
         let id_label = layout_text(
@@ -2305,48 +2301,50 @@ fn confirm_removal(app: &App, ctx: &Context, state: &mut Option<IdConfirmation>,
         y += id_label_h + 4.0;
         painter.galley(Pos2::new(x, y), id, Color32::PLACEHOLDER);
         y += id_h + 10.0;
-        let dialog_id = Id::unique((copy.popup, form.id.as_str()));
-        let input_id = dialog_id.with("input");
         let input_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(inner_w, input_h));
-        if std::mem::take(&mut form.focus) {
-            ui.memory_mut(|memory| memory.request_focus(input_id));
-            // Opening a form reveals its card immediately. Reading travel lives in `motion::travel`
-            // (the log's find/timeline jumps); egui's distance-based scroll clock belongs to no
-            // Barehand surface.
-            barehand_ui::widgets::scroll_to_rect_now(ui, card, egui::Align::Center);
+        // Only the focused field owns Return. Consume it before TextEdit can surrender focus;
+        // validate the resulting draft after this frame's paste/text events have been applied.
+        let enter = !form.focus
+            && ui.memory(|m| m.has_focus(input_id))
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        if text_input_at(ui, input_rect, input_id, &mut form.draft, "", false, palette) {
+            form.rapid_taps = 0;
         }
-        text_input_at(ui, input_rect, input_id, &mut form.draft, "", false, palette);
+        if std::mem::take(&mut form.focus) {
+            // Register the edit first: the click that opened this card was outside the field.
+            ui.memory_mut(|memory| memory.request_focus(input_id));
+            widgets::scroll_to_rect_now(ui, card, egui::Align::Center);
+        }
         y += input_h;
         if let Some(error) = error {
             y += 6.0;
             painter.galley(Pos2::new(x, y), error, Color32::PLACEHOLDER);
         }
-        confirmation_actions(app, ui, card, dialog_id, copy.action, ButtonKind::Danger)
+        let kind = if copy.rapid_delete {
+            ButtonKind::ConfirmDanger(rapid_ready && form.draft.is_empty())
+        } else {
+            ButtonKind::Danger
+        };
+        let (cancel, submit) = confirmation_actions(app, ui, card, dialog_id, copy.action, kind);
+        (cancel, submit, enter)
     });
     if cancel || close {
         *state = None;
         return false;
     }
-    form.confirmed(submit)
-}
-
-/// Right-align the actions, or stack them at full width. Copy stays last even when
-/// the workspace is shared and there is no Move button.
-fn workspace_promote_buttons(width: f32, cancel: f32, move_w: Option<f32>, copy: f32) -> (Rect, Option<Rect>, Rect) {
-    let total = cancel + 8.0 + move_w.map_or(0.0, |w| w + 8.0) + copy;
-    let mut cursor = Pos2::new((width - total).max(0.0), 0.0);
-    let mut next = |w: f32| {
-        let start = cursor;
-        let w = if total > width {
-            cursor.y += CONTROL_HEIGHT + 8.0;
-            width
-        } else {
-            cursor.x += w + 8.0;
-            w
-        };
-        Rect::from_min_size(start, Vec2::new(w, CONTROL_HEIGHT))
-    };
-    (next(cancel), move_w.map(&mut next), next(copy))
+    // The optional three-tap shortcut is pointer-only and never overrides a typed ID.
+    if copy.rapid_delete && !enter && form.draft.is_empty() && submit.clicked_by(egui::PointerButton::Primary) {
+        let confirmed = form.rapid_click(now);
+        ctx.request_repaint();
+        return confirmed;
+    }
+    let submitted = enter || submit.clicked();
+    let confirmed = form.confirmed(submitted);
+    if submitted && !confirmed {
+        form.rapid_taps = 0;
+        ctx.memory_mut(|memory| memory.request_focus(input_id));
+    }
+    confirmed
 }
 
 fn draw_workspace_promote_confirmation(
@@ -2404,16 +2402,14 @@ fn draw_workspace_promote_confirmation(
     let source_h = source.size().y;
     let error_h = error.as_ref().map(|galley| 6.0 + galley.size().y).unwrap_or(0.0);
     let input_h = 36.0;
-    let cancel_label = t(language, "Cancel", "取消");
-    let copy_label = t(language, "Copy", "复制");
-    let move_label = t(language, "Move", "移动");
-    let (cancel_rect, move_rect, copy_rect) = workspace_promote_buttons(
+    let actions = Actions::new(
+        app,
+        ui,
         inner_w,
-        button_width(ui, cancel_label, None),
-        can_move.then(|| button_width(ui, move_label, None)),
-        button_width(ui, copy_label, None),
+        t(language, "Copy", "复制"),
+        can_move.then(|| t(language, "Move", "移动")),
     );
-    let footer_h = copy_rect.bottom();
+    let footer_h = actions.height();
     let body_h = source_h + 14.0 + input_h + error_h + 14.0 + footer_h;
     let (card, mut y) = confirmation_card(app, ui, width, title, desc, body_h);
     let painter = ui.painter().clone();
@@ -2445,39 +2441,21 @@ fn draw_workspace_promote_confirmation(
         painter.galley(Pos2::new(x, y), galley, Color32::PLACEHOLDER);
     }
     let footer = Vec2::new(x, card_footer_top(card, pad, footer_h));
-    let cancel = button_at(
+    let move_files = match actions.show(
         ui,
-        cancel_rect.translate(footer),
-        cancel_label,
-        ButtonKind::Secondary,
-        Id::unique(("settings-workspace-promote-cancel", item.id.as_str())),
+        Id::unique(("settings-workspace-promote", item.id.as_str())),
+        footer,
         palette,
-    );
-    let move_files = move_rect.is_some_and(|rect| {
-        button_at(
-            ui,
-            rect.translate(footer),
-            move_label,
-            ButtonKind::Danger,
-            Id::unique(("settings-workspace-promote-move", item.id.as_str())),
-            palette,
-        )
-    });
-    let copy = button_at(
-        ui,
-        copy_rect.translate(footer),
-        copy_label,
-        ButtonKind::Primary,
-        Id::unique(("settings-workspace-promote-copy", item.id.as_str())),
-        palette,
-    );
-    if cancel {
-        state.clear_workspace_promote();
-        return;
-    }
-    if !copy && !move_files {
-        return;
-    }
+        true,
+    ) {
+        Some(Choice::Cancel) => {
+            state.clear_workspace_promote();
+            return;
+        }
+        Some(Choice::Danger) => true,
+        Some(Choice::Primary) => false,
+        None => return,
+    };
     if state.workspace_destination.trim().is_empty() {
         state.workspace_promote_error = Some(
             t(
@@ -2766,7 +2744,8 @@ pub(super) fn draw_trash_page(app: &mut App, ui: &mut Ui, state: &mut SettingsSt
     let delete_label = t(language, "Delete for good", "永久删除");
     let restore_w = button_width(ui, restore_label, None);
     let delete_w = button_width(ui, delete_label, None);
-    let control_w = restore_w + 8.0 + delete_w;
+    let widths = [restore_w, delete_w];
+    let control_w = super::section_actions_width(&widths);
     let specs: Vec<RowSpec> = items
         .iter()
         .map(|item| RowSpec {
@@ -2778,11 +2757,8 @@ pub(super) fn draw_trash_page(app: &mut App, ui: &mut Ui, state: &mut SettingsSt
         .collect();
     let mut restore: Option<String> = None;
     for (control, item) in draw_rows(ui, width, &specs, palette).into_iter().zip(items.iter()) {
-        let restore_rect = Rect::from_min_size(control.min, Vec2::new(restore_w, CONTROL_HEIGHT));
-        let delete_rect = Rect::from_min_size(
-            Pos2::new(control.right() - delete_w, control.top()),
-            Vec2::new(delete_w, CONTROL_HEIGHT),
-        );
+        let slots = super::section_action_rects(control, &widths, false);
+        let (restore_rect, delete_rect) = (slots[0], slots[1]);
         if button_at(
             ui,
             restore_rect,
@@ -2804,19 +2780,23 @@ pub(super) fn draw_trash_page(app: &mut App, ui: &mut Ui, state: &mut SettingsSt
         }
     }
     if let Some(id) = restore {
-        if app.store.restore(&id).is_ok() {
-            app.reload_session(&id);
-            app.notify(t(language, "Conversation restored", "对话已恢复"), 3.0, Some("check"));
-            state.trash_confirm = None;
-            app.storage.invalidate();
-        } else {
-            app.notify(
-                t(language, "That conversation could not be restored", "该对话无法恢复"),
-                3.0,
-                None,
-            );
+        let store = app.store.clone();
+        match app.storage.start(ui.ctx(), None, move || {
+            store
+                .restore(&id)
+                .map(|meta| Change::Restored(Box::new(meta)))
+                .map_err(|error| {
+                    super::super::detail_text(
+                        language,
+                        "The conversation could not be restored",
+                        "无法恢复此对话",
+                        &error,
+                    )
+                })
+        }) {
+            Ok(()) => state.trash_confirm = None,
+            Err(error) => app.notice_with("The conversation could not be restored", "无法恢复此对话", error),
         }
-        return;
     }
     if let Some(form) = &state.trash_confirm
         && let Some(item) = items.iter().find(|item| item.id == form.id)
@@ -2840,6 +2820,7 @@ pub(super) fn draw_trash_page(app: &mut App, ui: &mut Ui, state: &mut SettingsSt
                     "对话 ID 不匹配，请完全按原样输入。",
                 ),
                 action: delete_label,
+                rapid_delete: true,
             },
         ) {
             let id = item.id.clone();
@@ -3165,7 +3146,11 @@ pub(super) fn draw_about_page(app: &mut App, ui: &mut Ui, width: f32, palette: P
     ) {
         let report = diagnostics_report(app);
         ui.ctx().copy_text(report);
-        app.notify(t(language, "Diagnostics copied", "诊断信息已复制"), 2.0, Some("check"));
+        app.notify(
+            t(language, "Diagnostics copied", "诊断信息已复制"),
+            2.0,
+            Some(ToastMark::Success),
+        );
     }
 }
 
@@ -3477,6 +3462,18 @@ mod tests {
         assert!(!form.confirmed(false));
         assert!(!form.error);
         assert!(form.confirmed(true));
+    }
+
+    #[test]
+    fn rapid_trash_delete_arms_on_two_taps_and_expires() {
+        let mut form = IdConfirmation::new("s_123");
+        assert!(!form.rapid_click(10.0));
+        assert!(!form.rapid_ready(10.2));
+        assert!(!form.rapid_click(10.2));
+        assert!(form.rapid_ready(10.3));
+        assert!(form.rapid_click(10.4));
+        assert!(!form.rapid_ready(11.3));
+        assert!(!form.rapid_click(11.3));
     }
 
     #[test]
@@ -4090,18 +4087,18 @@ mod tests {
             output.drop_without_applying_deltas();
             cursor
         };
-        for action in ["cancel", "move", "copy"] {
+        for action in [Choice::Cancel, Choice::Danger, Choice::Primary] {
             for _ in 0..3 {
                 frame(&mut state, vec![]);
             }
-            let id = Id::unique((format!("settings-workspace-promote-{action}"), item.id.as_str()));
+            let id = Id::unique(("settings-workspace-promote", item.id.as_str())).with(action);
             let pos = ctx.read_response(id).unwrap().rect.center();
             assert_eq!(
                 frame(&mut state, vec![egui::Event::PointerMoved(pos)]),
                 egui::CursorIcon::PointingHand,
-                "{action}"
+                "{action:?}"
             );
-            if action != "cancel" {
+            if action != Choice::Cancel {
                 frame(&mut state, click_at(pos));
                 assert!(state.workspace_promote_error.take().is_some());
             }
@@ -4157,25 +4154,6 @@ mod tests {
         }
         drop(app);
         let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn workspace_promote_footer_fits_narrow_cards_and_omits_move_when_shared() {
-        for width in [96.0, 520.0] {
-            for move_w in [None, Some(64.0)] {
-                let (cancel, move_rect, copy) = workspace_promote_buttons(width, 70.0, move_w, 60.0);
-                assert_eq!(move_rect.is_some(), move_w.is_some());
-                assert_eq!(copy.right(), width);
-                assert_eq!(copy.top() > cancel.top(), width == 96.0);
-                let mut previous = cancel;
-                assert!(cancel.left() >= 0.0);
-                for rect in move_rect.into_iter().chain([copy]) {
-                    assert!(rect.left() >= 0.0 && rect.right() <= width);
-                    assert!(!previous.intersects(rect));
-                    previous = rect;
-                }
-            }
-        }
     }
 
     #[test]

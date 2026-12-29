@@ -269,6 +269,9 @@ impl Shell {
                     maximized,
                 );
             }
+            // Close is committed and the normal restore geometry is captured. Dismiss the
+            // native window before draining writers; they must finish in order on shutdown.
+            window.set_visible(false);
             app.shutdown();
         }
         event_loop.exit();
@@ -838,6 +841,15 @@ impl ApplicationHandler<UserEvent> for Shell {
             WindowEvent::Focused(false) | WindowEvent::Ime(winit::event::Ime::Disabled)
         ) {
             self.ime_composing = false;
+        }
+        // Windows may still translate Win+Space to a space. The system owns this
+        // shortcut, and egui's non-macOS modifiers do not carry the Windows key.
+        if let WindowEvent::KeyboardInput { event: key, .. } = &event
+            && key.state == ElementState::Pressed
+            && self.modifiers.super_key()
+            && key.physical_key == PhysicalKey::Code(KeyCode::Space)
+        {
+            return;
         }
         let mut terminal_control = false;
         if let WindowEvent::KeyboardInput {

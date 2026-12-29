@@ -37,6 +37,40 @@ where
     Ok(T::deserialize(value).unwrap_or_default())
 }
 
+/// How to handle a reminder after a stretch of silent tool calls.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProgressUpdates {
+    Off,
+    InjectOnly,
+    #[default]
+    On,
+}
+
+/// Which user messages can trigger a short background naming request.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum AutoTitles {
+    Off,
+    #[default]
+    FirstMessage,
+    PerMessage,
+}
+
+// Both settings were switches. Their old enabled behavior is the default mode.
+fn de_conversation_mode<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let value = match Value::deserialize(deserializer)? {
+        Value::Bool(true) => return Ok(T::default()),
+        Value::Bool(false) => Value::String("off".into()),
+        value => value,
+    };
+    Ok(T::deserialize(value).unwrap_or_default())
+}
+
 /// Power behavior while tasks are running and the user is away.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -656,11 +690,10 @@ pub struct Config {
     /// Prompt sent by Ctrl+Enter when the composer is empty and the Side Chat lane is idle.
     /// `None` uses the built-in memory-consolidation ("dreaming") pass; an empty string disables it.
     pub side_chat_default_prompt: Option<String>,
-    /// Give a conversation a short generated name after its first reply unless it was renamed.
-    #[serde(default = "default_auto_titles")]
-    pub auto_titles: bool,
-    /// Ask the model for brief progress updates before tools and at key findings.
-    pub progress_updates: bool,
+    #[serde(deserialize_with = "de_conversation_mode")]
+    pub auto_titles: AutoTitles,
+    #[serde(deserialize_with = "de_conversation_mode")]
+    pub progress_updates: ProgressUpdates,
     /// Send a background notification when a turn finishes while the window is unfocused.
     pub notify_on_finish: bool,
     /// Remember the last folder chosen for a new conversation.
@@ -703,8 +736,8 @@ impl Default for Config {
             window: WindowState::default(),
             last_session: None,
             side_chat_default_prompt: None,
-            auto_titles: true,
-            progress_updates: true,
+            auto_titles: AutoTitles::default(),
+            progress_updates: ProgressUpdates::default(),
             notify_on_finish: true,
             last_folder: None,
             mcp_servers: BTreeMap::new(),
@@ -712,10 +745,6 @@ impl Default for Config {
             shell_environment_policy: None,
         }
     }
-}
-
-fn default_auto_titles() -> bool {
-    true
 }
 
 /// Smallest and largest row counts a sidebar recent list accepts (upstream `web_sidebar_limits`).
@@ -888,7 +917,8 @@ mod tests {
         assert_eq!(c.headless_max_instances, 8);
         assert!(c.shortcuts.is_empty());
         assert_eq!(c.window.sidebar_width, 264.0);
-        assert!(c.auto_titles);
+        assert_eq!(c.auto_titles, AutoTitles::FirstMessage);
+        assert_eq!(c.progress_updates, ProgressUpdates::On);
         assert!(c.notifications.toast && c.notifications.taskbar_flash);
         assert_eq!(c.request_max_retries, 4);
         assert_eq!(c.stream_max_retries, 5);
@@ -903,12 +933,37 @@ mod tests {
     fn older_configs_enable_automatic_titles() {
         let c: Config = serde_json::from_str("{}").unwrap();
         assert!(c.shortcuts.is_empty());
-        assert!(c.auto_titles);
+        assert_eq!(c.auto_titles, AutoTitles::FirstMessage);
+        assert_eq!(c.progress_updates, ProgressUpdates::On);
         assert_eq!(c.request_max_retries, 4);
         assert_eq!(c.stream_max_retries, 5);
         assert_eq!(c.stream_idle_timeout_ms, 300_000);
         assert_eq!(c.retry_budget_s, None);
         assert!(c.unbounded_connection_retries);
+    }
+
+    #[test]
+    fn conversation_modes_read_old_switches_and_round_trip_independently() {
+        use serde_json::json;
+        for (old, titles, updates) in [
+            (json!(false), AutoTitles::Off, ProgressUpdates::Off),
+            (json!(true), AutoTitles::FirstMessage, ProgressUpdates::On),
+            (json!("unknown"), AutoTitles::FirstMessage, ProgressUpdates::On),
+        ] {
+            let cfg: Config = serde_json::from_value(json!({"auto_titles": old, "progress_updates": old})).unwrap();
+            assert_eq!((cfg.auto_titles, cfg.progress_updates), (titles, updates));
+        }
+        for titles in [AutoTitles::Off, AutoTitles::FirstMessage, AutoTitles::PerMessage] {
+            for updates in [ProgressUpdates::Off, ProgressUpdates::InjectOnly, ProgressUpdates::On] {
+                let cfg = Config {
+                    auto_titles: titles,
+                    progress_updates: updates,
+                    ..Config::default()
+                };
+                let saved: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+                assert_eq!((saved.auto_titles, saved.progress_updates), (titles, updates));
+            }
+        }
     }
 
     #[test]

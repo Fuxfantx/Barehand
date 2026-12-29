@@ -251,7 +251,7 @@ impl App {
             || self
                 .workers
                 .values()
-                .any(|worker| matches!(worker.unconfirmed, Some(Submitted::Draft(_))));
+                .any(|worker| matches!(worker.unconfirmed, Some(Submitted::Draft(..))));
     }
 
     /// Snapshot the store plus the active composer without copying image bytes.
@@ -279,7 +279,7 @@ impl App {
         // Pending direct input still belongs to this conversation until the agent commits it.
         // Keep it out of the editable draft: the user may already be composing the next message.
         for (key, worker) in &self.workers {
-            if let Some(Submitted::Draft(original)) = &worker.unconfirmed
+            if let Some(Submitted::Draft(original, _)) = &worker.unconfirmed
                 && let Some(mut pending) = store_draft(&original.text, &original.attachments)
             {
                 if let Some(later) = stored.remove(key) {
@@ -355,6 +355,9 @@ impl App {
                     self.notice_l("The profile writer stopped.", "用户数据保存线程已停止。")
                 }
                 Ok(result) => {
+                    if let Some(failed) = result.failed_edits {
+                        self.profile_writes.unconfirmed = failed;
+                    }
                     if let Some(version) = result.version {
                         self.config_version = version;
                     }
@@ -379,11 +382,7 @@ impl App {
                     {
                         self.profile_writes.open = false;
                         match editor {
-                            Ok(path) => {
-                                if let Err(error) = barehand_platform::system::open_path(&path) {
-                                    self.notice(&error);
-                                }
-                            }
+                            Ok(path) => self.open_external(ctx, path, barehand_platform::system::open_path),
                             Err(error) => self.notice_with("Could not open config.json", "无法打开 config.json", error),
                         }
                     }
@@ -395,7 +394,7 @@ impl App {
             && !self.profile_writes.drafts
             && !self.profile_writes.config
             && !self.profile_writes.open
-            && self.profile_writes.derived.is_empty()
+            && self.profile_writes.edits.is_empty()
         {
             return;
         }
@@ -410,8 +409,13 @@ impl App {
         if let Some((_, snapshot)) = &drafts {
             self.profile_writes.drafts_on_disk = !snapshot.is_empty();
         }
-        let derived = (!self.profile_writes.derived.is_empty())
-            .then(|| (self.store.clone(), std::mem::take(&mut self.profile_writes.derived)));
+        // Retry only with another edit or on exit, never on every repaint.
+        let writes = &mut self.profile_writes;
+        let edits = (!writes.edits.is_empty()).then(|| {
+            session_index::merge_older(&mut writes.edits, std::mem::take(&mut writes.unconfirmed));
+            writes.unconfirmed = std::mem::take(&mut writes.edits);
+            (self.store.clone(), writes.unconfirmed.clone())
+        });
         let writer = Worker::spawn(ctx, "barehand-profile", move |_, sender| {
             // Each file is independent. A failed config write must not discard a draft.
             let (version, config, editor) = if let Some((paths, mut version)) = settings {
@@ -423,11 +427,15 @@ impl App {
             };
             let ui = ui.map_or(Ok(()), |(path, state)| crate::ui_state::save(&path, &state));
             let drafts = drafts.map_or(Ok(()), |(path, stored)| crate::drafts::save(&path, &stored));
-            let derived = derived.map_or(Ok(()), |(store, edits)| session_index::save_derived(&store, edits));
+            let (metadata, failed_edits) = edits.map_or_else(
+                || (Ok(()), None),
+                |(store, mut edits)| (session_index::save_edits(&store, &mut edits), Some(edits)),
+            );
             let _ = sender.send(ProfileResult {
                 version,
                 config,
-                state: ui.and(drafts).and(derived),
+                state: ui.and(drafts).and(metadata),
+                failed_edits,
                 editor,
             });
         });

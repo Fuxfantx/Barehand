@@ -432,8 +432,11 @@ fn visit_item_fields(item: &ConvItem, language: Language, mut visit: impl FnMut(
     match item {
         ConvItem::User { text, .. }
         | ConvItem::Steer { text, .. }
-        | ConvItem::Reasoning { text, .. }
+        | ConvItem::Reasoning { text, phases: None, .. }
         | ConvItem::Note { text, .. } => visit(text),
+        ConvItem::Reasoning {
+            text, phases: Some(_), ..
+        } => visit(&markdown::SummaryText::parse(text).text),
         // One field per Markdown block: each is its own galley, so a phrase may cross inline
         // styling inside a block and never two blocks.
         ConvItem::Assistant { text, .. } => markdown::visit_searchable(text, visit),
@@ -471,7 +474,7 @@ pub(super) struct ToolSearchFields<'a> {
 
 pub(super) fn tool_search_fields<'a>(name: &'a str, args: &'a Value, raw_output: &'a str) -> ToolSearchFields<'a> {
     let command = args.get("command").and_then(Value::as_str);
-    let description = tool_header_description(args);
+    let description = tool_header_description(name, args);
     let command_body = if description.is_some() {
         command.map(|text| text.trim_end_matches(['\r', '\n']))
     } else {

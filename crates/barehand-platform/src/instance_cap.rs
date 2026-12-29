@@ -59,7 +59,8 @@ pub struct DelegateProgress {
     pub phase: DelegatePhase,
     pub tool_description: String,
     pub retry: u32,
-    pub retry_delay_ms: u64,
+    /// Unix milliseconds; monotonic clocks cannot be shared across processes.
+    pub retry_at_ms: u64,
 }
 
 impl DelegateProgress {

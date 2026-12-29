@@ -241,7 +241,38 @@ pub enum Restore {
     },
 }
 
+/// File counts for an applied restore. Conflicts may overlap merged and untouched files.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub restored: usize,
+    pub merged: usize,
+    pub removed: usize,
+    pub conflicts: usize,
+    pub untouched: usize,
+}
+
 impl Restore {
+    /// Blocked operations have no receipt, even if a preview listed conflicts.
+    pub fn counts(&self) -> std::result::Result<Counts, &Blocked> {
+        if let Self::Blocked { reason } = self {
+            return Err(reason);
+        }
+        let mut counts = Counts {
+            conflicts: self.conflicts().len(),
+            untouched: self.kept().len(),
+            ..Counts::default()
+        };
+        for change in self.changes() {
+            match change.how {
+                How::Restored => counts.restored += 1,
+                How::Merged => counts.merged += 1,
+                How::Removed => counts.removed += 1,
+                How::Kept => {}
+            }
+        }
+        Ok(counts)
+    }
+
     /// Where the replaced bytes are, if anything was replaced.
     #[must_use]
     pub fn backup(&self) -> Option<&SnapshotId> {
@@ -287,23 +318,17 @@ impl Restore {
     /// One line for the transcript and the journal.
     #[must_use]
     pub fn summary(&self) -> String {
-        match self {
-            Self::Blocked { reason } => reason.message(),
-            other => {
-                let (mut wrote, mut merged, mut removed) = (0usize, 0usize, 0usize);
-                for c in other.changes() {
-                    match c.how {
-                        How::Restored => wrote += 1,
-                        How::Merged => merged += 1,
-                        How::Removed => removed += 1,
-                        How::Kept => {}
-                    }
-                }
+        match self.counts() {
+            Err(reason) => reason.message(),
+            Ok(Counts {
+                restored,
+                merged,
+                removed,
+                conflicts,
+                untouched,
+            }) => {
                 format!(
-                    "restored {wrote} file(s), merged {merged}, removed {removed}, {} conflict(s), {} \
-                     untouched",
-                    other.conflicts().len(),
-                    other.kept().len()
+                    "restored {restored} file(s), merged {merged}, removed {removed}, {conflicts} conflict(s), {untouched} untouched"
                 )
             }
         }
@@ -1068,7 +1093,7 @@ fn remove_file(work: &Path, path: &str) -> Result<()> {
 /// Write merged bytes, temp + fsync + rename in the target's own directory.
 fn write_file(work: &Path, path: &str, bytes: &[u8]) -> Result<()> {
     let full = work.join(path);
-    crate::atomic::write(&full, |file| file.write_all(bytes))
+    barehand_core::paths::atomic_write_with(&full, |file| file.write_all(bytes))
         .map_err(|e| Error::io(format!("replace {}", full.display()), &e))
 }
 

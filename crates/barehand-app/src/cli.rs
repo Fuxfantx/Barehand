@@ -295,8 +295,7 @@ fn parse_acp(args: &[String], language: Language) -> CliAction {
 /// The text is assembled as one String buffer: every section, column and wrap appends into it
 /// instead of returning its own temporary string.
 pub fn help_text(connections: &[ResolvedConnection], config_path: &Path, language: Language) -> String {
-    let mut out = String::new();
-    out.push_str("Barehand\n\n");
+    let mut out = String::from(concat!("Barehand v", env!("CARGO_PKG_VERSION"), "\n\n"));
     out.push_str(t(language, "Usage:\n", "用法：\n"));
     out.push_str("  barehand\n");
     out.push_str("  barehand -d <TRANSCRIPT> [-i <ID>] [-m <CONNECTION>/<MODEL>] [-e <LEVEL>]\n");
@@ -974,6 +973,10 @@ mod tests {
     }
     #[test]
     fn the_help_text_documents_the_usage_and_notes() {
+        for language in [Language::English, Language::Chinese] {
+            let help = help_text(&[], Path::new("config.json"), language);
+            assert!(help.starts_with(concat!("Barehand v", env!("CARGO_PKG_VERSION"), "\n\n")));
+        }
         let english = help_text(&[], Path::new("config.json"), Language::English);
         for expected in [
             "  barehand\n",

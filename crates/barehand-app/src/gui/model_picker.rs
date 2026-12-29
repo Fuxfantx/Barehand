@@ -3,11 +3,13 @@
 
 use std::collections::BTreeMap;
 
+use crate::gui::i18n::t;
+use barehand_core::config::Language;
 use barehand_ui::fonts;
 use barehand_ui::icons::{GlyphStyle, IconCache};
 use barehand_ui::theme::Palette;
 use barehand_ui::widgets::{SegFit, SegMetrics, SegOption, layout_text, line, paint_segmented, truncated_line};
-use barehand_ui::widgets::{paint_galley_midline_centered, paint_weighted_label};
+use barehand_ui::widgets::{paint_label, paint_weighted_label};
 use barehand_ui::{motion, theme, widgets};
 use egui::{Color32, CursorIcon, FontId, Id, Key, Pos2, Rect, ScrollArea, Sense, Ui, Vec2};
 
@@ -101,7 +103,11 @@ fn mark_word_matches(word: &str, needle: &str) -> bool {
 /// Side inset of the picker's text: the search field, the list rows, the group headings, the
 /// "Reasoning effort" label and its control all share this one.
 const PICKER_INSET: f32 = 10.0;
-const HEADINGS: [&str; 3] = ["Favorites", "Recent", "All models"];
+const HEADINGS: [(&str, &str); 3] = [
+    ("Favorites", "收藏"),
+    ("Recent", "最近使用"),
+    ("All models", "所有模型"),
+];
 const ROW_HEIGHT: f32 = 30.0;
 const HEADING_HEIGHT: f32 = 26.0;
 
@@ -143,7 +149,7 @@ fn group_and_order(
 #[derive(Clone, Copy, Default)]
 struct ListLayout {
     // List-local coordinates, independent of scrolling and the popup's bottom anchor.
-    headings: [(f32, f32); 3], // top, visibility
+    headings: [(f32, f32); HEADINGS.len()], // top, visibility
     height: f32,
 }
 
@@ -307,6 +313,7 @@ pub enum PickerChoice {
 
 /// Effective selection and provider catalogue for one open menu.
 pub(super) struct Menu<'a> {
+    pub language: Language,
     pub models: &'a [PickerModel],
     pub favorites: &'a BTreeMap<String, Vec<String>>,
     pub recent: &'a BTreeMap<String, Vec<String>>,
@@ -329,6 +336,7 @@ pub(super) fn show(
     let mut bounds = ui.available_rect_before_wrap();
     bounds.max.x = bounds.min.x + bounds.width().min((screen.width() - 28.0).max(0.0));
     let Menu {
+        language,
         models,
         favorites,
         recent,
@@ -367,7 +375,7 @@ pub(super) fn show(
             if *focus_search && ui.is_enabled() {
                 ui.memory_mut(|memory| memory.request_focus(search_id));
             }
-            let search_response = widgets::picker_search(ui, search, search_id, "Search models", palette);
+            let search_response = widgets::picker_search(ui, search, search_id, t(language, "Search models", "搜索模型"), palette);
             if *focus_search && ui.is_enabled() {
                 search_response.request_focus();
             }
@@ -375,26 +383,23 @@ pub(super) fn show(
 
             let typed = search.trim();
             filter.refresh(typed, models, favorites, recent);
-            let t = filter
+            let progress = filter
                 .reorder
                 .as_ref()
                 .map_or(1.0, |r| r.progress(ui.input(|i| i.time)));
-            if t >= 1.0 || !motion::enabled(ui.ctx()) {
+            if progress >= 1.0 || !motion::enabled(ui.ctx()) {
                 filter.reorder = None;
             } else {
                 ui.ctx().request_repaint();
             }
             let transition = filter.reorder.as_ref();
-            let layout = transition.map_or(filter.layout, |r| r.layout.between(filter.layout, t));
+            let layout = transition.map_or(filter.layout, |r| r.layout.between(filter.layout, progress));
             let visible = &filter.rows;
             let custom = !typed.is_empty() && visible.is_empty();
             let selection_id = ui.scope_id().with("selection");
             let frame = ui.ctx().cumulative_frame_nr();
             let previous = ui.ctx().data(|data| data.get_temp::<(u64, usize, usize)>(selection_id));
             let first_frame = previous.is_none_or(|(last, ..)| frame > last.saturating_add(1) || frame < last);
-            // An unlisted model id cannot be used straight from here: an unsaved id resolves to a model
-            // entry with no context window, and every send then fails. The row explains where to add it;
-            // nothing is selectable or confirmable while it shows.
             let count = visible.len();
             let mut selected = if first_frame {
                 visible
@@ -436,7 +441,7 @@ pub(super) fn show(
             if visible.is_empty() && !custom {
                 let galley = layout_text(
                     ui.ctx(),
-                    "No models available.",
+                    t(language, "No models available.", "暂无可用模型。"),
                     FontId::new(13.0, fonts::regular()),
                     palette.muted,
                     (ui.available_width() - 20.0).max(20.0),
@@ -460,13 +465,11 @@ pub(super) fn show(
                         ui.spacing_mut().item_spacing.y = 0.0;
                         if custom {
                             let (_, row) = ui.allocate_space(Vec2::new(ui.available_width(), HEADING_HEIGHT));
-                            heading(ui, row, "Not in this provider's catalogue", palette.faint);
-                            // The id is shown but not offered: a picker choice that is not a saved model
-                            // has no context window, so every send would be refused after the pick.
-                            let text = format!(
-                                "“{typed}” is not listed by this connection. Add it under Settings → Models \
-                         and give it a context window first."
-                            );
+                            heading(ui, row, t(language, "Not in this provider's catalogue", "模型列表中没有匹配项"), palette.faint);
+                            let text = match language {
+                                Language::English => format!("“{typed}” is not listed by this connection. Add it under Settings → Models and give it a context window first."),
+                                Language::Chinese => format!("未找到“{typed}”。请先在设置 → 模型中添加该模型，并指定上下文窗口大小。"),
+                            };
                             let galley = layout_text(
                                 ui.ctx(),
                                 &text,
@@ -502,9 +505,9 @@ pub(super) fn show(
                             if !clip.is_positive() {
                                 return;
                             }
-                            for (title, (y, alpha)) in HEADINGS.into_iter().zip(layout.headings) {
+                            for ((en, zh), (y, alpha)) in HEADINGS.into_iter().zip(layout.headings) {
                                 if alpha > 0.0 {
-                                    heading(ui, band(y, HEADING_HEIGHT), title, palette.faint.gamma_multiply(alpha));
+                                    heading(ui, band(y, HEADING_HEIGHT), t(language, en, zh), palette.faint.gamma_multiply(alpha));
                                 }
                             }
                             // A star can cross the entire list. Paint it last, over a solid plate,
@@ -524,7 +527,7 @@ pub(super) fn show(
                                     group, index, from_y, ..
                                 } = visible[position];
                                 let y = target(position);
-                                let row = band(transition.map_or(y, |_| egui::lerp(from_y..=y, t)), ROW_HEIGHT);
+                                let row = band(transition.map_or(y, |_| egui::lerp(from_y..=y, progress)), ROW_HEIGHT);
                                 if !row.intersects(clip) {
                                     continue;
                                 }
@@ -556,11 +559,21 @@ pub(super) fn show(
                                 );
                                 paint_model(ui, row, star.rect.left() - 8.0, model, icons, palette, is_current);
                                 paint_star(ui, &response, &star, icons, palette, is_current, is_favorite);
+                                response.widget_info(|| egui::WidgetInfo::selected(
+                                    egui::Role::ListBoxOption, response.enabled(), is_current, model.display_name(),
+                                ));
+                                let action = if is_favorite {
+                                    t(language, "Remove from favorites", "取消收藏")
+                                } else {
+                                    t(language, "Add to favorites", "收藏模型")
+                                };
+                                star.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, star.enabled(), action));
                                 if star.clicked() {
                                     chosen = Some(PickerChoice::ToggleFavorite(index));
                                 } else if response.clicked() {
                                     chosen = Some(PickerChoice::Model(index));
                                 }
+                                star.on_hover_text(action);
                                 response.on_hover_cursor(CursorIcon::PointingHand);
                             }
                         }
@@ -570,22 +583,8 @@ pub(super) fn show(
             ui.add_space(4.0);
             let (separator, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
             ui.painter().rect_filled(separator, 0.0, palette.hair);
-            ui.add_space(6.0);
-            let label_galley = truncated_line(
-                ui.ctx(),
-                "Reasoning effort",
-                FontId::new(12.0, fonts::regular()),
-                palette.muted,
-                ui.available_width() - 2.0 * PICKER_INSET,
-            );
-            let label_height = label_galley.size().y;
-            let (label, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), label_height), Sense::hover());
-            ui.painter().galley(
-                Pos2::new(label.left() + PICKER_INSET, label.top()),
-                label_galley,
-                Color32::PLACEHOLDER,
-            );
-            ui.add_space(6.0);
+            let (label, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), HEADING_HEIGHT), Sense::hover());
+            heading(ui, label, t(language, "Reasoning effort", "推理强度"), palette.faint);
             if offered_efforts.is_empty() {
                 let (slot, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::hover());
                 // Same side inset as the search field and the list text, and a capsule like the effort
@@ -595,29 +594,25 @@ pub(super) fn show(
                 paint_weighted_label(
                     ui.painter(),
                     track.shrink2(Vec2::new(PICKER_INSET, 0.0)),
-                    "Set by the model",
+                    t(language, "Set by the model", "由模型决定"),
                     12.0,
                     egui::Align::Min,
                     palette.muted,
                     0.0,
                 );
             } else {
-                // The exact Settings segmented pill: shared track, sliding inner plate, optical baseline
-                // and cubic-bezier selection motion. This block is the picker's one full-width control:
-                // the segments share the whole selector width instead of hugging their labels.
                 let metrics = SegMetrics::compact();
-                // Format labels once into owned strings and borrow them for the segmented control.
-                let labels: Vec<String> = offered_efforts
-                    .iter()
-                    .map(|effort| super::effort_label(effort, offered_efforts))
-                    .collect();
-                let options: Vec<SegOption<'_>> = labels
-                    .iter()
-                    .map(|label| SegOption {
-                        label: label.as_str(),
-                        glyph: None,
-                    })
-                    .collect();
+                let mut standard = [SegOption::default(); 9];
+                let mut custom;
+                let options = if let Some(options) = standard.get_mut(..offered_efforts.len()) {
+                    options
+                } else {
+                    custom = vec![SegOption::default(); offered_efforts.len()];
+                    &mut custom[..]
+                };
+                for (option, effort) in options.iter_mut().zip(offered_efforts) {
+                    option.label = super::effort_label(effort, offered_efforts);
+                }
                 let selected = current_effort
                     .and_then(|current| offered_efforts.iter().position(|effort| effort == current))
                     .unwrap_or(usize::MAX);
@@ -631,7 +626,7 @@ pub(super) fn show(
                     ui,
                     slot,
                     barehand_ui::widgets::SegControl {
-                        options: &options,
+                        options,
                         selected,
                         metrics,
                         id: "model-effort-seg",
@@ -651,7 +646,7 @@ pub(super) fn show(
                     chosen = Some(PickerChoice::Effort(effort.clone()));
                 }
             }
-            ui.add_space(2.0);
+            ui.add_space(6.0);
             let index = visible.get(selected).map_or(usize::MAX, |row| row.index);
             ui.ctx()
                 .data_mut(|data| data.insert_temp(selection_id, (frame, selected, index)));
@@ -693,7 +688,7 @@ fn paint_model(
             FontId::new(10.5, fonts::named(fonts::SEMIBOLD)),
             palette.muted,
         );
-        widgets::paint_galley_text_band_centered(painter, tile.center().x - galley.size().x * 0.5, axis, galley);
+        paint_label(painter, tile.center().x - galley.size().x * 0.5, axis, galley);
     }
     let name_x = row.left() + 32.0;
     let available = (right - name_x).max(0.0);
@@ -724,7 +719,7 @@ fn paint_model(
             width,
         );
         let source_x = right - source.size().x;
-        paint_galley_midline_centered(painter, source_x, axis, source);
+        paint_label(painter, source_x, axis, source);
         name_right = source_x - 8.0;
         if label.size().x > name_right - name_x {
             label = name(name_right - name_x);
@@ -732,7 +727,7 @@ fn paint_model(
     }
     if name_right > name_x {
         let slot = Rect::from_min_max(Pos2::new(name_x, row.top()), Pos2::new(name_right, row.bottom()));
-        paint_galley_midline_centered(&painter.with_clip_rect(slot), name_x, axis, label);
+        paint_label(&painter.with_clip_rect(slot), name_x, axis, label);
     }
 }
 
@@ -752,10 +747,16 @@ fn paint_star(
     };
     let ink = widgets::paint_button(ui, star.rect, star, widgets::ButtonKind::Quiet, palette);
     let painter = &ui.painter().with_clip_rect(row.rect);
-    let center = star.rect.center();
+    let center = Pos2::new(star.rect.center().x, row.rect.center().y);
     if reveal < 1.0 {
         let check = Rect::from_center_size(center - Vec2::new(0.0, motion::RISE_FROM * reveal), Vec2::splat(14.0));
-        icons.paint_icon_faded(ui.ctx(), painter, "check", check, palette.ok, 1.0 - reveal);
+        icons.paint_optical(
+            ui.ctx(),
+            painter,
+            "check",
+            check,
+            palette.ok.gamma_multiply(1.0 - reveal),
+        );
     }
     if reveal > 0.0 {
         let rect = Rect::from_center_size(
@@ -763,9 +764,15 @@ fn paint_star(
             Vec2::splat(16.0),
         );
         let fill = motion::toggle(ui.ctx(), star.id.with("favorite"), favorite);
-        icons.paint_icon_faded(ui.ctx(), painter, "star", rect, ink, reveal * (1.0 - fill));
+        icons.paint_optical(
+            ui.ctx(),
+            painter,
+            "star",
+            rect,
+            ink.gamma_multiply(reveal * (1.0 - fill)),
+        );
         if fill > 0.0 {
-            icons.paint_styled(
+            icons.paint_styled_optical(
                 ui.ctx(),
                 painter,
                 "star",
@@ -795,6 +802,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn model_and_provider_share_the_mark_and_action_axis() {
+        use crate::test_support::{icon_axis, text_body};
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            for current in [false, true] {
+                let ctx = egui::Context::default();
+                fonts::install(&ctx);
+                ctx.set_pixels_per_point(scale);
+                let row = Rect::from_min_size(Pos2::new(8.0, 10.0), Vec2::new(398.0, 34.0));
+                let frame = ctx.run_ui(Default::default(), |ui| {
+                    let mut icons = IconCache::new();
+                    let model = model_from("provider", "gpt-5", "GPT-5 推理");
+                    let palette = Palette::dark();
+                    let response = ui.interact(row, ui.scope_id().with("row"), Sense::click());
+                    let star = widgets::trailing_action(ui, &response, ui.scope_id().with("star"));
+                    paint_model(ui, row, star.rect.left(), &model, &mut icons, palette, current);
+                    paint_star(ui, &response, &star, &mut icons, palette, current, false);
+                });
+                let atlas = ctx.fonts(|f| f.image());
+                let axes: Vec<_> = frame
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) => Some(text_body(text, &atlas, scale).center().y),
+                        egui::Shape::Mesh(mesh) => Some(icon_axis(mesh, &frame, scale)),
+                        _ => None,
+                    })
+                    .collect();
+                frame.drop_without_applying_deltas();
+                assert_eq!(axes.len(), 4, "{axes:?}");
+                assert!(
+                    axes.iter().all(|y| (y - row.center().y * scale).abs() <= 0.51),
+                    "{scale}x: {axes:?}"
+                );
+            }
+        }
+    }
+
     fn key(key: Key) -> egui::Event {
         egui::Event::Key {
             key,
@@ -807,62 +852,76 @@ mod tests {
 
     #[test]
     fn persistent_uses_half_an_equal_share_and_long_effort_labels_fit() {
-        for dpi in [1.0, 1.25, 1.5, 2.0] {
+        for dpi in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25] {
             let ctx = egui::Context::default();
             barehand_ui::install(&ctx, false);
             ctx.set_pixels_per_point(dpi);
             motion::set_enabled(&ctx, false);
             let mut icons = IconCache::new();
-            let mut efforts: Vec<String> = ["low", "medium", "high", "xhigh", "max", "persistent"]
-                .map(String::from)
-                .into();
-            for selected in ["medium", "minimal", "none"] {
-                if selected != "medium" {
-                    efforts.insert(0, selected.into());
-                }
-                let mut cols = Vec::new();
-                let output = ctx.run_ui(Default::default(), |ui| {
-                    // 340 pt popup minus the frame's 6 pt inset and 1 pt border on both sides.
-                    ui.set_width(326.0);
-                    show(
-                        ui,
-                        Palette::light(),
-                        &mut icons,
-                        Menu {
-                            models: &[],
-                            favorites: &BTreeMap::new(),
-                            recent: &BTreeMap::new(),
-                            filter: &mut Filter::default(),
-                            current: None,
-                            offered_efforts: &efforts,
-                            current_effort: Some(selected),
-                        },
-                        &mut String::new(),
-                        &mut false,
-                        120.0,
-                    );
-                    cols = (0..efforts.len())
-                        .map(|i| {
-                            ctx.read_response(Id::unique("model-effort-seg").with(("seg", i)))
-                                .unwrap()
-                                .rect
-                        })
-                        .collect();
-                });
-                let equal = cols.iter().map(Rect::width).sum::<f32>() / cols.len() as f32;
-                assert!((cols.last().unwrap().width() - equal * 0.5).abs() < 0.01);
-                for effort in &efforts {
-                    let label = super::super::effort_label(effort, &efforts);
-                    assert!(
-                        output
+            let ladder = [
+                "none",
+                "minimal",
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+                "ultra",
+                "persistent",
+            ]
+            .map(String::from);
+            for efforts in [&ladder[2..], &ladder[1..], &ladder[..8], &ladder[..]] {
+                for selected in efforts {
+                    let mut cols = Vec::new();
+                    let mut output = ctx.run_ui(Default::default(), |ui| {
+                        // 340 pt popup minus the frame's 6 pt inset and 1 pt border on both sides.
+                        ui.set_width(326.0);
+                        show(
+                            ui,
+                            Palette::light(),
+                            &mut icons,
+                            Menu {
+                                language: Language::English,
+                                models: &[],
+                                favorites: &BTreeMap::new(),
+                                recent: &BTreeMap::new(),
+                                filter: &mut Filter::default(),
+                                current: None,
+                                offered_efforts: efforts,
+                                current_effort: Some(selected),
+                            },
+                            &mut String::new(),
+                            &mut false,
+                            120.0,
+                        );
+                        cols = (0..efforts.len())
+                            .map(|i| {
+                                ctx.read_response(Id::unique("model-effort-seg").with(("seg", i)))
+                                    .unwrap()
+                                    .rect
+                            })
+                            .collect();
+                    });
+                    output.textures_delta.clear();
+                    if efforts.last().unwrap() == "persistent" {
+                        let equal = cols.iter().map(Rect::width).sum::<f32>() / cols.len() as f32;
+                        assert!((cols.last().unwrap().width() - equal * 0.5).abs() < 0.01);
+                    }
+                    for (effort, column) in efforts.iter().zip(&cols) {
+                        let label = super::super::effort_label(effort, efforts);
+                        let text = output
                             .shapes
                             .iter()
-                            .any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
-                        if text.galley.text() == label && !text.galley.elided)),
-                        "{label} at {dpi}x: {cols:?}"
-                    );
+                            .find_map(|shape| match &shape.shape {
+                                egui::Shape::Text(text) if text.galley.text() == label => Some(text),
+                                _ => None,
+                            })
+                            .unwrap();
+                        assert!(!text.galley.elided, "{label}, selected {selected} at {dpi}x: {cols:?}");
+                        assert!(text.pos.x >= column.left() - 0.5 / dpi);
+                        assert!(text.pos.x + text.galley.size().x <= column.right() + 0.5 / dpi);
+                    }
                 }
-                output.drop_without_applying_deltas();
             }
         }
     }
@@ -903,11 +962,23 @@ mod tests {
             output.drop_without_applying_deltas();
             (glyphs, plate)
         };
-        assert_eq!(draw(Pos2::ZERO, true, false), (vec![(center, p.ok)], false));
-        assert_eq!(draw(row.center(), true, true), (vec![(center, p.amber)], false));
-        assert_eq!(draw(center, true, false), (vec![(center, p.ink)], true));
-        assert_eq!(draw(Pos2::ZERO, false, false), (vec![(center, p.muted)], false));
-        assert_eq!(draw(Pos2::ZERO, false, true), (vec![(center, p.amber)], false));
+        for (pointer, current, favorite, expected, hovered) in [
+            (Pos2::ZERO, true, false, p.ok, false),
+            (row.center(), true, true, p.amber, false),
+            (center, true, false, p.ink, true),
+            (Pos2::ZERO, false, false, p.muted, false),
+            (Pos2::ZERO, false, true, p.amber, false),
+        ] {
+            let (glyphs, plate) = draw(pointer, current, favorite);
+            assert_eq!(plate, hovered);
+            let [(bounds, color)] = glyphs.as_slice() else {
+                panic!("expected exactly one icon")
+            };
+            assert_eq!(*color, expected);
+            // The filled star's visible rows are asymmetric by one texel. Its texture
+            // rectangle may move half a pixel, but the hit plate must never move.
+            assert!((bounds.x - center.x).abs() <= 0.51 && (bounds.y - center.y).abs() <= 0.51);
+        }
     }
 
     #[test]
@@ -948,6 +1019,7 @@ mod tests {
                                 Palette::light(),
                                 &mut icons,
                                 Menu {
+                                    language: Language::English,
                                     models: &models,
                                     favorites: &favorites,
                                     recent: &recent,
@@ -1050,6 +1122,7 @@ mod tests {
                         Palette::light(),
                         &mut icons,
                         Menu {
+                            language: Language::English,
                             models: &models,
                             favorites,
                             recent: &recent,
@@ -1120,6 +1193,7 @@ mod tests {
                         Palette::light(),
                         &mut icons,
                         Menu {
+                            language: Language::English,
                             models: &models,
                             favorites: &BTreeMap::new(),
                             recent: &BTreeMap::new(),
@@ -1210,6 +1284,7 @@ mod tests {
                         Palette::light(),
                         &mut icons,
                         Menu {
+                            language: Language::English,
                             models: &models,
                             favorites: &BTreeMap::new(),
                             recent: &BTreeMap::new(),
@@ -1287,6 +1362,7 @@ mod tests {
                         Palette::light(),
                         &mut icons,
                         Menu {
+                            language: Language::English,
                             models: std::slice::from_ref(&model),
                             favorites: &BTreeMap::new(),
                             recent: &BTreeMap::new(),
@@ -1355,6 +1431,7 @@ mod tests {
                         Palette::light(),
                         &mut icons,
                         Menu {
+                            language: Language::English,
                             models: &models,
                             favorites: &BTreeMap::new(),
                             recent: &BTreeMap::new(),

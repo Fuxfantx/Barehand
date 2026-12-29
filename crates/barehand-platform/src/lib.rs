@@ -21,6 +21,7 @@ pub mod file_lock;
 #[cfg(target_os = "windows")]
 pub mod font_file;
 pub mod instance_cap;
+mod office;
 pub mod power;
 pub mod single_instance;
 pub mod system;

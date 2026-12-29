@@ -18,7 +18,7 @@
 //! upgrade or normalization of older transcript shapes. The file is printed with one tab per
 //! indentation level.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -417,16 +417,12 @@ pub fn sync_system_prompt(
     transcript_path: &Path,
     context_size: &str,
     input_type: InputType,
-    progress_updates: bool,
 ) -> bool {
     let path = std::path::absolute(transcript_path)
         .unwrap_or_else(|_| transcript_path.to_path_buf())
         .to_string_lossy()
         .into_owned();
-    let mut desired = expand_prompt_for(&path, context_size, input_type);
-    if progress_updates {
-        desired.push_str("\n\nFor work that takes several steps, give the user brief progress updates in their language before using tools and at meaningful milestones. Focus on findings or blockers, not a narration of routine actions.");
-    }
+    let desired = expand_prompt_for(&path, context_size, input_type);
     // Preserve the first prompt's position. Compact later duplicates in one
     // pass; removing each in turn shifts a long transcript quadratically.
     let mut first = None;
@@ -639,25 +635,38 @@ pub fn function_output_text(item: &Value) -> Option<&str> {
     }
 }
 
+/// Identical retention policy for manual trimming and the context-full retry.
+pub fn trim_context(items: &mut Vec<Value>) -> Option<ContextTrim> {
+    let tools = summarize_old_tool_calls(items, 3);
+    let meters = prune_meter_notes(items);
+    match (tools, meters) {
+        (true, true) => Some(ContextTrim::Both),
+        (true, false) => Some(ContextTrim::Tools),
+        (false, true) => Some(ContextTrim::Meters),
+        (false, false) => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContextTrim {
+    Tools,
+    Meters,
+    Both,
+}
+
 /// Replace older tool-call details in the model transcript, never in the journal or UI. The
 /// latest `keep_groups` tool-call groups stay verbatim; earlier calls keep only
 /// `[summarized] <description>` as their command and `Exit <code>, see journal.jsonl` as their
 /// output. Returns whether the transcript changed.
-pub fn summarize_old_tool_calls(items: &mut [Value], keep_groups: usize) -> bool {
-    let groups = tool_call_groups(items);
-    if groups.len() <= keep_groups {
-        return false;
-    }
-    let protected: BTreeSet<String> = groups[groups.len() - keep_groups..].iter().flatten().cloned().collect();
+fn summarize_old_tool_calls(items: &mut [Value], keep_groups: usize) -> bool {
+    // Work backwards over runs of calls to find a single cutoff. Outputs follow
+    // their batch. Do not group unrelated turns by provider call id:
+    // these can be reused, especially after a model switch or history import.
+    let end = older_tool_prefix(items, keep_groups);
     let mut changed = false;
-    for item in items.iter_mut() {
-        let Some(object) = item.as_object_mut() else {
-            continue;
-        };
-        let Some(call_id) = object.get("call_id").and_then(Value::as_str) else {
-            continue;
-        };
-        if protected.contains(call_id) {
+    for item in &mut items[..end] {
+        let Some(object) = item.as_object_mut() else { continue };
+        if !object.get("call_id").is_some_and(Value::is_string) {
             continue;
         }
         match object.get("type").and_then(Value::as_str) {
@@ -677,7 +686,17 @@ fn meter_note_turn(item: &Value) -> Option<u32> {
     if !is_message(item, "developer") {
         return None;
     }
-    let text = text_of(item);
+    // Canonical developer messages contain one text part. Avoid copying the
+    // full system prompt (potentially megabytes) just to check its prefix.
+    let joined;
+    let text = match item.get("content")? {
+        Value::String(s) => s.as_str(),
+        Value::Array(parts) if parts.len() == 1 => parts[0].get("text")?.as_str()?,
+        _ => {
+            joined = text_of(item);
+            &joined
+        }
+    };
     let rest = text.trim_start().strip_prefix("[Turn ")?;
     let (number, rest) = rest.split_once(']')?;
     if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -689,66 +708,58 @@ fn meter_note_turn(item: &Value) -> Option<u32> {
     number.parse().ok()
 }
 
-/// Remove old per-turn meter notes from a transcript, keeping the latest `keep` by turn number.
-///
-/// The newest meter is the one that describes the transcript's current size; older ones are
-/// redundant once the context window is full. The cutoff falls back to position for repeated turn
-/// numbers so a retried append keeps the later note.
-pub fn prune_meter_notes(items: &mut Vec<Value>, keep: usize) -> bool {
-    let mut meters: Vec<(usize, u32)> = items
-        .iter()
-        .enumerate()
-        .filter_map(|(index, item)| meter_note_turn(item).map(|turn| (index, turn)))
-        .collect();
-    if meters.len() <= keep {
-        return false;
+/// Keep only the highest turn, breaking ties by position. Most documents have
+/// at most one meter; avoid sorting, allocating, or touching the vector then.
+fn prune_meter_notes(items: &mut Vec<Value>) -> bool {
+    let mut newest = None;
+    let mut multiple = false;
+    for (index, item) in items.iter().enumerate() {
+        if let Some(turn) = meter_note_turn(item) {
+            multiple |= newest.is_some();
+            newest = newest.max(Some((turn, index)));
+        }
     }
-    meters.sort_by_key(|&(index, turn)| (turn, index));
-    let remove: BTreeSet<usize> = meters[..meters.len() - keep].iter().map(|&(index, _)| index).collect();
-    let before = items.len();
-    let mut index = 0;
-    items.retain(|_| {
-        let retained = !remove.contains(&index);
-        index += 1;
-        retained
-    });
-    items.len() != before
+    if let Some((_, keep)) = newest.filter(|_| multiple) {
+        let mut index = 0;
+        items.retain(|item| {
+            let retain = index == keep || meter_note_turn(item).is_none();
+            index += 1;
+            retain
+        });
+    }
+    multiple
 }
 
-/// A group is a contiguous run of `function_call` items, one model turn's tool batch.
-fn tool_call_groups(items: &[Value]) -> Vec<Vec<String>> {
-    let mut groups = Vec::new();
-    let mut index = 0;
-    while index < items.len() {
-        let is_call = items[index]
-            .as_object()
-            .and_then(|object| object.get("type"))
-            .and_then(Value::as_str)
-            == Some("function_call");
-        if !is_call {
-            index += 1;
-            continue;
-        }
-        let mut ids = Vec::new();
-        while index < items.len()
-            && items[index]
-                .as_object()
-                .and_then(|object| object.get("type"))
-                .and_then(Value::as_str)
-                == Some("function_call")
-        {
-            if let Some(id) = items[index]
-                .as_object()
-                .and_then(|object| object.get("call_id"))
-                .and_then(Value::as_str)
-            {
-                ids.push(id.to_owned());
-            }
-            index += 1;
-        }
-        groups.push(ids);
+/// One model turn can interleave tool calls with clock, reasoning and commentary items.
+/// Only a batch of client results or a different message separates two such runs.
+fn older_tool_prefix(items: &[Value], keep_recent: usize) -> usize {
+    if keep_recent == 0 {
+        return items.len();
     }
-    groups
+    let mut groups = 0;
+    let mut end = items.len();
+    let mut in_group = false;
+    for (index, item) in items.iter().enumerate().rev() {
+        if item.get("type").and_then(Value::as_str) == Some("function_call") {
+            if !in_group {
+                if groups == keep_recent {
+                    return end;
+                }
+                groups += 1;
+                in_group = true;
+            }
+            end = index;
+        } else if in_group
+            && !matches!(
+                item["type"].as_str(),
+                Some("reasoning_deadline" | "current_time_reminder" | "clock_call" | "clock_call_output" | "reasoning")
+            )
+            && !(item["role"] == "assistant" && item["phase"] == "commentary")
+        {
+            in_group = false;
+        }
+    }
+    0
 }
 
 fn summarize_call(object: &mut serde_json::Map<String, Value>) -> bool {
@@ -799,20 +810,21 @@ fn summarize_output(object: &mut serde_json::Map<String, Value>) -> bool {
     }
 }
 
+/// Only the terminal receipt is authoritative. Shell output may itself begin
+/// with 'Exit ...', or contain old receipts copied from another command.
 fn exit_code_of(output: &str) -> Option<i32> {
-    if let Some(rest) = output.strip_prefix("Exit ") {
-        let rest = rest.trim();
-        let rest = rest.strip_suffix(", see journal.jsonl").unwrap_or(rest);
-        return rest.trim().parse().ok();
+    let output = output.trim_end();
+    let last = output.rsplit('\n').next()?;
+    if let Some(receipt) = last.strip_prefix("[exit ").and_then(|s| s.strip_suffix(']')) {
+        let code = receipt.split_once(',').map_or(receipt, |(code, _)| code);
+        return code.trim().parse().ok();
     }
-    let start = output.rfind("[exit ")? + "[exit ".len();
-    let rest = &output[start..];
-    let end = rest.find([',', ']'])?;
-    let code = rest[..end].trim();
-    if code.eq_ignore_ascii_case("unknown") {
-        return None;
-    }
-    code.parse().ok()
+    let rest = output.strip_prefix("Exit ")?.trim();
+    rest.strip_suffix(", see journal.jsonl")
+        .unwrap_or(rest)
+        .trim()
+        .parse()
+        .ok()
 }
 
 /// Unrounded estimate in quarter tokens. Cached prefixes and appended items must be
@@ -1090,6 +1102,48 @@ mod tests {
     }
 
     #[test]
+    fn reused_provider_ids_do_not_protect_unrelated_older_calls() {
+        let pair = [
+            function_call("0", "shell", r#"{"command":"noop"}"#),
+            function_call_output("0", "text\n[exit 1, 0.1s]"),
+        ];
+        let mut items = [pair.clone(), pair.clone()].concat();
+        assert!(summarize_old_tool_calls(&mut items, 1));
+        assert_eq!(items[1]["output"], "Exit 1, see journal.jsonl");
+        assert_eq!(&items[2..], &pair);
+        assert!(!summarize_old_tool_calls(&mut items, 1));
+    }
+
+    #[test]
+    fn trim_only_trusts_complete_numeric_exit_receipts() {
+        assert_eq!(exit_code_of("Exit 0, cited\n[exit -17, 0.1s]\r\n"), Some(-17));
+        assert_eq!(exit_code_of("Exit 7, see journal.jsonl"), Some(7));
+        assert_eq!(exit_code_of("[exit 0, 0.1s]\nmore text"), None);
+        assert_eq!(exit_code_of("Exit success, see journal.jsonl"), None);
+        assert_eq!(exit_code_of("[exit unknown, 0.0s]"), None);
+    }
+
+    #[test]
+    fn trim_keeps_all_calls_in_the_latest_responses_batch() {
+        let mut items = vec![
+            function_call("early", "shell", "{}"),
+            function_call_output("early", "earlier"),
+            function_call("a", "sleep", "{}"),
+            json!({"type":"clock_call","call_id":"t"}),
+            json!({"type":"clock_call_output","call_id":"t"}),
+            json!({"type":"current_time_reminder"}),
+            json!({"type":"message","role":"assistant","phase":"commentary"}),
+            function_call("b", "shell", "{}"),
+            function_call_output("a", "first"),
+            function_call_output("b", "second"),
+        ];
+        let last = items[2..].to_vec();
+        assert!(summarize_old_tool_calls(&mut items, 1));
+        assert_eq!(&items[2..], last);
+        assert!(items[1]["output"].as_str().unwrap().contains("journal"));
+    }
+
+    #[test]
     fn older_tool_groups_are_summarized_and_the_latest_three_stay_verbatim() {
         let mut items = vec![
             user_message("go", &[]),
@@ -1173,19 +1227,22 @@ mod tests {
     }
 
     fn sync(items: &mut Vec<Value>, context: &str, input_type: InputType) -> bool {
-        sync_system_prompt(items, Path::new(r"C:\x\transcript.json"), context, input_type, false)
+        sync_system_prompt(items, Path::new(r"C:\x\transcript.json"), context, input_type)
     }
 
     #[test]
-    fn progress_is_a_reversible_part_of_the_one_managed_prompt() {
+    fn sync_repairs_legacy_wording_and_removes_the_old_suffix_once() {
         let mut items = Vec::new();
-        let path = Path::new("log");
-        for enabled in [false, true, false] {
-            assert!(sync_system_prompt(&mut items, path, "128K", InputType::Text, enabled));
-            assert_eq!(items.len(), 1);
-            assert_eq!(system_prompt(&items).unwrap().contains("progress updates"), enabled);
-            assert!(!sync_system_prompt(&mut items, path, "128K", InputType::Text, enabled));
-        }
+        sync(&mut items, "128K", InputType::Text);
+        let prompt = system_prompt(&items).unwrap();
+        assert!(prompt.contains("executes your tool calls"));
+        assert!(prompt.ends_with("To finalize, reply with the deliverable and where, without calling a tool."));
+        let legacy = prompt.replace("executes your", "execute your") + "\n\nExtra instructions.";
+        let expected = items.clone();
+        items[0] = system_message(&legacy);
+        assert!(sync(&mut items, "128K", InputType::Text));
+        assert_eq!(items, expected);
+        assert!(!sync(&mut items, "128K", InputType::Text));
     }
 
     #[test]
@@ -1346,8 +1403,8 @@ mod tests {
             developer_note("[Turn 99] unrelated bracketed note"),
             user_message("still here", &[]),
         ];
-        assert!(prune_meter_notes(&mut items, 1));
-        assert!(!prune_meter_notes(&mut items, 1));
+        assert!(prune_meter_notes(&mut items));
+        assert!(!prune_meter_notes(&mut items));
         let meters: Vec<_> = items
             .iter()
             .filter(|item| meter_note_turn(item).is_some())
@@ -1363,7 +1420,7 @@ mod tests {
         );
         assert_eq!(items.iter().filter(|item| is_message(item, "user")).count(), 2);
         let mut no_meters = vec![user_message("hi", &[])];
-        assert!(!prune_meter_notes(&mut no_meters, 1));
+        assert!(!prune_meter_notes(&mut no_meters));
     }
 
     #[test]

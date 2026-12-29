@@ -338,7 +338,7 @@ impl Manifest {
     /// # Errors
     /// [`Error::Io`] on a filesystem failure; the previous manifest is preserved.
     pub fn save(&self, path: &Path) -> Result<()> {
-        crate::atomic::write(path, |file| {
+        barehand_core::paths::atomic_write_with(path, |file| {
             let mut writer = BufWriter::new(file);
             self.write_json(&mut writer)?;
             writer.flush()

@@ -228,7 +228,7 @@ fn trim_one(root: &Path, repo: &Path, git: &Git, owners: &mut Owners) -> io::Res
     }
     // Git's shallow boundary cuts obsolete ancestry without rewriting a single checkpoint
     // id, session manifest or project file. Later commits still use ordinary HEAD reuse.
-    crate::atomic::write(&repo.join("shallow"), |file| {
+    barehand_core::paths::atomic_write_with(&repo.join("shallow"), |file| {
         for oid in &live.commits {
             writeln!(file, "{oid}")?;
         }

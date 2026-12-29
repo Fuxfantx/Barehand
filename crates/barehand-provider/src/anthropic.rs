@@ -44,7 +44,7 @@ impl AnthropicState {
         if data.is_empty() || data == "[DONE]" {
             return Ok(());
         }
-        let value = crate::event_json(crate::ApiStyle::Anthropic, event, data)?;
+        let value = crate::event_json(crate::ApiStyle::Anthropic, event.event.as_deref(), data)?;
         let kind = value
             .get("type")
             .and_then(Value::as_str)
@@ -155,6 +155,7 @@ impl AnthropicState {
         let tools = finish_tools(self.tools);
         let finish = finish_reason(self.stop_reason.as_deref(), !tools.is_empty());
         Ok(Completion {
+            replay: Vec::new(),
             text: self.text,
             reasoning: self.reasoning,
             reasoning_summary: String::new(),
@@ -236,6 +237,7 @@ impl AnthropicState {
         }
         let finish = finish_reason(object.get("stop_reason").and_then(Value::as_str), !tools.is_empty());
         Ok(Completion {
+            replay: Vec::new(),
             text,
             reasoning,
             reasoning_summary: String::new(),
@@ -249,6 +251,7 @@ impl AnthropicState {
 
 fn finish_reason(reason: Option<&str>, has_tools: bool) -> FinishReason {
     match reason {
+        Some(reason) if crate::context_exhausted(reason) => FinishReason::ContextFull,
         Some("tool_use") => FinishReason::ToolCalls,
         Some("max_tokens") => FinishReason::Length,
         Some("refusal") => FinishReason::ContentFilter,
@@ -310,6 +313,14 @@ mod tests {
             data: value.to_string(),
             ..SseEvent::default()
         }
+    }
+
+    #[test]
+    fn context_exhaustion_takes_precedence_over_tool_blocks() {
+        assert_eq!(
+            finish_reason(Some("model_context_window_exceeded"), true),
+            FinishReason::ContextFull
+        );
     }
 
     #[test]

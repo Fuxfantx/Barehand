@@ -73,7 +73,7 @@ struct SearchKey {
 pub(super) struct HistorySearch {
     key: Option<SearchKey>,
     due: Option<Instant>,
-    job: Option<Worker<SearchResult>>,
+    job: Option<Worker<barehand_core::Result<SearchResult>>>,
     previous: Option<SearchResult>,
     pub result: Option<SearchResult>,
     pub error: Option<String>,
@@ -223,8 +223,13 @@ impl HistorySearch {
                     let current = !job.cancelled();
                     self.job = None;
                     if current {
-                        self.result = Some(result);
-                        return true;
+                        match result {
+                            Ok(result) => {
+                                self.result = Some(result);
+                                return true;
+                            }
+                            Err(error) => self.error = Some(error.to_string()),
+                        }
                     }
                 }
                 Err(TryRecvError::Disconnected) => {
@@ -258,21 +263,22 @@ impl HistorySearch {
         };
         let store = store.clone();
         let corpus = Arc::clone(&self.corpus);
-        match Worker::spawn(ctx, "barehand-history-search", move |cancel, tx| {
-            let mut result = previous.unwrap_or_else(|| SearchResult {
-                sessions: store.list_cancellable(cancel),
-                projects: projects
-                    .into_iter()
-                    .take_while(|_| !cancel.is_cancelled())
-                    .filter(|project| std::path::Path::new(&project.path).is_dir())
-                    .collect(),
-                listed_at: Instant::now(),
-                hits: Vec::new(),
-            });
+        match Worker::read(ctx, "barehand-history-search", move |cancel| {
+            let mut result = match previous {
+                Some(result) => result,
+                None => SearchResult {
+                    sessions: store.list_cancellable(cancel)?,
+                    projects: projects
+                        .into_iter()
+                        .take_while(|_| !cancel.is_cancelled())
+                        .filter(|project| std::path::Path::new(&project.path).is_dir())
+                        .collect(),
+                    listed_at: Instant::now(),
+                    hits: Vec::new(),
+                },
+            };
             result.hits = search_sessions_cancellable(&corpus, &store, &result.sessions, &query, cancel);
-            if !cancel.is_cancelled() {
-                let _ = tx.send(result);
-            }
+            Ok(result)
         }) {
             Ok(job) => self.job = Some(job),
             Err(error) => self.error = Some(error.to_string()),
@@ -432,7 +438,7 @@ impl BuildSlotGuard<'_> {
             return find(&entry.texts);
         }
 
-        let mut file = std::fs::File::open(&path).ok()?;
+        let mut file = barehand_core::paths::open_reader(&path).ok()?;
         #[cfg(test)]
         self.corpus.opens.fetch_add(1, Ordering::Relaxed);
         let opened = file
@@ -558,7 +564,6 @@ fn read_search_line(
 
 fn first_match_line(text: &str, query: &str) -> Option<String> {
     const CONTEXT: usize = 12;
-    const SNIPPET: usize = 180;
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
         let lower = if line.is_ascii() && !line.bytes().any(|b| b.is_ascii_uppercase()) {
             Cow::Borrowed(line)
@@ -569,8 +574,9 @@ fn first_match_line(text: &str, query: &str) -> Option<String> {
             continue;
         };
         if line.is_ascii() {
+            let width = 180.max(CONTEXT + query.len());
             let start = offset.saturating_sub(CONTEXT);
-            let end = (start + SNIPPET).min(line.len());
+            let end = (start + width).min(line.len());
             let mut snippet = String::with_capacity(end - start + 6);
             if start > 0 {
                 snippet.push('…');
@@ -592,12 +598,13 @@ fn first_match_line(text: &str, query: &str) -> Option<String> {
             })
             .unwrap_or(0);
         let start = match_char.saturating_sub(CONTEXT);
+        let width = 180.max(CONTEXT + query.chars().count());
         let mut chars = line.chars().skip(start);
         let mut snippet = String::new();
         if start != 0 {
             snippet.push('…');
         }
-        snippet.extend(chars.by_ref().take(SNIPPET));
+        snippet.extend(chars.by_ref().take(width));
         if chars.next().is_some() {
             snippet.push('…');
         }
@@ -661,6 +668,14 @@ mod tests {
 
     #[test]
     fn snippets_include_late_matches_and_preserve_unicode_boundaries() {
+        for needle in ["abc".repeat(100), "大写İ".repeat(100)] {
+            let text = format!("{}{}...", "before ".repeat(50), needle);
+            assert!(
+                first_match_line(&text, &needle.to_lowercase())
+                    .unwrap()
+                    .contains(&needle)
+            );
+        }
         let text = format!("{}İstanbul {}NEEDLE end", "界".repeat(220), "🦀".repeat(50));
         let snippet = first_match_line(&text, "needle").unwrap();
         assert!(snippet.starts_with('…'));
@@ -698,7 +713,7 @@ mod tests {
             assert!(state.job.is_some());
             assert!(state.job.as_ref().unwrap().cancelled());
         }
-        tx.send(SearchResult {
+        tx.send(Ok(SearchResult {
             listed_at: Instant::now(),
             sessions: Vec::new(),
             projects: Vec::new(),
@@ -706,7 +721,7 @@ mod tests {
                 session_id: "stale".into(),
                 line: "a".into(),
             }],
-        })
+        }))
         .unwrap();
         received.recv_timeout(Duration::from_secs(5)).unwrap();
         state.due = Some(Instant::now() + DEBOUNCE);
@@ -721,12 +736,12 @@ mod tests {
         let (sent, received) = mpsc::channel();
         let job = Worker::spawn(&Context::default(), "test-search", move |_, sender| {
             sender
-                .send(SearchResult {
+                .send(Ok(SearchResult {
                     listed_at: Instant::now(),
                     sessions: vec![SessionMeta::default()],
                     projects: Vec::new(),
                     hits: Vec::new(),
-                })
+                }))
                 .unwrap();
             sent.send(()).unwrap();
         })
@@ -781,7 +796,7 @@ mod tests {
         let mut archived = meta.clone();
         archived.archived = true;
         store.save_meta(&archived).unwrap();
-        let sessions = store.list();
+        let sessions = store.list().unwrap();
         assert!(sessions.iter().all(|session| session.archived));
         let hits = search_sessions_in(&store, &sessions, "NEEDLE");
         assert_eq!(hits.len(), 1);
@@ -850,7 +865,7 @@ mod tests {
     }
 
     fn query_corpus(corpus: &SearchCorpus, store: &SessionStore, query: &str) -> Vec<(String, String)> {
-        search_sessions_cancellable(corpus, store, &store.list(), query, &CancelToken::new())
+        search_sessions_cancellable(corpus, store, &store.list().unwrap(), query, &CancelToken::new())
             .into_iter()
             .map(|hit| (hit.session_id, hit.line))
             .collect()
@@ -1105,7 +1120,7 @@ mod tests {
 
         let cancelled = CancelToken::new();
         cancelled.cancel();
-        let hits = search_sessions_cancellable(&corpus, &store, &store.list(), "removeme", &cancelled);
+        let hits = search_sessions_cancellable(&corpus, &store, &store.list().unwrap(), "removeme", &cancelled);
         assert!(hits.is_empty());
         assert_eq!(corpus.opens.load(Ordering::Relaxed), 0);
         assert_eq!(corpus.bytes_read.load(Ordering::Relaxed), 0);
@@ -1177,7 +1192,8 @@ mod tests {
         let huge_meta = store.create(r"C:\work").unwrap();
         let huge_text = format!("{} hugeword", "z".repeat(cost * 4));
         add_user(&store.files(&huge_meta.id).unwrap(), &huge_text);
-        let hits = search_sessions_cancellable(&corpus, &store, &store.list(), "hugeword", &CancelToken::new());
+        let hits =
+            search_sessions_cancellable(&corpus, &store, &store.list().unwrap(), "hugeword", &CancelToken::new());
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].session_id, huge_meta.id);
         assert!(!lock_state(&corpus).entries.contains_key(&huge_meta.id));
@@ -1193,7 +1209,7 @@ mod tests {
             add_user(&store.files(&meta.id).unwrap(), word);
         }
         let corpus = Arc::new(SearchCorpus::default());
-        let sessions = store.list();
+        let sessions = store.list().unwrap();
         let handles: Vec<_> = ["alpha_concurrent", "beta_concurrent", "concurrent"]
             .into_iter()
             .map(|query| {
@@ -1209,7 +1225,7 @@ mod tests {
         counts.sort_unstable();
         assert_eq!(counts, vec![1, 1, 2]);
         assert_eq!(corpus.opens.load(Ordering::Relaxed), 2);
-        assert_eq!(store.list().len(), sessions.len());
+        assert_eq!(store.list().unwrap().len(), sessions.len());
 
         let _ = std::fs::remove_dir_all(root);
     }

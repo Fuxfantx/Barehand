@@ -99,11 +99,16 @@ impl Scroll {
         if !exact.is_finite() {
             return self;
         }
-        let moved = exact as i64;
-        Scroll {
-            top: clamp_scroll(i64::try_from(self.top).unwrap_or(i64::MAX).saturating_add(moved), max),
-            rest: exact.fract(),
-        }
+        let top = clamp_scroll(
+            i64::try_from(self.top).unwrap_or(i64::MAX).saturating_add(exact as i64),
+            max,
+        );
+        let rest = if (top == max && exact > 0.0) || (top == 0 && exact < 0.0) {
+            0.0
+        } else {
+            exact.fract()
+        };
+        Self { top, rest }
     }
 }
 
@@ -327,6 +332,16 @@ mod tests {
         assert_eq!(clamp_scroll(-500, max), 0);
         assert_eq!(clamp_scroll(i64::MIN, max), 0);
         assert_eq!(clamp_scroll(i64::MAX, max), max);
+    }
+
+    #[test]
+    fn overscroll_does_not_accumulate_against_the_next_direction() {
+        for (edge, sign) in [(0, -1.0), (10, 1.0)] {
+            let hit = Scroll::new(edge).tick(sign * 9.0, 10.0, 10);
+            assert_eq!(hit.rest, 0.0);
+            let back = hit.tick(-sign * 10.0, 10.0, 10);
+            assert_eq!(back.top.abs_diff(edge), 1);
+        }
     }
 
     #[test]

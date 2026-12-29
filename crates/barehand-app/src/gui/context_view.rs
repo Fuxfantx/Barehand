@@ -1,10 +1,11 @@
-//! The model's context viewer: the transcript it reads, item by item, for looking at only.
+//! The model's context viewer: the transcript it reads, item by item, with a guarded manual trim.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::TryRecvError;
 
+use barehand_agent::history::read_context;
 use barehand_core::config::Language;
 use barehand_core::transcript;
 use barehand_ui::fonts;
@@ -55,9 +56,22 @@ impl Kind {
 #[derive(Clone, Debug)]
 struct ContextItem {
     kind: Kind,
+    // Stable across appended items, removal of old meter notes, and rewriting
+    // a call's arguments or output. A row number alone does not identify it.
+    key: Id,
     tokens: u64,
     preview: String,
     images: usize,
+}
+
+impl ContextItem {
+    /// Distinguish repeated messages of one kind without making unrelated
+    /// insertions or removal of an old meter change this row's identity.
+    fn identify(&mut self, session_id: Id, occurrences: &mut HashMap<Id, usize>) {
+        let number = occurrences.entry(self.key).or_default();
+        self.key = session_id.with((self.key, *number));
+        *number += 1;
+    }
 }
 
 /// One body per open or closing row. A closing fold keeps exactly what it painted until rest.
@@ -71,102 +85,160 @@ enum Body {
 }
 
 /// What the worker read from a session's transcript.
+enum Reading {
+    Overview(Box<Readout>),
+    Details(FullText),
+    Replaced,
+}
+
 struct Readout {
     items: Vec<ContextItem>,
+    chart: TokenChart,
     full: FullText,
     tokens: u64,
     path: PathBuf,
+    stamp: Option<barehand_agent::FileStamp>,
     /// Why nothing could be read, already worded for the panel.
     error: Option<String>,
+}
+
+/// Idle edits confirm the exact reviewed file. Live edits confirm a specific
+/// running turn, whose transcript can advance while the dialog is open.
+pub(crate) enum TrimMode {
+    Blocked,
+    Idle,
+    Working(barehand_agent::TrimRequests),
+}
+
+enum TrimTarget {
+    Idle(barehand_agent::FileStamp),
+    Working(barehand_agent::TrimRequests),
 }
 
 #[derive(Default)]
 pub(crate) struct ContextState {
     session: Option<PathBuf>,
-    pub(crate) needs_refresh: bool,
+    watch: background::FileWatch,
+    confirming: Option<TrimTarget>,
     items: Vec<ContextItem>,
+    chart: TokenChart,
     expanded: HashSet<usize>,
     full: FullText,
     tokens: u64,
     transcript_path: Option<PathBuf>,
     error: Option<String>,
-    slot: background::Slot<Readout>,
-    full_worker: Option<background::Worker<FullText>>,
+    stamp: Option<barehand_agent::FileStamp>,
+    reader: Option<background::Worker<Reading>>,
+    refresh: bool,
 }
 
 impl ContextState {
-    /// Mark this viewer stale; the next frame rereads the transcript on the worker.
-    pub(crate) fn request_refresh(&mut self) {
-        self.needs_refresh = true;
-    }
-
-    /// The transcript changed outside the viewer (a turn finished, a turn was rewound): drop the
-    /// loaded items, previews and full-text bodies and ask the next frame to reread the file on
-    /// the worker. The workbench only queues that read while the Context tab is open, so a
-    /// hidden panel simply stays dirty until it is shown. Rows that are still expanded load
-    /// their text again from the new transcript; replacing the slots drops stale answers.
-    /// `request_refresh` is the lighter alternative: it keeps the current rows visible until the
-    /// next read lands and replaces them (and clears the full-text bodies) then.
-    pub(crate) fn transcript_changed(&mut self) {
-        if self.session.is_none() {
-            return;
-        }
-        self.slot = background::Slot::empty();
-        self.cancel_full();
-        self.items.clear();
-        self.full.clear();
-        self.tokens = 0;
-        self.error = None;
-        self.needs_refresh = true;
-    }
-
     /// Point the viewer at this conversation. Only a real change resets it.
     pub(crate) fn set_context(&mut self, session: Option<&Path>) {
         if session == self.session.as_deref() {
             return;
         }
-        self.cancel_full();
+        self.cancel_read();
         *self = Self {
             session: session.map(Path::to_path_buf),
-            needs_refresh: true,
-            full_worker: self.full_worker.take(),
+            reader: self.reader.take(),
             ..Self::default()
         };
     }
 
-    fn cancel_full(&self) {
-        // The JSON parser cannot be interrupted. Retain the cancelled worker
-        // until it exits so fast navigation never stacks independent parses.
-        if let Some(worker) = &self.full_worker {
+    pub(super) fn confirming(&self) -> bool {
+        self.confirming.is_some()
+    }
+
+    pub(super) fn trim_matches(&self, mode: &TrimMode) -> bool {
+        match (&self.confirming, mode) {
+            (Some(TrimTarget::Working(target)), TrimMode::Working(active)) => {
+                target.same_turn(active) && active.ready()
+            }
+            (Some(TrimTarget::Idle(stamp)), TrimMode::Idle) => {
+                Some(*stamp) == self.stamp
+                    && Some(*stamp) == self.watch.stamp()
+                    && !self.refresh
+                    && self.reader.is_none()
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn resolve_trim(
+        &mut self,
+        ctx: &egui::Context,
+        accept: bool,
+    ) -> std::io::Result<Option<background::Worker<Result<bool, String>>>> {
+        let stamp = match self.confirming.take().filter(|_| accept) {
+            Some(TrimTarget::Idle(stamp)) => stamp,
+            Some(TrimTarget::Working(requests)) => {
+                if !requests.request() {
+                    return Err(std::io::Error::other(
+                        "The turn has ended. Review the updated context and try again.",
+                    ));
+                }
+                return Ok(None);
+            }
+            None => return Ok(None),
+        };
+        let Some(path) = self.transcript_path.clone() else {
+            return Ok(None);
+        };
+        background::Worker::spawn(ctx, "barehand-trim", move |_, sender| {
+            let _ = sender.send(barehand_agent::history::trim_context(&path, stamp));
+        })
+        .map(Some)
+    }
+
+    fn cancel_read(&mut self) {
+        // JSON decoding can't be interrupted. Keep ownership until the reader exits:
+        // even across session switches there can be only one parse in flight.
+        if let Some(worker) = &self.reader {
+            self.refresh = true;
             worker.cancel();
         }
     }
 
-    /// Read the transcript on the workbench worker.
-    pub(crate) fn request(&mut self, queue: &mut background::Queue, language: Language) {
-        let Some(session) = self.session.clone() else {
-            self.error = Some(
-                t(
-                    language,
-                    "Start or reopen a conversation to look inside its context.",
-                    "请先开始或重新打开一个对话，再查看它的上下文。",
-                )
-                .to_owned(),
-            );
+    pub(super) fn update(&mut self, ctx: &egui::Context, visible: bool, language: Language) {
+        if !visible {
+            self.watch.stop();
+            self.cancel_read();
             return;
-        };
-        let land = self.slot.fill();
-        let expanded = self.expanded.clone();
-        queue.push(Box::new(move || {
-            land(read_transcript(&session, language, &expanded));
-        }));
+        }
+        let Some(session) = &self.session else { return };
+        if self.reader.is_some() {
+            return;
+        }
+        match self.watch.changed(ctx, session, "transcript.json") {
+            Ok(changed) => self.refresh |= changed,
+            Err(error) => self.error = Some(error.to_string()),
+        }
+        if std::mem::take(&mut self.refresh) {
+            let session = session.clone();
+            let open = self.open_keys();
+            let slots = self.expanded.clone();
+            match background::Worker::read(ctx, "barehand-context", move |cancel| {
+                Reading::Overview(Box::new(read_transcript(&session, language, &open, &slots, cancel)))
+            }) {
+                Ok(reader) => self.reader = Some(reader),
+                Err(error) => self.error = Some(error.to_string()),
+            }
+        } else {
+            self.request_full(ctx);
+        }
+    }
+
+    fn open_keys(&self) -> HashSet<Id> {
+        self.expanded
+            .iter()
+            .filter_map(|&i| self.items.get(i).map(|item| item.key))
+            .collect()
     }
 
     /// One parse for all newly expanded rows. A pending overview already includes open rows.
-    /// Runs on its own worker rather than the shared drawer queue: re-reading a large
-    /// `transcript.json` for one expanded row must not stall Git, Files or Changes reads.
     pub(crate) fn request_full(&mut self, ctx: &egui::Context) {
-        if self.slot.pending() || self.full_worker.is_some() || self.expanded.is_empty() {
+        if self.refresh || self.reader.is_some() || self.expanded.is_empty() {
             return;
         }
         let Some(session) = &self.session else { return };
@@ -181,25 +253,27 @@ impl ContextState {
             return;
         }
         let path = session.join("transcript.json");
-        match background::Worker::spawn(ctx, "barehand-context-full", move |cancel, sender| {
-            if cancel.is_cancelled() {
-                return;
+        let stamp = self.stamp;
+        match background::Worker::read(ctx, "barehand-context-full", move |cancel| {
+            let doc = read_context(&path).ok();
+            // An expansion can race a replacement before its directory notice reaches the UI.
+            if doc.as_ref().is_some_and(|(_, version)| *version != stamp) {
+                return Reading::Replaced;
             }
-            let doc = transcript::load(&path).ok();
             let mut full = FullText::with_capacity(indices.len());
             for index in indices {
                 if cancel.is_cancelled() {
-                    return;
+                    break;
                 }
-                let item = doc.as_ref().and_then(|doc| doc.items.get(index));
+                let item = doc.as_ref().and_then(|(doc, _)| doc.items.get(index));
                 full.insert(
                     index,
                     item.map_or(Body::Failed, |item| Body::Text(item_text(item).into_owned())),
                 );
             }
-            let _ = sender.send(full);
+            Reading::Details(full)
         }) {
-            Ok(worker) => self.full_worker = Some(worker),
+            Ok(worker) => self.reader = Some(worker),
             Err(_) => self.fail_loading(),
         }
     }
@@ -212,60 +286,120 @@ impl ContextState {
         }
     }
 
-    /// Publish the readout the worker stored, if one arrived. Called once per frame first.
     pub(crate) fn collect(&mut self) {
-        if let Some(readout) = self.slot.take() {
-            self.cancel_full();
-            self.expanded.retain(|index| *index < readout.items.len());
-            self.full = readout.full;
-            self.full.retain(|index, _| self.expanded.contains(index));
-            self.items = readout.items;
-            self.tokens = readout.tokens;
-            self.transcript_path = Some(readout.path);
-            self.error = readout.error;
+        let Some(reader) = &self.reader else { return };
+        let result = reader.try_recv();
+        if matches!(result, Err(TryRecvError::Empty)) {
+            return;
         }
-        if let Some(worker) = &self.full_worker {
-            let result = worker.try_recv();
-            if matches!(result, Err(TryRecvError::Empty)) {
-                return;
-            }
-            if !worker.cancelled() {
-                match result {
-                    Ok(rows) => self
-                        .full
-                        .extend(rows.into_iter().filter(|(index, _)| self.expanded.contains(index))),
-                    Err(_) => self.fail_loading(),
-                }
-            }
-            self.full_worker = None;
+        let cancelled = reader.cancelled();
+        self.reader = None;
+        if cancelled {
+            return;
         }
+        match result {
+            Ok(Reading::Overview(readout)) => self.apply(*readout),
+            Ok(Reading::Details(rows)) => self
+                .full
+                .extend(rows.into_iter().filter(|(index, _)| self.expanded.contains(index))),
+            Ok(Reading::Replaced) => self.refresh = true,
+            Err(_) => {
+                self.fail_loading();
+                self.error = Some("The context reader stopped unexpectedly.".into());
+            }
+        }
+    }
+
+    fn apply(&mut self, readout: Readout) {
+        self.stamp = readout.stamp;
+        // A trim can remove several meters before an open row. Never attach
+        // a fold to whichever item happened to take its old position.
+        if !self.expanded.is_empty()
+            && self
+                .expanded
+                .iter()
+                .any(|&i| self.items.get(i).map(|item| item.key) != readout.items.get(i).map(|item| item.key))
+        {
+            let open = self.open_keys();
+            // An in-place edit of an ordinary message can keep its visual slot,
+            // but never transfer it to a new occupant after insertion or reorder.
+            let edited = self.items.len() == readout.items.len()
+                && self
+                    .items
+                    .iter()
+                    .zip(&readout.items)
+                    .all(|(old, new)| old.kind == new.kind);
+            let edited = edited.then(|| {
+                let keys = |items: &[ContextItem]| items.iter().map(|item| item.key).collect::<HashSet<_>>();
+                (keys(&self.items), keys(&readout.items))
+            });
+            self.expanded.retain(|&i| {
+                edited.as_ref().is_some_and(|(before, after)| {
+                    self.items.get(i).is_some_and(|old| {
+                        matches!(old.kind, Kind::User | Kind::Assistant)
+                            && old.key != readout.items[i].key
+                            && !after.contains(&old.key)
+                            && !before.contains(&readout.items[i].key)
+                    })
+                })
+            });
+            self.expanded.extend(
+                readout
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, item)| open.contains(&item.key).then_some(i)),
+            );
+        }
+        self.full = readout.full;
+        self.full.retain(|index, _| self.expanded.contains(index));
+        self.chart = readout.chart;
+        self.items = readout.items;
+        self.tokens = readout.tokens;
+        self.transcript_path = Some(readout.path);
+        self.error = readout.error;
     }
 }
 
 /// Read and summarize one transcript. Each item is summarized once, here, never per frame.
-fn read_transcript(session: &Path, language: Language, expanded: &HashSet<usize>) -> Readout {
+fn read_transcript(
+    session: &Path,
+    language: Language,
+    expanded: &HashSet<Id>,
+    slots: &HashSet<usize>,
+    cancel: &barehand_core::CancelToken,
+) -> Readout {
     let path = session.join("transcript.json");
     let empty = |error: String| Readout {
         items: Vec::new(),
+        chart: TokenChart::default(),
         full: FullText::new(),
         tokens: 0,
         path: path.clone(),
+        stamp: None,
         error: Some(error),
     };
-    match transcript::load(&path) {
-        Ok(doc) => {
+    match read_context(&path) {
+        Ok((doc, stamp)) => {
+            let session_id = Id::unique(session);
+            let mut occurrences = HashMap::new();
+
             let mut full = FullText::with_capacity(expanded.len());
             let mut total = transcript::TokenEstimate::default();
-            let items = doc
+            let items: Vec<_> = doc
                 .items
                 .iter()
                 .enumerate()
+                .take_while(|_| !cancel.is_cancelled())
                 .map(|(index, item)| {
                     let text = item_text(item);
                     let estimate = transcript::token_estimate(std::slice::from_ref(item));
                     total += estimate;
-                    let summary = summarize_item(item, &text, estimate.tokens());
-                    if expanded.contains(&index) {
+                    let mut summary = summarize_item(item, &text, estimate.tokens());
+                    summary.identify(session_id, &mut occurrences);
+                    // In-place rewrites are recognized when applying the overview.
+                    // Load both candidates here to avoid a second full-file parse.
+                    if expanded.contains(&summary.key) || slots.contains(&index) {
                         full.insert(index, Body::Text(text.into_owned()));
                     }
                     summary
@@ -273,9 +407,11 @@ fn read_transcript(session: &Path, language: Language, expanded: &HashSet<usize>
                 .collect();
             Readout {
                 tokens: total.tokens(),
+                chart: TokenChart::new(&items),
                 items,
                 full,
                 path,
+                stamp,
                 error: None,
             }
         }
@@ -353,6 +489,11 @@ fn summarize_item(item: &Value, text: &str, tokens: u64) -> ContextItem {
     }
     ContextItem {
         kind,
+        key: Id::unique((
+            kind as usize,
+            item.get("call_id").and_then(Value::as_str),
+            item.get("call_id").is_none().then_some(text),
+        )),
         tokens,
         preview,
         images: transcript::image_parts(item).count(),
@@ -363,36 +504,43 @@ pub(crate) fn draw(
     ui: &mut Ui,
     icons: &mut IconCache,
     state: &mut ContextState,
-    session: Option<&Path>,
     window: Option<u32>,
+    mode: TrimMode,
     palette: Palette,
     language: Language,
 ) {
-    state.set_context(session);
-    let width = (ui.available_width() - 36.0).max(0.0);
-    let head = workbench_header::Header {
+    let width = (ui.available_width() - 2.0 * workbench_header::LEFT_INSET).max(0.0);
+    let target = match mode {
+        TrimMode::Working(requests) if requests.ready() => Some(TrimTarget::Working(requests)),
+        TrimMode::Idle if state.error.is_none() && !state.refresh && state.reader.is_none() => state
+            .stamp
+            .filter(|stamp| Some(*stamp) == state.watch.stamp())
+            .map(TrimTarget::Idle),
+        _ => None,
+    };
+    let (head, trim) = workbench_header::Header {
         site: "context",
         title: t(language, "The model's context", "模型上下文"),
         leading_icon: None,
         subtitle: None,
-        text_action: state
-            .transcript_path
-            .as_ref()
-            .map(|_| t(language, "Copy path", "复制路径")),
-        icon: "refresh",
-        tooltip: t(language, "Refresh", "刷新"),
+        action: Some(("copy", t(language, "Copy path", "复制路径"))),
     }
-    .draw(ui, icons, palette);
-    if head.text_clicked
+    .draw_actions(
+        ui,
+        icons,
+        palette,
+        Some(("cut", t(language, "Trim", "精简"), target.is_some())),
+    );
+    if trim {
+        state.confirming = target;
+    }
+    if head.clicked()
         && let Some(path) = &state.transcript_path
     {
         ui.ctx().copy_text(path.display().to_string());
     }
-    if head.icon.clicked() {
-        state.request_refresh();
-    }
     if let Some(error) = &state.error {
-        paragraph(ui, width, error, palette.muted, 12.5, palette);
+        paragraph(ui, width, error, palette.muted, 12.5);
         return;
     }
     let count = state.items.len();
@@ -403,20 +551,20 @@ pub(crate) fn draw(
     };
     let lede = match language {
         Language::Chinese => format!(
-            "{} 项，约 {} 个 token{}。这是模型每一步都会读取并自行编辑的记录：不再需要的内容会被它裁掉。此处不会做任何修改。",
+            "{} 项，约 {} 个 token{}。这是模型每一步都会读取并自行编辑的记录：不再需要的内容会被它裁掉。",
             count,
             format_tokens(state.tokens),
             window_zh
         ),
         Language::English => format!(
-            "{} {}, about {} tokens{}. This is the transcript the model reads on every step and edits itself: when something is no longer needed, it cuts it out. Nothing here changes it.",
+            "{} {}, about {} tokens{}. This is the transcript the model reads on every step and edits itself: when something is no longer needed, it cuts it out.",
             count,
             if count == 1 { "item" } else { "items" },
             format_tokens(state.tokens),
             window_en
         ),
     };
-    paragraph(ui, width, &lede, palette.soft, 12.5, palette);
+    paragraph(ui, width, &lede, palette.soft, 12.5);
     ui.add_space(12.0);
     if state.items.is_empty() {
         paragraph(
@@ -425,13 +573,12 @@ pub(crate) fn draw(
             t(language, "The transcript is empty.", "对话记录为空。"),
             palette.muted,
             12.5,
-            palette,
         );
         return;
     }
-    draw_strip(ui, &state.items, width, palette);
+    draw_strip(ui, &state.chart, width, palette);
     ui.add_space(8.0);
-    draw_legend(ui, &state.items, palette, language);
+    draw_legend(ui, &state.chart, palette, language);
     ui.add_space(12.0);
     draw_table(
         ui,
@@ -442,12 +589,13 @@ pub(crate) fn draw(
         palette,
         language,
     );
-    // The drawer's scroll area already ends every page with its own 24 px bottom inset.
 }
 
-fn paragraph(ui: &mut Ui, width: f32, text: &str, color: Color32, size: f32, palette: Palette) {
-    // A top-down row as tall as the text itself: `ui.horizontal` would reserve the theme's 34 px
-    // interact height, leaving 16 px of blank under a one-line paragraph.
+fn paragraph(ui: &mut Ui, width: f32, text: &str, color: Color32, size: f32) {
+    text_block(ui, width, text, color, size, false);
+}
+
+fn text_block(ui: &mut Ui, width: f32, text: &str, color: Color32, size: f32, selectable: bool) {
     let galley = layout_text(
         ui.ctx(),
         text,
@@ -457,40 +605,78 @@ fn paragraph(ui: &mut Ui, width: f32, text: &str, color: Color32, size: f32, pal
         Some(size * 1.55),
     );
     let height = galley.size().y.max(size * 1.55);
-    let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
-    ui.painter()
-        .galley(Pos2::new(row.left() + 18.0, row.top()), galley, Color32::PLACEHOLDER);
-    let _ = palette;
+    // Wrap, select and measure the fold with the very same galley. Nested horizontal
+    // rows otherwise negotiate a second width and vertically centre their child.
+    let pos = ui.cursor().left_top() + Vec2::new(workbench_header::LEFT_INSET, 0.0);
+    let cell = Rect::from_min_size(pos, Vec2::new(width, height));
+    if selectable {
+        super::selectable::galley_in_cell(ui, cell, pos, galley);
+    } else {
+        ui.allocate_space(Vec2::new(ui.available_width(), height));
+        ui.painter().galley(pos, galley, Color32::PLACEHOLDER);
+    }
 }
 
-fn draw_strip(ui: &mut Ui, items: &[ContextItem], width: f32, palette: Palette) {
-    let total = items.iter().map(|item| item.tokens.max(1)).sum::<u64>().max(1);
+/// The legend and timeline share a cumulative distribution built once per read.
+/// Endpoints let painting skip subpixel runs without accumulating rounding drift.
+#[derive(Default)]
+struct TokenChart {
+    sums: [u64; 5],
+    ends: Vec<(Kind, u64)>,
+}
+
+impl TokenChart {
+    fn new(items: &[ContextItem]) -> Self {
+        let mut chart = Self::default();
+        let mut total = 0u64;
+        for item in items {
+            let weight = item.tokens.max(1);
+            chart.sums[item.kind as usize] += weight;
+            total += weight;
+            chart.ends.push((item.kind, total));
+        }
+        chart
+    }
+}
+
+fn draw_strip(ui: &mut Ui, chart: &TokenChart, width: f32, palette: Palette) {
     // The 12 px track is its own row; a horizontal wrapper would make the row 34 px tall and open
     // 22 px of empty space between the lede and the legend.
     let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 12.0), Sense::hover());
-    let rect = Rect::from_min_size(Pos2::new(row.left() + 18.0, row.top()), Vec2::new(width, 12.0));
+    let rect = Rect::from_min_size(
+        Pos2::new(row.left() + workbench_header::LEFT_INSET, row.top()),
+        Vec2::new(width, 12.0),
+    );
     let painter = ui.painter().clone();
     painter.rect_filled(rect, 6.0, palette.side);
-    let mut x = rect.left();
-    for group in items.chunk_by(|a, b| items.len() > 160 && a.kind == b.kind) {
-        let kind = group[0].kind;
-        let weight = group.iter().map(|item| item.tokens.max(1)).sum::<u64>();
-        let segment = rect.width() * weight as f32 / total as f32;
-        let fill = Rect::from_min_size(
-            Pos2::new(x, rect.top()),
-            Vec2::new((segment - 1.0).max(0.5), rect.height()),
-        );
+    let Some(&(_, total)) = chart.ends.last() else { return };
+    if !ui.is_rect_visible(rect) || width <= 0.0 {
+        return;
+    }
+    let scale = f64::from(width) / total as f64;
+    let pixel = ui.ctx().pixels_per_point().recip();
+    let mut x = 0.0;
+    let mut rest = chart.ends.as_slice();
+    while !rest.is_empty() && x < width {
+        // Sample the midpoint of the next available pixel, not the last
+        // sliver that happens to overpaint it. Never emit more bars than pixels.
+        let midpoint = f64::from(x + pixel * 0.5);
+        let skip = rest
+            .partition_point(|&(_, end)| end as f64 * scale < midpoint)
+            .min(rest.len() - 1);
+        let (kind, end) = rest[skip];
+        let right = ((end as f64 * scale) as f32).max(x + pixel).min(width);
+        let span = right - x;
+        let gap = if span >= 3.0 { 1.0 } else { 0.0 };
+        let fill = Rect::from_min_size(rect.min + Vec2::new(x, 0.0), Vec2::new(span - gap, rect.height()));
         painter.rect_filled(fill, 3.0, kind.color());
-        x += segment;
+        x = right;
+        rest = &rest[skip + 1..];
     }
 }
 
-fn draw_legend(ui: &mut Ui, items: &[ContextItem], palette: Palette, language: Language) {
-    let mut sums = [0u64; 5];
-    for item in items {
-        let index = Kind::ALL.iter().position(|kind| *kind == item.kind).unwrap_or(4);
-        sums[index] = sums[index].saturating_add(item.tokens.max(1));
-    }
+fn draw_legend(ui: &mut Ui, chart: &TokenChart, palette: Palette, language: Language) {
+    let sums = chart.sums;
     // Commands and their outputs are two halves of one tool interaction. Keeping them as
     // separate legend items pushes the legend onto a second line; one `Tool a · b` group (with the
     // call/result dots side by side) keeps the whole legend on one line and reads as a pair.
@@ -523,7 +709,7 @@ fn draw_legend(ui: &mut Ui, items: &[ContextItem], palette: Palette, language: L
     }
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        ui.add_space(18.0);
+        ui.add_space(workbench_header::LEFT_INSET);
         for (dots, label) in groups {
             let galley = layout_text(
                 ui.ctx(),
@@ -583,68 +769,77 @@ fn draw_table(
     let [kind_width, token_width, preview_width] = table_columns(ui.ctx(), width);
     let previous_spacing_y = ui.spacing().item_spacing.y;
     ui.spacing_mut().item_spacing.y = 0.0;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.add_space(18.0);
-        // The heading box matches the 28 px data rows, so both share one horizontal centre rather
-        // than the heading floating 2 px above the first row.
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::hover());
-        let mut x = rect.left();
-        for (label, column) in [
-            (t(language, "Kind", "类型"), kind_width),
-            (t(language, "Tokens", "Token"), token_width),
-            (t(language, "Preview", "预览"), preview_width),
-        ] {
-            let galley = widgets::truncated_line(
-                ui.ctx(),
-                label,
-                FontId::new(11.0, fonts::regular()),
-                palette.faint,
-                (column - COLUMN_GAP).max(0.0),
-            );
-            widgets::paint_galley_text_band_centered(
-                &ui.painter().with_clip_rect(Rect::from_min_size(
-                    Pos2::new(x, rect.top()),
-                    Vec2::new(column, rect.height()),
-                )),
-                x,
-                rect.center().y,
-                galley,
-            );
-            x += column;
-        }
-    });
     let slot_width = ui.available_width();
-    let clip = ui.clip_rect();
-    let flush_skipped = |ui: &mut Ui, skipped: &mut usize| {
-        if *skipped > 0 {
-            ui.allocate_space(Vec2::new(slot_width, *skipped as f32 * 28.0));
-            *skipped = 0;
-        }
+    const ROW: f32 = 28.0;
+    let allocate_row = |ui: &mut Ui| {
+        let (slot, _) = ui.allocate_exact_size(Vec2::new(slot_width, ROW), Sense::hover());
+        Rect::from_min_size(
+            slot.min + Vec2::new(workbench_header::LEFT_INSET, 0.0),
+            Vec2::new(width, slot.height()),
+        )
     };
-    let mut skipped = 0usize;
+    let rect = allocate_row(ui);
+    let mut x = rect.left();
+    for (label, column) in [
+        (t(language, "Kind", "类型"), kind_width),
+        (t(language, "Tokens", "Token"), token_width),
+        (t(language, "Preview", "预览"), preview_width),
+    ] {
+        let galley = widgets::truncated_line(
+            ui.ctx(),
+            label,
+            FontId::new(11.0, fonts::regular()),
+            palette.faint,
+            (column - COLUMN_GAP).max(0.0),
+        );
+        widgets::paint_galley_text_band_centered(
+            &ui.painter().with_clip_rect(Rect::from_min_size(
+                Pos2::new(x, rect.top()),
+                Vec2::new(column, rect.height()),
+            )),
+            x,
+            rect.center().y,
+            galley,
+        );
+        x += column;
+    }
+
+    let clip = ui.clip_rect();
     let mut index = 0usize;
     while index < items.len() {
-        let item = &items[index];
-        let was_expanded = expanded.contains(&index);
-        // Rows that are neither open nor mid-close occupy an exact 28 px slot and `fold_body`
-        // paints nothing for them; offscreen runs advance the cursor in one allocation.
-        if !was_expanded && !full.contains_key(&index) {
-            let row_top = ui.cursor().top() + skipped as f32 * 28.0;
-            if row_top + 28.0 <= clip.top() || row_top >= clip.bottom() {
-                skipped += 1;
-                index += 1;
-                continue;
+        // A closed row is exactly 28 points. Jump whole stretches outside the
+        // viewport, stopping only for open or still-closing variable-height rows.
+        let top = ui.cursor().top();
+        let until = if top >= clip.bottom() {
+            items.len()
+        } else {
+            (items.len() - index).min(((clip.top() - top) / ROW).floor() as usize) + index
+        };
+        if until > index {
+            let end = expanded
+                .iter()
+                .chain(full.keys())
+                .copied()
+                .filter(|&i| i >= index && i < until)
+                .min()
+                .unwrap_or(until);
+            if end > index {
+                ui.allocate_space(Vec2::new(slot_width, (end - index) as f32 * ROW));
+                index = end;
+                if index == items.len() {
+                    break;
+                }
             }
         }
-        flush_skipped(ui, &mut skipped);
-        let (slot, _) = ui.allocate_exact_size(Vec2::new(slot_width, 28.0), Sense::hover());
-        let row = Rect::from_min_size(Pos2::new(slot.left() + 18.0, slot.top()), Vec2::new(width, 28.0));
-        let row_id = ui.make_persistent_id(("context-row", index));
+        let item = &items[index];
+        let was_expanded = expanded.contains(&index);
+        let row = allocate_row(ui);
+        let row_id = ui.make_persistent_id(("context-row", item.key));
         let response = ui
             .interact(row, row_id, Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
         let painter = ui.painter();
+        widgets::disclosure_info(&response, item.kind.label(language), was_expanded);
         widgets::paint_row(ui, row, &response, false, palette);
         if ui.is_rect_visible(row) {
             let font = FontId::new(12.0, fonts::regular());
@@ -718,41 +913,27 @@ fn draw_table(
         }
         let painted = fold_body(
             ui,
-            Id::unique(("context-row-body", index)),
+            Id::unique(("context-row-body", item.key)),
             expanded.contains(&index),
-            width,
+            slot_width,
             0.0,
             true,
             |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.add_space(18.0);
-                    ui.scope(|ui| {
-                        ui.set_width(width);
-                        let (body, loading_line) = match full.get(&index) {
-                            Some(Body::Text(text)) => (text.as_str(), false),
-                            Some(Body::Loading) => (t(language, "Loading the full text…", "正在加载全文…"), true),
-                            Some(Body::Failed) => (
-                                t(
-                                    language,
-                                    "Could not read this item. Refresh to retry.",
-                                    "无法读取此项，请刷新重试。",
-                                ),
-                                true,
-                            ),
-                            None => (item.preview.as_str(), false),
-                        };
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(body).size(12.0).color(if loading_line {
-                                palette.faint
-                            } else {
-                                palette.muted
-                            }))
-                            .wrap()
-                            .selectable(!loading_line),
-                        );
-                    });
-                });
+                let (body, loading_line) = match full.get(&index) {
+                    Some(Body::Text(text)) => (text.as_str(), false),
+                    Some(Body::Loading) => (t(language, "Loading the full text…", "正在加载全文…"), true),
+                    Some(Body::Failed) => (
+                        t(
+                            language,
+                            "Could not read this item. Refresh to retry.",
+                            "无法读取此项，请刷新重试。",
+                        ),
+                        true,
+                    ),
+                    None => (item.preview.as_str(), false),
+                };
+                let color = if loading_line { palette.faint } else { palette.muted };
+                text_block(ui, width, body, color, 12.0, !loading_line);
                 ui.add_space(8.0);
             },
         );
@@ -761,7 +942,6 @@ fn draw_table(
         }
         index += 1;
     }
-    flush_skipped(ui, &mut skipped);
     ui.spacing_mut().item_spacing.y = previous_spacing_y;
 }
 
@@ -770,99 +950,6 @@ mod tests {
     use super::*;
     use barehand_core::transcript::TranscriptDocument;
     use serde_json::json;
-
-    #[test]
-    fn context_action_measurement_keeps_the_complete_copy_label() {
-        let ctx = egui::Context::default();
-        barehand_ui::fonts::install(&ctx);
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            ui.set_width(170.0);
-            workbench_header::Header {
-                site: "context-test",
-                title: "The model's context",
-                leading_icon: None,
-                subtitle: None,
-                text_action: Some("Copy path"),
-                icon: "refresh",
-                tooltip: "Refresh",
-            }
-            .draw(ui, &mut IconCache::new(), Palette::dark());
-        });
-        let labels: Vec<_> = output
-            .shapes
-            .iter()
-            .filter_map(|shape| {
-                if let egui::Shape::Text(text) = &shape.shape {
-                    Some(&text.galley)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        assert_eq!(labels.len(), 2);
-        assert_eq!(labels[1].text(), "Copy path");
-        assert!(!labels[1].elided);
-        output.textures_delta.clear();
-    }
-
-    #[test]
-    fn context_header_puts_the_icon_refresh_to_the_right_of_copy_path() {
-        let ctx = egui::Context::default();
-        barehand_ui::fonts::install(&ctx);
-        for width in [520.0, 170.0] {
-            let mut icons = IconCache::new();
-            let mut state = ContextState {
-                transcript_path: Some(PathBuf::from(r"C:\tmp\transcript.json")),
-                ..ContextState::default()
-            };
-            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                ui.set_width(width);
-                draw(
-                    ui,
-                    &mut icons,
-                    &mut state,
-                    None,
-                    None,
-                    Palette::dark(),
-                    Language::English,
-                );
-            });
-            let mut copy = None;
-            let mut refresh_text = false;
-            let mut icon_bounds = None;
-            for shape in &output.shapes {
-                match &shape.shape {
-                    egui::Shape::Text(text) => {
-                        if text.galley.text() == "Copy path" {
-                            copy = Some(text.pos.x + text.galley.size().x);
-                        }
-                        if text.galley.text() == "Refresh" {
-                            refresh_text = true;
-                        }
-                    }
-                    egui::Shape::Mesh(mesh) => {
-                        let bounds = mesh.vertices.iter().fold(Rect::NOTHING, |bounds, vertex| {
-                            bounds.union(Rect::from_min_max(vertex.pos, vertex.pos))
-                        });
-                        icon_bounds = Some(icon_bounds.map_or(bounds, |current: Rect| current.union(bounds)));
-                    }
-                    _ => {}
-                }
-            }
-            let copy_right = copy.unwrap_or_else(|| panic!("no Copy path label at width {width}"));
-            let icon = icon_bounds.unwrap_or_else(|| panic!("no refresh icon at width {width}"));
-            assert!(!refresh_text, "Refresh must not be a text label at width {width}");
-            assert!(
-                icon.left() >= copy_right,
-                "refresh icon {icon:?} sits left of the Copy path label ending at {copy_right} (width {width})"
-            );
-            assert!(
-                icon.width() <= 16.0 && icon.height() <= 16.0,
-                "refresh icon should be a small glyph, got {icon:?}"
-            );
-            output.textures_delta.clear();
-        }
-    }
 
     #[test]
     fn context_columns_fit_tiny_and_wide_widths() {
@@ -917,6 +1004,101 @@ mod tests {
     }
 
     #[test]
+    fn expanded_body_uses_the_scroll_column_not_a_wide_unbroken_run() {
+        let ctx = egui::Context::default();
+        barehand_ui::fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, false);
+        let body = format!(
+            "中文 Mixed English\n{}\n{}\n{}\nEND",
+            "a".repeat(370),
+            "汉字排版，汉。".repeat(40),
+            "C:\\A\\Long-Dotted.Works\\".repeat(24)
+        );
+        let items = [summarize(&json!({"role":"assistant", "content":"preview"}))];
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            ctx.set_pixels_per_point(scale);
+            for width in [200.0, 300.0, 387.0, 439.5] {
+                let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    ui.set_width(width);
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        let width = ui.available_width();
+                        draw_table(
+                            ui,
+                            &items,
+                            &mut HashSet::from([0]),
+                            &mut FullText::from([(0, Body::Text(body.clone()))]),
+                            width - 2. * workbench_header::LEFT_INSET,
+                            Palette::dark(),
+                            Language::English,
+                        );
+                        assert!(
+                            ui.min_rect().width() <= width + 1.,
+                            "width {} > {}",
+                            ui.min_rect().width(),
+                            width
+                        );
+                    });
+                });
+                frame.textures_delta.clear();
+                let (clip, text) = frame
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(text) if text.galley.text().starts_with("中文 Mixed") => {
+                            Some((s.clip_rect, text))
+                        }
+                        _ => None,
+                    })
+                    .expect("expanded text");
+                let right = text.pos.x + text.galley.mesh_bounds.right();
+                assert!(
+                    right <= clip.right() + 0.5 && right <= width - workbench_header::LEFT_INSET + 3.,
+                    "right {right}, clip {clip:?}, scale {scale}, width {width}, origin {:?}, size {:?}",
+                    text.pos,
+                    text.galley.size()
+                );
+                assert!(!text.galley.elided);
+                assert_eq!(text.galley.text(), body);
+            }
+        }
+    }
+
+    #[test]
+    fn expanded_cjk_ink_fits_the_fold_clip_at_the_right_margin() {
+        let ctx = egui::Context::default();
+        barehand_ui::fonts::install(&ctx);
+        barehand_ui::motion::set_enabled(&ctx, false);
+        let body = "汉字排版".repeat(40);
+        let items = [summarize(&json!({"role":"assistant", "content":"preview"}))];
+        for width in [168.0, 300.0, 387.0] {
+            let frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(width + 2.0 * workbench_header::LEFT_INSET);
+                draw_table(
+                    ui,
+                    &items,
+                    &mut HashSet::from([0]),
+                    &mut FullText::from([(0, Body::Text(body.clone()))]),
+                    width,
+                    Palette::dark(),
+                    Language::Chinese,
+                );
+            });
+            let (ink, clip) = frame
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == body => {
+                        Some((text.pos.x + text.galley.mesh_bounds.right(), shape.clip_rect.right()))
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            frame.drop_without_applying_deltas();
+            assert!(ink <= clip, "{width}: ink {ink} clipped at {clip}");
+        }
+    }
+
+    #[test]
     fn context_table_is_single_line_aligned_and_does_not_expand_narrow_ui() {
         let ctx = egui::Context::default();
         barehand_ui::fonts::install(&ctx);
@@ -953,6 +1135,50 @@ mod tests {
     }
 
     #[test]
+    fn trim_confirmation_cannot_follow_a_new_turn_or_cross_a_session_switch() {
+        let first = barehand_agent::TrimRequests::default();
+        let second = barehand_agent::TrimRequests::default();
+        let mut state = ContextState {
+            confirming: Some(TrimTarget::Working(first.clone())),
+            ..Default::default()
+        };
+        assert!(state.trim_matches(&TrimMode::Working(first.clone())));
+        assert!(!state.trim_matches(&TrimMode::Working(second.clone())));
+        assert!(!state.trim_matches(&TrimMode::Idle));
+        let ctx = egui::Context::default();
+        assert!(state.resolve_trim(&ctx, true).unwrap().is_none());
+        assert!(!first.ready());
+        assert!(second.ready());
+        state.confirming = Some(TrimTarget::Working(second.clone()));
+        state.set_context(Some(Path::new("another-session")));
+        assert!(!state.confirming());
+        assert!(second.ready());
+    }
+
+    #[test]
+    fn removing_an_early_meter_moves_the_open_row_not_its_old_body() {
+        let note = json!({"role":"developer", "content":"old meter"});
+        let user = json!({"role":"user", "content":"question"});
+        let reply = json!({"role":"assistant", "content":"answer"});
+        let mut state = ContextState {
+            items: vec![summarize(&note), summarize(&user), summarize(&reply)],
+            expanded: HashSet::from([1]),
+            ..Default::default()
+        };
+        state.apply(Readout {
+            items: vec![summarize(&user), summarize(&reply)],
+            chart: TokenChart::default(),
+            full: FullText::from([(1, Body::Text("answer".into()))]),
+            tokens: 20,
+            path: PathBuf::from("transcript.json"),
+            stamp: None,
+            error: None,
+        });
+        assert_eq!(state.expanded, HashSet::from([0]));
+        assert!(state.full.is_empty());
+    }
+
+    #[test]
     fn context_disclosure_uses_keyboard_focus_and_sleeps_when_settled() {
         let ctx = egui::Context::default();
         barehand_ui::fonts::install(&ctx);
@@ -980,7 +1206,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    let id = ui.make_persistent_id(("context-row", 0usize));
+                    let id = ui.make_persistent_id(("context-row", items[0].key));
                     if enter {
                         ui.memory_mut(|memory| memory.request_focus(id));
                     }
@@ -1148,6 +1374,7 @@ mod tests {
             (Kind::Note, 50),
         ] {
             items.push(ContextItem {
+                key: Id::unique(items.len()),
                 kind,
                 tokens,
                 preview: String::new(),
@@ -1156,7 +1383,7 @@ mod tests {
         }
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             ui.set_width(420.0);
-            draw_legend(ui, &items, Palette::dark(), Language::English);
+            draw_legend(ui, &TokenChart::new(&items), Palette::dark(), Language::English);
         });
         let mut labels = Vec::new();
         for shape in &output.shapes {
@@ -1190,6 +1417,7 @@ mod tests {
         ]
         .into_iter()
         .map(|(kind, tokens)| ContextItem {
+            key: Id::unique((kind as usize, tokens)),
             kind,
             tokens,
             preview: String::new(),
@@ -1198,7 +1426,7 @@ mod tests {
         .collect();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             ui.set_width(420.0);
-            draw_legend(ui, &items, Palette::dark(), Language::English);
+            draw_legend(ui, &TokenChart::new(&items), Palette::dark(), Language::English);
         });
         let mut dots = Vec::new();
         let mut labels = Vec::new();
@@ -1260,7 +1488,10 @@ mod tests {
             transcript::assistant_message("hi"),
         ]);
         transcript::save(&root.join("transcript.json"), &doc).unwrap();
-        let readout = read_transcript(&root, Language::English, &HashSet::from([0, 2]));
+        let read =
+            |open: &HashSet<_>| read_transcript(&root, Language::English, open, &HashSet::new(), &Default::default());
+        let first = read(&HashSet::new());
+        let readout = read(&HashSet::from([first.items[0].key, first.items[2].key]));
         assert!(readout.error.is_none(), "{:?}", readout.error);
         assert_eq!(readout.items.len(), 3);
         assert_eq!(readout.tokens, transcript::estimate_tokens(&doc.items));
@@ -1277,6 +1508,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    fn verify_scrolled_selection(state: &mut ContextState, body: &str) {
+        use egui::{Event, PointerButton, RawInput};
+        let ctx = egui::Context::default();
+        barehand_ui::fonts::install(&ctx);
+        ctx.set_zoom_factor(1.5);
+        ctx.run_ui(RawInput::default(), |_| {}).textures_delta.clear();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(208.0, 136.0));
+        let mut frame = |offset: f32, events: Vec<Event>| {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .vertical_scroll_offset(offset)
+                        .show(ui, |ui| {
+                            let width = ui.available_width() - 28.0;
+                            draw_table(
+                                ui,
+                                &state.items,
+                                &mut state.expanded,
+                                &mut state.full,
+                                width,
+                                Palette::dark(),
+                                Language::English,
+                            );
+                            assert!(ui.min_rect().right() <= screen.right() + 1.0);
+                        });
+                },
+            );
+            out.textures_delta.clear();
+            let (origin, clip) = out
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == body => Some((text.pos, shape.clip_rect)),
+                    _ => None,
+                })
+                .expect("expanded text");
+            assert!(clip.bottom() <= screen.bottom() + 1.0);
+            (origin, out.platform_output.commands)
+        };
+        let (before, _) = frame(0.0, vec![]);
+        let (origin, _) = frame(72.0, vec![]);
+        assert!(before.y - origin.y > 70.0);
+        let start = origin + Vec2::new(5.0, 24.0);
+        let end = start + Vec2::new(76.0, 0.0);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(72.0, vec![Event::PointerMoved(start), button(start, true)]);
+        frame(72.0, vec![Event::PointerMoved(end)]);
+        frame(72.0, vec![button(end, false)]);
+        let (_, commands) = frame(72.0, vec![Event::Copy]);
+        assert!(commands.iter().any(
+            |command| matches!(command, egui::OutputCommand::CopyText(text) if text.len()>2 && body.contains(text))
+        ));
+    }
+
     #[test]
     fn full_text_is_fetched_only_for_an_expanded_row_and_released_on_collapse() {
         let root = crate::test_support::temp_dir("context-lazy");
@@ -1286,16 +1581,12 @@ mod tests {
             transcript::assistant_message(&long),
         ]);
         transcript::save(&root.join("transcript.json"), &document).unwrap();
-        let (wake, _woken) = std::sync::mpsc::channel();
-        let mut queue = background::Queue::start(std::sync::Arc::new(move || {
-            let _ = wake.send(());
-        }))
-        .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut state = ContextState::default();
         state.set_context(Some(&root));
-        state.request(&mut queue, Language::English);
+        let ctx = egui::Context::default();
         while state.items.is_empty() && std::time::Instant::now() < deadline {
+            state.update(&ctx, true, Language::English);
             state.collect();
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
@@ -1311,8 +1602,9 @@ mod tests {
             state.collect();
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        assert_eq!(state.full[&0], Body::Text(long));
+        assert_eq!(state.full[&0], Body::Text(long.clone()));
         assert!(!state.full.contains_key(&1), "a collapsed row is not loaded");
+        verify_scrolled_selection(&mut state, &long);
         state.expanded.remove(&0);
         let ctx = egui::Context::default();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -1337,16 +1629,12 @@ mod tests {
         let message = "hi";
         let document = TranscriptDocument::new(vec![transcript::user_message(message, &[])]);
         transcript::save(&root.join("transcript.json"), &document).unwrap();
-        let (wake, _woken) = std::sync::mpsc::channel();
-        let mut queue = background::Queue::start(std::sync::Arc::new(move || {
-            let _ = wake.send(());
-        }))
-        .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut state = ContextState::default();
         state.set_context(Some(&root));
-        state.request(&mut queue, Language::English);
+        let ctx = egui::Context::default();
         while state.items.is_empty() && std::time::Instant::now() < deadline {
+            state.update(&ctx, true, Language::English);
             state.collect();
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
@@ -1366,7 +1654,7 @@ mod tests {
         }
         assert_eq!(state.full[&0], Body::Text(message.into()));
         state.set_context(None);
-        assert!(state.full.is_empty() && state.full_worker.is_none());
+        assert!(state.full.is_empty() && state.reader.is_none());
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1376,6 +1664,7 @@ mod tests {
         barehand_ui::fonts::install(&ctx);
         let mut icons = IconCache::new();
         let mut state = ContextState::default();
+        state.set_context(Some(Path::new(".")));
         let mut output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(520.0, 600.0))),
@@ -1388,7 +1677,7 @@ mod tests {
                     &mut icons,
                     &mut state,
                     None,
-                    None,
+                    TrimMode::Idle,
                     Palette::dark(),
                     Language::English,
                 );
@@ -1444,8 +1733,8 @@ mod tests {
                 ui,
                 &mut icons,
                 &mut state,
-                None,
                 Some(200_000),
+                TrimMode::Idle,
                 Palette::dark(),
                 Language::Chinese,
             );
@@ -1548,7 +1837,7 @@ mod tests {
         let ctx = egui::Context::default();
         barehand_ui::fonts::install(&ctx);
         barehand_ui::motion::set_enabled(&ctx, true);
-        let items = vec![
+        let mut items = vec![
             summarize(&json!({"role":"assistant", "content":[
                 {"type":"output_text", "text":"the full body text ".repeat(12)}
             ]})),
@@ -1556,6 +1845,10 @@ mod tests {
                 {"type":"output_text", "text":"second row ".repeat(6)}
             ]})),
         ];
+        let mut occurrences = HashMap::new();
+        for item in &mut items {
+            item.identify(Id::unique("fold-session"), &mut occurrences);
+        }
         let mut expanded = HashSet::new();
         let mut full = FullText::default();
         let mut now = 0.0_f64;
@@ -1646,52 +1939,125 @@ mod tests {
     }
 
     #[test]
-    fn transcript_changed_invalidates_items_and_asks_for_a_new_read() {
-        let root = crate::test_support::temp_dir("context-invalidate");
-        let document = TranscriptDocument::new(vec![
-            transcript::user_message("hello", &[]),
-            transcript::assistant_message("hi"),
-        ]);
-        transcript::save(&root.join("transcript.json"), &document).unwrap();
-        let readout = read_transcript(&root, Language::English, &HashSet::new());
+    fn inserted_same_role_does_not_steal_an_expanded_row_even_with_the_same_preview() {
+        let user = |suffix| summarize(&json!({"role":"user", "content": format!("{}{suffix}", "a".repeat(170))}));
+        let mut state = ContextState {
+            items: vec![user(1), user(2)],
+            expanded: HashSet::from([1]),
+            ..Default::default()
+        };
+        state.apply(Readout {
+            items: vec![user(3), user(1), user(2)],
+            chart: TokenChart::default(),
+            full: FullText::new(),
+            tokens: 123,
+            stamp: None,
+            path: PathBuf::new(),
+            error: None,
+        });
+        assert_eq!(state.expanded, HashSet::from([2]));
+    }
+
+    #[test]
+    fn large_overview_coalesces_atomic_saves_and_reopens_on_the_latest_revision() {
+        let root = crate::test_support::temp_dir("large-context-watch");
+        let path = root.join("transcript.json");
+        let ctx = egui::Context::default();
         let mut state = ContextState::default();
         state.set_context(Some(&root));
-        let land = state.slot.fill();
-        land(readout);
-        state.expanded.insert(0);
-        state.collect();
-        assert_eq!(state.items.len(), 2);
-        assert!(state.tokens > 0);
-        state.needs_refresh = false;
-        state.full.insert(0, Body::Text("full".into()));
-        let (start, wait) = std::sync::mpsc::channel();
-        state.full_worker = Some(
-            background::Worker::spawn(&egui::Context::default(), "stale-full", move |_, tx| {
-                wait.recv().unwrap();
-                let _ = tx.send(HashMap::from([(0, Body::Text("outdated".into()))]));
-            })
-            .unwrap(),
+        let text = "abcdefg".repeat(64);
+        let mut doc = TranscriptDocument::new(
+            (0..8192)
+                .map(|i| json!({"role":"user", "content":format!("{i} {text}")}))
+                .collect(),
         );
-
-        state.transcript_changed();
-        assert!(state.needs_refresh, "the next frame must reread the transcript");
-        assert!(
-            state.items.is_empty() && state.tokens == 0,
-            "stale items are dropped at once"
-        );
-        assert!(state.full_worker.as_ref().unwrap().cancelled());
-        start.send(()).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while state.full_worker.is_some() {
-            state.collect();
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::yield_now();
+        let bytes = transcript::encode(&doc);
+        barehand_core::paths::atomic_write(&path, bytes.as_bytes()).unwrap();
+        let started = std::time::Instant::now();
+        let mut worst = std::time::Duration::ZERO;
+        let mut poll = |state: &mut ContextState, expected: &str| {
+            loop {
+                let now = std::time::Instant::now();
+                state.update(&ctx, true, Language::English);
+                state.collect();
+                worst = worst.max(now.elapsed());
+                if state.items.first().is_some_and(|it| it.preview.starts_with(expected)) {
+                    break;
+                }
+                assert!(started.elapsed() < std::time::Duration::from_secs(15));
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        poll(&mut state, "0 ");
+        assert_eq!(state.items.len(), 8192);
+        let read = started.elapsed();
+        state.expanded.insert(5000);
+        state.update(&ctx, true, Language::English);
+        for i in 0..16 {
+            doc.items.truncate(1);
+            doc.items[0]["content"] = json!(format!("revision-{i:02}"));
+            barehand_core::paths::atomic_write(&path, transcript::encode(&doc).as_bytes()).unwrap();
         }
-        assert!(state.full.is_empty());
-        assert!(
-            state.expanded.contains(&0),
-            "open rows stay open and refill on the next read"
+        poll(&mut state, "revision-15");
+        assert!(state.full.is_empty() && state.expanded.is_empty());
+        state.update(&ctx, false, Language::English);
+        barehand_core::paths::atomic_write(&path, bytes.as_bytes()).unwrap();
+        poll(&mut state, "0 ");
+        state.update(&ctx, false, Language::English);
+        eprintln!(
+            "BH-LARGE: bytes={}, first={read:?}, total={:?}, max_poll={worst:?}",
+            bytes.len(),
+            started.elapsed()
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn context_tracks_creation_replacement_hidden_edits_and_deletion() {
+        let root = crate::test_support::temp_dir("context-watch");
+        let path = root.join("transcript.json");
+        let ctx = egui::Context::default();
+        let mut state = ContextState::default();
+        state.set_context(Some(&root));
+        let wait = |state: &mut ContextState, expected: Option<&str>| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                state.update(&ctx, true, Language::English);
+                state.collect();
+                if match expected {
+                    Some(text) => state.items.first().is_some_and(|item| item.preview == text),
+                    None => state.error.is_some() && state.items.is_empty(),
+                } {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "waiting for {expected:?}");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        let write = |text: &str| {
+            transcript::save(
+                &path,
+                &TranscriptDocument::new(vec![transcript::user_message(text, &[])]),
+            )
+            .unwrap()
+        };
+        wait(&mut state, None);
+        write("first");
+        wait(&mut state, Some("first"));
+        state.expanded.insert(0);
+        state.request_full(&ctx);
+        write("other");
+        wait(&mut state, Some("other"));
+        assert_eq!(state.full[&0], Body::Text("other".into()));
+        state.update(&ctx, false, Language::English);
+        assert!(!state.watch.running());
+        write("third");
+        wait(&mut state, Some("third"));
+        assert_eq!(state.full[&0], Body::Text("third".into()));
+        std::fs::remove_file(&path).unwrap();
+        wait(&mut state, None);
+        assert!(state.full.is_empty());
+        state.set_context(None);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1731,7 +2097,7 @@ mod tests {
 
         // A closing fold must keep painting its original loading line.
         expanded.remove(&0);
-        let fold = Id::unique(("context-row-body", 0usize)).with("progress");
+        let fold = Id::unique(("context-row-body", items[0].key)).with("progress");
         let first_close = run(&mut expanded, &mut full);
         assert!(
             first_close.iter().any(|text| text == loading_label),

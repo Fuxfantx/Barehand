@@ -51,7 +51,13 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
+            Self::Io { path, source } => {
+                write!(f, "{}: {source}", path.display())?;
+                if source.raw_os_error() == Some(5) {
+                    f.write_str(". Check folder permissions and whether the EXE runs at low integrity.")?;
+                }
+                Ok(())
+            }
             Self::Json { path, source } => write!(f, "{}: {source}", path.display()),
             Self::Invalid(message) => f.write_str(message),
         }

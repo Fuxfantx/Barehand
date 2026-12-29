@@ -59,7 +59,6 @@ pub fn with_repo_io<R>(repo_dir: &Path, body: impl FnOnce() -> R) -> R {
     body()
 }
 
-mod atomic;
 mod env;
 pub mod error;
 pub mod git;

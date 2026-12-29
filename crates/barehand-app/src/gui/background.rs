@@ -2,26 +2,28 @@
 //! thread and stores its outcome in a [`Slot`] the owner reads before drawing. Completion wakes
 //! the host; idle views never poll, and no view waits on a disk, a listing or a child process.
 
+use barehand_agent::{FileStamp, current_stamp};
 use barehand_core::CancelToken;
 use egui::Context;
+use std::path::Path;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, Sender, TryRecvError},
 };
 
 /// One queued computation. It runs on the worker: it stores its result in the view's [`Slot`]
 /// and wakes the window, so the frame that asked shows it.
-pub(super) type Compute = Box<dyn FnOnce() + Send>;
+type Compute = Box<dyn FnOnce(&AtomicBool) + Send>;
 
 /// The host's sink used to wake the window once per finished job.
 pub(super) type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// A job, and whether its result can simply be dropped because nobody is waiting for it.
-pub(super) struct Request {
+struct Request {
     job: Compute,
     /// True when the job was replaced or its owner moved on: the result is pointless now.
-    stale: Option<Arc<AtomicBool>>,
+    stale: Arc<AtomicBool>,
 }
 
 /// The process's one background worker. A view queues a job; the worker runs it, then wakes the
@@ -43,25 +45,10 @@ impl Queue {
         Ok(Self { jobs, wake })
     }
 
-    /// Queue a job that ends by writing its view's slot; the worker then wakes the window.
-    pub(super) fn push(&mut self, job: Compute) {
-        self.enqueue(Request { job, stale: None });
-    }
-
     fn enqueue(&self, request: Request) {
         if self.jobs.send(request).is_err() {
             (self.wake)();
         }
-    }
-
-    /// Queue a job whose owner can cancel it before it starts (a view that moved on).
-    pub(super) fn push_cancellable(&mut self, job: Compute) -> Arc<AtomicBool> {
-        let stale = Arc::new(AtomicBool::new(false));
-        self.enqueue(Request {
-            job,
-            stale: Some(Arc::clone(&stale)),
-        });
-        stale
     }
 }
 
@@ -69,10 +56,10 @@ impl Queue {
 /// the owner keeps drawing what it had and never waits on a job that will not arrive.
 fn serve(requests: Receiver<Request>, wake: Wake) {
     while let Ok(request) = requests.recv() {
-        if request.stale.is_some_and(|stale| stale.load(Ordering::Relaxed)) {
+        if request.stale.load(Ordering::Relaxed) {
             continue;
         }
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(request.job));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (request.job)(&request.stale)));
         wake();
     }
 }
@@ -81,11 +68,25 @@ fn serve(requests: Receiver<Request>, wake: Wake) {
 ///
 /// Each request has a single producer. Replacing the receiver detaches even a running job:
 /// a late result from the previous directory cannot become the answer to the new request.
-pub(super) struct Slot<T>(Option<Receiver<T>>);
+pub(super) struct Slot<T> {
+    receiver: Option<Receiver<T>>,
+    stale: Option<Arc<AtomicBool>>,
+}
+
+impl<T> Drop for Slot<T> {
+    fn drop(&mut self) {
+        if let Some(stale) = &self.stale {
+            stale.store(true, Ordering::Relaxed);
+        }
+    }
+}
 
 impl<T> Default for Slot<T> {
     fn default() -> Self {
-        Self(None)
+        Self {
+            receiver: None,
+            stale: None,
+        }
     }
 }
 
@@ -96,13 +97,33 @@ impl<T: Send + 'static> Slot<T> {
     }
 
     pub(super) fn pending(&self) -> bool {
-        self.0.is_some()
+        self.receiver.is_some()
+    }
+
+    /// Results and cancellation share an owner. Replacing or dropping a slot skips
+    /// the queued read, and a running directory walk can check the same flag.
+    pub(super) fn request(&mut self, queue: &Queue, read: impl FnOnce(&AtomicBool) -> T + Send + 'static) {
+        let land = self.fill();
+        let stale = Arc::new(AtomicBool::new(false));
+        self.stale = Some(stale.clone());
+        queue.enqueue(Request {
+            stale,
+            job: Box::new(move |cancel| land(read(cancel))),
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn ticket(&self) -> Option<Arc<AtomicBool>> {
+        self.stale.clone()
     }
 
     /// The only send always fits. The closure lives inline in the queued job.
     pub(super) fn fill(&mut self) -> impl FnOnce(T) + Send + use<T> {
         let (sender, receiver) = mpsc::sync_channel(1);
-        self.0 = Some(receiver);
+        *self = Self {
+            receiver: Some(receiver),
+            stale: None,
+        };
         move |value| {
             let _ = sender.send(value);
         }
@@ -110,12 +131,87 @@ impl<T: Send + 'static> Slot<T> {
 
     /// The landed value, if any. The owner replaces its own state with it.
     pub(super) fn take(&mut self) -> Option<T> {
-        let result = self.0.as_ref()?.try_recv();
+        let result = self.receiver.as_ref()?.try_recv();
         if matches!(result, Err(TryRecvError::Empty)) {
             return None;
         }
-        self.0 = None;
+        *self = Self::empty();
         result.ok()
+    }
+}
+
+/// Watches one session file only while its view is active. The first sample comes
+/// after arming the directory notification, so opening a view cannot lose a save.
+#[derive(Default)]
+pub(super) struct FileWatch {
+    worker: Option<Worker<()>>,
+    pending: LatestStamp,
+    // Unseen and observed missing are different: deletion is itself a revision.
+    seen: Option<Option<FileStamp>>,
+}
+
+/// A watch reports state, not an event log. Never block the directory thread on a
+/// full channel during a slow decode; publish only the newest revision. The lock
+/// covers a single Copy swap, never file IO or a callback into the UI.
+#[derive(Clone, Default)]
+struct LatestStamp(Arc<Mutex<Option<Option<FileStamp>>>>);
+
+impl LatestStamp {
+    fn replace(&self, next: Option<Option<FileStamp>>) -> Option<Option<FileStamp>> {
+        std::mem::replace(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()), next)
+    }
+}
+
+impl FileWatch {
+    pub fn stop(&mut self) {
+        self.worker = None;
+    }
+
+    #[cfg(test)]
+    pub fn running(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    pub fn stamp(&self) -> Option<FileStamp> {
+        self.seen.flatten()
+    }
+
+    pub fn changed(&mut self, ctx: &Context, dir: &Path, name: &'static str) -> std::io::Result<bool> {
+        if self.worker.is_none() {
+            let dir = dir.to_owned();
+            let path = dir.join(name);
+            // A stopped watcher may still be in its final callback. It must
+            // never publish into the mailbox of a newly opened view.
+            self.pending = LatestStamp::default();
+            let pending = self.pending.clone();
+            let mut last = self.seen;
+            self.worker = Some(Worker::spawn(ctx, "barehand-file-watch", move |cancel, tx| {
+                barehand_platform::system::watch_directory(&dir, cancel, || {
+                    let stamp = current_stamp(&path);
+                    if last == Some(stamp) {
+                        return true;
+                    }
+                    last = Some(stamp);
+                    if pending.replace(Some(stamp)).is_none() {
+                        tx.ctx.request_repaint();
+                    }
+                    true
+                });
+            })?);
+        }
+        if self
+            .worker
+            .as_ref()
+            .is_some_and(|w| matches!(w.try_recv(), Err(TryRecvError::Disconnected)))
+        {
+            self.stop();
+            return Err(std::io::Error::other("File watcher stopped unexpectedly."));
+        }
+        let before = self.seen;
+        if let Some(stamp) = self.pending.replace(None) {
+            self.seen = Some(stamp);
+        }
+        Ok(self.seen != before)
     }
 }
 
@@ -148,6 +244,20 @@ impl<T> Drop for WorkerSender<T> {
 }
 
 impl<T: Send + 'static> Worker<T> {
+    /// One result per read. Cancelling a stale query must not publish its partial list.
+    pub fn read(
+        ctx: &Context,
+        name: &str,
+        load: impl FnOnce(&CancelToken) -> T + Send + 'static,
+    ) -> std::io::Result<Self> {
+        Self::spawn(ctx, name, move |cancel, sender| {
+            let result = load(cancel);
+            if !cancel.is_cancelled() {
+                let _ = sender.send(result);
+            }
+        })
+    }
+
     pub fn spawn(
         ctx: &Context,
         name: &str,
@@ -168,6 +278,11 @@ impl<T: Send + 'static> Worker<T> {
 }
 
 impl<T> Worker<T> {
+    #[cfg(test)]
+    pub fn recv_timeout(&self, timeout: std::time::Duration) -> Result<T, mpsc::RecvTimeoutError> {
+        self.result.recv_timeout(timeout)
+    }
+
     pub fn try_recv(&self) -> Result<T, TryRecvError> {
         self.result.try_recv()
     }
@@ -279,11 +394,8 @@ impl<T: Send + 'static> Snapshot<T> {
         }
         self.dirty = false;
         let previous = self.value.clone();
-        match Worker::spawn(ctx, "barehand-snapshot", move |cancel, sender| {
-            let result = load(previous.as_deref(), cancel);
-            if !cancel.is_cancelled() {
-                let _ = sender.send(result);
-            }
+        match Worker::read(ctx, "barehand-snapshot", move |cancel| {
+            load(previous.as_deref(), cancel)
         }) {
             Ok(job) => self.job = Some(job),
             Err(error) => self.fail(error),
@@ -301,6 +413,32 @@ mod tests {
             assert!(Instant::now() < until, "worker timed out");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn slot_cancels_both_running_and_not_yet_started_reads() {
+        let queue = Queue::start(Arc::new(|| {})).unwrap();
+        let mut slot = Slot::empty();
+        let (entered, running) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let (result, observed) = mpsc::channel();
+        slot.request(&queue, move |cancel| {
+            entered.send(()).unwrap();
+            blocked.recv().unwrap();
+            result.send(cancel.load(Ordering::Relaxed)).unwrap();
+            1
+        });
+        running.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (called, obsolete) = mpsc::channel();
+        slot.request(&queue, move |_| {
+            called.send(()).unwrap();
+            2
+        });
+        slot.request(&queue, |_| 3);
+        release.send(()).unwrap();
+        assert!(observed.recv_timeout(Duration::from_secs(5)).unwrap());
+        until(|| slot.take() == Some(3));
+        assert!(matches!(obsolete.try_recv(), Err(TryRecvError::Disconnected)));
     }
 
     #[test]

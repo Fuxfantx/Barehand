@@ -15,7 +15,7 @@ use egui::{Color32, Context, FontId, Id, Pos2, Rect, Sense, Stroke, StrokeKind, 
 
 use super::{PreviewSurface, i18n::t};
 
-const MAX_ADDRESS_BYTES: usize = 8192;
+use barehand_platform::webview::{MAX_URL_BYTES as MAX_ADDRESS_BYTES, browser_uri};
 const MAX_SAVED_SESSIONS: usize = 8;
 const MAX_FAVICON_BYTES: usize = 256 * 1024;
 const MAX_FAVICON_EDGE: u32 = 1024;
@@ -209,6 +209,79 @@ impl PreviewState {
         (tab.id == surface.id && tab.generation == surface.generation).then_some(tab.url.as_deref())?
     }
 
+    pub(super) fn edit_address(
+        &mut self,
+        ctx: &Context,
+        id: Id,
+        action: super::context_menu::EditAction,
+        language: Language,
+    ) -> Result<(), String> {
+        use super::app::{Insertion, editor_insert};
+        use super::context_menu::EditAction;
+        let Some(tab) = self
+            .tabs
+            .get_mut(self.selected)
+            .filter(|tab| Id::unique(("preview-address", tab.id)) == id)
+        else {
+            return Ok(());
+        };
+        let go = action == EditAction::PasteGo;
+        let changed = match action {
+            EditAction::Undo | EditAction::Redo => {
+                super::app::editor_history_step(ctx, id, &mut tab.address, action == EditAction::Redo)
+            }
+            EditAction::Copy | EditAction::Cut => {
+                if let Some(text) = super::app::editor_selection(ctx, id, &tab.address) {
+                    ctx.copy_text(text.to_owned());
+                    if action == EditAction::Cut {
+                        editor_insert(ctx, id, &mut tab.address, "", Insertion::Selection);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            EditAction::SelectAll => {
+                egui::text_edit::TextEditState::select_all(ctx, id, &tab.address);
+                false
+            }
+            EditAction::Paste | EditAction::PasteGo => {
+                let text = barehand_platform::clipboard::read_text()?;
+                let text = text.trim();
+                if text.is_empty() {
+                    return Err(t(language, "The clipboard has no address.", "剪贴板中没有地址。").to_owned());
+                }
+                if text.len() > MAX_ADDRESS_BYTES || text.chars().any(char::is_control) {
+                    return Err(t(language, "Paste a single address.", "请粘贴单行地址。").to_owned());
+                }
+                editor_insert(
+                    ctx,
+                    id,
+                    &mut tab.address,
+                    text,
+                    if go { Insertion::All } else { Insertion::Selection },
+                );
+                true
+            }
+        };
+        tab.dirty_address |= changed;
+        if go {
+            tab.navigate(language);
+        }
+        self.address_focused = !go || tab.error.is_some();
+        ctx.memory_mut(|m| {
+            if self.address_focused {
+                m.request_focus(id)
+            } else {
+                m.surrender_focus(id)
+            }
+        });
+        ctx.request_repaint();
+        Ok(())
+    }
+
     pub(super) fn add_tab(&mut self, url: Option<String>) -> bool {
         if self.tabs.len() >= MAX_BROWSER_TABS {
             return false;
@@ -306,8 +379,8 @@ impl PreviewState {
                 tab.favicon = favicon.as_deref().and_then(|bytes| favicon_texture(ctx, tab.id, bytes));
                 tab.favicon_bytes = favicon;
             }
-            if snapshot.error.is_some() || !tab.dirty_address {
-                tab.error = snapshot.error.take();
+            if let Some(problem) = snapshot.error.take() {
+                tab.error = Some(problem);
             }
             if !snapshot.url.is_empty() {
                 if !tab.dirty_address && !(selected_id == Some(tab.id) && self.address_focused) {
@@ -366,6 +439,10 @@ impl PreviewState {
     }
 
     /// Explain the tab cap on the selected tab, the way a refused popup does.
+    pub(super) fn take_notice(&mut self) -> Option<String> {
+        self.tabs.iter_mut().find_map(|tab| tab.error.take())
+    }
+
     fn report_tab_limit(&mut self, language: Language) {
         if let Some(tab) = self.tabs.get_mut(self.selected) {
             tab.error = Some(
@@ -453,22 +530,43 @@ fn favicon_texture(ctx: &Context, tab: u64, bytes: &[u8]) -> Option<TextureHandl
     Some(ctx.load_texture(format!("preview-favicon-{tab}"), pixels, egui::TextureOptions::LINEAR))
 }
 
-/// Bare public hosts default to HTTPS, loopback/private IPs to HTTP. WebView2 does the
-/// standards-level URL parsing; reject credentials, non-web schemes and ambiguous paths here.
+/// Resolve paths before URI schemes (C: is a drive, not a protocol). Keep opaque
+/// URIs intact, including percent-encoded data, file fragments and custom schemes.
 fn preview_url(input: &str, language: Language) -> Result<String, String> {
     let invalid = || {
         t(
             language,
-            "Enter an HTTP(S) address, such as example.com or localhost:3000, without credentials or spaces.",
-            "请输入 HTTP(S) 地址，例如 example.com 或 localhost:3000；不要包含登录信息或空格。",
+            "Enter a valid address or an absolute file path.",
+            "请输入有效地址或绝对文件路径。",
         )
         .to_owned()
     };
     let typed = input.trim();
-    if typed.is_empty()
-        || typed.len() > MAX_ADDRESS_BYTES
-        || typed.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    let typed = typed
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap_or(typed);
+    if typed.is_empty() || typed.len() > MAX_ADDRESS_BYTES || typed.chars().any(char::is_control) {
+        return Err(invalid());
+    }
+    let path = std::path::Path::new(typed);
+    if path.is_absolute() && !typed.starts_with("//") {
+        return barehand_platform::system::path_url(path);
+    }
+    if let Some((scheme, body)) = typed.split_once(':')
+        && !scheme.eq_ignore_ascii_case("http")
+        && !scheme.eq_ignore_ascii_case("https")
+        && !scheme.eq_ignore_ascii_case("localhost")
+        && !(scheme.contains('.')
+            && body
+                .split(['/', '?', '#'])
+                .next()
+                .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())))
+        && browser_uri(typed)
     {
+        return Ok(typed.to_owned());
+    }
+    if typed.contains('\\') {
         return Err(invalid());
     }
     let (explicit, rest) = if typed.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://")) {
@@ -542,6 +640,7 @@ pub(super) struct PreviewOutput {
     pub surface: Option<PreviewSurface>,
     pub terminal: bool,
     pub external: Option<String>,
+    pub menu: Option<super::context_menu::ContextMenu>,
 }
 
 /// The browser toolbar's control rectangles, so the one-gap rule can be measured without a frame.
@@ -590,7 +689,6 @@ pub(super) fn draw(
     icons: &mut IconCache,
     palette: Palette,
     language: Language,
-    host_error: Option<&str>,
     interactive: bool,
 ) -> PreviewOutput {
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -598,6 +696,7 @@ pub(super) fn draw(
         surface: None,
         terminal: false,
         external: None,
+        menu: None,
     };
     if interactive {
         state.shortcuts(ui.ctx(), language);
@@ -728,6 +827,21 @@ pub(super) fn draw(
         state.focus_address = false;
     }
     tab.dirty_address |= response.changed();
+    if interactive
+        && (response.secondary_clicked()
+            || response.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10)))
+    {
+        response.request_focus();
+        let anchor = response.interact_pointer_pos().unwrap_or_else(|| field.left_bottom());
+        output.menu = Some(super::app::editor_menu(
+            ui.ctx(),
+            anchor,
+            language,
+            address_id,
+            &tab.address,
+            true,
+        ));
+    }
     if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
         tab.navigate(language);
     }
@@ -769,14 +883,20 @@ pub(super) fn draw(
             state.phone = index == 1;
         }
     }
+    let url = tab.url.as_deref().unwrap_or_default();
+    let file = url.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"));
     if icon_button(
         ui,
         icons,
         external,
         Id::unique("preview-external"),
         "external",
-        t(language, "Open in your browser", "在浏览器中打开"),
-        ButtonStyle::action(palette, tab.url.is_some()),
+        if file {
+            t(language, "Open with the system app", "用系统应用打开")
+        } else {
+            t(language, "Open in your browser", "在浏览器中打开")
+        },
+        ButtonStyle::action(palette, file || barehand_platform::system::is_web_address(url)),
     ) {
         output.external.clone_from(&tab.url);
     }
@@ -790,15 +910,7 @@ pub(super) fn draw(
     // Absolute-positioned TextEdit scopes can leave the cursor at the address row on a narrow
     // toolbar. Reserve the entire toolbar before giving the native child its rectangle.
     ui.advance_cursor_after_rect(bar);
-    let problem = tab.error.as_deref().or(host_error);
-    let (outer, _) = ui.allocate_exact_size(ui.available_size().max(Vec2::ZERO), Sense::hover());
-    let stage = Rect::from_min_max(
-        outer.min,
-        Pos2::new(
-            outer.right(),
-            (outer.bottom() - if problem.is_some() { 18.0 } else { 0.0 }).max(outer.top()),
-        ),
-    );
+    let (stage, _) = ui.allocate_exact_size(ui.available_size().max(Vec2::ZERO), Sense::hover());
     // Phone width is a travelling surface: the backdrop and the page rectangle ease between the
     // full panel and the phone-sized rect around the same centre instead of snapping. The native
     // WebView2 child is positioned from the returned rectangle every frame, so it travels with the
@@ -811,7 +923,7 @@ pub(super) fn draw(
         if phone_target { 1.0 } else { 0.0 },
         motion::CALM_SECONDS,
     );
-    painter.rect_filled(outer, 0.0, palette.bg.lerp_to_gamma(palette.side, phone));
+    painter.rect_filled(stage, 0.0, palette.bg.lerp_to_gamma(palette.side, phone));
     let phone_stage = Rect::from_center_size(
         stage.center(),
         Vec2::new(
@@ -834,25 +946,6 @@ pub(super) fn draw(
             ),
         )
     };
-    if let Some(problem) = problem {
-        // The same 18 px error line the Changes and Git pages paint, band-centred at the bottom.
-        let band = Rect::from_min_max(Pos2::new(outer.left(), outer.bottom() - 18.0), outer.max);
-        let text = widgets::truncated_line(
-            ui.ctx(),
-            problem,
-            FontId::new(12.0, fonts::regular()),
-            palette.red,
-            (band.width() - 24.0).max(0.0),
-        );
-        widgets::paint_galley_text_band_centered(
-            &painter.with_clip_rect(band),
-            band.left() + 12.0,
-            band.center().y,
-            text,
-        );
-        ui.interact(band, Id::unique("preview-problem"), Sense::hover())
-            .on_hover_text(problem);
-    }
     if tab.url.is_some() {
         output.surface = Some(PreviewSurface {
             rect: stage,
@@ -878,8 +971,8 @@ pub(super) fn draw(
                 ui.ctx(),
                 t(
                     language,
-                    "Open a website above, or start a local dev server in Shell. Tabs are temporary; inactive pages may reload to save memory.",
-                    "在上方输入网址，或在 Shell 中启动本地开发服务器。标签页临时保留；非活动页面可能重新加载以节省内存。",
+                    "Enter an address or a local file path above. Tabs are temporary; inactive pages may reload to save memory.",
+                    "在上方输入网址或本地文件路径。标签页临时保留；非活动页面可能重新加载以节省内存。",
                 ),
                 FontId::new(13.0, fonts::regular()),
                 palette.muted,
@@ -1060,17 +1153,120 @@ mod tests {
     }
 
     #[test]
-    fn refuses_ambiguous_and_non_web_addresses() {
+    fn address_menu_targets_the_exact_tab_and_shares_selection_and_history() {
+        use super::super::context_menu::EditAction;
+        let ctx = egui::Context::default();
+        barehand_ui::install(&ctx, false);
+        let mut state = PreviewState::default();
+        let mut icons = IconCache::new();
+        let palette = Palette::light();
+        assert!(state.add_tab(Some("https://example.com/中文".into())));
+        let index = state.selected;
+        let id = Id::unique(("preview-address", state.tabs[index].id));
+        let _ = preview_frame(&ctx, &mut state, &mut icons, palette, 0.0, Vec::new(), 820.0);
+        let point = ctx.read_response(id).expect("address").rect.center();
+        let press = |pressed| egui::Event::PointerButton {
+            pos: point,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        preview_frame(
+            &ctx,
+            &mut state,
+            &mut icons,
+            palette,
+            0.01,
+            vec![egui::Event::PointerMoved(point), press(true)],
+            820.0,
+        );
+        let (output, _) = preview_frame(&ctx, &mut state, &mut icons, palette, 0.02, vec![press(false)], 820.0);
+        let menu = output
+            .menu
+            .expect("a genuine secondary click must open the address menu");
+        assert_eq!(menu.anchor, point);
+        let edit = |state: &mut PreviewState, action| state.edit_address(&ctx, id, action, Language::English).unwrap();
+        edit(&mut state, EditAction::SelectAll);
+        assert_eq!(
+            super::super::app::editor_selection(&ctx, id, &state.tabs[index].address),
+            Some("https://example.com/中文")
+        );
+        edit(&mut state, EditAction::Cut);
+        assert_eq!(state.tabs[index].address, "");
+        edit(&mut state, EditAction::Undo);
+        assert_eq!(state.tabs[index].address, "https://example.com/中文");
+        edit(&mut state, EditAction::Redo);
+        assert_eq!(state.tabs[index].address, "");
+        assert!(state.add_tab(Some("https://other.invalid".into())));
+        edit(&mut state, EditAction::Undo);
+        assert_eq!(state.tabs[index].address, "");
+        assert_eq!(state.tabs[state.selected].address, "https://other.invalid");
+    }
+
+    #[test]
+    fn browser_errors_are_consumed_once_and_do_not_reduce_page_height() {
+        let ctx = egui::Context::default();
+        barehand_ui::install(&ctx, false);
+        let mut state = PreviewState::default();
+        let mut icons = IconCache::new();
+        assert!(state.add_tab(Some("https://example.com".into())));
+        let mut frame = |state: &mut PreviewState, time| {
+            preview_frame(&ctx, state, &mut icons, Palette::light(), time, Vec::new(), 812.0)
+                .0
+                .surface
+                .unwrap()
+                .rect
+        };
+        let rect = frame(&mut state, 0.0);
+        state.tabs[state.selected].error = Some("one error".into());
+        assert_eq!(frame(&mut state, 0.2), rect);
+        assert_eq!(state.take_notice().as_deref(), Some("one error"));
+        assert!(state.take_notice().is_none());
+    }
+
+    #[test]
+    fn local_paths_and_system_uris_are_not_rewritten_as_web_hosts() {
+        for uri in [
+            "file:///C:/A%20B.docx#page=1",
+            "about:blank",
+            "mailto:a@b.com",
+            "ms-settings:",
+            "ftp://example.com",
+            "tel:123456",
+            "data:text/plain,Hello",
+            "edge://version",
+            "custom+scheme:abc",
+        ] {
+            assert_eq!(preview_url(uri, Language::English).unwrap(), uri);
+        }
+        for (path, suffix) in [
+            (r"C:\Docs\One #20%.docx", "One%20%2320%25.docx"),
+            (r#""C:\Docs\demo.xlsx""#, "demo.xlsx"),
+            (r"\\server\share\demo.pptx", "demo.pptx"),
+        ] {
+            let url = preview_url(path, Language::English).unwrap();
+            assert!(url.starts_with("file://") && url.ends_with(suffix), "{url}");
+        }
+        let path = r"C:\文档\a # a%20 中文.docx";
+        let url = preview_url(path, Language::Chinese).unwrap();
+        assert_eq!(
+            barehand_platform::system::file_path(&format!("{url}#page=2")).unwrap(),
+            std::path::Path::new(path)
+        );
+        assert!(barehand_platform::system::file_path("file:///C:/A%00.docx").is_err());
+        assert!(barehand_platform::system::file_path("https://example.org/").is_err());
+        assert!(url.starts_with("file:///") && url.ends_with(".docx"));
+    }
+
+    #[test]
+    fn refuses_malformed_addresses_and_inline_script_execution() {
         for input in [
             "",
             "https://",
             "//example.com",
             "https://user:password@example.com/",
             "javascript:alert(1)",
-            "data:text/html,test",
-            "file:///C:/a.html",
-            "mailto:a@b.com",
-            "ftp://example.com",
+            "vbscript:msgbox(1)",
             "https://example.com\\@localhost",
             "https://exam%70le.com",
             "localhost:0",
@@ -1085,7 +1281,6 @@ mod tests {
             "https://a b.test",
             "https://example.com/a\nb",
             "https://example.com/\0",
-            "C:\\file.html",
         ] {
             assert!(preview_url(input, Language::English).is_err(), "{input:?}");
         }
@@ -1097,7 +1292,7 @@ mod tests {
             .is_err()
         );
         assert!(
-            preview_url("ftp://a", Language::Chinese)
+            preview_url("https://", Language::Chinese)
                 .unwrap_err()
                 .contains("请输入")
         );
@@ -1291,7 +1486,7 @@ mod tests {
                         ..Default::default()
                     },
                     |ui| {
-                        let result = draw(ui, &mut state, &mut icons, palette, Language::English, None, true);
+                        let result = draw(ui, &mut state, &mut icons, palette, Language::English, true);
                         let surface = result.surface.unwrap();
                         assert!(surface.rect.is_positive());
                         if width < 460.0 {
@@ -1460,7 +1655,7 @@ mod tests {
             },
             |ui| {
                 ui.set_width(width);
-                preview_output = Some(draw(ui, state, icons, palette, Language::English, None, true));
+                preview_output = Some(draw(ui, state, icons, palette, Language::English, true));
             },
         );
         output.textures_delta.clear();
@@ -1827,7 +2022,7 @@ mod tests {
                 },
                 |ui| {
                     ui.set_width(800.0);
-                    let _ = draw(ui, state, icons, palette, Language::English, None, true);
+                    let _ = draw(ui, state, icons, palette, Language::English, true);
                     if escape_sent {
                         assert!(
                             !ui.input(|input| input.key_pressed(egui::Key::Escape)),

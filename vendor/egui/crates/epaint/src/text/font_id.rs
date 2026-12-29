@@ -1,4 +1,4 @@
-use alloc::sync::Arc;
+use alloc::borrow::Cow;
 
 /// How to select a sized font.
 #[derive(Clone, Debug, PartialEq)]
@@ -76,7 +76,7 @@ pub enum FontFamily {
     /// FontFamily::Name("arial".into());
     /// FontFamily::Name("serif".into());
     /// ```
-    Name(Arc<str>),
+    Name(Cow<'static, str>),
 }
 
 impl core::fmt::Display for FontFamily {

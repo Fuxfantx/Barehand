@@ -124,64 +124,30 @@ impl LayoutJob {
     /// Break on `\n` and at the given wrap width.
     #[inline]
     pub fn simple(text: String, font_id: FontId, color: Color32, wrap_width: f32) -> Self {
-        Self {
-            sections: vec![LayoutSection {
-                leading_space: 0.0,
-                byte_range: ByteRange::full(&text),
-                format: TextFormat::simple(font_id, color),
-            }],
-            text,
-            wrap: TextWrapping {
-                max_width: wrap_width,
-                ..Default::default()
-            },
-            break_on_newline: true,
-            ..Default::default()
-        }
+        let mut job = Self::single_section(text, TextFormat::simple(font_id, color));
+        job.wrap.max_width = wrap_width;
+        job
     }
 
-    /// Break on `\n`
+    /// Break on `\n`.
     #[inline]
     pub fn simple_format(text: String, format: TextFormat) -> Self {
-        Self {
-            sections: vec![LayoutSection {
-                leading_space: 0.0,
-                byte_range: ByteRange::full(&text),
-                format,
-            }],
-            text,
-            break_on_newline: true,
-            ..Default::default()
-        }
+        Self::single_section(text, format)
     }
 
     /// Does not break on `\n`, but shows the `.notdef` glyph ("tofu") instead.
     #[inline]
     pub fn simple_singleline(text: String, font_id: FontId, color: Color32) -> Self {
-        Self {
-            sections: vec![LayoutSection {
-                leading_space: 0.0,
-                byte_range: ByteRange::full(&text),
-                format: TextFormat::simple(font_id, color),
-            }],
-            text,
-            wrap: Default::default(),
-            break_on_newline: false,
-            ..Default::default()
-        }
+        let mut job = Self::single_section(text, TextFormat::simple(font_id, color));
+        job.break_on_newline = false;
+        job
     }
 
     #[inline]
     pub fn single_section(text: String, format: TextFormat) -> Self {
         Self {
-            sections: vec![LayoutSection {
-                leading_space: 0.0,
-                byte_range: ByteRange::full(&text),
-                format,
-            }],
+            sections: vec![LayoutSection::whole(&text, format)],
             text,
-            wrap: Default::default(),
-            break_on_newline: true,
             ..Default::default()
         }
     }
@@ -307,9 +273,16 @@ impl LayoutJob {
 impl core::hash::Hash for LayoutJob {
     #[inline]
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.key(&self.text, &self.sections).hash(state);
+    }
+}
+
+impl LayoutJob {
+    /// Identical key for borrowed text on the fast path and owned, multi-section jobs.
+    pub(super) fn key<'a>(&'a self, text: &'a str, sections: &'a [LayoutSection]) -> impl core::hash::Hash + 'a {
         let Self {
-            text,
-            sections,
+            text: _,
+            sections: _,
             wrap,
             first_row_min_height,
             break_on_newline,
@@ -318,20 +291,19 @@ impl core::hash::Hash for LayoutJob {
             round_output_to_gui,
             keep_trailing_whitespace,
         } = self;
-
-        text.hash(state);
-        sections.hash(state);
-        wrap.hash(state);
-        emath::OrderedFloat(*first_row_min_height).hash(state);
-        break_on_newline.hash(state);
-        halign.hash(state);
-        justify.hash(state);
-        round_output_to_gui.hash(state);
-        keep_trailing_whitespace.hash(state);
+        (
+            text,
+            sections,
+            wrap,
+            emath::OrderedFloat(*first_row_min_height),
+            break_on_newline,
+            halign,
+            justify,
+            round_output_to_gui,
+            keep_trailing_whitespace,
+        )
     }
 }
-
-// ----------------------------------------------------------------------------
 
 /// A contiguous range of [`LayoutJob::text`] that shares the same [`TextFormat`].
 ///
@@ -353,6 +325,16 @@ pub struct LayoutSection {
 
     /// How to format the text in this section (font, color, etc).
     pub format: TextFormat,
+}
+
+impl LayoutSection {
+    pub(super) fn whole(text: &str, format: TextFormat) -> Self {
+        Self {
+            leading_space: 0.0,
+            byte_range: ByteRange::full(text),
+            format,
+        }
+    }
 }
 
 impl core::hash::Hash for LayoutSection {

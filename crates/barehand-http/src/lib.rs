@@ -150,8 +150,35 @@ pub trait ResponseSink {
     }
 }
 
+/// A connection with exactly one owner. Dropping it aborts any pending I/O.
+pub trait WebSocket {
+    /// Send one UTF-8 message. Errors do not prove that the message was not delivered.
+    fn send_text(&mut self, text: String, cancel: &CancelToken) -> Result<(), HttpError>;
+    /// Read a complete UTF-8 message, including all fragments, before the given deadline.
+    fn receive_text(&mut self, deadline: std::time::Instant, cancel: &CancelToken) -> Result<String, HttpError>;
+}
+
+/// The HTTP upgrade is distinct from sending application data. A normal HTTP response to
+/// the GET can signal an endpoint that does not support WebSockets.
+pub enum Upgrade {
+    /// Connected; response headers can include opaque routing state.
+    Connected(Box<dyn WebSocket>, Vec<(String, String)>),
+    /// The peer returned an ordinary HTTP status. No application data was sent.
+    Rejected(u16, Vec<(String, String)>, Vec<u8>),
+    /// The transport has no WebSocket support.
+    Unsupported,
+}
+
+/// Upper bound for a provider error body, including rejected upgrades.
+pub const MAX_ERROR_BODY: usize = 1 << 20;
+
 /// A transport that can perform one request.
 pub trait Transport: Send + Sync {
+    /// Upgrade a bodyless HTTP(S) GET without following redirects.
+    fn upgrade(&self, _request: &HttpRequest, _cancel: &CancelToken) -> Result<Upgrade, HttpError> {
+        Ok(Upgrade::Unsupported)
+    }
+
     /// Perform the request. Cancellation is cooperative and bounded by the configured phases.
     fn send(&self, request: &HttpRequest, cancel: &CancelToken, sink: &mut dyn ResponseSink) -> Result<(), HttpError>;
 }
@@ -221,12 +248,18 @@ impl HttpError {
         self
     }
 
+    /// WinHTTP can reject a transient, malformed server reply even on a live connection.
+    pub fn invalid_server_response(&self) -> bool {
+        self.kind == HttpErrorKind::Protocol && self.win32 == Some(12152)
+    }
+
     /// Whether an automatic retry can help. Cancellation and malformed requests never can.
     pub fn retryable(&self) -> bool {
-        matches!(
-            self.kind,
-            HttpErrorKind::Timeout | HttpErrorKind::Dns | HttpErrorKind::Connect | HttpErrorKind::Network
-        ) && !self.partial
+        !self.partial
+            && (matches!(
+                self.kind,
+                HttpErrorKind::Timeout | HttpErrorKind::Dns | HttpErrorKind::Connect | HttpErrorKind::Network
+            ) || self.invalid_server_response())
     }
 
     /// Attach whether bytes had already reached the sink.
@@ -321,6 +354,19 @@ mod tests {
             assert!(HttpError::new(kind, "failure").retryable());
         }
     }
+    #[test]
+    fn invalid_server_response_retries_only_before_delivery() {
+        for code in [12152, 0x8007_0000 | 12152] {
+            let error = classify_win32(code, "could not read the HTTP response".into());
+            assert_eq!(error.kind, HttpErrorKind::Protocol);
+            assert!(error.retryable());
+            assert!(!error.with_partial(true).retryable());
+        }
+        for code in [12151, 12153] {
+            assert!(!classify_win32(code, String::new()).retryable());
+        }
+    }
+
     #[test]
     fn native_response_limit_failures_are_not_retryable_network_outages() {
         // HEADER_COUNT_EXCEEDED, HEADER_SIZE_OVERFLOW, CHUNKED_ENCODING_HEADER_SIZE_OVERFLOW,

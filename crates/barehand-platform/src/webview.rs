@@ -30,7 +30,7 @@ use windows::core::{BOOL, PCWSTR, PWSTR};
 const WM_APP: u32 = 0x8000;
 pub const MAX_BROWSER_TABS: usize = 8;
 const MAX_LIVE_VIEWS: usize = 2;
-const MAX_URL_BYTES: usize = 8192;
+pub const MAX_URL_BYTES: usize = 2 * 1024 * 1024;
 /// A child window cannot be larger than this in either direction.
 const MAX_CONTROLLER_PIXELS: i32 = 8192;
 
@@ -295,7 +295,15 @@ impl PreviewHost {
         }
         updates.dirty = false;
         Some(PreviewSnapshot {
-            tabs: updates.state.tabs.clone(),
+            tabs: updates
+                .state
+                .tabs
+                .iter_mut()
+                .map(|tab| {
+                    let error = tab.error.take();
+                    PreviewTabSnapshot { error, ..tab.clone() }
+                })
+                .collect(),
             popup: updates.state.popup.take(),
             shortcut: updates.state.shortcut.take(),
         })
@@ -341,9 +349,11 @@ struct LiveView {
     bounds: Option<([i32; 2], [i32; 2])>,
     controller: ICoreWebView2Controller,
     webview: ICoreWebView2,
+    office: OfficeSlot,
 }
 impl Drop for LiveView {
     fn drop(&mut self) {
+        self.office.take();
         unsafe {
             let _ = self.controller.Close();
         }
@@ -389,6 +399,9 @@ fn run_preview(
         // Nested WebView2 setup pumps can consume WM_APP. Check the mailbox before
         // sleeping, but don't reapply layout or prune snapshots for every native message.
         let commands = loop {
+            for view in &views {
+                complete_preview(view);
+            }
             let mut p = pending.lock().map_err(|_| "WebView2 command mailbox poisoned.")?;
             if p.thread_id == 0 || p.has_work() {
                 break p.take_commands(thread_id);
@@ -428,6 +441,7 @@ fn run_preview(
             if let Some(at) = existing {
                 let mut view = views.remove(at);
                 if view.generation.get() != request.generation {
+                    view.office.take();
                     view.generation.set(request.generation);
                     if request.action == PreviewAction::Navigate {
                         view.requested_url.clone_from(&request.url);
@@ -469,7 +483,7 @@ fn run_preview(
                 if superseded()? {
                     continue;
                 }
-                let (controller, webview) = create_controller(parent, env)?;
+                let (controller, webview) = create_controller(parent, env.clone())?;
                 // Establish the Close guard before fallible setup and navigation.
                 let view = LiveView {
                     id: request.id,
@@ -480,7 +494,11 @@ fn run_preview(
                     bounds: None,
                     controller,
                     webview,
+                    office: OfficeSlot::default(),
                 };
+                if request.id != 0 {
+                    install_office_preview(&view, env, updates.clone(), wake.clone()).map_err(|e| e.to_string())?;
+                }
                 unsafe { view.controller.SetIsVisible(false) }.map_err(|e| e.to_string())?;
                 if superseded()? {
                     continue;
@@ -595,7 +613,7 @@ fn read_state(
     updates: &SharedUpdates,
     wake: &Rc<dyn Fn()>,
     loading: Option<bool>,
-    error: Option<Option<String>>,
+    error: Option<String>,
 ) {
     let url = read_string(|p| unsafe { webview.Source(p) });
     let mut title = read_string(|p| unsafe { webview.DocumentTitle(p) });
@@ -628,7 +646,7 @@ fn read_state(
         if let Some(loading) = loading {
             tab.loading = loading;
         }
-        if let Some(error) = error {
+        if error.is_some() {
             tab.error = error;
         }
     });
@@ -639,10 +657,176 @@ fn is_web_url(url: &str) -> bool {
         || url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
 }
 
+/// Browser tabs defer URI handling to WebView2, not ShellExecute. A standalone
+/// document viewer is still pinned to the file the user selected and its fragments.
+pub fn browser_uri(url: &str) -> bool {
+    if url.len() > MAX_URL_BYTES || url.chars().any(char::is_control) {
+        return false;
+    }
+    let Some((scheme, _)) = url.split_once(':') else {
+        return false;
+    };
+    let mut chars = scheme.bytes();
+    matches!(chars.next(),Some(b) if b.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
+        && !scheme.eq_ignore_ascii_case("javascript")
+        && !scheme.eq_ignore_ascii_case("vbscript")
+}
+
 fn allowed_navigation(url: &str, file: Option<&str>) -> bool {
-    url.len() <= MAX_URL_BYTES
-        && !url.chars().any(char::is_control)
-        && (is_web_url(url) || file.is_some_and(|file| url.split('#').next() == file.split('#').next()))
+    browser_uri(url) && file.is_none_or(|file| is_web_url(url) || url.split('#').next() == file.split('#').next())
+}
+
+use std::sync::atomic::{AtomicBool, Ordering};
+type OfficeSlot = std::rc::Rc<std::cell::Cell<Option<OfficeRequest>>>;
+
+// COM requests and their deferrals remain on the WebView STA. Only owned text
+// crosses to the bounded, lazily started reader. A new navigation drops the slot.
+struct OfficeRequest {
+    args: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2WebResourceRequestedEventArgs,
+    deferral: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Deferral,
+    env: ICoreWebView2Environment,
+    cancelled: Arc<AtomicBool>,
+    result: std::sync::mpsc::Receiver<Result<String, crate::office::Error>>,
+    generation: u64,
+    updates: SharedUpdates,
+    wake: Rc<dyn Fn()>,
+    responded: bool,
+}
+
+impl OfficeRequest {
+    fn respond(&mut self, html: &str) -> windows::core::Result<()> {
+        use windows::Win32::UI::Shell::SHCreateMemStream;
+        use windows::core::w;
+        unsafe {
+            let stream = SHCreateMemStream(Some(html.as_bytes()));
+            let response=self.env.CreateWebResourceResponse(stream.as_ref(),200,w!("OK"),
+              w!("Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; sandbox\r\nX-Content-Type-Options: nosniff"))?;
+            self.args.SetResponse(&response)?;
+        }
+        self.responded = true;
+        Ok(())
+    }
+}
+impl Drop for OfficeRequest {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        if !self.responded {
+            let _ = self.respond("<!doctype html>");
+        }
+        unsafe {
+            let _ = self.deferral.Complete();
+        }
+    }
+}
+
+struct OfficeJob {
+    uri: String,
+    kind: crate::office::Format,
+    cancelled: Arc<AtomicBool>,
+    reply: std::sync::mpsc::SyncSender<Result<String, crate::office::Error>>,
+}
+
+fn document_reader() -> std::io::Result<std::sync::mpsc::SyncSender<OfficeJob>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<OfficeJob>(MAX_LIVE_VIEWS);
+    let sta = unsafe { GetCurrentThreadId() };
+    std::thread::Builder::new()
+        .name("barehand-office".into())
+        .spawn(move || {
+            for job in rx {
+                if job.cancelled.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let result = crate::office::render(&job.uri, job.kind, &job.cancelled);
+                if job.reply.try_send(result).is_ok() {
+                    unsafe {
+                        let _ = PostThreadMessageW(sta, WM_APP, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+        })?;
+    Ok(tx)
+}
+
+fn complete_preview(view: &LiveView) {
+    use std::sync::mpsc::TryRecvError;
+    let Some(mut req) = view.office.take() else { return };
+    if req.generation != view.generation.get() {
+        return;
+    }
+    let message = match req.result.try_recv() {
+        Err(TryRecvError::Empty) => {
+            view.office.set(Some(req));
+            return;
+        }
+        Ok(Ok(html)) if req.respond(&html).is_ok() => return,
+        Ok(Err(crate::office::Error::Cancelled)) => return,
+        Ok(Err(crate::office::Error::TooLarge)) => "This document is too large for an in-browser preview.",
+        _ => "Could not preview this Office document. Open it with the system app instead.",
+    };
+    read_state(
+        &view.webview,
+        view.id,
+        req.generation,
+        &req.updates,
+        &req.wake,
+        Some(false),
+        Some(message.to_owned()),
+    );
+}
+
+fn install_office_preview(
+    view: &LiveView,
+    env: ICoreWebView2Environment,
+    updates: SharedUpdates,
+    wake: Rc<dyn Fn()>,
+) -> windows::core::Result<()> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT;
+    use webview2_com::WebResourceRequestedEventHandler;
+    use windows::core::w;
+    let mut token = 0;
+    let slot = view.office.clone();
+    let generation = view.generation.clone();
+    let reader = std::cell::OnceCell::new();
+    unsafe {
+        view.webview
+            .AddWebResourceRequestedFilter(w!("file://*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT)?;
+        view.webview.add_WebResourceRequested(
+            &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let request = args.Request()?;
+                let uri = read_string(|p| request.Uri(p));
+                let Some(kind) = crate::office::format(&uri) else {
+                    return Ok(());
+                };
+                let (reply, result) = std::sync::mpsc::sync_channel(1);
+                let job = OfficeJob {
+                    uri,
+                    kind,
+                    cancelled: Arc::default(),
+                    reply,
+                };
+                let pending = OfficeRequest {
+                    args: args.clone(),
+                    deferral: args.GetDeferral()?,
+                    env: env.clone(),
+                    cancelled: job.cancelled.clone(),
+                    result,
+                    generation: generation.get(),
+                    updates: updates.clone(),
+                    wake: wake.clone(),
+                    responded: false,
+                };
+                slot.set(Some(pending));
+                if let Ok(tx) = reader.get_or_init(document_reader) {
+                    let _ = tx.try_send(job);
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+    }
+    Ok(())
 }
 
 fn install_events(
@@ -671,8 +855,7 @@ fn install_events(
                             update(&u, &w, |state| {
                                 if let Some(tab) = state.tabs.iter_mut().find(|tab| tab.id == id) {
                                     tab.loading = false;
-                                    tab.error =
-                                        Some("This address is not allowed in Preview. Use HTTP or HTTPS.".into());
+                                    tab.error = Some("This address cannot be opened in this view.".into());
                                 }
                             });
                             return Ok(());
@@ -760,9 +943,14 @@ fn install_events(
         webview
             .add_NavigationCompleted(
                 &NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
+                    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED;
+                    let mut status = Default::default();
                     let mut success = BOOL(1);
                     if let Some(args) = args {
                         let _ = args.IsSuccess(&mut success);
+                        if !success.as_bool() {
+                            let _ = args.WebErrorStatus(&mut status);
+                        }
                     }
                     if let Some(view) = sender {
                         read_state(
@@ -772,9 +960,9 @@ fn install_events(
                             &u,
                             &w,
                             Some(false),
-                            Some((!success.as_bool()).then(|| {
-                                "The page could not be loaded. Check the address or connection and reload.".into()
-                            })),
+                            (!success.as_bool() && status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED).then(
+                                || "The page could not be loaded. Check the address or connection and reload.".into(),
+                            ),
                         );
                     }
                     Ok(())
@@ -788,7 +976,7 @@ fn install_events(
                     if let Some(args) = args {
                         args.SetHandled(true)?;
                         let url = read_string(|p| args.Uri(p));
-                        // Only user-initiated HTTP(S) popups become tabs; never spawn unmanaged windows.
+                        // Only user-initiated popups become tabs; never spawn unmanaged windows.
                         let mut user = BOOL(0);
                         let _ = args.IsUserInitiated(&mut user);
                         if user.as_bool() && allowed_navigation(&url, None) {
@@ -1010,15 +1198,20 @@ mod tests {
             "HTTP://example.com/",
             "http://192.168.1.4:8080",
             "http://[::1]:3000",
+            "file:///C:/Documents/test.xlsx",
+            "ms-settings:",
+            "about:blank",
+            "data:text/html,a",
+            "mailto:test@example.org",
         ] {
             assert!(allowed_navigation(url, None), "{url}");
         }
         for url in [
-            "file:///C:/Windows/win.ini",
             "javascript:alert(1)",
-            "data:text/html,a",
+            "vbscript:msgbox(1)",
             "https://a\0b",
-            "ms-settings:",
+            "no scheme",
+            "1bad:scheme",
         ] {
             assert!(!allowed_navigation(url, None), "{url}");
         }

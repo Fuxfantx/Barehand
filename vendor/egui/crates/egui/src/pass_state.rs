@@ -263,7 +263,7 @@ impl PassState {
         profiling::function_scope!();
         let Self {
             used_ids,
-            widgets,
+            widgets: _, // Cleared as soon as the pass buffers are swapped.
             tooltips,
             layers,
             root_ui_available_rect,
@@ -281,7 +281,6 @@ impl PassState {
         } = self;
 
         used_ids.clear();
-        widgets.clear();
         tooltips.clear();
         layers.clear();
         *root_ui_available_rect = None;

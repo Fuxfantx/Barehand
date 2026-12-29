@@ -9,13 +9,16 @@ use std::time::{Duration, Instant};
 
 use barehand_core::CancelToken;
 use windows::Win32::Foundation::GetLastError;
+mod websocket;
+
 use windows::Win32::Networking::WinHttp::{
-    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_ASYNC_RESULT, WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ASYNC_RESULT, WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE,
     WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING, WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE,
     WINHTTP_CALLBACK_STATUS_READ_COMPLETE, WINHTTP_CALLBACK_STATUS_REQUEST_ERROR,
-    WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, WINHTTP_FLAG_ASYNC, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
-    WINHTTP_OPTION_CONTEXT_VALUE, WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle,
+    WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE, WINHTTP_FLAG_ASYNC,
+    WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_CONTEXT_VALUE, WINHTTP_OPTION_REDIRECT_POLICY,
+    WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_QUERY_STATUS_CODE, WINHTTP_WEB_SOCKET_STATUS, WinHttpCloseHandle,
     WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
     WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetStatusCallback, WinHttpSetTimeouts,
 };
@@ -40,7 +43,7 @@ pub struct HttpTimeouts {
 
 impl HttpTimeouts {
     /// The stall deadline: how long a request may go without any completion.
-    fn idle(self) -> Duration {
+    pub fn idle(self) -> Duration {
         Duration::from_millis(u64::from(self.idle_ms.clamp(1_000, 86_400_000)))
     }
 
@@ -115,6 +118,8 @@ enum Notification {
     Headers,
     Available(u32),
     Read(u32),
+    SocketRead(u32, i32),
+    SocketWritten,
     Error(u32),
 }
 
@@ -123,6 +128,7 @@ type ClosingBuffers = (Vec<u8>, Option<Arc<Vec<u8>>>);
 
 struct Notifier {
     tx: SyncSender<Notification>,
+    websocket: bool,
     // Cancellation can return while Windows is still using either allocation.
     // Move ownership here before closing, without waiting on the callback thread.
     closing: OnceLock<ClosingBuffers>,
@@ -154,6 +160,16 @@ unsafe extern "system" fn status_callback(
             // SAFETY: DATA_AVAILABLE supplies a DWORD valid for this callback.
             Notification::Available(unsafe { information.cast::<u32>().read_unaligned() })
         }
+        WINHTTP_CALLBACK_STATUS_READ_COMPLETE if state.websocket => {
+            if information.is_null() || (length as usize) < size_of::<WINHTTP_WEB_SOCKET_STATUS>() {
+                return;
+            }
+            // SAFETY: socket READ_COMPLETE carries a status record, not the data buffer
+            // and byte count used by WinHttpReadData. Copy it before returning to Windows.
+            let read = unsafe { information.cast::<WINHTTP_WEB_SOCKET_STATUS>().read_unaligned() };
+            Notification::SocketRead(read.dwBytesTransferred, read.eBufferType.0)
+        }
+        WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE if state.websocket => Notification::SocketWritten,
         WINHTTP_CALLBACK_STATUS_READ_COMPLETE => Notification::Read(length),
         WINHTTP_CALLBACK_STATUS_REQUEST_ERROR
             if !information.is_null() && length as usize >= std::mem::size_of::<WINHTTP_ASYNC_RESULT>() =>
@@ -191,6 +207,7 @@ impl AsyncRequest {
             | WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE
             | WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE
             | WINHTTP_CALLBACK_STATUS_READ_COMPLETE
+            | WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE
             | WINHTTP_CALLBACK_STATUS_REQUEST_ERROR
             | WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING;
         // SAFETY: the handle is live and the callback has the WinHTTP ABI.
@@ -201,27 +218,41 @@ impl AsyncRequest {
                 "could not set the HTTP callback",
             ));
         }
+        Self::with_context(false, |context| {
+            // SAFETY: WinHTTP copies the context value. The raw Arc owner is released only by the
+            // final callback, after all operations and buffer writes have completed.
+            if let Err(error) = unsafe {
+                WinHttpSetOption(
+                    Some(handle.get()),
+                    WINHTTP_OPTION_CONTEXT_VALUE,
+                    Some(&context.to_ne_bytes()),
+                )
+            } {
+                return Err(win_error_context(error, "could not set the HTTP callback context"));
+            }
+            Ok(handle)
+        })
+    }
+
+    // A socket inherits the callback but needs an independent context, since the
+    // upgraded request can still receive HANDLE_CLOSING after socket I/O has started.
+    fn with_context(
+        websocket: bool,
+        install: impl FnOnce(usize) -> Result<Handle, HttpError>,
+    ) -> Result<Self, HttpError> {
         let (tx, rx) = mpsc::sync_channel(4);
         let notifier = Arc::new(Notifier {
             tx,
+            websocket,
             closing: OnceLock::new(),
         });
         let context = Arc::into_raw(notifier.clone()) as usize;
-        // SAFETY: WinHTTP copies the context value. The raw Arc owner is released only by the
-        // final callback, after all operations and buffer writes have completed.
-        if let Err(error) = unsafe {
-            WinHttpSetOption(
-                Some(handle.get()),
-                WINHTTP_OPTION_CONTEXT_VALUE,
-                Some(&context.to_ne_bytes()),
-            )
-        } {
-            // SAFETY: no operation was started and the context was not installed.
+        let handle = install(context).inspect_err(|_| {
+            // SAFETY: no operation started and this context was not installed.
             unsafe {
                 drop(Arc::from_raw(context as *const Notifier));
             }
-            return Err(win_error_context(error, "could not set the HTTP callback context"));
-        }
+        })?;
         Ok(Self {
             handle,
             rx,
@@ -330,7 +361,8 @@ thread_local! {
 
 struct Session {
     agent: Box<str>,
-    session: Handle,
+    connection: Handle,
+    _session: Handle,
     origin: (String, u16, bool),
 }
 
@@ -341,9 +373,9 @@ impl Session {
         let session = unsafe {
             WinHttpOpen(
                 PCWSTR(name.as_ptr()),
-                // The current user's proxy, as freehand and browsers see it. WPAD discovery
-                // can resolve a different intercepting proxy that buffers long SSE replies.
-                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                // Resolve per destination with the user's proxy/PAC and bypass policy.
+                // No direct-session retry if that policy fails.
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                 PCWSTR::null(),
                 PCWSTR::null(),
                 WINHTTP_FLAG_ASYNC,
@@ -354,16 +386,27 @@ impl Session {
             let code = unsafe { GetLastError() }.0;
             return Err(classify_win32(code, "could not start an HTTP session".into()));
         }
+        let session = Handle(session);
+        let host = wide(&url.host);
+        // Keep the parent connection live through WebSocketCompleteUpgrade. A child
+        // HTTP request can finish on a closed parent but cannot create the new handle.
+        // SAFETY: the session is live and host is NUL terminated.
+        let connection = unsafe { WinHttpConnect(session.get(), PCWSTR(host.as_ptr()), url.port, 0) };
+        if connection.is_null() {
+            // SAFETY: the failing call sets the thread's last error.
+            let code = unsafe { GetLastError() }.0;
+            return Err(classify_win32(code, format!("could not connect to {}", url.host)));
+        }
         Ok(Self {
             agent: agent.into(),
-            session: Handle(session),
+            connection: Handle(connection),
+            _session: session,
             origin: (url.host.clone(), url.port, url.secure),
         })
     }
 
     /// Open one request on this session's connection.
     fn open(&self, method: &str, url: &ParsedUrl, timeouts: HttpTimeouts) -> Result<AsyncRequest, HttpError> {
-        let host = wide(&url.host);
         let method = wide(method);
         let target = wide(&url.target);
         let flags = if url.secure {
@@ -373,15 +416,8 @@ impl Session {
         };
         // SAFETY: every string is NUL terminated and live for its call; the session is live.
         unsafe {
-            let connect = WinHttpConnect(self.session.get(), PCWSTR(host.as_ptr()), url.port, 0);
-            if connect.is_null() {
-                // SAFETY: GetLastError has no preconditions.
-                let code = GetLastError().0;
-                return Err(classify_win32(code, format!("could not connect to {}", url.host)));
-            }
-            let connect = Handle(connect);
             let handle = WinHttpOpenRequest(
-                connect.get(),
+                self.connection.get(),
                 PCWSTR(method.as_ptr()),
                 PCWSTR(target.as_ptr()),
                 PCWSTR::null(),
@@ -442,6 +478,10 @@ impl Prepared {
 }
 
 impl Transport for WinHttpTransport {
+    fn upgrade(&self, request: &HttpRequest, cancel: &CancelToken) -> Result<crate::Upgrade, HttpError> {
+        websocket::connect(&self.agent, request, cancel)
+    }
+
     fn send(&self, request: &HttpRequest, cancel: &CancelToken, sink: &mut dyn ResponseSink) -> Result<(), HttpError> {
         let prepared = Prepared::parse(request)?;
         let url = &prepared.url;
@@ -488,60 +528,9 @@ impl WinHttpTransport {
         sink: &mut dyn ResponseSink,
         reconnect: &mut bool,
     ) -> Result<(), HttpError> {
-        let body = request.body.as_deref().map_or(&[][..], Vec::as_slice);
-        if body.len() > u32::MAX as usize {
-            return Err(HttpError::new(
-                HttpErrorKind::InvalidRequest,
-                "the request body is larger than WinHTTP accepts",
-            ));
-        }
-        let mut handle = session.open(&prepared.method, &prepared.url, request.timeouts)?;
+        let mut handle = start_request(session, prepared, request, cancel, false)?;
         let idle = request.timeouts.idle();
         let poll = request.timeouts.poll();
-        if !prepared.follow_redirects {
-            let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_le_bytes();
-            // SAFETY: the request is live and the policy buffer covers the call.
-            if let Err(error) =
-                unsafe { WinHttpSetOption(Some(handle.get()), WINHTTP_OPTION_REDIRECT_POLICY, Some(&policy)) }
-            {
-                return Err(win_error_context(error, "could not disable HTTP redirects"));
-            }
-        }
-        if cancel.is_cancelled() {
-            return Err(HttpError::cancelled());
-        }
-        handle.body.clone_from(&request.body);
-        let body_pointer = if body.is_empty() {
-            None
-        } else {
-            Some(body.as_ptr().cast::<c_void>())
-        };
-        // SAFETY: the request is live, the header bytes are valid for their length (the
-        // windows-rs wrapper derives it from the slice), and the body pointer is null or
-        // covers exactly `body.len()` bytes.
-        unsafe {
-            WinHttpSendRequest(
-                handle.get(),
-                Some(&prepared.headers),
-                body_pointer,
-                body.len() as u32,
-                body.len() as u32,
-                Arc::as_ptr(&handle.notifier) as usize,
-            )
-        }
-        .map_err(|error| win_error_context(error, "could not send the HTTP request"))?;
-        match handle.wait(cancel, idle, poll, "could not send the HTTP request")? {
-            Notification::Sent => {}
-            _ => return Err(unexpected("send")),
-        }
-        // SAFETY: the request is live and asynchronous mode takes no result pointer.
-        unsafe { WinHttpReceiveResponse(handle.get(), ptr::null_mut()) }
-            .map_err(|error| win_error_context(error, "could not receive the HTTP response"))?;
-        match handle.wait(cancel, idle, poll, "could not receive the HTTP response")? {
-            Notification::Headers => {}
-            _ => return Err(unexpected("header")),
-        }
-        handle.body = None;
         *reconnect = false;
         let status = query_status(handle.get())?;
         let headers = query_headers(handle.get())?;
@@ -582,6 +571,75 @@ impl WinHttpTransport {
         }
         sink.on_end()
     }
+}
+
+fn start_request(
+    session: &Session,
+    prepared: &Prepared,
+    request: &HttpRequest,
+    cancel: &CancelToken,
+    upgrade: bool,
+) -> Result<AsyncRequest, HttpError> {
+    let body = request.body.as_deref().map_or(&[][..], Vec::as_slice);
+    if body.len() > u32::MAX as usize {
+        return Err(HttpError::new(
+            HttpErrorKind::InvalidRequest,
+            "the request body is larger than WinHTTP accepts",
+        ));
+    }
+    let mut handle = session.open(&prepared.method, &prepared.url, request.timeouts)?;
+    let idle = request.timeouts.idle();
+    let poll = request.timeouts.poll();
+    if upgrade {
+        // SAFETY: WinHTTP expects a live, unsent GET and no option buffer.
+        unsafe { WinHttpSetOption(Some(handle.get()), WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, None) }
+            .map_err(|error| win_error_context(error, "could not enable WebSocket upgrade"))?;
+    }
+    if !prepared.follow_redirects || upgrade {
+        let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_le_bytes();
+        // SAFETY: the request is live and the policy buffer covers the call.
+        if let Err(error) =
+            unsafe { WinHttpSetOption(Some(handle.get()), WINHTTP_OPTION_REDIRECT_POLICY, Some(&policy)) }
+        {
+            return Err(win_error_context(error, "could not disable HTTP redirects"));
+        }
+    }
+    if cancel.is_cancelled() {
+        return Err(HttpError::cancelled());
+    }
+    handle.body.clone_from(&request.body);
+    let body_pointer = if body.is_empty() {
+        None
+    } else {
+        Some(body.as_ptr().cast::<c_void>())
+    };
+    // SAFETY: the request is live, the header bytes are valid for their length (the
+    // windows-rs wrapper derives it from the slice), and the body pointer is null or
+    // covers exactly `body.len()` bytes.
+    unsafe {
+        WinHttpSendRequest(
+            handle.get(),
+            Some(&prepared.headers),
+            body_pointer,
+            body.len() as u32,
+            body.len() as u32,
+            Arc::as_ptr(&handle.notifier) as usize,
+        )
+    }
+    .map_err(|error| win_error_context(error, "could not send the HTTP request"))?;
+    match handle.wait(cancel, idle, poll, "could not send the HTTP request")? {
+        Notification::Sent => {}
+        _ => return Err(unexpected("send")),
+    }
+    // SAFETY: the request is live and asynchronous mode takes no result pointer.
+    unsafe { WinHttpReceiveResponse(handle.get(), ptr::null_mut()) }
+        .map_err(|error| win_error_context(error, "could not receive the HTTP response"))?;
+    match handle.wait(cancel, idle, poll, "could not receive the HTTP response")? {
+        Notification::Headers => {}
+        _ => return Err(unexpected("header")),
+    }
+    handle.body = None;
+    Ok(handle)
 }
 
 fn unexpected(operation: &str) -> HttpError {
@@ -1137,6 +1195,7 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(1);
         let notifier = Arc::new(Notifier {
             tx,
+            websocket: false,
             closing: OnceLock::new(),
         });
         let context = Arc::into_raw(notifier.clone()) as usize;
@@ -1214,7 +1273,7 @@ mod tests {
         unsafe {
             let session = Handle(WinHttpOpen(
                 PCWSTR(agent.as_ptr()),
-                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                 PCWSTR::null(),
                 PCWSTR::null(),
                 WINHTTP_FLAG_ASYNC,

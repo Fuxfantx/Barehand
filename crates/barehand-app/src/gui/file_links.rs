@@ -1,10 +1,5 @@
-//! Link-to-file reveal policy from upstream FreeHand #1159, adapted to Barehand's link menu.
-//!
-//! Links inside the session's working folder, Barehand's managed worktrees, the session folder
-//! or the system temporary folder keep the full menu. A link outside those roots offers only
-//! "Show in folder" (when it explicitly named an absolute location) and "Copy path". Revealing
-//! outside the roots never follows a symlink/junction or `..` to a location the link did not
-//! name itself. Every filesystem check runs on a background worker, never on the UI thread.
+//! Local link policy. Build menus lexically; resolve targets only on a worker. Outside the
+//! session roots Explorer may visit only the absolute location named by the link itself.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -33,12 +28,12 @@ impl RevealError {
     pub(super) fn message(self) -> (&'static str, &'static str) {
         match self {
             Self::NotFound => (
-                "That file no longer exists, or is not a regular file.",
-                "该文件不存在，或不是常规文件。",
+                "The linked file or folder is unavailable.",
+                "链接指向的文件或文件夹不可用。",
             ),
             Self::Outside => (
-                "This file is outside the session's working folder and its session and temporary folders.",
-                "该文件不在会话的工作目录、会话目录或临时目录内，不能在此显示。",
+                "This path is outside the session's working folder and its session and temporary folders.",
+                "该路径不在会话的工作目录、会话目录或临时目录内，不能在此显示。",
             ),
         }
     }
@@ -97,22 +92,23 @@ pub(super) fn link_outside_roots(path: &Path, roots: &[PathBuf]) -> bool {
     !inside_any(&clean, roots)
 }
 
-/// Validate and resolve a local file link for Explorer reveal. Runs on a background worker.
-pub(super) fn resolve_reveal(path: &Path, roots: &[PathBuf], allow_external: bool) -> Result<PathBuf, RevealError> {
-    let resolved = path.canonicalize().map_err(|_| RevealError::NotFound)?;
+pub(super) fn resolve_file(path: &Path, roots: &[PathBuf], allow_external: bool) -> Result<PathBuf, RevealError> {
+    let resolved = resolve(path, roots, allow_external)?;
     if !resolved.is_file() {
         return Err(RevealError::NotFound);
     }
+    Ok(resolved)
+}
+
+pub(super) fn resolve(path: &Path, roots: &[PathBuf], allow_external: bool) -> Result<PathBuf, RevealError> {
+    let resolved = path.canonicalize().map_err(|_| RevealError::NotFound)?;
     let resolved_roots: Vec<PathBuf> = roots
         .iter()
         .map(|root| root.canonicalize().unwrap_or_else(|_| lexical_clean(root)))
         .collect();
-    // Inside the roots a resolved path may arrive through a symlink, exactly as `linked_file` does.
     if inside_any(&resolved, &resolved_roots) {
         return Ok(resolved);
     }
-    // Outside the roots only the location the link literally named is allowed (`path == location`
-    // upstream): no `..` spelling and no symlink/junction redirection to a different path.
     let has_parent = path
         .components()
         .any(|component| matches!(component, Component::ParentDir));
@@ -157,25 +153,36 @@ mod tests {
 
         // Inside the root: `..` and canonicalized forms are fine.
         assert_eq!(
-            resolve_reveal(&work.join("sub").join("..").join("inside.txt"), &roots, false),
+            resolve_file(&work.join("sub").join("..").join("inside.txt"), &roots, false),
             Ok(inside.canonicalize().unwrap())
         );
         // Explicitly named, canonical absolute path outside the root: allowed for reveal.
         assert_eq!(
-            resolve_reveal(&outside, &roots, true),
+            resolve_file(&outside, &roots, true),
             Ok(outside.canonicalize().unwrap())
         );
         // Not allowed to reveal when the link did not name an explicit absolute location.
-        assert_eq!(resolve_reveal(&outside, &roots, false), Err(RevealError::Outside));
+        assert_eq!(resolve_file(&outside, &roots, false), Err(RevealError::Outside));
         // A `..` spelling that lands outside the roots is refused (`path != location`).
         let alias = nested.join("..").join("..").join("outside.txt");
-        assert_eq!(resolve_reveal(&alias, &roots, true), Err(RevealError::Outside));
+        assert_eq!(resolve_file(&alias, &roots, true), Err(RevealError::Outside));
         // Missing files and directories are never revealed as files.
         assert_eq!(
-            resolve_reveal(&base.join("missing.txt"), &roots, true),
+            resolve_file(&base.join("missing.txt"), &roots, true),
             Err(RevealError::NotFound)
         );
-        assert_eq!(resolve_reveal(&base, &roots, true), Err(RevealError::NotFound));
+        assert_eq!(resolve_file(&base, &roots, true), Err(RevealError::NotFound));
+
+        let dotted = work.join("folder.with.extension");
+        std::fs::create_dir(&dotted).unwrap();
+        assert_eq!(resolve(&dotted, &roots, false), Ok(dotted.canonicalize().unwrap()));
+        assert_eq!(
+            resolve(&nested.join(""), &roots, false),
+            Ok(nested.canonicalize().unwrap())
+        );
+        assert_eq!(resolve(&base, &roots, true), Ok(base.canonicalize().unwrap()));
+        assert_eq!(resolve(&base, &roots, false), Err(RevealError::Outside));
+        assert_eq!(resolve(&work.join(".."), &roots, true), Err(RevealError::Outside));
 
         let _ = std::fs::remove_dir_all(base);
     }

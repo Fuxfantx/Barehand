@@ -1387,63 +1387,38 @@ fn add_row_hline(
 
 // ----------------------------------------------------------------------------
 
-/// Keeps track of good places to break a long row of text.
-/// Will focus primarily on spaces, secondarily on things like `-`
+/// Remember the latest break at each priority. A punctuation mark before a CJK
+/// character is a word boundary too, not just a fallback for long URLs.
 #[derive(Clone, Copy, Default)]
 struct RowBreakCandidates {
-    /// Breaking at ` ` or other whitespace
-    /// is always the primary candidate.
-    space: Option<usize>,
-
-    /// Logograms (single character representing a whole word) or kana (Japanese hiragana and katakana) are good candidates for line break.
-    cjk: Option<usize>,
-
-    /// Breaking anywhere before a CJK character is acceptable too.
-    pre_cjk: Option<usize>,
-
-    /// Breaking at a dash is a super-
-    /// good idea.
+    word: Option<usize>,
     dash: Option<usize>,
-
-    /// This is nicer for things like URLs, e.g. www.
-    /// example.com.
     punctuation: Option<usize>,
-
-    /// Breaking after just random character is some
-    /// times necessary.
     any: Option<usize>,
 }
 
 impl RowBreakCandidates {
     fn add(&mut self, index: usize, glyphs: &[Glyph]) {
         let chr = glyphs[0].chr;
-        const NON_BREAKING_SPACE: char = '\u{A0}';
-        if chr.is_whitespace() && chr != NON_BREAKING_SPACE {
-            self.space = Some(index);
-        } else if is_cjk(chr) && (glyphs.len() == 1 || is_cjk_break_allowed(glyphs[1].chr)) {
-            self.cjk = Some(index);
+        let next = glyphs.get(1).map(|glyph| glyph.chr);
+        let space = chr.is_whitespace() && chr != '\u{A0}';
+        let before_cjk = next.is_some_and(is_cjk)
+            && !"([{（［｛〈《「『【〔〖〘〚‘“«".contains(chr);
+        if space || ((is_cjk(chr) || before_cjk) && next.is_none_or(is_cjk_break_allowed)) {
+            self.word = Some(index);
         } else if chr == '-' {
             self.dash = Some(index);
         } else if chr.is_ascii_punctuation() {
             self.punctuation = Some(index);
-        } else if glyphs.len() > 1 && is_cjk(glyphs[1].chr) {
-            self.pre_cjk = Some(index);
         }
         self.any = Some(index);
-    }
-
-    fn word_boundary(&self) -> Option<usize> {
-        [self.space, self.cjk, self.pre_cjk]
-            .into_iter()
-            .max()
-            .flatten()
     }
 
     fn has_good_candidate(&self, break_anywhere: bool) -> bool {
         if break_anywhere {
             self.any.is_some()
         } else {
-            self.word_boundary().is_some()
+            self.word.is_some()
         }
     }
 
@@ -1451,7 +1426,7 @@ impl RowBreakCandidates {
         if break_anywhere {
             self.any
         } else {
-            self.word_boundary()
+            self.word
                 .or(self.dash)
                 .or(self.punctuation)
                 .or(self.any)
@@ -1459,31 +1434,15 @@ impl RowBreakCandidates {
     }
 
     fn forget_before_idx(&mut self, index: usize) {
-        let Self {
-            space,
-            cjk,
-            pre_cjk,
-            dash,
-            punctuation,
-            any,
-        } = self;
-        if space.is_some_and(|s| s < index) {
-            *space = None;
-        }
-        if cjk.is_some_and(|s| s < index) {
-            *cjk = None;
-        }
-        if pre_cjk.is_some_and(|s| s < index) {
-            *pre_cjk = None;
-        }
-        if dash.is_some_and(|s| s < index) {
-            *dash = None;
-        }
-        if punctuation.is_some_and(|s| s < index) {
-            *punctuation = None;
-        }
-        if any.is_some_and(|s| s < index) {
-            *any = None;
+        for candidate in [
+            &mut self.word,
+            &mut self.dash,
+            &mut self.punctuation,
+            &mut self.any,
+        ] {
+            if candidate.is_some_and(|i| i < index) {
+                *candidate = None;
+            }
         }
     }
 }
@@ -1884,7 +1843,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "default_fonts")]
     /// Each test rasterizer needs its own [`GlyphRasterizer::key`], or they would replace each other.
     fn unique_test_key() -> String {
         static COUNTER: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -2193,40 +2151,33 @@ mod tests {
         }
     }
 
-    #[test]
-    // No bundled font has CJK glyphs, so the line breaks depend on
-    // the width of the `.notdef` glyph of the primary font.
-    fn test_cjk() {
-        let pixels_per_point = 1.0;
+    fn check_cjk_wrap(first: &str, second: &str) {
         let mut fonts = test_fonts();
-        let mut layout_job = LayoutJob::single_section(
-            "日本語とEnglishの混在した文章".into(),
-            TextFormat::default(),
+        let font = FontId::default();
+        // Constrain the break, not a particular fallback font's advance width.
+        let prefix = measure_text(&mut fonts, first, &font, 1.0).0;
+        let more = alloc::format!("{first}{}", second.chars().next().unwrap());
+        let wider = measure_text(&mut fonts, &more, &font, 1.0).0;
+        assert!(prefix < wider);
+        let job = LayoutJob::simple(
+            alloc::format!("{first}{second}"),
+            font,
+            Color32::WHITE,
+            prefix.midpoint(wider),
         );
-        layout_job.wrap.max_width = 90.0;
-        let galley = layout(&mut fonts, pixels_per_point, layout_job.into());
-        assert_eq!(
-            galley.rows.iter().map(|row| row.text()).collect::<Vec<_>>(),
-            vec!["日本語とEnglishの混", "在した文章"]
-        );
+        let galley = layout(&mut fonts, 1.0, job.into());
+        let lines: Vec<_> = galley.rows.iter().map(|row| row.text()).collect();
+        assert_eq!(lines, [first, second]);
     }
 
     #[test]
-    // No bundled font has CJK glyphs, so the line breaks depend on
-    // the width of the `.notdef` glyph of the primary font.
+    fn test_cjk() {
+        check_cjk_wrap("日本語とEnglishの混", "在した文章");
+    }
+
+    #[test]
     fn test_pre_cjk() {
-        let pixels_per_point = 1.0;
-        let mut fonts = test_fonts();
-        let mut layout_job = LayoutJob::single_section(
-            "日本語とEnglishの混在した文章".into(),
-            TextFormat::default(),
-        );
-        layout_job.wrap.max_width = 110.0;
-        let galley = layout(&mut fonts, pixels_per_point, layout_job.into());
-        assert_eq!(
-            galley.rows.iter().map(|row| row.text()).collect::<Vec<_>>(),
-            vec!["日本語とEnglishの混在した", "文章"]
-        );
+        check_cjk_wrap("日本語とEnglishの混在した", "文章");
     }
 
     #[test]
@@ -2340,6 +2291,7 @@ mod tests {
             )
             .row_height;
 
+        let width = measure_text(&mut fonts, "Hi!", &font_id, pixels_per_point).0;
         let job = LayoutJob::simple("Hi!\n".to_owned(), font_id, Color32::WHITE, f32::INFINITY);
 
         let galley = layout(&mut fonts, pixels_per_point, job.into());
@@ -2352,12 +2304,12 @@ mod tests {
         );
         assert_eq!(
             galley.size().round(),
-            Vec2::new(17.0, font_height.round() * 2.0),
+            Vec2::new(width.round(), font_height.round() * 2.0),
             "Unexpected galley size"
         );
         assert_eq!(
             galley.intrinsic_size().round(),
-            Vec2::new(17.0, font_height.round() * 2.0),
+            Vec2::new(width.round(), font_height.round() * 2.0),
             "Unexpected intrinsic size"
         );
     }
@@ -2561,13 +2513,19 @@ mod tests {
 
     #[test]
     fn test_gpos_kerning() {
-        // GPOS kerning: pairs like "AV", "VA", "AT" should be tighter than
-        // the sum of individual character widths. Without text shaping, egui
-        // only uses the legacy `kern` table, so these pairs had diff ≈ 0.
-        // With harfrust, GPOS kerning applies proper negative adjustments.
         let pixels_per_point = 1.0;
-        let mut fonts = test_fonts();
-        let font_id = FontId::proportional(14.0);
+        let mut fonts = {
+            let mut defs = FontDefinitions::default();
+            #[cfg(all(windows, not(feature = "default_fonts")))]
+            {
+                let path = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap()).join("Fonts/segoeui.ttf");
+                let font = crate::text::FontData::from_owned(std::fs::read(path).unwrap());
+                defs.font_data.insert("Segoe UI".into(), Arc::new(font));
+                defs.families.entry(FontFamily::Proportional).or_default().push("Segoe UI".into());
+            }
+            FontsImpl::new(TextOptions::default(), defs)
+        };
+        let font_id = FontId::proportional(64.0);
 
         for pair in ["AV", "VA", "AT"] {
             let (pair_w, _, _) = measure_text(&mut fonts, pair, &font_id, pixels_per_point);

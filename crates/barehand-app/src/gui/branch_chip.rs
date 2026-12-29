@@ -77,15 +77,14 @@ impl BranchChip {
         };
         self.asked = Some(generation);
         let cwd = cwd.clone();
-        let land = self.pending.fill();
-        queue.push(Box::new(move || {
+        self.pending.request(queue, move |_| {
             let catalog = git_panel::probe_shared(&cwd);
-            land(BranchList {
+            BranchList {
                 names: catalog.branches(),
                 root: catalog.root.clone(),
                 current: catalog.branch.clone(),
-            });
-        }));
+            }
+        });
     }
 
     pub(super) fn visible(&self) -> bool {

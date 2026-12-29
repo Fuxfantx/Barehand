@@ -85,7 +85,7 @@ The repository pins the Rust toolchain. Cargo builds for the host architecture b
 
 ## Feedback
 
-Barehand no longer accepts external pull requests. To [report a bug](CONTRIBUTING.md#reporting-a-bug), open a [GitHub issue](https://github.com/Fuxfantx/Barehand/issues). Please [report security concerns privately](SECURITY.md).
+Barehand is not currently accepting external pull requests. To [report a bug](CONTRIBUTING.md#reporting-a-bug), open a [GitHub issue](https://github.com/Fuxfantx/Barehand/issues). Please [report security concerns privately](SECURITY.md).
 
 ## License and credits
 

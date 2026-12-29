@@ -20,7 +20,8 @@ use crate::gui::selectable;
 const SUMMARY_HEIGHT: f32 = 22.0;
 const BODY_GAP: f32 = 2.0;
 const ROW_GAP: f32 = 2.0;
-const BODY_LEFT: f32 = 18.0;
+const DISCLOSURE_CENTER: f32 = SUMMARY_HEIGHT * 0.5;
+const BODY_LEFT: f32 = DISCLOSURE_CENTER + 11.0;
 const SCROLL_GUTTER: f32 = 10.0;
 const PREVIEW_SIZE: f32 = 13.0;
 const BODY_SIZE: f32 = 13.0;
@@ -40,6 +41,24 @@ pub enum WaitingMode {
     Queue,
     /// Place in the transcript before the running turn's next model call.
     Steer,
+}
+
+impl WaitingMode {
+    fn title(self, language: Language) -> &'static str {
+        match self {
+            Self::Storing => t(language, "Preparing", "准备中"),
+            Self::Queue => t(language, "Queued", "已排队"),
+            Self::Steer => t(language, "Steer", "插话"),
+        }
+    }
+
+    fn description(self, language: Language) -> &'static str {
+        match self {
+            Self::Storing => t(language, "Preparing attachments…", "正在准备附件…"),
+            Self::Queue => t(language, "Queued for after this turn", "已排队，本轮结束后发送"),
+            Self::Steer => t(language, "Waiting for the next model call", "等待下次模型调用时插入"),
+        }
+    }
 }
 
 /// An attachment kept with a queued message. Images are already stored in the session's images
@@ -83,7 +102,7 @@ pub enum OutboxAction {
     Toggle(u64),
     /// Put one message back into the composer.
     TakeBack(u64),
-    /// Insert a text-only queued message into the running turn's next model call.
+    /// Insert a queued message into the running turn's next model call.
     SendNow(u64),
 }
 
@@ -143,8 +162,8 @@ fn summary_layout(row: Rect, message: &WaitingMessage, widths: [f32; 2]) -> Summ
         Vec2::new(actions_width.min(row.width()).max(0.0), SUMMARY_HEIGHT),
     );
     let (send, take) = if queued {
-        let columns = widgets::fitted_columns(action_row, &[widths[1], widths[0]], 6.0);
-        (Some(columns[0]), Some(columns[1]))
+        let [send, take] = widgets::fitted_columns(action_row, &[widths[1], widths[0]], 6.0);
+        (Some(send), Some(take))
     } else {
         (None, None)
     };
@@ -245,40 +264,40 @@ fn image_rows_height(count: usize, width: f32) -> f32 {
 
 /// The line shown when a queued message is collapsed.
 pub fn preview(message: &WaitingMessage, language: Language) -> Cow<'_, str> {
-    if message.mode == WaitingMode::Storing {
-        return t(language, "Preparing attachments…", "正在准备附件…").into();
-    }
     let first = message.text.lines().next().unwrap_or("").trim();
     if !first.is_empty() {
         return first.into();
     }
-    let mut names = Vec::new();
-    for attachment in &message.attachments {
-        if matches!(attachment, WaitingAttachment::File(_)) {
-            names.push(attachment.name());
+    // Match the order in which queued attachments are submitted. Only joining
+    // two or more file names requires an owned preview.
+    let mut names: Option<Cow<'_, str>> = None;
+    for group in [0, 1, 2] {
+        for attachment in &message.attachments {
+            let kind = match attachment {
+                WaitingAttachment::File(_) => 0,
+                WaitingAttachment::Image { .. } => 1,
+                WaitingAttachment::Audio(_) => 2,
+            };
+            if group == kind {
+                match &mut names {
+                    None => names = Some(Cow::Borrowed(attachment.name())),
+                    Some(names) => {
+                        let names = names.to_mut();
+                        names.push_str(", ");
+                        names.push_str(attachment.name());
+                    }
+                }
+            }
         }
     }
-    for attachment in &message.attachments {
-        if matches!(attachment, WaitingAttachment::Image { .. }) {
-            names.push(attachment.name());
-        }
-    }
-    for attachment in &message.attachments {
-        if matches!(attachment, WaitingAttachment::Audio(_)) {
-            names.push(attachment.name());
-        }
-    }
-    if names.is_empty() {
-        t(language, "Attached files", "已附加文件").into()
-    } else {
-        names.join(", ").into()
-    }
+    names.unwrap_or_else(|| t(language, "Attached files", "已附加文件").into())
 }
 
 pub(super) struct QueueView<'a> {
     pub session_id: &'a str,
     pub messages: &'a [WaitingMessage],
     pub expanded: &'a HashSet<u64>,
+    pub can_steer: bool,
     pub images_dir: &'a Path,
 }
 
@@ -317,6 +336,7 @@ pub fn draw(
         messages,
         expanded,
         images_dir,
+        can_steer,
     } = view;
     if messages.is_empty() || rect.height() <= 0.0 {
         return OutboxAction::None;
@@ -332,7 +352,7 @@ pub fn draw(
             // Keep one fixed gutter: scrollbar appearance must not rewrap a measured queue.
             ui.spacing_mut().scroll.floating = true;
             ui.spacing_mut().scroll.floating_allocated_width = 0.0;
-            egui::ScrollArea::vertical()
+            let scroll = egui::ScrollArea::vertical()
                 .id_salt(("outbox", session_id))
                 .max_height(rect.height())
                 .min_scrolled_height(0.0)
@@ -357,47 +377,39 @@ pub fn draw(
                         let layout = summary_layout(row, message, widths);
                         let summary_id = Id::unique(("outbox-toggle", session_id, message.id));
                         let summary = ui.interact(layout.summary, summary_id, Sense::click());
+                        let description = message.mode.description(language);
+                        widgets::disclosure_info(&summary, description, expanded);
+                        if summary.gained_focus() {
+                            summary.scroll_to_me(None);
+                        }
                         let tint = motion::row_hover(
                             ctx,
                             summary_id.with("tint"),
                             summary.contains_pointer() || summary.has_focus(),
                         );
-                        widgets::paint_button(ui, layout.summary, &summary, widgets::ButtonKind::Quiet, palette);
-                        widgets::disclosure(
-                            ui,
+                        widgets::focus_ring(ui, summary_id, layout.summary, 4.0, summary.has_focus(), palette);
+                        widgets::disclosure_at(
                             &painter,
-                            summary_id,
-                            Pos2::new(row.left() + 6.0, layout.summary.center().y),
-                            expanded,
-                            palette.faint.lerp_to_gamma(palette.muted, tint),
+                            Pos2::new(row.left() + DISCLOSURE_CENTER, layout.summary.center().y),
+                            opened,
+                            palette.faint.lerp_to_gamma(palette.ink, tint),
                         );
                         if summary.clicked() {
                             action = OutboxAction::Toggle(message.id);
                         }
                         summary
                             .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(match message.mode {
-                                WaitingMode::Storing => t(language, "Preparing attachments…", "正在准备附件…"),
-                                WaitingMode::Queue => {
-                                    t(language, "Queued for after this turn", "已排队，本轮结束后发送")
-                                }
-                                WaitingMode::Steer => t(language, "Waiting to be sent", "等待发送"),
-                            });
-                        // The collapsed preview and the opened body cross-fade on the row's own
-                        // eased fraction: the preview leaves as the body arrives, so the switch
-                        // never happens in one frame at the expand/collapse click. The body is
-                        // clipped to the eased height, so it is revealed from the top rather than
-                        // painted at full height while the row is still growing.
+                            .on_hover_text(description);
                         let preview_left = row.left() + BODY_LEFT;
                         let title = widgets::truncated_line(
                             ctx,
-                            t(language, "Steer", "插话"),
+                            message.mode.title(language),
                             fonts::font_named(12.5, fonts::READING_HEADING),
-                            palette.violet,
+                            palette.amber,
                             (layout.summary.right() - preview_left).max(0.0),
                         );
                         let advance = title.size().x + 8.0;
-                        widgets::paint_galley_text_band_centered(
+                        widgets::paint_label(
                             &painter.with_clip_rect(layout.summary),
                             preview_left,
                             layout.summary.center().y,
@@ -410,16 +422,17 @@ pub fn draw(
                                 ctx,
                                 &preview(message, language),
                                 fonts::font_named(PREVIEW_SIZE, fonts::READING),
-                                palette.muted.lerp_to_gamma(palette.ink, tint),
+                                Color32::PLACEHOLDER,
                                 layout.summary.right() - preview_left - 4.0,
                             );
-                            let position =
-                                widgets::text_band_centered_top(&text, preview_left, layout.summary.center().y);
+                            let position = widgets::label_body_top(&text, preview_left, layout.summary.center().y);
                             // Let the label own drags, forwarding only a plain click to disclosure.
                             let response = ui
                                 .push_id(summary_id.with("preview"), |ui| {
                                     ui.shrink_clip_rect(layout.summary);
                                     ui.multiply_opacity(preview_alpha);
+                                    ui.visuals_mut().override_text_color =
+                                        Some(palette.muted.lerp_to_gamma(palette.ink, tint));
                                     selectable::galley_at(ui, position, text)
                                 })
                                 .inner;
@@ -535,7 +548,7 @@ pub fn draw(
                                             palette.soft,
                                             (inner_width - 36.0).max(0.0),
                                         );
-                                        widgets::paint_galley_text_band_centered(
+                                        widgets::paint_label(
                                             &body_painter.with_clip_rect(tile.intersect(ui.clip_rect())),
                                             tile.left() + 28.0,
                                             tile.center().y,
@@ -548,38 +561,49 @@ pub fn draw(
                         }
                         for (target, verb, label, hint, requested) in [
                             (
-                                layout.take,
-                                "take",
-                                t(language, "Take back", "取回"),
-                                t(language, "Edit this message", "编辑此消息"),
-                                OutboxAction::TakeBack(message.id),
-                            ),
-                            (
                                 layout.send,
                                 "send",
                                 t(language, "Send now", "立即发送"),
                                 t(language, "Insert before the next model call", "在下一次模型调用前插入"),
                                 OutboxAction::SendNow(message.id),
                             ),
+                            (
+                                layout.take,
+                                "take",
+                                t(language, "Take back", "取回"),
+                                t(language, "Edit this message", "编辑此消息"),
+                                OutboxAction::TakeBack(message.id),
+                            ),
                         ] {
                             let Some(target) = target else {
                                 continue;
                             };
-                            let response = ui.interact(target, summary_id.with(verb), Sense::click());
-                            widgets::paint_button(ui, target, &response, widgets::ButtonKind::Quiet, palette);
-                            let emphasis = motion::hover(
-                                ctx,
-                                response.id.with("tint"),
-                                response.hovered() || response.has_focus(),
+                            let enabled = can_steer || matches!(requested, OutboxAction::TakeBack(_));
+                            let response = ui.interact_enabled(target, summary_id.with(verb), Sense::click(), enabled);
+                            response.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), label)
+                            });
+                            if response.gained_focus() {
+                                response.scroll_to_me(None);
+                            }
+                            let ink = widgets::paint_button(
+                                ui,
+                                target,
+                                &response,
+                                widgets::ButtonKind::Quiet,
+                                Palette {
+                                    muted: palette.amber,
+                                    ..palette
+                                },
                             );
                             let text = widgets::truncated_line(
                                 ctx,
                                 label,
                                 fonts::font_named(12.5, fonts::READING),
                                 Color32::WHITE,
-                                (target.width() - 12.0).max(0.0),
+                                (target.width() - 4.0).max(0.0),
                             );
-                            let position = widgets::text_band_centered_top(
+                            let position = widgets::label_body_top(
                                 &text,
                                 target.center().x - text.size().x * 0.5,
                                 target.center().y,
@@ -589,15 +613,24 @@ pub fn draw(
                                 .galley_with_override_text_color(
                                     position,
                                     text,
-                                    palette.violet.lerp_to_gamma(palette.ink, emphasis),
+                                    if response.enabled() { ink } else { palette.faint },
                                 );
                             if response.clicked() {
                                 action = requested;
                             }
-                            response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint);
+                            if response.enabled() {
+                                response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint);
+                            } else {
+                                response.on_disabled_hover_text(t(
+                                    language,
+                                    "Waiting for the current turn to be ready",
+                                    "等待本轮准备就绪",
+                                ));
+                            }
                         }
                     }
                 });
+            widgets::paint_scroll_fades(ui.painter(), &scroll, palette.bg);
         },
     );
     action
@@ -624,7 +657,7 @@ fn draw_queued_image(
         stored,
     } = image;
     if let Some((texture, size)) = images.texture(ctx, &images_dir.join(stored)) {
-        let uv = cover_uv(size, rect.size());
+        let uv = barehand_ui::widgets::cover_uv(size, rect.size());
         let shape = egui::epaint::RectShape::filled(rect, 6.0, Color32::WHITE).with_texture(texture, uv);
         painter.add(shape);
         painter.rect_stroke(
@@ -648,21 +681,6 @@ fn draw_queued_image(
             FontId::new(10.0, fonts::regular()),
             palette.muted,
         );
-    }
-}
-
-fn cover_uv(size: Vec2, target: Vec2) -> Rect {
-    if size.x <= 0.0 || size.y <= 0.0 || target.x <= 0.0 || target.y <= 0.0 {
-        return Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-    }
-    let image_aspect = size.x / size.y;
-    let target_aspect = target.x / target.y;
-    if image_aspect > target_aspect {
-        let visible = target_aspect / image_aspect;
-        Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(visible, 1.0))
-    } else {
-        let visible = image_aspect / target_aspect;
-        Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, visible))
     }
 }
 
@@ -735,6 +753,7 @@ mod tests {
                                         session_id: "fixture",
                                         messages: &messages,
                                         expanded: &expanded,
+                                        can_steer: true,
                                         images_dir: Path::new(".")
                                     },
                                     &mut IconCache::new(),
@@ -745,10 +764,39 @@ mod tests {
                                 OutboxAction::None
                             );
                         });
-                        let title = t(language, "Steer", "插话");
+                        if mode == WaitingMode::Queue && expanded.is_empty() && width >= 240.0 {
+                            let atlas = ctx.fonts(|f| f.image());
+                            let mut axes = Vec::new();
+                            for shape in &output.shapes {
+                                if let egui::Shape::Text(text) = &shape.shape {
+                                    let action =
+                                        [t(language, "Take back", "取回"), t(language, "Send now", "立即发送")]
+                                            .contains(&text.galley.text());
+                                    let axis = crate::test_support::text_body(text, &atlas, 1.0).center().y;
+                                    let row = Rect::from_min_size(
+                                        Pos2::new(12., 12.),
+                                        Vec2::new(width - SCROLL_GUTTER, SUMMARY_HEIGHT),
+                                    );
+                                    let layout = summary_layout(row, &messages[0], action_widths(&ctx, language));
+                                    let expected = if action { layout.take.unwrap() } else { layout.summary };
+                                    axes.push((axis, expected.center().y));
+                                }
+                            }
+                            output.textures_delta.clear();
+                            assert_eq!(axes.len(), 4, "{language:?} {width}: {axes:?}");
+                            assert!(
+                                axes.iter().all(|(a, b)| (a - b).abs() <= 0.51),
+                                "{language:?} {width}: {axes:?}"
+                            );
+                        }
+                        let title = match mode {
+                            WaitingMode::Queue => t(language, "Queued", "已排队"),
+                            WaitingMode::Steer => t(language, "Steer", "插话"),
+                            WaitingMode::Storing => t(language, "Preparing", "准备中"),
+                        };
                         assert!(output.shapes.iter().any(|s| matches!(&s.shape,
                         egui::Shape::Text(label) if label.galley.text() == title)));
-                        if mode != WaitingMode::Storing && width >= 240.0 {
+                        if width >= 240.0 {
                             assert!(output.shapes.iter().any(|s| matches!(&s.shape,
                             egui::Shape::Text(label) if label.galley.text().starts_with('地') &&
                             label.galley.job.sections[0].format.font_id.family == fonts::named(fonts::READING))));
@@ -790,6 +838,7 @@ mod tests {
                             session_id: "a",
                             messages: &messages,
                             expanded: &expanded,
+                            can_steer: true,
                             images_dir: Path::new("."),
                         };
                         assert_eq!(
@@ -851,6 +900,70 @@ mod tests {
                     .any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(s) if s == "select")),
                 "opened={opened}: {copied:?}"
             );
+        }
+    }
+
+    #[test]
+    fn preparing_media_blocks_send_now_but_keeps_take_back_and_disclosure_accessible() {
+        let ctx = Context::default();
+        fonts::install(&ctx);
+        motion::set_enabled(&ctx, false);
+        let message = WaitingMessage {
+            id: 80,
+            text: "ready".into(),
+            mode: WaitingMode::Queue,
+            attachments: vec![],
+        };
+        let id = Id::unique(("outbox-toggle", "Q", message.id));
+        let frame = |can_steer, events| {
+            let mut action = OutboxAction::None;
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                action = draw(
+                    ui,
+                    Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 60.0)),
+                    QueueView {
+                        session_id: "Q",
+                        messages: std::slice::from_ref(&message),
+                        expanded: &HashSet::new(),
+                        images_dir: Path::new("."),
+                        can_steer,
+                    },
+                    &mut IconCache::new(),
+                    Palette::dark(),
+                    Language::English,
+                    &mut AttachmentImages::default(),
+                );
+            })
+            .drop_without_applying_deltas();
+            action
+        };
+        for can_steer in [true, false, true] {
+            assert_eq!(frame(can_steer, vec![]), OutboxAction::None);
+            assert!(ctx.read_response(id).unwrap().enabled());
+            assert!(ctx.read_response(id.with("take")).unwrap().enabled());
+            let send = ctx.read_response(id.with("send")).unwrap();
+            assert_eq!(send.enabled(), can_steer);
+            let pos = send.rect.center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: egui::Modifiers::NONE,
+            };
+            assert_eq!(
+                frame(can_steer, vec![egui::Event::PointerMoved(pos), button(true)]),
+                OutboxAction::None
+            );
+            let expected = if can_steer {
+                OutboxAction::SendNow(message.id)
+            } else {
+                OutboxAction::None
+            };
+            assert_eq!(frame(can_steer, vec![button(false)]), expected);
         }
     }
 
@@ -945,6 +1058,12 @@ mod tests {
             ],
         };
         assert_eq!(preview(&message, Language::English), "notes.txt, photo.png");
+        let mut message = message;
+        message.attachments.pop();
+        assert!(matches!(
+            preview(&message, Language::English),
+            Cow::Borrowed("photo.png")
+        ));
         let plain = WaitingMessage {
             id: 2,
             text: "first line\nsecond line".to_owned(),

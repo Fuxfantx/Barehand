@@ -3,9 +3,7 @@ use alloc::{collections::VecDeque, sync::Arc};
 use emath::OrderedFloat;
 use nohash_hasher::IntMap;
 
-use crate::text::{
-    ByteIndex, Galley, LayoutJob, LayoutSection, fonts::FontsImpl, text_layout::layout,
-};
+use crate::text::{ByteIndex, Galley, LayoutJob, LayoutSection, fonts::FontsImpl, text_layout::layout};
 
 /// A laid-out [`Galley`], and what we need to know to evict it.
 struct CachedGalley {
@@ -60,39 +58,22 @@ fn galley_bytes(galley: &Galley) -> usize {
 }
 
 impl GalleyCache {
-    fn layout_internal(
+    pub(super) fn layout(
         &mut self,
         fonts: &mut FontsImpl,
         mut job: LayoutJob,
         pixels_per_point: f32,
         allow_split_paragraphs: bool,
+        plain: Option<(&str, LayoutSection)>,
     ) -> (u64, Arc<Galley>) {
-        if job.wrap.max_width.is_finite() {
-            // Protect against rounding errors in egui layout code.
-
-            // Say the user asks to wrap at width 200.0.
-            // The text layout wraps, and reports that the final width was 196.0 points.
-            // This then trickles up the `Ui` chain and gets stored as the width for a tooltip (say).
-            // On the next frame, this is then set as the max width for the tooltip,
-            // and we end up calling the text layout code again, this time with a wrap width of 196.0.
-            // Except, somewhere in the `Ui` chain with added margins etc, a rounding error was introduced,
-            // so that we actually set a wrap-width of 195.9997 instead.
-            // Now the text that fit perfrectly at 196.0 needs to wrap one word earlier,
-            // and so the text re-wraps and reports a new width of 185.0 points.
-            // And then the cycle continues.
-
-            // So we limit max_width to integers.
-
-            // Related issues:
-            // * https://github.com/emilk/egui/issues/4927
-            // * https://github.com/emilk/egui/issues/4928
-            // * https://github.com/emilk/egui/issues/5084
-            // * https://github.com/emilk/egui/issues/5163
-
-            job.wrap.max_width = job.wrap.max_width.round();
-        }
-
-        let hash = crate::util::hash((&job, OrderedFloat(pixels_per_point))); // TODO(emilk): even faster hasher?
+        // A measured width may be fed back as next frame's constraint. Rounding
+        // prevents tiny float errors from progressively rewrapping the paragraph.
+        job.wrap.max_width = job.wrap.max_width.round();
+        let (text, sections) = match &plain {
+            Some((text, section)) => (*text, core::slice::from_ref(section)),
+            None => (job.text.as_str(), job.sections.as_slice()),
+        };
+        let hash = crate::util::hash((job.key(text, sections), OrderedFloat(pixels_per_point)));
 
         if let Some(cached) = self.cache.get_mut(&hash) {
             cached.recent = true;
@@ -107,18 +88,31 @@ impl GalleyCache {
             return (hash, galley);
         }
 
+        if let Some((text, section)) = plain {
+            debug_assert!(job.text.is_empty() && job.sections.is_empty());
+            job.text = text.into();
+            job.sections = alloc::vec![section];
+        }
         let job = Arc::new(job);
         let (galley, children) = if allow_split_paragraphs && should_cache_each_paragraph_individually(&job) {
             let (galleys, hashes) = self.layout_each_paragraph_individually(fonts, &job, pixels_per_point);
             debug_assert_eq!(hashes.len(), galleys.len());
-            (Galley::concat(job, &galleys, pixels_per_point), Some(Arc::<[u64]>::from(hashes)))
+            (
+                Galley::concat(job, &galleys, pixels_per_point),
+                Some(Arc::<[u64]>::from(hashes)),
+            )
         } else {
             (layout(fonts, pixels_per_point, job), None)
         };
         let galley = Arc::new(galley);
         let bytes = galley_bytes(&galley) + children.as_deref().map_or(0, core::mem::size_of_val);
         if bytes <= GALLEY_CACHE_BYTES {
-            let entry = CachedGalley { recent: false, children, bytes, galley: Arc::clone(&galley) };
+            let entry = CachedGalley {
+                recent: false,
+                children,
+                bytes,
+                galley: Arc::clone(&galley),
+            };
             if let Some(previous) = self.cache.insert(hash, entry) {
                 // A single paragraph ending in '\n' can have the parent's own key.
                 self.bytes -= previous.bytes;
@@ -129,17 +123,6 @@ impl GalleyCache {
             self.trim();
         }
         (hash, galley)
-    }
-
-    pub(super) fn layout(
-        &mut self,
-        fonts: &mut FontsImpl,
-        pixels_per_point: f32,
-        job: LayoutJob,
-        allow_split_paragraphs: bool,
-    ) -> Arc<Galley> {
-        self.layout_internal(fonts, job, pixels_per_point, allow_split_paragraphs)
-            .1
     }
 
     /// Split on `\n` and lay out (and cache) each paragraph individually.
@@ -161,9 +144,7 @@ impl GalleyCache {
             let is_first_paragraph = start == 0;
             // `end` will not include the `\n` since we don't want to create an empty row in our
             // split galley
-            let mut end = job.text[start..]
-                .find('\n')
-                .map_or(job.text.len(), |i| start + i);
+            let mut end = job.text[start..].find('\n').map_or(job.text.len(), |i| start + i);
             if end == job.text.len() - 1 && job.text.ends_with('\n') {
                 end += 1; // If the text ends with a newline, we include it in the last paragraph.
             }
@@ -211,10 +192,7 @@ impl GalleyCache {
                     );
                     let new_range = section_range.start.saturating_sub(start)
                         ..(section_range.end.min(ByteIndex(end))).saturating_sub(start);
-                    debug_assert!(
-                        new_range.start <= new_range.end,
-                        "Bad new section range: {new_range:?}"
-                    );
+                    debug_assert!(new_range.start <= new_range.end, "Bad new section range: {new_range:?}");
                     paragraph_job.sections.push(LayoutSection {
                         leading_space: if ByteIndex(start) <= section_range.start {
                             *leading_space
@@ -228,8 +206,7 @@ impl GalleyCache {
             }
 
             // TODO(emilk): we could lay out each paragraph in parallel to get a nice speedup on multicore machines.
-            let (hash, galley) =
-                self.layout_internal(fonts, paragraph_job, pixels_per_point, false);
+            let (hash, galley) = self.layout(fonts, paragraph_job, pixels_per_point, false, None);
             child_hashes.push(hash);
 
             // This will prevent us from invalidating cache entries unnecessarily:
@@ -294,7 +271,7 @@ mod tests {
         let mut fonts = FontsImpl::new(TextOptions::default(), FontDefinitions::default());
         for index in 0..GALLEY_CACHE_ENTRIES * 2 {
             let job = LayoutJob::simple(format!("line {index}\n"), FontId::default(), Color32::WHITE, 240.0);
-            let _ = cache.layout(&mut fonts, 1.0, job, true);
+            let _ = cache.layout(&mut fonts, job, 1.0, true, None);
             assert_eq!(cache.cache.len(), cache.order.len());
             assert!(cache.bytes <= GALLEY_CACHE_BYTES && cache.cache.len() <= GALLEY_CACHE_ENTRIES);
         }
@@ -322,12 +299,7 @@ mod tests {
                 f32::INFINITY,
             ),
             {
-                let mut job = LayoutJob::simple(
-                    "hi".to_owned(),
-                    FontId::default(),
-                    Color32::WHITE,
-                    f32::INFINITY,
-                );
+                let mut job = LayoutJob::simple("hi".to_owned(), FontId::default(), Color32::WHITE, f32::INFINITY);
                 job.append("\n", 0.0, TextFormat::default());
                 job.append("\n", 0.0, TextFormat::default());
                 job.append("world", 0.0, TextFormat::default());
@@ -407,19 +379,11 @@ mod tests {
                         job.halign = halign;
                         job.justify = justify;
 
-                        let whole = GalleyCache::default().layout(
-                            &mut fonts,
-                            pixels_per_point,
-                            job.clone(),
-                            false,
-                        );
+                        let whole = GalleyCache::default()
+                            .layout(&mut fonts, job.clone(), pixels_per_point, false, None).1;
 
-                        let split = GalleyCache::default().layout(
-                            &mut fonts,
-                            pixels_per_point,
-                            job.clone(),
-                            true,
-                        );
+                        let split = GalleyCache::default()
+                            .layout(&mut fonts, job.clone(), pixels_per_point, true, None).1;
 
                         for (i, row) in whole.rows.iter().enumerate() {
                             println!(
@@ -466,8 +430,7 @@ mod tests {
 
                         job.round_output_to_gui = round_output_to_gui;
 
-                        let galley_wrapped =
-                            layout(&mut fonts, pixels_per_point, job.clone().into());
+                        let galley_wrapped = layout(&mut fonts, pixels_per_point, job.clone().into());
 
                         job.wrap = TextWrapping::no_max_width();
 
@@ -501,5 +464,4 @@ mod tests {
             }
         }
     }
-
 }

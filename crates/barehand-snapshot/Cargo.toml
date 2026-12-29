@@ -13,4 +13,5 @@ workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
+barehand-core.workspace = true
 barehand-platform.workspace = true

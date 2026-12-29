@@ -351,8 +351,15 @@ fn dispatch(window: HWND, data: &WindowData, motion: Motion) {
         super::update_modifiers(window, data);
         wheel(window, data, Touchpad, TouchPhase::Started, 0.0, 0.0);
     }
+    // The history batch itself may already contain the first inertia
+    // displacement. End contact before it, just as for a later inertia tick.
+    let inertia = motion.flags & INTERACTION_FLAG_INERTIA != 0;
+    if inertia {
+        wheel(window, data, Touchpad, TouchPhase::Ended, 0.0, 0.0);
+    }
     if motion.x != 0.0 || motion.y != 0.0 {
-        wheel(window, data, Touchpad, TouchPhase::Moved, motion.x, motion.y);
+        let source = if inertia { Momentum } else { Touchpad };
+        wheel(window, data, source, TouchPhase::Moved, motion.x, motion.y);
     }
     if motion.zoom != 0.0 {
         data.send_event(Event::WindowEvent {
@@ -364,7 +371,7 @@ fn dispatch(window: HWND, data: &WindowData, motion: Motion) {
             },
         });
     }
-    if motion.flags & (INTERACTION_FLAG_END | INTERACTION_FLAG_INERTIA) != 0 {
+    if !inertia && motion.flags & INTERACTION_FLAG_END != 0 {
         wheel(window, data, Touchpad, TouchPhase::Ended, 0.0, 0.0);
     }
 }

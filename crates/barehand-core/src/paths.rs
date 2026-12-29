@@ -4,6 +4,7 @@
 //! it so they never touch a real profile. Session folders use a validated component from the
 //! session id, so the id can never escape the sessions directory.
 
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
@@ -15,7 +16,7 @@ pub struct Paths {
 }
 
 impl Paths {
-    /// Resolve the data directory. Creates nothing until [`Paths::ensure`] is called.
+    /// Resolve the data directory. Does not touch the filesystem.
     pub fn discover() -> Self {
         if let Some(value) = std::env::var_os("BAREHAND_HOME")
             && !value.is_empty()
@@ -43,9 +44,9 @@ impl Paths {
         &self.root
     }
 
-    /// `logs/` under the data root.
-    pub fn logs_dir(&self) -> PathBuf {
-        self.root.join("logs")
+    /// Deleted sessions, separate from their optional workspaces.
+    pub fn trash_dir(&self) -> PathBuf {
+        self.root.join("trash")
     }
 
     /// `sessions/` under the data root.
@@ -75,16 +76,16 @@ impl Paths {
         }
         Ok(self.sessions_dir().join(id))
     }
+}
 
-    /// Create the base directories. Safe to call repeatedly.
-    pub fn ensure(&self) -> Result<()> {
-        // `create_dir_all` creates the root as an ancestor of both, so listing it separately
-        // only costs a third directory probe and a clone.
-        for dir in [self.sessions_dir(), self.logs_dir()] {
-            std::fs::create_dir_all(&dir).map_err(|e| Error::io(&dir, e))?;
-        }
-        Ok(())
-    }
+/// A new profile may not have this folder yet. Other errors must not look like an empty list.
+pub fn entries(path: &Path) -> io::Result<impl Iterator<Item = io::Result<std::fs::DirEntry>> + use<>> {
+    let entries = match std::fs::read_dir(path) {
+        Ok(entries) => Some(entries),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    Ok(entries.into_iter().flatten())
 }
 
 /// True when `name` is one ordinary path component: no separators, drives, wildcards, reserved
@@ -116,27 +117,66 @@ pub fn is_safe_component(name: &str) -> bool {
     })
 }
 
+// Windows reports a rename blocked by an open descendant as ACCESS_DENIED (5),
+// even with FILE_SHARE_DELETE. On open, 5 is a permissions error, not a sharing violation.
+fn retry_busy<T>(renaming: bool, mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for delay in [4, 8, 16, 32, 64, 128] {
+        match op() {
+            Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) || (renaming && e.raw_os_error() == Some(5)) => {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
+    op()
+}
+
+/// Only retry sharing/lock violations on an operation safe to repeat.
+pub fn retry_file_busy<T>(op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    retry_busy(false, op)
+}
+
+pub(crate) fn rename_dir(from: &Path, to: &Path) -> Result<()> {
+    retry_busy(true, || std::fs::rename(from, to)).map_err(|error| Error::io(from, error))
+}
+
+/// Open a reader with the default read/write/delete sharing while a session is live.
+pub fn open_reader(path: &Path) -> io::Result<std::fs::File> {
+    retry_file_busy(|| std::fs::File::open(path))
+}
+
+/// Stream a complete file into a sibling, then atomically publish it. The encoder
+/// must finish any buffering it owns before returning.
+pub fn atomic_write_with(path: &Path, encode: impl FnOnce(&mut std::fs::File) -> io::Result<()>) -> io::Result<()> {
+    PendingReplace::encode(path, true, encode)?.commit()
+}
+
 /// Atomically replace `path` with `bytes`.
 ///
 /// The temporary file is made in the same directory so the final rename is on one volume. A
 /// reader polling the destination therefore sees either the previous complete document or the
 /// new complete document, never a half-written one.
-pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    PendingReplace::write(path, bytes, true)?.commit()
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_write_with(path, |file| file.write_all(bytes))
 }
 
 /// As [`atomic_write`], but never recreate a folder deleted while a save was pending.
-pub fn atomic_replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn atomic_replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     PendingReplace::stage(path, bytes)?.commit()
 }
 
 /// Copy using the OS's file-copy semantics without exposing partial data or truncating a
 /// previous destination on failure. The parent must already exist.
-pub fn atomic_copy(source: &Path, destination: &Path) -> std::io::Result<()> {
+pub fn atomic_copy(source: &Path, destination: &Path) -> io::Result<()> {
     let (pending, file) = PendingReplace::reserve(destination, false)?;
     drop(file);
     std::fs::copy(source, &pending.temp)?;
     pending.commit()
+}
+
+fn revision(path: &Path) -> Option<(std::time::SystemTime, std::time::SystemTime, u64)> {
+    let file = std::fs::metadata(path).ok()?;
+    Some((file.created().ok()?, file.modified().ok()?, file.len()))
 }
 
 /// A prepared sibling file. Dropping without committing leaves the destination alone.
@@ -146,7 +186,7 @@ pub struct PendingReplace<'a> {
 }
 
 impl<'a> PendingReplace<'a> {
-    fn reserve(path: &'a Path, create_parent: bool) -> std::io::Result<(Self, std::fs::File)> {
+    fn reserve(path: &'a Path, create_parent: bool) -> io::Result<(Self, std::fs::File)> {
         if path.file_name().is_none() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -166,22 +206,50 @@ impl<'a> PendingReplace<'a> {
         Ok((Self { path, temp }, file))
     }
 
-    fn write(path: &'a Path, bytes: &[u8], create_parent: bool) -> std::io::Result<Self> {
-        use std::io::Write;
+    fn encode(
+        path: &'a Path,
+        create_parent: bool,
+        encode: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
+    ) -> io::Result<Self> {
         let (pending, mut file) = Self::reserve(path, create_parent)?;
-        file.write_all(bytes)?;
+        encode(&mut file)?;
         file.sync_all()?;
         Ok(pending)
     }
 
     /// Write and flush all bytes before an operation that must not start on a full disk.
-    pub fn stage(path: &'a Path, bytes: &[u8]) -> std::io::Result<Self> {
-        Self::write(path, bytes, false)
+    pub fn stage(path: &'a Path, bytes: &[u8]) -> io::Result<Self> {
+        Self::encode(path, false, |file| file.write_all(bytes))
+    }
+
+    /// Inspect the exact revision about to be published, without racing a second
+    /// replacement of the destination after commit.
+    pub fn open_staged(&self) -> io::Result<std::fs::File> {
+        open_reader(&self.temp)
+    }
+
+    /// Link only an immutable, already durable source. The parent must exist.
+    pub(crate) fn link(path: &'a Path, source: &Path) -> io::Result<Self> {
+        let temp = temp_sibling(path);
+        std::fs::hard_link(source, &temp)?;
+        Ok(Self { path, temp })
     }
 
     /// Publish the complete file with a single same-directory rename.
-    pub fn commit(mut self) -> std::io::Result<()> {
-        std::fs::rename(&self.temp, self.path)?;
+    pub fn commit(mut self) -> io::Result<()> {
+        // A blocked rename can outlive an external edit. Only retry against the same
+        // destination revision; never publish an old save over a concurrent writer.
+        let mut blocked = None;
+        retry_busy(true, || {
+            if let Some(previous) = blocked
+                && revision(self.path) != previous
+            {
+                return Err(io::Error::other("destination changed while waiting for file access"));
+            }
+            std::fs::rename(&self.temp, self.path).inspect_err(|_| {
+                blocked.get_or_insert_with(|| revision(self.path));
+            })
+        })?;
         self.temp.clear();
         Ok(())
     }
@@ -217,19 +285,19 @@ pub(crate) fn temp_sibling(path: &Path) -> PathBuf {
 /// A file created here is durable before it can receive a record, so a power loss cannot leave a
 /// journal that is "newer" than its own first event. An existing file is only examined at its tail:
 /// a record a crash left without its newline is terminated, so it cannot swallow the next event.
-pub fn create_append_log(path: &Path) -> std::io::Result<std::fs::File> {
+pub fn create_append_log(path: &Path) -> io::Result<std::fs::File> {
     open_append_log(path, false)
 }
 
 /// Like [`create_append_log`], but while the returned handle is open no other handle may write,
 /// truncate, rename or delete the file. The runtime uses this for a turn's journal so a model's
 /// shell command cannot accidentally edit the append-only history.
-pub fn create_append_log_protected(path: &Path) -> std::io::Result<std::fs::File> {
+pub fn create_append_log_protected(path: &Path) -> io::Result<std::fs::File> {
     open_append_log(path, true)
 }
 
-fn open_append_log(path: &Path, protected: bool) -> std::io::Result<std::fs::File> {
-    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+fn open_append_log(path: &Path, protected: bool) -> io::Result<std::fs::File> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
@@ -244,7 +312,7 @@ fn open_append_log(path: &Path, protected: bool) -> std::io::Result<std::fs::Fil
     }
     #[cfg(not(windows))]
     let _ = protected;
-    let mut file = options.open(path)?;
+    let mut file = retry_file_busy(|| options.open(path))?;
     let len = file.metadata()?.len();
     if len == 0 {
         file.sync_all()?;
@@ -262,7 +330,7 @@ fn open_append_log(path: &Path, protected: bool) -> std::io::Result<std::fs::Fil
 /// Read UTF-8 text and reject a byte-order mark explicitly. PowerShell 5.1's `Out-File -Encoding
 /// UTF8` writes one; a transcript carrying it is refused rather than silently rewritten.
 pub fn read_utf8_no_bom(path: &Path) -> Result<String> {
-    let bytes = std::fs::read(path).map_err(|e| Error::io(path, e))?;
+    let bytes = retry_file_busy(|| std::fs::read(path)).map_err(|e| Error::io(path, e))?;
     if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         return Err(Error::invalid(format!(
             "{} starts with a UTF-8 byte-order mark; rewrite it without a BOM",
@@ -342,5 +410,24 @@ mod tests {
         atomic_write(&path, b"two").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn interrupted_encoding_preserves_destination_and_cleans_temporary_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "bh-snap-atomic-{}-{}",
+            std::process::id(),
+            crate::time::now_unix()
+        ));
+        let path = dir.join("saved.json");
+        atomic_write_with(&path, |file| file.write_all(b"previous")).unwrap();
+        let error = atomic_write_with(&path, |file| {
+            file.write_all(b"incomplete")?;
+            Err(io::Error::other("interrupted encoding"))
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "interrupted encoding");
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

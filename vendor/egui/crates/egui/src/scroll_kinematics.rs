@@ -4,6 +4,44 @@
 //! [`crate::containers::scroll_physics`] must have the same feel. Keeping the exact integration
 //! here guarantees that they do, and that both are independent of the display frame rate.
 
+/// Estimate a throw from chronological (start, end, displacement) packets. The
+/// last uninterrupted stroke wins independently on each axis. A short quiet
+/// period can just be a missing final frame; parking a finger brakes smoothly.
+pub(crate) fn fling_velocity(
+    time: f64,
+    packets: impl Iterator<Item = (f64, f64, crate::Vec2)>,
+) -> crate::Vec2 {
+    const WINDOW: f64 = 0.080;
+    let mut distance = crate::Vec2::ZERO;
+    let mut first = [time; 2];
+    let mut last = [time - WINDOW; 2];
+    for (start, end, delta) in packets {
+        if end < time - WINDOW || !delta.is_finite() {
+            continue;
+        }
+        for axis in 0..2 {
+            if delta[axis] == 0.0 {
+                continue;
+            }
+            if distance[axis] * delta[axis] <= 0.0 {
+                first[axis] = start;
+                distance[axis] = 0.0;
+            }
+            distance[axis] += delta[axis];
+            last[axis] = end;
+        }
+    }
+    let mut velocity = crate::Vec2::ZERO;
+    for axis in 0..2 {
+        let elapsed = (last[axis] - first[axis]).max(1.0 / 240.0);
+        let age = ((time - last[axis] - 0.020) / (WINDOW - 0.020)).clamp(0.0, 1.0);
+        let gain = 1.0 - age * age * (3.0 - 2.0 * age);
+        // A coalesced burst stamped with a single time is not arbitrarily fast.
+        velocity[axis] = (distance[axis] / elapsed as f32).clamp(-6000.0, 6000.0) * gain as f32;
+    }
+    velocity
+}
+
 /// The distance still to be travelled by a coasting velocity, if it were allowed to finish.
 ///
 /// Positive velocity means increasing scroll offset, so the distance carries the same sign.
@@ -57,6 +95,24 @@ pub(crate) fn critically_damped_spring_step(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_is_rate_independent_brakes_and_turns_per_axis() {
+        for hz in [30, 60, 90, 120, 144, 240] {
+            let dt = 1.0 / f64::from(hz);
+            let packets = || {
+                (0..hz).map(|i| {
+                    let start = f64::from(i) * dt;
+                    (start, start + dt, crate::vec2(0.0, 1200.0 * dt as f32))
+                })
+            };
+            assert!((fling_velocity(1.0, packets()).y - 1200.0).abs() < 0.01);
+            assert_eq!(fling_velocity(1.1, packets()), crate::Vec2::ZERO);
+            let last = (1.0, 1.01, crate::vec2(3.0, -4.0));
+            let turn = fling_velocity(1.01, packets().chain([last]));
+            assert!((turn - crate::vec2(300.0, -400.0)).length() < 0.001);
+        }
+    }
 
     #[test]
     fn exponential_decay_is_frame_rate_independent_and_exact() {

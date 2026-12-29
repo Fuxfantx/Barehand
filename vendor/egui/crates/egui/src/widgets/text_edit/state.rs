@@ -59,6 +59,9 @@ pub struct TextEditState {
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) text_offset: Vec2,
 
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) horizontal_scroll: crate::text_selection::motion::Travel<f32>,
+
     /// When did the user last press a key or click on the `TextEdit`.
     /// Used to pause the cursor animation when typing.
     #[cfg_attr(feature = "serde", serde(skip))]
@@ -74,12 +77,32 @@ pub struct TextEditState {
 }
 
 impl TextEditState {
+    /// Select the contents of a stored editor, taking selection ownership just as Ctrl+A does.
+    pub fn select_all(ctx: &Context, id: Id, text: &str) {
+        use crate::text_selection::motion::{SelectionClaim, claim_text_selection};
+        let mut state = Self::load(ctx, id).unwrap_or_default();
+        ctx.memory_mut(|memory| memory.request_focus(id));
+        if !text.is_empty() {
+            claim_text_selection(ctx, id, SelectionClaim::Active);
+        }
+        state
+            .cursor
+            .set_char_range(Some(crate::text::CCursorRange::select_all_str(text)));
+        state.store(ctx, id);
+    }
+
     pub fn load(ctx: &Context, id: Id) -> Option<Self> {
         ctx.data_mut(|d| d.get_persisted(id))
     }
 
     pub fn store(self, ctx: &Context, id: Id) {
         ctx.data_mut(|d| d.insert_persisted(id, self));
+    }
+
+    /// Inspect or change the live history without cloning every previous document.
+    /// The callback must not re-enter this editor's undo history.
+    pub fn with_undoer<R>(&self, f: impl FnOnce(&mut TextEditUndoer) -> R) -> R {
+        f(&mut self.undoer.lock())
     }
 
     pub fn undoer(&self) -> TextEditUndoer {

@@ -24,6 +24,13 @@ $ssl = (Get-Command $OpenSSL -CommandType Application -ErrorAction Stop | Select
 if ([IO.Path]::GetExtension($destination) -ine '.exe' -or (Test-Path -LiteralPath $destination)) {
     throw 'Choose a new .exe destination. Existing files are never overwritten.'
 }
+# An EXE inheriting low integrity cannot write a normal user profile, even when signed.
+$folder = [IO.Path]::GetDirectoryName($destination)
+$labels = & "$env:SystemRoot\System32\icacls.exe" $folder
+if ($LASTEXITCODE) { throw 'Cannot inspect the output directory.' }
+if ($labels -match '(?:Mandatory Label\\(?:Low Mandatory Level|Untrusted Mandatory Level)|S-1-16-(?:0|4096)):\S*\(OI\)') {
+    throw 'This directory assigns low integrity to executables. Choose a normal user directory outside the workspace.'
+}
 if ((Get-AuthenticodeSignature -LiteralPath $source).Status -ne 'NotSigned') {
     throw 'Expected an unsigned input. Finish compression before signing.'
 }

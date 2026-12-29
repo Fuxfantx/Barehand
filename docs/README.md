@@ -24,4 +24,4 @@
 - **怎样接入编辑器或脚本？** [命令行与集成](cli-and-integrations.md)给出了 JSON 任务示例、退出码、ACP 和 MCP 用法。
 - **哪些操作有风险？** 模型运行 PowerShell 时使用你的账户权限。请先读[使用限制](limitations-and-differences.md)，不要把工作目录或检查点当成沙箱。
 - **怎样自行构建和修改？** 先看[开发与测试](development.md)，再按[架构导览](architecture.md)定位代码。
-- **怎样反馈问题？** 本仓库不再接受外部 Pull Request。发现 Bug 时，请在 Issue 里说明[复现步骤](../CONTRIBUTING.md#reporting-a-bug)。涉及安全漏洞时，请[私下报告](../SECURITY.md)。
+- **怎样反馈问题？** 本仓库暂不接受外部 Pull Request。发现 Bug 时，请在 Issue 里说明[复现步骤](../CONTRIBUTING.md#reporting-a-bug)。涉及安全漏洞时，请[私下报告](../SECURITY.md)。

@@ -7,6 +7,7 @@
 pub mod base64;
 pub mod cancel;
 pub mod config;
+pub mod digest;
 pub mod error;
 pub mod journal;
 pub mod models;

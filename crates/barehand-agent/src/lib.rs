@@ -6,24 +6,26 @@
 //! same loop; only how the caller starts a turn and consumes [`AgentEvent`]s differs.
 
 pub mod context;
+pub mod history;
 pub mod hooks;
 mod runtime;
 mod snapshots;
 
 use std::path::PathBuf;
-use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use barehand_core::CancelToken;
-use barehand_core::config::{HooksConfig, ShellEnvironmentPolicy};
+use barehand_core::config::{HooksConfig, ProgressUpdates, ShellEnvironmentPolicy};
 use barehand_core::models::{ApiStyle, InputType};
 use barehand_core::script::ShellInstance;
 use barehand_http::{HttpTimeouts, RetryPolicy, Transport};
 use barehand_provider::{ToolSpec, Usage};
 use serde_json::Value;
 
-pub use runtime::{RewindRecovery, file_identity, shell_tool};
+pub use runtime::{
+    FileStamp, RewindRecovery, clock_tool_name, current_stamp, file_identity, shell_tool, sleep_duration,
+};
 
 /// A picture attached to a user message.
 #[derive(Debug, Clone)]
@@ -72,6 +74,33 @@ pub struct SteerMessage {
     pub audio: Vec<UserAudio>,
     /// Display names of the attached files, for the journal's steer line.
     pub files: Vec<String>,
+}
+
+/// A turn's steering mailbox. Sleep only observes the queue; acknowledging a message
+/// still requires the normal transcript commit before the next model request.
+#[derive(Default)]
+pub struct SteerQueue {
+    cancel: CancelToken,
+    messages: Mutex<Vec<SteerMessage>>,
+}
+
+impl SteerQueue {
+    pub fn cancellation(&self) -> &CancelToken {
+        &self.cancel
+    }
+
+    pub fn push(&self, message: SteerMessage) {
+        self.messages().push(message);
+        self.cancel.wake();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.messages().is_empty()
+    }
+
+    fn messages(&self) -> std::sync::MutexGuard<'_, Vec<SteerMessage>> {
+        self.messages.lock().unwrap_or_else(|error| error.into_inner())
+    }
 }
 
 /// How a run starts.
@@ -133,6 +162,8 @@ pub enum AgentEvent {
     /// A new input passed local preflight and entered this turn's history. Before this
     /// acknowledgement the desktop still owns the original draft for failure recovery.
     InputAccepted,
+    /// A manual context trim completed at a safe boundary. `Ok(false)` is a no-op.
+    ContextTrimmed(Result<bool, String>),
     /// One model call began.
     TurnStarted {
         /// Session-wide model-call number.
@@ -176,6 +207,8 @@ pub enum AgentEvent {
         id: String,
         /// Tool name.
         name: String,
+        /// Worker clock, before dispatch to the UI.
+        started_at: std::time::Instant,
         /// Raw argument JSON.
         arguments: String,
         /// Parsed arguments, or null when they were not valid JSON.
@@ -202,6 +235,7 @@ pub enum AgentEvent {
         killed: bool,
         /// A person or parent stopped it.
         cancelled: bool,
+        sleep_end: Option<barehand_core::session::SleepEnd>,
         /// Wall-clock seconds.
         duration_s: f64,
         /// Characters in the displayed result.
@@ -278,6 +312,8 @@ pub struct ModelUpdate {
     pub input_type: InputType,
     pub effort: Option<String>,
     pub extra_body: Vec<(String, Value)>,
+    /// Try a turn-local WebSocket on Responses endpoints.
+    pub supports_websockets: bool,
     pub extra_headers: Vec<(String, String)>,
     pub url: Option<String>,
     pub cache_keepalive_s: u64,
@@ -285,6 +321,67 @@ pub struct ModelUpdate {
     /// Visible process note recorded with the switch. `None` applies silently (for example an
     /// effort-only change).
     pub notice: Option<String>,
+}
+
+/// One manual trim at a time, scoped to one running turn. Closing and taking the
+/// last request are one operation: a click racing turn completion cannot disappear.
+#[derive(Clone, Default)]
+pub struct TrimRequests(Arc<Mutex<TrimState>>);
+
+#[derive(Default, PartialEq, Eq)]
+enum TrimState {
+    #[default]
+    Ready,
+    Pending,
+    Closed,
+}
+
+impl TrimRequests {
+    fn state(&self) -> std::sync::MutexGuard<'_, TrimState> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Whether this turn can accept another request.
+    pub fn ready(&self) -> bool {
+        *self.state() == TrimState::Ready
+    }
+
+    /// Queue a trim without interrupting a provider request or an in-flight tool batch.
+    pub fn request(&self) -> bool {
+        let mut state = self.state();
+        if *state != TrimState::Ready {
+            return false;
+        }
+        *state = TrimState::Pending;
+        true
+    }
+
+    /// Compare the identity of two turns, not their transient request state.
+    pub fn same_turn(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    // Seal an idle mailbox atomically on the last boundary. A pending request
+    // stays pending throughout the write, even at shutdown: a panic must not
+    // turn it into a silently acknowledged request.
+    fn begin_trim(&self, closing: bool) -> bool {
+        let mut state = self.state();
+        if closing && *state == TrimState::Ready {
+            *state = TrimState::Closed;
+        }
+        *state == TrimState::Pending
+    }
+
+    fn finish_trim(&self, closing: bool) {
+        *self.state() = if closing { TrimState::Closed } else { TrimState::Ready };
+    }
+
+    /// Close at the outer turn boundary, including failed launch and panic recovery.
+    /// Safe to call again after normal completion. A leftover request gets one receipt.
+    pub fn close_unserved(&self) -> Option<AgentEvent> {
+        let unserved = std::mem::replace(&mut *self.state(), TrimState::Closed) == TrimState::Pending;
+        unserved.then(|| AgentEvent::ContextTrimmed(Err("The turn ended before context could be trimmed.".into())))
+    }
 }
 
 /// Everything one run needs. Secrets stay in memory and are never logged.
@@ -318,19 +415,23 @@ pub struct TurnConfig {
     /// The resolved model's input tier, which chooses the system prompt's modality instructions.
     pub input_type: InputType,
     /// GUI preference snapshotted for this turn; independent delegates stay quiet.
-    pub progress_updates: bool,
+    pub progress_updates: ProgressUpdates,
     /// Native audio clips attached to this turn's new user message.
     pub new_user_audio: Vec<UserAudio>,
     /// Reasoning effort.
     pub effort: Option<String>,
     /// Extra top-level request-body fields the connection's settings add.
     pub extra_body: Vec<(String, serde_json::Value)>,
+    /// Try a turn-local WebSocket on Responses endpoints.
+    pub supports_websockets: bool,
     /// Output token ceiling.
     pub max_output_tokens: Option<u32>,
     /// Extra HTTP headers.
     pub extra_headers: Vec<(String, String)>,
     /// Optional cache key for the Responses API.
     pub prompt_cache_key: Option<String>,
+    /// Optional per-turn control shared with the host. Use a fresh handle for each turn.
+    pub trim_requests: Option<TrimRequests>,
     /// A slot the host can fill to change the model and connection before the loop's next model
     /// call. The running turn clones this shared handle, so its next request sees the latest value.
     pub model_updates: Option<Arc<Mutex<Option<ModelUpdate>>>>,
@@ -404,13 +505,15 @@ impl TurnConfig {
             model,
             context_window: None,
             input_type: InputType::TextImages,
-            progress_updates: false,
+            progress_updates: ProgressUpdates::Off,
             new_user_audio: Vec::new(),
             effort: None,
             extra_body: Vec::new(),
+            supports_websockets: false,
             max_output_tokens: None,
             extra_headers: Vec::new(),
             prompt_cache_key: None,
+            trim_requests: None,
             model_updates: None,
             tools: vec![ToolSpec::shell("Run a command in the shell.".into())],
             url: None,
@@ -504,11 +607,10 @@ pub fn run_turn(
 pub fn run_turn_with_steer(
     config: impl Into<TurnConfig>,
     start: Start,
-    cancel: &CancelToken,
-    steer: &Receiver<SteerMessage>,
+    steer: &SteerQueue,
     emit: &mut dyn FnMut(AgentEvent),
 ) -> TurnOutcome {
-    runtime::run_turn(config.into(), start, cancel, Some(steer), emit)
+    runtime::run_turn(config.into(), start, steer.cancellation(), Some(steer), emit)
 }
 
 /// A deterministic 32-hex cache key derived from a session id. Not a security hash.

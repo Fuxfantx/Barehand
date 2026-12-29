@@ -491,12 +491,9 @@ fn a_token_another_call_just_saved_is_used_instead_of_a_second_refresh() {
     let token = renew_in(
         &context,
         "docs",
-        &fake.url,
         &spec(&fake.url),
         Some("an-older-token"),
-        "",
-        false,
-        no_browser(),
+        None,
         &mut |_| {},
     )
     .unwrap();
@@ -509,18 +506,7 @@ fn a_token_another_call_just_saved_is_used_instead_of_a_second_refresh() {
     data.get_mut("docs").unwrap().refresh_token = Some("refused".into());
     save(&store.path, &data).unwrap();
     fake.change(|behavior| behavior.refresh_ok = false);
-    let none = renew_in(
-        &context,
-        "docs",
-        &fake.url,
-        &spec(&fake.url),
-        None,
-        "",
-        false,
-        no_browser(),
-        &mut |_| {},
-    )
-    .unwrap();
+    let none = renew_in(&context, "docs", &spec(&fake.url), None, None, &mut |_| {}).unwrap();
     assert_eq!(none, None);
 }
 
@@ -541,12 +527,12 @@ fn renew_with_auto_signin_logs_in_again_when_the_refresh_is_refused() {
         renew_in(
             &renew_context,
             "docs",
-            &renew_url,
             &spec(&renew_url),
             Some("tok-1"),
-            &fake.challenge(),
-            true,
-            no_browser(),
+            Some(LoginOptions {
+                header: Some(fake.challenge()),
+                ..no_browser()
+            }),
             &mut |text| {
                 let _ = tx.send(text.to_owned());
             },
@@ -586,12 +572,12 @@ fn two_threads_need_only_one_sign_in_when_both_find_no_login() {
             let _ = renew_in(
                 &context,
                 "docs",
-                &url,
                 &spec(&url),
                 None,
-                "Bearer",
-                true,
-                no_browser(),
+                Some(LoginOptions {
+                    header: Some("Bearer".into()),
+                    ..no_browser()
+                }),
                 &mut |text| {
                     links.lock().unwrap().push(text.to_owned());
                 },

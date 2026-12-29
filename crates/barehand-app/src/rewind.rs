@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::sync::OnceLock;
 
+use barehand_agent::history::{guard_history, still_current};
 use barehand_core::paths::{PendingReplace, atomic_replace};
 use barehand_core::session::{JournalEvent, SessionFiles};
 use barehand_core::transcript;
@@ -42,9 +43,10 @@ pub(crate) struct RewindPreview {
     pub turn: u32,
     pub review: RewindReview,
     pub files: Vec<FileLine>,
+    /// Conflicts come first, then kept edits, then ordinary paths. The UI can jump to
+    /// any row by its vertical offset without walking or laying out the earlier rows.
     pub conflicts: usize,
-    /// Per-path effect on hand edits, for the paths the plan keeps or overwrites.
-    pub notes: BTreeMap<String, FileNote>,
+    pub annotated: usize,
 }
 
 /// Only an explicitly reviewed file rewind may change files or retire checkpoints.
@@ -117,36 +119,35 @@ pub(crate) fn preview_message(session_dir: &Path, work_dir: &Path, ts: f64) -> R
         if &entry.commit == end {
             return Ok(None);
         }
-        let files = patch::file_changes(&store, &entry.commit, end).map_err(|error| error.to_string())?;
+        let mut files = patch::file_changes(&store, &entry.commit, end).map_err(|error| error.to_string())?;
         if files.is_empty() {
             return Ok(None);
         }
         let (plan, review) = review_rewind(&store, turn).map_err(|error| error.to_string())?;
         let merged = plan.changes().iter().filter(|c| c.how == How::Merged).map(|c| &c.path);
-        let mut notes: BTreeMap<_, _> = plan
-            .kept()
-            .iter()
-            .chain(merged)
-            .map(|p| (p.clone(), FileNote::Kept))
-            .collect();
+        let mut notes: BTreeMap<_, _> = plan.kept().iter().chain(merged).map(|p| (p, FileNote::Kept)).collect();
         // A conflict may also be in `kept` or `merged`. Only these paths are overwritten on confirm.
         for conflict in plan.conflicts() {
-            notes.insert(conflict.path.clone(), FileNote::Conflict);
+            notes.insert(&conflict.path, FileNote::Conflict);
         }
-        if files
-            .iter()
-            .filter(|f| notes.get(&f.path) == Some(&FileNote::Conflict))
-            .count()
-            != plan.conflicts().len()
-        {
+        // Keep the original order within each group. Only the worker needs the lookup table.
+        let rank = |f: &FileLine| match notes.get(&f.path) {
+            Some(FileNote::Conflict) => 0,
+            Some(FileNote::Kept) => 1,
+            None => 2,
+        };
+        files.sort_by_key(rank);
+        let annotated = files.partition_point(|f| rank(f) < 2);
+        let conflicts = files[..annotated].partition_point(|f| rank(f) == 0);
+        if conflicts != plan.conflicts().len() {
             return Err("Cannot show every conflicting file. Review the latest changes and try again.".into());
         }
         Ok(Some(RewindPreview {
             turn,
             review,
             files,
-            conflicts: plan.conflicts().len(),
-            notes,
+            conflicts,
+            annotated,
         }))
     })
 }
@@ -198,29 +199,6 @@ fn journal_prefix(reader: impl BufRead, index: u32) -> Result<(Vec<u8>, usize, u
             return Ok((kept, transcript_index, replies, text, ts));
         }
     }
-}
-
-/// Refuse outstanding writers and handles that disallow replacement *before* modifying
-/// working files. Both the data and permission checks must precede the optional restore.
-fn guard_history(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ};
-    let file = std::fs::OpenOptions::new()
-        .access_mode((FILE_GENERIC_READ | DELETE).0)
-        .share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0)
-        .open(path)?;
-    if file.metadata()?.permissions().readonly() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "History is read-only",
-        ));
-    }
-    Ok(file)
-}
-
-fn still_current(path: &Path, guarded: &std::fs::File) -> std::io::Result<bool> {
-    let current = std::fs::File::open(path)?;
-    Ok(barehand_agent::file_identity(&current)? == barehand_agent::file_identity(guarded)?)
 }
 
 /// Validate and stage both histories before the optional file restore. Keep the journal
@@ -275,6 +253,7 @@ pub(crate) fn rewind_checked(
     let recovery_writes = recovery
         .stage(ordinal, &removed, replacement.as_bytes())
         .map_err(|e| e.to_string())?;
+    let checkpoint = PendingReplace::stage(&last_good, replacement.as_bytes()).map_err(|e| e.to_string())?;
     drop(removed);
     drop(doc);
     let new_journal = PendingReplace::stage(&journal, &kept).map_err(|e| e.to_string())?;
@@ -306,9 +285,7 @@ pub(crate) fn rewind_checked(
             warning = Some(format!("Could not update edit recovery: {error}"));
         }
     }
-    if !barehand_core::session::checkpoint_saved_transcript(files)
-        && let Err(error) = atomic_replace(&last_good, replacement.as_bytes())
-    {
+    if let Err(error) = checkpoint.commit() {
         warning = Some(format!("Could not update transcript checkpoint: {error}"));
     }
     Ok(warning)
@@ -358,17 +335,46 @@ mod tests {
     use barehand_core::transcript::{TranscriptDocument, assistant_message, system_message, user_message};
 
     fn session() -> (std::path::PathBuf, SessionFiles) {
-        let dir = std::env::temp_dir().join(format!(
-            "barehand-rewind-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_support::temp_dir("rewind");
         (dir.clone(), SessionFiles::new(dir))
+    }
+
+    #[test]
+    fn manual_trim_guards_the_reviewed_version_and_only_rewrites_once() {
+        use barehand_agent::history::trim_context;
+        use serde_json::json;
+        let (root, _) = session();
+        let path = root.join("transcript.json");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&path, "[]").unwrap();
+        let stamp = || barehand_agent::current_stamp(&path).unwrap();
+        let old = stamp();
+        let mut items = vec![
+            json!({"role":"user","content":"hello"}),
+            transcript::developer_note("[Turn 1] Context 20k"),
+        ];
+        for index in 0..5 {
+            let id = format!("call-{index}");
+            items.push(json!({"type":"function_call", "call_id":id, "name":"shell", "arguments":r#"{"command":"ls", "description":"List files"}"#}));
+            items.push(json!({"type":"function_call_output", "call_id":id,"output":"long output\n[exit 0, 1.2s]"}));
+        }
+        items.push(transcript::developer_note("[Turn 2] Context 30k"));
+        let raw = json!({"items": items, "extra-key": 7}).to_string();
+        std::fs::write(&path, &raw).unwrap();
+        assert!(trim_context(&path, old).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+        assert!(trim_context(&path, stamp()).unwrap());
+        let after = transcript::load(&path).unwrap();
+        assert_eq!(after.extra["extra-key"], 7);
+        assert_eq!(after.items[0], items[0]);
+        let args: serde_json::Value = serde_json::from_str(after.items[1]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args["command"], "[summarized] List files");
+        assert_eq!(after.items[2]["output"], "Exit 0, see journal.jsonl");
+        assert_eq!(&after.items[5..], &items[6..]);
+        let saved = stamp();
+        assert!(!trim_context(&path, saved).unwrap());
+        assert_eq!(stamp(), saved);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -604,9 +610,9 @@ mod tests {
             review: preview.review,
         };
         let rewind = || apply(&files, &work, 0, "edit note", user_ts, Some(&plan));
-        let accepted = files.state().join("transcript.accepted.json");
+        let accepted = files.accepted_transcript();
         transcript::save(&accepted, &doc).unwrap();
-        assert!(barehand_core::session::checkpoint_saved_transcript(&files));
+        std::fs::copy(files.transcript(), files.last_good_transcript()).unwrap();
         for path in [files.journal(), files.transcript(), accepted.clone()] {
             let _lock = std::fs::OpenOptions::new().read(true).share_mode(1).open(path).unwrap();
             assert!(rewind().is_err());
@@ -617,6 +623,7 @@ mod tests {
         assert!(rewind().unwrap().is_none());
         assert!(read_journal(&files).is_empty());
         assert!(transcript::load(&accepted).unwrap().items.is_empty());
+        std::fs::write(files.transcript(), b"in-place edit").unwrap();
         assert!(
             transcript::load(&files.last_good_transcript())
                 .unwrap()
@@ -656,8 +663,9 @@ mod tests {
 
         let preview = preview_message(&files.dir, &work, user_ts).unwrap().unwrap();
         assert_eq!(preview.conflicts, 1);
-        assert_eq!(preview.notes.get("created.txt"), Some(&FileNote::Conflict));
-        assert_eq!(preview.notes.get("base.txt"), Some(&FileNote::Kept));
+        assert_eq!(preview.annotated, 2);
+        assert_eq!(preview.files[0].path, "created.txt");
+        assert_eq!(preview.files[1].path, "base.txt");
 
         let doc = TranscriptDocument::new(vec![user_message("add file", &[])]);
         transcript::save(&files.transcript(), &doc).unwrap();

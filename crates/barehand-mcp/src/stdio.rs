@@ -564,10 +564,6 @@ mod tests {
     // PowerShell, Python, or any plugin installation. The test harness's own text is diagnostic.
     #[test]
     #[ignore = "subprocess fixture"]
-    #[allow(
-        clippy::zombie_processes,
-        reason = "Windows fixture intentionally leaves a descendant to the owning Job; its process handle is closed normally"
-    )]
     fn child_fixture() {
         match std::env::var("BAREHAND_MCP_TEST_CHILD").as_deref() {
             Ok("echo") => {
@@ -585,7 +581,7 @@ mod tests {
                 std::io::stdout().flush().unwrap();
             }
             Ok(mode @ ("tree-live" | "tree-exited" | "tree-burst")) => {
-                let child = Command::new(std::env::current_exe().unwrap())
+                let mut child = Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", "stdio::tests::child_fixture", "--ignored", "--nocapture"])
                     .env("BAREHAND_MCP_TEST_CHILD", "leaf")
                     .stdin(ProcessStdio::inherit())
@@ -603,7 +599,7 @@ mod tests {
                 if mode == "tree-exited" {
                     std::process::exit(0);
                 }
-                std::thread::sleep(Duration::from_secs(60));
+                child.wait().unwrap();
             }
             Ok("leaf") => {
                 eprint!("descendant holding stderr");

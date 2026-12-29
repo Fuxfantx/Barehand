@@ -412,18 +412,27 @@ pub(crate) fn chat_messages_with(items: &[Value], input_type: InputType) -> Vec<
 /// Responses input without a fixed prefix.
 #[cfg(test)]
 pub(crate) fn responses_input(items: &[Value]) -> Vec<Value> {
-    responses_input_with(items, InputType::Full, None)
+    responses_input_with(items, InputType::Full, None, None)
 }
 
 /// Responses API `input` items for a model with the given input tier.
-pub(crate) fn responses_input_with(items: &[Value], input_type: InputType, prefix: Option<String>) -> Vec<Value> {
+pub(crate) fn responses_input_with(
+    items: &[Value],
+    input_type: InputType,
+    prefix: Option<String>,
+    scope: Option<&str>,
+) -> Vec<Value> {
     let mut out = Vec::with_capacity(items.len());
     if let Some(text) = prefix {
         out.push(transcript::developer_note(&text));
     }
-    let ids = tool_ids(items);
+    let ids = scope.is_none().then(|| tool_ids(items));
     for item in items {
         let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+        let call_id = || match &ids {
+            Some(ids) => short_call_id(ids, item),
+            None => item["call_id"].as_str().unwrap_or_default(),
+        };
         match kind {
             "message" => {
                 let role = item.get("role").and_then(Value::as_str).unwrap_or("");
@@ -464,7 +473,7 @@ pub(crate) fn responses_input_with(items: &[Value], input_type: InputType, prefi
                 let name = item.get("name").and_then(Value::as_str).unwrap_or("shell");
                 let mut call = json!({
                     "type": "function_call",
-                    "call_id": short_call_id(&ids, item),
+                    "call_id": call_id(),
                     "name": name,
                     "arguments": argument_string(item.get("arguments").unwrap_or(&Value::Null)),
                 });
@@ -486,11 +495,17 @@ pub(crate) fn responses_input_with(items: &[Value], input_type: InputType, prefi
             "function_call_output" => {
                 out.push(json!({
                     "type": "function_call_output",
-                    "call_id": short_call_id(&ids, item),
+                    "call_id": call_id(),
                     "output": output_text(item.get("output").unwrap_or(&Value::Null)),
                 }));
             }
-            _ => {}
+            _ => {
+                if let Some(scope) = scope
+                    && let Some(record) = crate::persistent::project(item, scope)
+                {
+                    out.push(record);
+                }
+            }
         }
     }
     out
@@ -593,10 +608,6 @@ pub(crate) fn chat_tools(tools: &[ToolSpec]) -> Vec<Value> {
         .collect()
 }
 
-/// The namespace Codex offers to a persistent turn. Its two functions are supplied below as the
-/// official tool JSON, so the caller only has to pass one pseudo-tool with this name.
-pub(crate) const CLOCK_NAMESPACE: &str = "clock";
-
 /// The bare function name inside the clock namespace for a transcript tool name, or `None` when
 /// the name is not a clock call. Only names that carry the namespace prefix are split: a plain
 /// tool merely named `sleep` (or `curr_time`) is not a clock call and must never be rewritten
@@ -623,58 +634,11 @@ pub(crate) fn namespaced_name(namespace: Option<&str>, name: &str) -> String {
     }
 }
 
-/// The clock namespace tool exactly as the official Codex client sends it. It is a single
-/// `namespace` tool with two functions; the function names are bare (`curr_time`, `sleep`) and
-/// the model addresses them as `clock.curr_time` / `clock.sleep`.
-pub(crate) fn clock_namespace_tool() -> Value {
-    json!({
-        "type": "namespace",
-        "name": CLOCK_NAMESPACE,
-        "description": "Tools for reading and waiting on time.",
-        "tools": [
-            {
-                "type": "function",
-                "name": "curr_time",
-                "description": "Return the current time in UTC.",
-                "strict": false,
-                "parameters": {
-                    "type": "object",
-                    "properties": {},
-                    "additionalProperties": false
-                }
-            },
-            {
-                "type": "function",
-                "name": "sleep",
-                "description": "Pause execution for a specified duration. The sleep ends early when new input arrives for the active turn. Returns the elapsed wall-clock time.",
-                "strict": false,
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "duration_ms": {
-                            "type": "number",
-                            "description": "How long to sleep in milliseconds. Must be between 1 and 43200000."
-                        }
-                    },
-                    "required": ["duration_ms"],
-                    "additionalProperties": false
-                }
-            }
-        ]
-    })
-}
-
 /// Responses tool wrappers.
 pub(crate) fn responses_tools(tools: &[ToolSpec]) -> Vec<Value> {
     tools
         .iter()
         .map(|tool| {
-            // `clock` is the one pseudo-tool whose wire shape is a namespace. It is serialized
-            // from the official tool JSON, not from `tool.parameters`, so the caller can offer it
-            // with any placeholder description/schema while ToolSpec keeps its three fields.
-            if tool.name.trim() == CLOCK_NAMESPACE {
-                return clock_namespace_tool();
-            }
             json!({
                 "type": "function",
                 "name": tool.name,
@@ -862,38 +826,14 @@ mod tests {
         assert_eq!(anthropic_tools(&tools)[0]["input_schema"]["type"], "object");
     }
     #[test]
-    fn the_clock_pseudo_tool_serializes_as_the_official_namespace_tool() {
-        let tools = vec![
-            ToolSpec::shell("Run a command.".into()),
-            ToolSpec {
-                name: "clock".into(),
-                description: "placeholder".into(),
-                parameters: json!({"type":"object"}),
-            },
-        ];
-        let wire = responses_tools(&tools);
-        // The shell tool is unchanged.
-        assert_eq!(wire[0]["type"], "function");
-        assert_eq!(wire[0]["name"], "shell");
-        // `clock` becomes one namespace tool with the two official functions, regardless of the
-        // placeholder description/parameters on the ToolSpec.
-        let clock = &wire[1];
-        assert_eq!(clock["type"], "namespace");
-        assert_eq!(clock["name"], "clock");
-        assert_eq!(clock["description"], "Tools for reading and waiting on time.");
-        let functions = clock["tools"].as_array().unwrap();
-        assert_eq!(functions.len(), 2);
-        assert_eq!(functions[0]["type"], "function");
-        assert_eq!(functions[0]["name"], "curr_time");
-        assert_eq!(functions[0]["parameters"]["additionalProperties"], false);
-        assert_eq!(functions[1]["name"], "sleep");
-        assert_eq!(functions[1]["parameters"]["required"], json!(["duration_ms"]));
-        assert_eq!(
-            functions[1]["parameters"]["properties"]["duration_ms"]["type"],
-            "number"
-        );
-        // Other dialects do not have namespace tools; persistent is a Responses-only feature.
-        assert_eq!(chat_tools(&tools)[1]["function"]["name"], "clock");
+    fn clock_is_not_a_reserved_custom_tool_name() {
+        let tools = [ToolSpec {
+            name: "clock".into(),
+            description: "test".into(),
+            parameters: json!({}),
+        }];
+        assert_eq!(responses_tools(&tools)[0]["type"], "function");
+        assert_eq!(chat_tools(&tools)[0]["function"]["name"], "clock");
     }
 
     #[test]

@@ -13,6 +13,8 @@ cargo build --locked --release -p barehand-app --target x86_64-pc-windows-msvc
 
 The release profile uses optimization level 3, full (`fat`) LTO, one code generation unit, abort-on-panic and stripped symbols. Incremental compilation is off. Both Windows targets use a static MSVC CRT. Avoid `target-cpu=native` when distributing the binary to other machines.
 
+Check `icacls .` before running a build from a restricted workspace. A directory with an inheritable `Low Mandatory Level` can label every new executable **Low**, even after signing. The program then cannot update a normal `%USERPROFILE%\.barehand` (Windows error 5). Build and test with `--target-dir "$env:LOCALAPPDATA\BarehandBuild"` and publish to a normal user directory instead. Do not relax the profile ACL or run as administrator.
+
 ## 2. Optional compression
 
 Keep the linker output intact. Use a new staging directory and UPX with support for the target architecture. This example uses ARM64; substitute the x64 target and file names for an x64 build.
@@ -41,7 +43,7 @@ The script issues a 24-hour RSA-3072 leaf, signs a copy, requests a DigiCert RFC
 
 ## 4. Check a portable copy
 
-1. Verify the PE architecture, version resource and Authenticode timestamp where applicable. Run `--help` and an ACP `initialize` exchange with a temporary `BAREHAND_HOME`.
+1. Verify the PE architecture, version resource and Authenticode timestamp where applicable. Run `--help` and an ACP `initialize` exchange **from the final location** with a temporary `BAREHAND_HOME` in a normal user directory. Exercise `session/new`, `session/list` and `session/delete`; verify the session moved from `sessions` to `trash`. Initialization alone does not test write access.
 2. Include `barehand.exe`, [LICENSE-MIT](../LICENSE-MIT), [NOTICE](../NOTICE), [ATTRIBUTION.md](../ATTRIBUTION.md), [LICENSES/](../LICENSES/) and the applicable third-party license texts. Keep credentials and user data out of the archive.
 3. Extract the archive into a fresh directory. Compare the executable's SHA-256 hash with the original and launch it on the target PC.
 4. Keep SHA-256 checksums for the final files beside the archive. Do not commit the archive, executable, signing key or temporary credentials to the repository.

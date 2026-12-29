@@ -1,6 +1,6 @@
 //! The right-hand workbench drawer.
 //!
-//! Changes reviews per-turn checkpoints and undoes them; Context shows the transcript read-only.
+//! Changes reviews per-turn checkpoints and undoes them; Context inspects and trims the transcript.
 //! The Files tab shows the conversation's working folder and session data in a lazy file tree
 //! with a filter; files open through the shell. The Git tab shows status, diffs, staging, commit,
 //! history and branches. The Shell tab is the shell tool's console: one persistent PowerShell
@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::TryRecvError;
 
 use barehand_core::config::Language;
 use barehand_core::script::ShellInstance;
@@ -25,6 +26,7 @@ use egui::{Color32, CursorIcon, FontId, Id, Pos2, Rect, ScrollArea, Sense, Strok
 
 use super::App;
 use crate::gui::background;
+use crate::gui::context_view::TrimMode;
 use crate::gui::i18n::t;
 use crate::gui::preview::{
     self, PreviewState, WORKBENCH_FIELD_HEIGHT, WORKBENCH_FIELD_INSET_X, WORKBENCH_FIELD_RADIUS,
@@ -42,8 +44,16 @@ const HEADER: f32 = super::HEADER_HEIGHT;
 const TREE_ROW_HEIGHT: f32 = 30.0;
 /// Gap between tree rows and section headings.
 const TREE_ROW_GAP: f32 = 3.0;
-/// Room reserved at the right of a Files row for its kebab (22 px target + 8 px gap + 4 px inset).
-const KEBAB_SLOT: f32 = 34.0;
+const TREE_PITCH: f32 = TREE_ROW_HEIGHT + TREE_ROW_GAP;
+const TREE_ARROW_X: f32 = 7.0;
+const TREE_ICON_X: f32 = TREE_ARROW_X + 17.0;
+const TREE_LEADING: f32 = TREE_ICON_X + 13.0;
+const TREE_MIN_NAME: f32 = 48.0;
+const TREE_META_GAP: f32 = 8.0;
+const TREE_META_MAX: f32 = 64.0;
+const KEBAB_WIDTH: f32 = 22.0;
+const KEBAB_INSET: f32 = 4.0;
+const KEBAB_SLOT: f32 = KEBAB_WIDTH + KEBAB_INSET + TREE_META_GAP;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]
 enum Tab {
@@ -54,6 +64,11 @@ enum Tab {
     Git,
     Preview,
     Shell,
+}
+
+struct IdleTrim {
+    session: String,
+    worker: background::Worker<Result<bool, String>>,
 }
 
 /// Workbench state owned by one window.
@@ -76,6 +91,7 @@ pub(super) struct Workbench {
     terminal: TerminalState,
     preview: PreviewState,
     context: crate::gui::context_view::ContextState,
+    trim: Option<IdleTrim>,
     /// The process's one background reader; `None` when its thread could not start.
     queue: Option<background::Queue>,
     /// Bind an Undo shortcut to the current conversation before resolving its latest turn.
@@ -140,7 +156,17 @@ impl Workbench {
         self.changes.collect();
         self.git.collect();
         self.context.collect();
+        let visible = self.open && self.tab == Tab::Context;
+        self.context.update(ctx, visible, language);
+        let visible = self.open && self.tab == Tab::Changes;
+        self.changes.update(ctx, self.queue.as_mut().filter(|_| visible));
         self.files.collect();
+        if !self.open || self.tab != Tab::Git {
+            self.git.suspend_reads();
+        }
+        if !self.open || self.tab != Tab::Files {
+            self.files.cancel_listing();
+        }
         let Some(queue) = &mut self.queue else {
             return;
         };
@@ -153,15 +179,6 @@ impl Workbench {
                 self.git.request(queue);
             }
             self.git.request_patches(queue);
-        }
-        if self.tab == Tab::Context {
-            if std::mem::take(&mut self.context.needs_refresh) {
-                self.context.request(queue, language);
-            }
-            self.context.request_full(ctx);
-        }
-        if self.tab == Tab::Changes && !self.changes.busy() && std::mem::take(&mut self.changes.needs_refresh) {
-            self.changes.request(queue);
         }
         if self.tab == Tab::Files {
             if self.files.workspace_menu {
@@ -191,6 +208,23 @@ impl Workbench {
 
     pub(super) fn preview_tabs(&self) -> &PreviewState {
         &self.preview
+    }
+
+    pub(super) fn take_preview_notice(&mut self) -> Option<String> {
+        self.preview.take_notice()
+    }
+
+    pub(super) fn edit_address(
+        &mut self,
+        ctx: &egui::Context,
+        id: egui::Id,
+        action: crate::gui::context_menu::EditAction,
+        language: barehand_core::config::Language,
+    ) -> Result<(), String> {
+        if self.open && self.tab == Tab::Preview {
+            self.preview.edit_address(ctx, id, action, language)?;
+        }
+        Ok(())
     }
 
     pub(super) fn preview_covered(&self) -> bool {
@@ -306,6 +340,7 @@ impl Workbench {
     pub(super) fn refresh_files(&mut self) {
         // A background edit invalidates directory contents, not the person's selection,
         // expanded branches, query, or scroll position.
+        self.files.refresh = true;
         self.files.requested = true;
         self.files.invalidate_scripts();
     }
@@ -382,11 +417,9 @@ impl Workbench {
             self.last_page = tab;
         }
         match tab {
-            Tab::Changes => self.changes.request_refresh(),
-            Tab::Context => self.context.request_refresh(),
             Tab::Git => self.git.request_refresh(),
-            Tab::Files => self.files.requested = true,
-            Tab::Preview | Tab::Shell => {}
+            Tab::Files => self.refresh_files(),
+            Tab::Changes | Tab::Context | Tab::Preview | Tab::Shell => {}
         }
     }
 
@@ -479,7 +512,24 @@ impl Workbench {
         self.changes.busy()
     }
 
-    pub(super) fn poll_restore(&mut self) -> Option<Result<Option<String>, String>> {
+    pub(super) fn confirming(&self) -> bool {
+        self.changes.confirming() || self.context.confirming()
+    }
+
+    pub(super) fn trimming(&self) -> bool {
+        self.trim.is_some()
+    }
+
+    pub(super) fn poll_trim(&mut self) -> Option<(String, Result<bool, String>)> {
+        let result = match self.trim.as_ref()?.worker.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err("Context trim stopped unexpectedly.".into()),
+        };
+        Some((self.trim.take()?.session, result))
+    }
+
+    pub(super) fn poll_restore(&mut self) -> Option<crate::gui::changes_panel::RestoreReceipt> {
         let result = self.changes.poll_restore()?;
         self.refresh_files();
         self.refresh_git();
@@ -497,19 +547,6 @@ impl Workbench {
         message: String,
     ) {
         self.git.dispatch_quick(ctx, action, message);
-    }
-
-    /// Refresh the Changes checkpoints after a rewind or file restore.
-    pub(super) fn refresh_changes(&mut self) {
-        self.changes.request_refresh();
-    }
-
-    /// Refresh the Context viewer after a turn or a rewind changed the transcript.
-    pub(super) fn refresh_context(&mut self) {
-        // A finished turn or a rewind replaces the transcript. Drop the loaded rows and every
-        // in-flight full-text read with it: an old index expanded after the transcript moved
-        // must never fetch the item at that index from the new file.
-        self.context.transcript_changed();
     }
 
     /// Keep every terminal child drained while the drawer is closed. The UI clears terminal focus
@@ -801,14 +838,77 @@ struct FilterHit {
     label: String,
 }
 
+struct TreeFold {
+    path: PathBuf,
+    open: bool,
+    progress: f32,
+    lines: std::ops::Range<usize>,
+}
+
+// Only changing subtrees split the fixed-pitch virtual list. Nested folds are
+// measured inside-out so reversing a parent never jumps a partially open child.
+#[derive(Clone)]
+struct TreeSpan<'a> {
+    lines: std::ops::Range<usize>,
+    folds: &'a [TreeFold],
+}
+
+impl<'a> TreeSpan<'a> {
+    fn split(&mut self) -> Option<(std::ops::Range<usize>, Self, f32)> {
+        let (fold, rest) = self.folds.split_first()?;
+        let n = rest.partition_point(|f| f.lines.start < fold.lines.end);
+        let before = self.lines.start..fold.lines.start;
+        self.lines.start = fold.lines.end;
+        self.folds = &rest[n..];
+        Some((
+            before,
+            Self {
+                lines: fold.lines.clone(),
+                folds: &rest[..n],
+            },
+            fold.progress,
+        ))
+    }
+
+    fn height(mut self) -> f32 {
+        let mut rows = 0.0;
+        while let Some((before, children, progress)) = self.split() {
+            rows += before.len() as f32 + children.height() * progress;
+        }
+        rows + self.lines.len() as f32
+    }
+
+    fn visit(
+        mut self,
+        mut top: f32,
+        clip: f32,
+        opacity: f32,
+        draw: &mut impl FnMut(std::ops::Range<usize>, f32, f32, f32),
+    ) {
+        while let Some((before, children, progress)) = self.split() {
+            if top >= clip {
+                return;
+            }
+            let start = top + before.len() as f32;
+            draw(before, top, start.min(clip), opacity);
+            top = start + children.clone().height() * progress;
+            if top > start && clip > start {
+                children.visit(start, top.min(clip), opacity * progress, draw);
+            }
+        }
+        if top < clip {
+            draw(self.lines, top, clip, opacity);
+        }
+    }
+}
+
 struct FilesState {
     context: Option<Id>,
     roots: Vec<TreeRoot>,
-    /// Folders whose children are loaded. The worker always maintains the roots; an expanded
-    /// folder is loaded when it is expanded and after every refresh, so a reread is never
-    /// missed.
     children: HashMap<PathBuf, Vec<Entry>>,
     expanded: HashSet<PathBuf>,
+    folds: Vec<TreeFold>,
+    refresh: bool,
     filter: String,
     hits: Vec<FilterHit>,
 
@@ -821,7 +921,6 @@ struct FilesState {
     workspace_menu: bool,
     workspace_scripts: Option<ProjectScripts>,
     script_slot: background::Slot<ProjectScripts>,
-    script_queued: Option<Arc<AtomicBool>>,
     tree_rows: Option<Arc<[Row]>>,
     rows_recent: bool,
     /// A listed folder held more entries than the tab shows.
@@ -831,8 +930,6 @@ struct FilesState {
 
     /// Where a queued listing is stored; empty while nothing is running.
     slot: background::Slot<Listing>,
-    /// A listing queued for a conversation that may have moved on.
-    queued: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Debug)]
@@ -841,6 +938,7 @@ enum FileAction {
     Reveal(PathBuf),
     OpenBrowser(String),
     OpenDefault(PathBuf),
+    OpenInWorkbench(PathBuf),
     SaveCopy(PathBuf),
     ShowTab(Tab),
     RunScript(String),
@@ -853,6 +951,8 @@ impl Default for FilesState {
             roots: Vec::new(),
             children: HashMap::new(),
             expanded: HashSet::new(),
+            folds: Vec::new(),
+            refresh: true,
             filter: String::new(),
             hits: Vec::new(),
             selected: None,
@@ -862,13 +962,11 @@ impl Default for FilesState {
             workspace_menu: false,
             workspace_scripts: None,
             script_slot: background::Slot::empty(),
-            script_queued: None,
             tree_rows: None,
             rows_recent: false,
             truncated: false,
             requested: true,
             slot: background::Slot::empty(),
-            queued: None,
         }
     }
 }
@@ -903,75 +1001,76 @@ impl FilesState {
     }
 
     fn cancel_listing(&mut self) {
-        if let Some(queued) = self.queued.take() {
-            queued.store(true, Ordering::Relaxed);
+        if self.slot.pending() {
             self.slot = background::Slot::empty();
             self.requested = true;
         }
     }
 
-    /// Every expanded folder is due, including one that has never been listed. Search starts
-    /// only at the actual roots, not again at every expanded descendant.
     fn request(&mut self, queue: &mut background::Queue) {
         self.cancel_listing();
         self.requested = false;
         if self.roots.is_empty() {
             return;
         }
-        let root_count = self.roots.len();
-        let folders: Vec<PathBuf> = self
-            .roots
-            .iter()
-            .map(|root| root.path.clone())
-            .chain(self.expanded.iter().cloned())
-            .collect();
         let query = self.filter.trim().to_lowercase();
         let searching = !query.is_empty();
-        let land = self.slot.fill();
-        // Queue cancellation alone only skips jobs that have not started. Stop an obsolete
-        // search between folders too, so it cannot monopolize the shared reader while typing.
-        let cancelled = Arc::new(AtomicBool::new(false));
-        self.queued = Some(Arc::clone(&cancelled));
-        queue.push(Box::new(move || {
+        let replace = self.refresh || searching;
+        let folders: Vec<_> = self
+            .roots
+            .iter()
+            .map(|root| &root.path)
+            .chain(&self.expanded)
+            .filter(|path| replace || !self.children.contains_key(*path))
+            .cloned()
+            .collect();
+        if folders.is_empty() {
+            return;
+        }
+        let root_count = self.roots.len();
+        self.slot.request(queue, move |cancelled| {
             let mut truncated = false;
             let mut listed = Vec::with_capacity(folders.len());
             for folder in folders {
                 if cancelled.load(Ordering::Relaxed) {
-                    return;
+                    break;
                 }
-                let (entries, more) = list_folder(&folder);
+                let (entries, more) = list_folder(&folder, true, cancelled);
                 truncated |= more;
                 listed.push((folder, entries));
             }
-            let hits = searching.then(|| {
+            let hits = (searching && !cancelled.load(Ordering::Relaxed)).then(|| {
                 let expanded: HashMap<_, _> = listed[root_count..]
                     .iter()
                     .map(|(path, entries)| (path.as_path(), entries.as_slice()))
                     .collect();
-                walk(&listed[..root_count], &query, &expanded, &cancelled)
+                walk(&listed[..root_count], &query, &expanded, cancelled)
             });
-            land(Listing {
+            Listing {
+                replace,
                 listed,
                 query: searching.then_some(query),
                 hits,
                 truncated,
-            });
-        }));
+            }
+        });
     }
 
     /// Publish the listing the worker stored, if one arrived. Called once per frame first.
     fn collect(&mut self) {
         if let Some(scripts) = self.script_slot.take() {
             self.workspace_scripts = Some(scripts);
-            self.script_queued = None;
         }
         let Some(listing) = self.slot.take() else {
             return;
         };
-        self.queued = None;
         self.tree_rows = None;
-        self.truncated = listing.truncated;
-        self.children.clear();
+        if listing.replace {
+            self.refresh = false;
+            self.children.clear();
+            self.truncated = false;
+        }
+        self.truncated |= listing.truncated;
         for (folder, entries) in listing.listed {
             self.children.insert(folder, entries);
         }
@@ -995,13 +1094,14 @@ impl FilesState {
         if let Some(rows) = &self.tree_rows {
             return Arc::clone(rows);
         }
+        for fold in &mut self.folds {
+            fold.lines = 0..0;
+        }
         let rows = Arc::from(self.build_rows());
         self.tree_rows = Some(Arc::clone(&rows));
         rows
     }
 
-    /// Rows from the loaded listings: the filter's matches, or the tree. Absent listings
-    /// contribute nothing; the worker is fetching them.
     fn build_rows(&self) -> Vec<Row> {
         let mut rows = Vec::new();
         if !self.filter.trim().is_empty() {
@@ -1046,7 +1146,8 @@ impl FilesState {
     }
 
     fn push_row(&self, entry: &Entry, depth: usize, root: usize, rows: &mut Vec<Row>) {
-        let expanded = entry.is_dir && self.expanded.contains(&entry.path);
+        let expanded =
+            entry.is_dir && (self.expanded.contains(&entry.path) || self.folds.iter().any(|f| f.path == entry.path));
         rows.push(Row {
             root,
             path: entry.path.clone(),
@@ -1070,9 +1171,6 @@ impl FilesState {
 
     fn invalidate_scripts(&mut self) {
         self.workspace_scripts = None;
-        if let Some(queued) = self.script_queued.take() {
-            queued.store(true, Ordering::Relaxed);
-        }
         self.script_slot = background::Slot::empty();
     }
 
@@ -1084,36 +1182,57 @@ impl FilesState {
             return;
         };
         let path = root.path.clone();
-        let land = self.script_slot.fill();
-        self.script_queued = Some(queue.push_cancellable(Box::new(move || land(ProjectScripts::read(&path)))));
+        self.script_slot.request(queue, move |_| ProjectScripts::read(&path));
     }
 
-    /// Expand or collapse a folder. Expanding one that was never read asks the worker for it;
-    /// collapsing keeps its listing, which the next refresh rereads anyway.
     fn toggle_folder(&mut self, path: PathBuf) {
-        self.tree_rows = None;
-        if self.expanded.remove(&path) {
-            return;
+        let open = !self.expanded.remove(&path);
+        if open {
+            self.requested |= !self.children.contains_key(&path);
+            self.expanded.insert(path.clone());
+            if !self.folds.iter().any(|fold| fold.path == path) {
+                self.tree_rows = None;
+            }
         }
-        if !self.children.contains_key(&path) {
-            self.requested = true;
+        if let Some(fold) = self.folds.iter_mut().find(|fold| fold.path == path) {
+            fold.open = open;
+        } else {
+            self.folds.push(TreeFold {
+                path,
+                open,
+                progress: f32::from(!open),
+                lines: 0..0,
+            });
         }
-        self.expanded.insert(path);
     }
 
-    /// The filter text changed. The hits are recomputed from the folder listing, which the worker
-    /// rereads, so a result never outlives the filesystem snapshot it was found in.
+    fn advance_folds(&mut self, ctx: &egui::Context) {
+        let mut invalidate = false;
+        self.folds.retain_mut(|fold| {
+            if !self.children.contains_key(&fold.path) {
+                invalidate |= !fold.open;
+                return fold.open && (self.requested || self.slot.pending());
+            }
+            let id = Id::unique(("tree-fold", self.context, &fold.path));
+            fold.progress = motion::fold_progress(ctx, id, fold.progress, fold.open, motion::SLIDE_SECONDS);
+            let running = fold.progress != f32::from(fold.open);
+            invalidate |= !running && !fold.open;
+            running
+        });
+        if invalidate {
+            self.tree_rows = None;
+        }
+    }
+
     fn refresh_filter(&mut self) {
+        self.folds.clear();
         self.tree_rows = None;
         self.row_menu = None;
         self.cancel_listing();
-        // The previous query's matches say nothing about this one; never paint them under it.
         self.hits.clear();
-        if self.filter.trim().is_empty() {
-            return;
-        }
-        // The tree only holds loaded folders; a filter searches the whole folder.
-        self.requested = true;
+        self.requested = !self.filter.trim().is_empty()
+            || self.refresh
+            || self.expanded.iter().any(|p| !self.children.contains_key(p));
     }
 
     /// Select a path a local link asked to see: expand the folders between its root and the row,
@@ -1133,6 +1252,8 @@ impl FilesState {
             return;
         };
         self.selected = Some(path.to_path_buf());
+        self.folds.clear();
+        self.refresh = true;
         self.reveal_scroll = true;
         let mut parent = path.parent();
         while let Some(dir) = parent {
@@ -1221,40 +1342,16 @@ fn human_size(size: u64) -> String {
 
 /// Directory entries for the filter walk: no per-file metadata stat and no sort, since search
 /// only needs names, paths and the directory flag.
-fn list_walk_entries(path: &Path) -> Vec<Entry> {
-    let Ok(read) = std::fs::read_dir(path) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for entry in read.flatten() {
-        if out.len() >= MAX_TREE_ENTRIES {
-            break;
-        }
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_symlink() {
-            continue;
-        }
-        out.push(Entry {
-            name: entry.file_name().to_string_lossy().into_owned(),
-            path: entry.path(),
-            is_dir: file_type.is_dir(),
-            size: 0,
-            modified: None,
-        });
-    }
-    out
-}
-
-/// One folder's entries and whether the listing stopped at the tab's entry cap.
-fn list_folder(path: &Path) -> (Vec<Entry>, bool) {
+fn list_folder(path: &Path, details: bool, cancelled: &AtomicBool) -> (Vec<Entry>, bool) {
     let mut out = Vec::new();
     let Ok(read) = std::fs::read_dir(path) else {
         return (out, false);
     };
     let mut truncated = false;
     for entry in read.flatten() {
+        if cancelled.load(Ordering::Relaxed) {
+            return (Vec::new(), false);
+        }
         if out.len() >= MAX_TREE_ENTRIES {
             truncated = true;
             break;
@@ -1267,7 +1364,7 @@ fn list_folder(path: &Path) -> (Vec<Entry>, bool) {
         }
         let name = entry.file_name().to_string_lossy().into_owned();
         let path = entry.path();
-        let metadata = entry.metadata().ok();
+        let metadata = if details { entry.metadata().ok() } else { None };
         let size = if file_type.is_file() {
             metadata.as_ref().map(|meta| meta.len()).unwrap_or(0)
         } else {
@@ -1292,6 +1389,7 @@ fn list_folder(path: &Path) -> (Vec<Entry>, bool) {
 /// What the worker returns for the Files tab: freshly listed folders, and the filter's matches
 /// when a filter is active.
 struct Listing {
+    replace: bool,
     listed: Vec<(PathBuf, Vec<Entry>)>,
     /// The query `hits` was walked for, so a listing that lands late is matched to the filter.
     query: Option<String>,
@@ -1323,11 +1421,12 @@ fn walk(
             } else if let Some(entries) = expanded.get(folder.as_path()) {
                 *entries
             } else {
-                loaded = list_walk_entries(&folder);
+                loaded = list_folder(&folder, false, cancelled).0;
                 &loaded
             };
             for entry in entries {
-                if visits >= MAX_FILTER_VISITS || hits.len() >= MAX_FILTER_MATCHES {
+                if cancelled.load(Ordering::Relaxed) || visits >= MAX_FILTER_VISITS || hits.len() >= MAX_FILTER_MATCHES
+                {
                     return hits;
                 }
                 if entry.is_dir && entry.name == ".git" {
@@ -1510,6 +1609,98 @@ fn draw_terminal_error(ui: &mut Ui, state: &TerminalState, palette: Palette, lan
     }
 }
 
+fn trim_mode(app: &App) -> TrimMode {
+    let Some(id) = app.view_session.as_deref() else {
+        return TrimMode::Blocked;
+    };
+    if let Some(worker) = app.workers.get(id) {
+        TrimMode::Working(worker.trim_requests.clone())
+    } else if app.conversation_busy(id) {
+        TrimMode::Blocked
+    } else {
+        TrimMode::Idle
+    }
+}
+
+pub(super) fn confirm(app: &mut App, ctx: &egui::Context) {
+    use super::confirmation::{self, Choice};
+    use barehand_snapshot::Policy;
+    let language = app.cfg.language;
+    if app.workbench.context.confirming() {
+        let mode = trim_mode(app);
+        if !app.workbench.context.trim_matches(&mode) {
+            let _ = app.workbench.context.resolve_trim(ctx, false);
+            app.notice_l(
+                "The context changed. Review it and try again.",
+                "上下文已变化。请检查后重试。",
+            );
+            return;
+        }
+        let working = matches!(mode, TrimMode::Working(_));
+        let prompt = if working {
+            t(
+                language,
+                "Trim earlier commands and outputs before the next model call or when this turn ends. Keep the last three tool groups, latest meter and session log. The current call won't be interrupted.",
+                "在下一次模型请求前或本轮结束时精简早期命令与输出。保留最近三组工具调用、最新一条用量记录和会话日志。不会中断当前请求。",
+            )
+        } else {
+            t(
+                language,
+                "Replace older tool commands with descriptions and outputs with exit codes. The last three tool groups and latest meter stay intact. The session log won't change.",
+                "将较早的工具命令替换为描述、输出替换为退出码。保留最近三组工具调用和最新一条用量记录。会话日志不变。",
+            )
+        };
+        if let Some(choice) = confirmation::choose(
+            app,
+            ctx,
+            "context-trim",
+            confirmation::Prompt {
+                title: t(language, "Trim context?", "精简上下文？"),
+                desc: prompt,
+                primary: t(language, "Trim", "精简"),
+                danger: None,
+            },
+            true,
+        ) {
+            match app.workbench.context.resolve_trim(ctx, choice == Choice::Primary) {
+                Ok(Some(worker)) => {
+                    if let Some(session) = app.view_session.clone() {
+                        app.workbench.trim = Some(IdleTrim { session, worker });
+                    }
+                }
+                Err(error) => app.notice(&error.to_string()),
+                Ok(None) if working && choice == Choice::Primary => {
+                    app.notice_l("Trim queued for this turn.", "已安排在本轮精简上下文。")
+                }
+                Ok(None) => {}
+            }
+        }
+    } else if let Some((description, ready)) = app.workbench.changes.undo_prompt(language) {
+        let choice = confirmation::choose(
+            app,
+            ctx,
+            "changes-undo",
+            confirmation::Prompt {
+                title: t(language, "Undo these changes?", "撤销这些更改？"),
+                desc: &description,
+                primary: t(language, "Keep changes", "保留更改"),
+                danger: Some(t(language, "Overwrite", "覆盖")),
+            },
+            ready,
+        );
+        if let Some(choice) = choice {
+            app.workbench.changes.resolve_undo(
+                ctx,
+                match choice {
+                    Choice::Cancel => None,
+                    Choice::Primary => Some(Policy::Merge),
+                    Choice::Danger => Some(Policy::Force),
+                },
+            );
+        }
+    }
+}
+
 /// Draw the drawer, update its state, and apply file actions that need the app's notification
 /// path after the drawer's borrows have ended.
 ///
@@ -1524,7 +1715,8 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, rect: Rect, tabs_right: f32, laye
     app.preview_context();
     let language = app.cfg.language;
     let context_menu_open = app.context_menu.is_some();
-    let preview_interactive = !app.preview_blocked() && !context_menu_open;
+    let preview_interactive = !app.preview_blocked();
+    let mut address_menu = None;
     app.refresh_view_paths();
     let mut paths = std::mem::take(&mut app.view_paths);
     let cwd = paths.cwd.as_deref();
@@ -1545,6 +1737,11 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, rect: Rect, tabs_right: f32, laye
     };
     let in_use = &app.sessions;
     let mutating_files = app.file_operation_busy();
+    let trim = if app.workbench.tab == Tab::Context {
+        trim_mode(app)
+    } else {
+        TrimMode::Blocked
+    };
     // A file link or the activity view's transcript opens through the shell on this frame; the
     // request is taken before the drawer's fields are borrowed. The page can add its own action
     // in the same frame (a click on a menu row), so both are queued instead of one replacing the
@@ -1566,7 +1763,6 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, rect: Rect, tabs_right: f32, laye
         engine,
         dark,
         preview_surface,
-        preview_host_error,
         ..
     } = app;
     let palette = *palette;
@@ -1646,9 +1842,9 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, rect: Rect, tabs_right: f32, laye
                 icons,
                 palette,
                 language,
-                preview_host_error.as_deref(),
                 preview_interactive,
             );
+            address_menu = output.menu;
             *preview_surface = output.surface.filter(|_| !context_menu_open).map(|mut surface| {
                 surface.rect = surface.rect.translate(Vec2::new(slide_x, 0.0));
                 surface
@@ -1690,8 +1886,8 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, rect: Rect, tabs_right: f32, laye
                             ui,
                             icons,
                             &mut workbench.context,
-                            session,
                             context_window,
+                            trim,
                             palette,
                             language,
                         ),
@@ -1719,45 +1915,33 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, rect: Rect, tabs_right: f32, laye
         }
     });
 
+    if let Some(menu) = address_menu {
+        app.show_context_menu(&ctx, menu);
+    }
+    app.preview_notices();
     // A branch the panel switched invalidates the shared probe; the header chip notices the
     // generation and asks for it again on its own.
     let _ = app.workbench.git.take_branch_changed();
 
     for action in pending.into_iter().chain(page_action) {
         match action {
-            FileAction::OpenEditor(path) => {
-                let program = app.cfg.editor.as_str();
-                match barehand_platform::system::open_with(program, &path) {
-                    Ok(_) => app.notify(
-                        format!("Opening {} in {}", path.display(), editor_name(&app.cfg.editor)),
-                        4.0,
-                        None,
-                    ),
-                    Err(error) => app.notify(format!("Could not open {}: {error}", path.display()), 5.0, None),
-                }
-            }
-            FileAction::Reveal(path) => {
-                app.start_shell_action(&ctx, barehand_platform::system::reveal_path, move || Ok(path))
-            }
+            FileAction::OpenEditor(path) => app.open_in_editor(&ctx, path),
+            FileAction::Reveal(path) => app.open_external(&ctx, path, barehand_platform::system::reveal_path),
             FileAction::OpenBrowser(url) => {
-                if let Err(error) = barehand_platform::system::open_url(&url) {
-                    app.notify(
-                        match app.cfg.language {
-                            barehand_core::config::Language::Chinese => {
-                                format!("无法打开浏览器：{error}")
-                            }
-                            barehand_core::config::Language::English => {
-                                format!("Could not open the browser: {error}")
-                            }
-                        },
-                        5.0,
-                        None,
-                    );
+                if url.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:")) {
+                    match barehand_platform::system::file_path(&url) {
+                        Ok(path) => app.open_external(&ctx, path, barehand_platform::system::open_path),
+                        Err(message) => app.notify(message, 4.0, Some(super::ToastMark::Failure)),
+                    }
+                } else {
+                    app.open_browser(&ctx, url);
                 }
             }
-            FileAction::OpenDefault(path) => {
-                app.start_shell_action(&ctx, barehand_platform::system::open_path, move || Ok(path))
-            }
+            FileAction::OpenDefault(path) => app.open_external(&ctx, path, barehand_platform::system::open_path),
+            FileAction::OpenInWorkbench(path) => match barehand_platform::system::path_url(&path) {
+                Ok(url) => app.open_in_workbench(url),
+                Err(error) => app.notify(error, 4.0, Some(super::ToastMark::Failure)),
+            },
             FileAction::SaveCopy(path) => match app.workbench.start_save_copy(&ctx, &path) {
                 Ok(true) => app.notify(
                     match app.cfg.language {
@@ -1800,16 +1984,6 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, rect: Rect, tabs_right: f32, laye
     app.view_paths = paths;
     if let Some(crate::gui::git_panel::GitOutcome::OpenProject(path)) = git_outcome {
         app.check_project(&ctx, path, super::ProjectAction::Open);
-    }
-}
-
-fn editor_name(value: &str) -> &'static str {
-    match value {
-        "code" => "Visual Studio Code",
-        "cursor" => "Cursor",
-        "windsurf" => "Windsurf",
-        "zed" => "Zed",
-        _ => "the editor",
     }
 }
 
@@ -2741,13 +2915,10 @@ fn draw_tree(
     language: Language,
 ) -> Option<FileAction> {
     let ctx = ui.ctx().clone();
-    let width = (ui.available_width() - 36.0).max(120.0);
     if let Some(action) = draw_workspace_menu(ui, files, icons, palette, language) {
         return Some(action);
     }
-    // The list owns 18px outer margins on both sides. Keep that footprint while using the shared
-    // filled, 10-radius input treatment instead of hand-painting a second style.
-    let filter_width = (ui.available_width() - 36.0).max(40.0);
+    let inset = egui::Margin::symmetric(workbench_header::LEFT_INSET as i8, 0);
     ui.add_space(6.0);
     // The filter only makes sense when there is a working folder to filter. Sessions with no
     // folder (or only their own data folder) show the empty state without an orphaned input.
@@ -2756,10 +2927,7 @@ fn draw_tree(
         // The field is placed with an exact rect, like the Preview address field: a wrapping
         // horizontal layout lets a TextEdit row grow taller than its field paint.
         let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), WORKBENCH_FIELD_HEIGHT), Sense::hover());
-        let field = Rect::from_min_size(
-            Pos2::new(row.left() + 18.0, row.top()),
-            Vec2::new(filter_width, WORKBENCH_FIELD_HEIGHT),
-        );
+        let field = row - inset;
         let painter = ui.painter().clone();
         painter.rect_filled(field, f32::from(WORKBENCH_FIELD_RADIUS), palette.fill);
         painter.rect_stroke(
@@ -2827,6 +2995,7 @@ fn draw_tree(
     );
     let filter_active = !files.filter.trim().is_empty();
     let recent = files.recent;
+    files.advance_folds(&ctx);
     let rows = files.rows();
     let rows_empty = rows.is_empty();
     // There are at most two contiguous sections (workspace and session). Account for
@@ -2836,8 +3005,31 @@ fn draw_tree(
         .map_or(0, |first| rows.partition_point(|row| row.root == first.root));
     let second_header = (split < rows.len()).then_some(split + 1);
     let total = rows.len() + usize::from(!rows_empty) + usize::from(second_header.is_some());
-    // A pending reveal scrolls to its row's full-space line position even when that row is
-    // outside `show_rows`'s virtualized slice. It stays pending until the row exists in `rows`.
+    let mut changed = false;
+    for fold in &mut files.folds {
+        if fold.lines.start != 0 {
+            continue;
+        }
+        let Some(i) = rows.iter().position(|row| row.path == fold.path) else {
+            continue;
+        };
+        let row = &rows[i];
+        let n = rows[i + 1..]
+            .iter()
+            .take_while(|r| r.root == row.root && r.depth > row.depth)
+            .count();
+        let first = i + 2 + usize::from(second_header.is_some() && i >= split);
+        fold.lines = first..first + n;
+        changed = true;
+    }
+    if changed {
+        files.folds.sort_unstable_by_key(|f| f.lines.start);
+    }
+    let tree = TreeSpan {
+        lines: 0..total,
+        folds: &files.folds,
+    };
+    let height = tree.clone().height();
     let reveal_line = files
         .reveal_scroll
         .then(|| {
@@ -2851,15 +3043,7 @@ fn draw_tree(
     // The tree fills the drawer's remaining height instead of a fixed fraction of the window.
     let tree_max =
         (ui.available_height() - if files.truncated && !filter_active { 64.0 } else { 8.0 }).max(TREE_ROW_HEIGHT);
-    let tree_frame = egui::Frame::new()
-        .inner_margin(egui::Margin::ZERO)
-        .outer_margin(egui::Margin {
-            left: 12,
-            right: 12,
-            top: 0,
-            bottom: 0,
-        });
-    let _ = tree_frame.show(ui, |ui| {
+    egui::Frame::NONE.outer_margin(inset).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = TREE_ROW_GAP;
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt(("workbench-tree", &files.context))
@@ -2869,234 +3053,271 @@ fn draw_tree(
         if files.reveal_scroll
             && let Some(line) = reveal_line
         {
-            // `vertical_scroll_offset` is applied in `begin()` before `show_rows` picks its
-            // virtualized slice, so the target line is laid out and painted on this same frame
-            // even when it was far below the viewport. The flag stays pending until `rows`
-            // actually contains the row (`reveal_line` is `None` otherwise).
-            let pitch = TREE_ROW_HEIGHT + ui.spacing().item_spacing.y;
             let viewport_h = tree_max.min(ui.available_height()).max(TREE_ROW_HEIGHT);
-            let offset = (line as f32 * pitch - (viewport_h - TREE_ROW_HEIGHT) * 0.5).max(0.0);
+            let offset = (line as f32 * TREE_PITCH - (viewport_h - TREE_ROW_HEIGHT) * 0.5)
+                .clamp(0.0, (height * TREE_PITCH - TREE_ROW_GAP - viewport_h).max(0.0));
             scroll = scroll.vertical_scroll_offset(offset);
             files.reveal_scroll = false;
         }
-        let _ = scroll.show_rows(ui, TREE_ROW_HEIGHT, total, |ui, visible| {
-            for line in visible {
-                if line == 0 || second_header == Some(line) {
-                    let first = if line == 0 { 0 } else { split };
-                    if let Some(root) = files.roots.get(rows[first].root) {
-                        let label = layout_text(
-                            &ctx,
-                            match root.label {
-                                "Working folder" => t(language, "Working folder", "工作文件夹"),
-                                "Session data" => t(language, "Session data", "对话数据"),
-                                other => other,
-                            },
-                            FontId::new(11.0, fonts::named(fonts::SEMIBOLD)),
-                            palette.muted,
-                            width,
-                            Some(16.0),
-                        );
-                        let (rect, _) =
-                            ui.allocate_exact_size(Vec2::new(ui.available_width(), TREE_ROW_HEIGHT), Sense::hover());
-                        paint_galley(
-                            &ui.painter().clone(),
-                            barehand_ui::widgets::text_band_centered_top(&label, rect.left() + 4.0, rect.center().y),
-                            label,
+        scroll.show_viewport(ui, |ui, viewport| {
+            let origin = ui.max_rect().min;
+            let width = ui.available_width();
+            ui.set_height((height * TREE_PITCH - TREE_ROW_GAP).max(0.0));
+            tree.visit(0.0, height, 1.0, &mut |lines, top, bottom, opacity| {
+                let y = top * TREE_PITCH;
+                let end = bottom * TREE_PITCH;
+                if lines.is_empty() || end <= viewport.top() || y >= viewport.bottom() {
+                    return;
+                }
+                let first = ((viewport.top() - y) / TREE_PITCH).floor().max(0.0) as usize;
+                let last = (((viewport.bottom().min(end) - y) / TREE_PITCH).ceil() as usize).min(lines.len());
+                if first >= last {
+                    return;
+                }
+                let min = origin + Vec2::new(0.0, y + first as f32 * TREE_PITCH);
+                let max = origin + Vec2::new(width, end);
+                let mut visible_ui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(min, max)));
+                let ui = &mut visible_ui;
+                ui.shrink_clip_rect(Rect::from_min_max(origin + Vec2::new(0., y), max));
+                ui.multiply_opacity(opacity);
+                ui.skip_ahead_auto_ids(first);
+                for line in lines.start + first..lines.start + last {
+                    if line == 0 || second_header == Some(line) {
+                        let first = if line == 0 { 0 } else { split };
+                        if let Some(root) = files.roots.get(rows[first].root) {
+                            let label = layout_text(
+                                &ctx,
+                                match root.label {
+                                    "Working folder" => t(language, "Working folder", "工作文件夹"),
+                                    "Session data" => t(language, "Session data", "对话数据"),
+                                    other => other,
+                                },
+                                FontId::new(11.0, fonts::named(fonts::SEMIBOLD)),
+                                palette.muted,
+                                ui.available_width() - 4.0,
+                                Some(16.0),
+                            );
+                            let (rect, _) = ui
+                                .allocate_exact_size(Vec2::new(ui.available_width(), TREE_ROW_HEIGHT), Sense::hover());
+                            widgets::paint_galley_ink_centered(ui.painter(), rect.left() + 4.0, rect.center().y, label);
+                        }
+                        continue;
+                    }
+                    let row = &rows[line - 1 - usize::from(second_header.is_some_and(|at| line > at))];
+                    let remaining = width - TREE_LEADING - KEBAB_SLOT - TREE_MIN_NAME;
+                    let indent =
+                        (4.0 + row.depth as f32 * 14.0).min((remaining - TREE_META_GAP - TREE_META_MAX).max(4.0));
+                    let (rect, _) =
+                        ui.allocate_exact_size(Vec2::new(ui.available_width(), TREE_ROW_HEIGHT), Sense::hover());
+                    let response = ui.interact(
+                        rect,
+                        ui.make_persistent_id(("file-row", row.root, &row.path)),
+                        Sense::click(),
+                    );
+                    let painter = ui.painter().clone();
+                    let selected = files.selected.as_deref() == Some(row.path.as_path());
+                    widgets::paint_row(ui, rect, &response, selected, palette);
+                    let y_center = rect.center().y;
+                    if row.is_dir && !filter_active {
+                        let progress = files
+                            .folds
+                            .iter()
+                            .find(|f| f.path == row.path)
+                            .map_or(f32::from(row.expanded), |fold| fold.progress);
+                        widgets::fold_arrow(
+                            icons,
+                            &painter,
+                            Pos2::new(rect.left() + indent + TREE_ARROW_X, y_center),
+                            palette.faint,
+                            progress,
                         );
                     }
-                    continue;
-                }
-                let row = &rows[line - 1 - usize::from(second_header.is_some_and(|at| line > at))];
-                let indent = (4.0 + row.depth as f32 * 14.0).min((ui.available_width() - 164.0).max(4.0));
-                let (rect, _) =
-                    ui.allocate_exact_size(Vec2::new(ui.available_width(), TREE_ROW_HEIGHT), Sense::hover());
-                let response = ui.interact(rect, ui.make_persistent_id(("file-row", &row.path)), Sense::click());
-                let painter = ui.painter().clone();
-                let selected = files.selected.as_deref() == Some(row.path.as_path());
-                widgets::paint_row(ui, rect, &response, selected, palette);
-                let y_center = rect.center().y;
-                if row.is_dir && !filter_active {
-                    widgets::disclosure(
-                        ui,
-                        &painter,
-                        response.id.with(&row.path),
-                        Pos2::new(rect.left() + indent + 7.0, y_center),
-                        row.expanded,
-                        palette.faint,
-                    );
-                }
-                let icon = if row.is_dir { "folder" } else { "file" };
-                icons.paint_optical(
-                    &ctx,
-                    &painter,
-                    icon,
-                    Rect::from_center_size(Pos2::new(rect.left() + indent + 21.0, y_center), Vec2::splat(15.0)),
-                    if row.is_dir { palette.violet } else { palette.muted },
-                );
-                let name_x = rect.left() + indent + 33.0;
-                // Reserve the kebab slot so the eased kebab never overlaps or pushes the name.
-                let mut name_right = rect.right() - KEBAB_SLOT;
-                // A listing cut at the entry cap omits per-file metadata; show the name only.
-                if !filter_active && !row.is_dir && !files.truncated {
-                    let meta = if recent {
-                        relative_age(row.modified)
-                    } else {
-                        human_size(row.size)
-                    };
-                    let meta_galley =
-                        truncated_line(&ctx, &meta, FontId::new(11.0, fonts::regular()), palette.faint, 64.0);
-                    name_right -= meta_galley.size().x + 8.0;
-                    widgets::paint_galley_midline_centered(
-                        &painter,
-                        rect.right() - meta_galley.size().x - KEBAB_SLOT,
-                        y_center,
-                        meta_galley,
-                    );
-                }
-                let max_name = (name_right - name_x).max(0.0);
-                let galley = truncated_line(
-                    &ctx,
-                    &row.name,
-                    FontId::new(13.0, fonts::regular()),
-                    palette.ink,
-                    max_name,
-                );
-                widgets::paint_galley_midline_centered(&painter, name_x, y_center, galley);
-                let kebab_rect = Rect::from_min_size(
-                    Pos2::new(rect.right() - 26.0, rect.top()),
-                    Vec2::new(22.0, TREE_ROW_HEIGHT),
-                );
-                let kebab_id = Id::unique(("workbench-row-menu", &row.path));
-                let kebab_focused = ctx.memory(|memory| memory.has_focus(kebab_id));
-                let mut menu_open = files.row_menu.as_deref() == Some(row.path.as_path());
-                if response.secondary_clicked() {
-                    menu_open = true;
-                }
-                // While the kebab is a click target it is the top-most interactive widget under
-                // the pointer, so egui stops reporting the row underneath as hovered. Reading
-                // the pointer against the kebab's own rect keeps the reveal on while the pointer
-                // is on it, instead of fading out and handing the row back its hover in a loop.
-                let pointer_on_kebab = ctx
-                    .input(|input| input.pointer.hover_pos())
-                    .is_some_and(|pos| kebab_rect.contains(pos) && ctx.layer_id_at(pos) == Some(ui.layer_id()));
-                // The kebab eases in with the row's hover (or while its menu is open or the
-                // row is selected) on the control clock; it is never painted before it is
-                // revealed, and the row's name tail is laid out to leave its slot free whether
-                // or not the glyph is showing, so the fade never moves the text.
-                let reveal = motion::hover(
-                    &ctx,
-                    Id::unique(("workbench-row-reveal", &row.path)),
-                    response.hovered() || pointer_on_kebab || kebab_focused || menu_open || selected,
-                );
-                // A still-transparent kebab must neither take clicks nor show a pointer
-                // cursor; its layout slot stays reserved either way.
-                let kebab_active = reveal > 0.25;
-                let mut kebab_response = ui.interact(
-                    kebab_rect,
-                    kebab_id,
-                    if kebab_active { Sense::click() } else { Sense::hover() },
-                );
-                if kebab_active {
-                    kebab_response = kebab_response.on_hover_cursor(CursorIcon::PointingHand);
-                }
-                let kebab_clicked = kebab_active && kebab_response.clicked();
-                if kebab_clicked {
-                    menu_open = !menu_open;
-                }
-                if reveal > 0.01 {
-                    // The kebab's own hover and press go through the shared quiet-button
-                    // treatment instead of a one-frame wash.
-                    let color = widgets::paint_button(ui, kebab_rect, &kebab_response, ButtonKind::Quiet, palette);
-                    let tint = if menu_open { palette.ink } else { color };
+                    let icon = if row.is_dir { "folder" } else { "file" };
                     icons.paint_optical(
                         &ctx,
                         &painter,
-                        "moreVertical",
-                        Rect::from_center_size(kebab_rect.center(), Vec2::splat(14.0)),
-                        tint.gamma_multiply(reveal),
+                        icon,
+                        Rect::from_center_size(
+                            Pos2::new(rect.left() + indent + TREE_ICON_X, y_center),
+                            Vec2::splat(15.0),
+                        ),
+                        if row.is_dir { palette.violet } else { palette.muted },
                     );
-                }
-                let mut menu_action: Option<FileAction> = None;
-                let mut close_menu = false;
-                let out = crate::gui::dropdown::menu(
-                    ui,
-                    crate::gui::dropdown::MenuSpec::new(
-                        Id::unique(("workbench-row-dropdown", &row.path)),
+                    let name_x = rect.left() + indent + TREE_LEADING;
+                    let mut right = rect.right() - KEBAB_SLOT;
+                    // A size without its unit is misleading. Drop the column before squeezing the name.
+                    if !filter_active
+                        && !row.is_dir
+                        && !files.truncated
+                        && right - name_x > TREE_MIN_NAME + TREE_META_GAP
+                    {
+                        let meta = if recent {
+                            relative_age(row.modified)
+                        } else {
+                            human_size(row.size)
+                        };
+                        let galley = truncated_line(
+                            &ctx,
+                            &meta,
+                            FontId::new(11.0, fonts::regular()),
+                            palette.faint,
+                            TREE_META_MAX,
+                        );
+                        let x = right - galley.size().x;
+                        if !meta.is_empty() && !galley.elided && x - TREE_META_GAP - name_x >= TREE_MIN_NAME {
+                            widgets::paint_galley_ink_centered(&painter, x, y_center, galley);
+                            right = x - TREE_META_GAP;
+                        }
+                    }
+                    if right > name_x {
+                        let galley = truncated_line(
+                            &ctx,
+                            &row.name,
+                            FontId::new(13.0, fonts::regular()),
+                            palette.ink,
+                            right - name_x,
+                        );
+                        let clip = Rect::from_x_y_ranges(name_x..=right, rect.y_range());
+                        widgets::paint_galley_ink_centered(&painter.with_clip_rect(clip), name_x, y_center, galley);
+                    }
+                    let kebab_rect = Rect::from_min_size(
+                        Pos2::new(rect.right() - KEBAB_INSET - KEBAB_WIDTH, rect.top()),
+                        Vec2::new(KEBAB_WIDTH, TREE_ROW_HEIGHT),
+                    );
+                    let kebab_id = Id::unique(("workbench-row-menu", &row.path));
+                    let kebab_focused = ctx.memory(|memory| memory.has_focus(kebab_id));
+                    let mut menu_open = files.row_menu.as_deref() == Some(row.path.as_path());
+                    if response.secondary_clicked() {
+                        menu_open = true;
+                    }
+                    // The active button takes the row's hover. Count both to keep the reveal stable.
+                    let pointer_on_kebab = ctx
+                        .input(|input| input.pointer.hover_pos())
+                        .is_some_and(|pos| kebab_rect.contains(pos) && ctx.layer_id_at(pos) == Some(ui.layer_id()));
+                    let reveal = motion::hover(
+                        &ctx,
+                        Id::unique(("workbench-row-reveal", &row.path)),
+                        response.hovered() || pointer_on_kebab || kebab_focused || menu_open || selected,
+                    );
+                    let kebab_active = reveal > 0.25;
+                    let mut kebab_response = ui.interact(
                         kebab_rect,
-                        212.0,
-                        egui::RectAlign::BOTTOM_END,
-                    )
-                    .max_height(280.0)
-                    .gap(4.0)
-                    .inset(theme::MENU_INSET),
-                    menu_open,
-                    palette,
-                    |ui| {
-                        if menu_item(ui, icons, "external", t(language, "Open", "打开"), palette) {
-                            menu_action = Some(FileAction::OpenDefault(row.path.clone()));
-                            close_menu = true;
-                        }
-                        if menu_item(
-                            ui,
-                            icons,
-                            "code",
-                            t(language, "Open in editor", "在编辑器中打开"),
-                            palette,
-                        ) {
-                            menu_action = Some(FileAction::OpenEditor(row.path.clone()));
-                            close_menu = true;
-                        }
-                        if !row.is_dir && menu_item(ui, icons, "down", t(language, "Save a copy", "保存副本"), palette)
-                        {
-                            menu_action = Some(FileAction::SaveCopy(row.path.clone()));
-                            close_menu = true;
-                        }
-                        menu_separator(ui, palette);
-                        if menu_item(
-                            ui,
-                            icons,
-                            "folder",
-                            t(language, "Show in Explorer", "在资源管理器中显示"),
-                            palette,
-                        ) {
-                            menu_action = Some(FileAction::Reveal(row.path.clone()));
-                            close_menu = true;
-                        }
-                        if menu_item(ui, icons, "copy", t(language, "Copy path", "复制路径"), palette) {
-                            ui.ctx().copy_text(row.path.display().to_string());
-                            close_menu = true;
-                        }
-                    },
-                );
-                if close_menu || out.close {
-                    menu_open = false;
-                }
-                if menu_open {
-                    files.row_menu = Some(row.path.clone());
-                } else if files.row_menu.as_deref() == Some(row.path.as_path()) {
-                    files.row_menu = None;
-                }
-                if let Some(action) = menu_action {
-                    early_action = Some(action);
-                    continue;
-                }
-                let clicked = response.clicked() && !kebab_clicked;
-                let double_clicked = response.double_clicked() && !kebab_clicked;
-                response
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text(&row.name);
-                match row_action(row.is_dir, filter_active, clicked, double_clicked) {
-                    RowAction::None => {}
-                    RowAction::Select => files.selected = Some(row.path.clone()),
-                    RowAction::ToggleFolder => toggle = Some(row.path.clone()),
-                    RowAction::OpenDefault => {
-                        if early_action.is_none() {
-                            files.selected = Some(row.path.clone());
-                            early_action = Some(FileAction::OpenDefault(row.path.clone()));
+                        kebab_id,
+                        if kebab_active { Sense::click() } else { Sense::hover() },
+                    );
+                    if kebab_active {
+                        kebab_response = kebab_response.on_hover_cursor(CursorIcon::PointingHand);
+                    }
+                    let kebab_clicked = kebab_active && kebab_response.clicked();
+                    if kebab_clicked {
+                        menu_open = !menu_open;
+                    }
+                    if reveal > 0.01 {
+                        let color = widgets::paint_button(ui, kebab_rect, &kebab_response, ButtonKind::Quiet, palette);
+                        let tint = if menu_open { palette.ink } else { color };
+                        icons.paint_optical(
+                            &ctx,
+                            &painter,
+                            "moreVertical",
+                            Rect::from_center_size(kebab_rect.center(), Vec2::splat(14.0)),
+                            tint.gamma_multiply(reveal),
+                        );
+                    }
+                    let mut menu_action: Option<FileAction> = None;
+                    let mut close_menu = false;
+                    let out = crate::gui::dropdown::menu(
+                        ui,
+                        crate::gui::dropdown::MenuSpec::new(
+                            Id::unique(("workbench-row-dropdown", &row.path)),
+                            kebab_rect,
+                            212.0,
+                            egui::RectAlign::BOTTOM_END,
+                        )
+                        .max_height(280.0)
+                        .gap(4.0)
+                        .inset(theme::MENU_INSET),
+                        menu_open,
+                        palette,
+                        |ui| {
+                            if menu_item(ui, icons, "external", t(language, "Open", "打开"), palette) {
+                                menu_action = Some(FileAction::OpenDefault(row.path.clone()));
+                                close_menu = true;
+                            }
+                            if !row.is_dir
+                                && menu_item(
+                                    ui,
+                                    icons,
+                                    "globe",
+                                    t(language, "Open in workbench", "在工作台中打开"),
+                                    palette,
+                                )
+                            {
+                                menu_action = Some(FileAction::OpenInWorkbench(row.path.clone()));
+                                close_menu = true;
+                            }
+                            if menu_item(
+                                ui,
+                                icons,
+                                "code",
+                                t(language, "Open in editor", "在编辑器中打开"),
+                                palette,
+                            ) {
+                                menu_action = Some(FileAction::OpenEditor(row.path.clone()));
+                                close_menu = true;
+                            }
+                            if !row.is_dir
+                                && menu_item(ui, icons, "down", t(language, "Save a copy", "保存副本"), palette)
+                            {
+                                menu_action = Some(FileAction::SaveCopy(row.path.clone()));
+                                close_menu = true;
+                            }
+                            menu_separator(ui, palette);
+                            if menu_item(
+                                ui,
+                                icons,
+                                "folder",
+                                t(language, "Show in Explorer", "在资源管理器中显示"),
+                                palette,
+                            ) {
+                                menu_action = Some(FileAction::Reveal(row.path.clone()));
+                                close_menu = true;
+                            }
+                            if menu_item(ui, icons, "copy", t(language, "Copy path", "复制路径"), palette) {
+                                ui.ctx().copy_text(row.path.display().to_string());
+                                close_menu = true;
+                            }
+                        },
+                    );
+                    if close_menu || out.close {
+                        menu_open = false;
+                    }
+                    if menu_open {
+                        files.row_menu = Some(row.path.clone());
+                    } else if files.row_menu.as_deref() == Some(row.path.as_path()) {
+                        files.row_menu = None;
+                    }
+                    if let Some(action) = menu_action {
+                        early_action = Some(action);
+                        continue;
+                    }
+                    let clicked = response.clicked() && !kebab_clicked;
+                    let double_clicked = response.double_clicked() && !kebab_clicked;
+                    response
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(&row.name);
+                    match row_action(row.is_dir, filter_active, clicked, double_clicked) {
+                        RowAction::None => {}
+                        RowAction::Select => files.selected = Some(row.path.clone()),
+                        RowAction::ToggleFolder => toggle = Some(row.path.clone()),
+                        RowAction::OpenDefault => {
+                            if early_action.is_none() {
+                                files.selected = Some(row.path.clone());
+                                early_action = Some(FileAction::OpenDefault(row.path.clone()));
+                            }
                         }
                     }
                 }
-            }
+            });
         });
         if files.truncated && !filter_active {
             // Rows cut at the listing cap show names only, so say why.
@@ -3257,7 +3478,7 @@ mod tests {
 
     /// List one folder the way the worker does, for a scratch directory.
     fn list_dir(path: &Path) -> Vec<Entry> {
-        list_folder(path).0
+        list_folder(path, true, &AtomicBool::new(false)).0
     }
 
     fn listed(root: &Path) -> Vec<(PathBuf, Vec<Entry>)> {
@@ -3344,6 +3565,7 @@ mod tests {
         // The worker answered for this folder before the conversation changed.
         let land = files.slot.fill();
         land(Listing {
+            replace: true,
             listed: listed(&root),
             query: None,
             hits: None,
@@ -3373,6 +3595,7 @@ mod tests {
         files.filter = "main".into();
         let land = files.slot.fill();
         land(Listing {
+            replace: true,
             listed: listed(&root),
             query: Some("main".into()),
             hits: Some(search(&root, "main")),
@@ -3390,6 +3613,7 @@ mod tests {
         files.filter = "main".into();
         let land = files.slot.fill();
         land(Listing {
+            replace: true,
             listed: listed(&root),
             query: Some("main".into()),
             hits: Some(search(&root, "main")),
@@ -3700,16 +3924,90 @@ mod tests {
         );
     }
 
+    fn visible_axis(text: &egui::epaint::TextShape) -> f32 {
+        let mut span = egui::Rangef::NOTHING;
+        for row in &text.galley.rows {
+            for glyph in &row.glyphs {
+                let [first, last] = glyph.uv_rect.ink_rows;
+                if first < last {
+                    let y = text.pos.y + row.pos.y + glyph.pos.y + glyph.uv_rect.offset.y;
+                    for edge in [first, last] {
+                        let point = y + f32::from(edge) / text.galley.pixels_per_point;
+                        span.min = span.min.min(point);
+                        span.max = span.max.max(point);
+                    }
+                }
+            }
+        }
+        span.center()
+    }
+
     fn text_center_y(shapes: &[egui::epaint::ClippedShape], label: &str) -> f32 {
         shapes
             .iter()
             .find_map(|clipped| match &clipped.shape {
-                egui::Shape::Text(text) if text.galley.text() == label => {
-                    Some(text.pos.y + barehand_ui::widgets::midline_center(&text.galley))
-                }
+                egui::Shape::Text(text) if text.galley.text() == label => Some(visible_axis(text)),
                 _ => None,
             })
             .unwrap_or_else(|| panic!("no text shape for {label:?}"))
+    }
+
+    #[test]
+    fn file_ink_shares_the_icon_axis_across_fonts_widths_and_scale_factors() {
+        let work = temp_dir("file-axis");
+        let names = [
+            "部署说明.md",
+            "README.txt",
+            "py批处理.gyp",
+            "中文排版",
+            "very-long-name-混合并截断-2026.zip",
+        ];
+        for (i, name) in names.iter().enumerate() {
+            std::fs::write(work.join(name), vec![0; i + 1]).unwrap();
+        }
+        for (scale, width) in [(1.0, 320.0), (1.25, 210.0), (1.5, 138.0), (2.0, 380.0)] {
+            let mut files = FilesState::default();
+            files.set_context(Some(&work), None);
+            files.children.insert(work.clone(), list_dir(&work));
+            let ctx = egui::Context::default();
+            barehand_ui::install(&ctx, true);
+            barehand_ui::motion::set_enabled(&ctx, false);
+            ctx.set_pixels_per_point(scale);
+            let mut icons = barehand_ui::icons::IconCache::new();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 600.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    draw_tree(ui, &mut files, &mut icons, Palette::dark(), Language::Chinese);
+                },
+            );
+            output.textures_delta.clear();
+            let shapes = &output.shapes;
+            let axes: Vec<_> = shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Mesh(mesh) if (mesh.calc_bounds().width() - 15.0).abs() < 0.01 => {
+                        Some(mesh.calc_bounds().center().y)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(axes.len(), names.len());
+            for (i, name) in names.iter().enumerate() {
+                let axis = text_center_y(shapes, name);
+                assert!(
+                    axes.iter().any(|y| (axis - y).abs() < 0.1),
+                    "{scale}: {name}, {axis}, {axes:?}"
+                );
+                if width > 150.0 {
+                    let size = text_center_y(shapes, &human_size(i as u64 + 1));
+                    assert!((size - axis).abs() < 0.05, "{scale}: {name}, {size}, {axis}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(work).unwrap();
     }
 
     #[test]
@@ -3726,6 +4024,7 @@ mod tests {
         files.set_context(Some(&work), Some(&session));
         files.children.insert(work.clone(), list_dir(&work));
         files.children.insert(session.clone(), list_dir(&session));
+        files.selected = Some(session.join("images"));
         let ctx = egui::Context::default();
         barehand_ui::install(&ctx, true);
         barehand_ui::motion::set_enabled(&ctx, false);
@@ -3739,6 +4038,21 @@ mod tests {
                 ui.set_width(420.0);
                 draw_tree(ui, &mut files, &mut icons, Palette::dark(), Language::English);
             },
+        );
+        let surface = |fill, height| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(r) if r.fill == fill && r.rect.height() == height => Some(r.rect.x_range()),
+                    _ => None,
+                })
+                .expect("painted surface")
+        };
+        let palette = Palette::dark();
+        assert_eq!(
+            surface(palette.fill, WORKBENCH_FIELD_HEIGHT),
+            surface(palette.press, TREE_ROW_HEIGHT)
         );
         let pitch = TREE_ROW_HEIGHT + TREE_ROW_GAP;
         let readme = text_center_y(&output.shapes, "README.md");
@@ -3787,6 +4101,80 @@ mod tests {
         );
         output.textures_delta.clear();
         (output.shapes, action)
+    }
+
+    #[test]
+    fn nested_tree_folds_clip_only_their_descendants() {
+        let fold = |lines| TreeFold {
+            lines,
+            progress: 0.5,
+            path: PathBuf::new(),
+            open: true,
+        };
+        let folds = [fold(2..8), fold(3..7), fold(9..11)];
+        let tree = TreeSpan {
+            lines: 0..12,
+            folds: &folds,
+        };
+        let height = tree.clone().height();
+        assert_eq!(height, 7.);
+        let mut visible = Vec::new();
+        tree.visit(0., height, 1., &mut |lines, y, end, alpha| {
+            if !lines.is_empty() {
+                visible.push((lines, y, end, alpha));
+            }
+        });
+        assert_eq!(
+            visible,
+            [
+                (0..2, 0., 2., 1.),
+                (2..3, 2., 3., 0.5),
+                (3..7, 3., 4., 0.25),
+                (8..9, 4., 5., 1.),
+                (9..11, 5., 6., 0.5),
+                (11..12, 6., 7., 1.)
+            ]
+        );
+    }
+
+    #[test]
+    fn tree_folds_reverse_without_jumping_and_respect_disabled_motion() {
+        let root = temp_dir("reverse");
+        let folder = root.join("src");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("readme.md"), "ok").unwrap();
+        std::fs::write(root.join("tail.md"), "ok").unwrap();
+        let mut files = FilesState::default();
+        files.set_context(Some(&root), None);
+        files.children.insert(root.clone(), list_dir(&root));
+        files.children.insert(folder.clone(), list_dir(&folder));
+        files.requested = false;
+        let ctx = egui::Context::default();
+        let mut icons = barehand_ui::icons::IconCache::default();
+        let mut y = |t, files: &mut FilesState| {
+            let (shapes, _) = files_frame(&ctx, files, &mut icons, Vec::new(), Some(t));
+            shapes
+                .iter()
+                .find_map(|cs| match &cs.shape {
+                    egui::Shape::Text(text) if text.galley.text() == "tail.md" => Some(text.pos.y),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let closed = y(0., &mut files);
+        files.toggle_folder(folder.clone());
+        assert_eq!(closed, y(0.01, &mut files));
+        let mid = y(0.10, &mut files);
+        assert!(mid > closed + TREE_PITCH / 2. && mid < closed + TREE_PITCH);
+        files.toggle_folder(folder.clone());
+        assert_eq!(mid, y(0.10, &mut files));
+        assert_eq!(closed, y(0.35, &mut files));
+        assert!(files.folds.is_empty() && !files.requested);
+        motion::set_enabled(&ctx, false);
+        files.toggle_folder(folder);
+        assert!((y(0.4, &mut files) - closed - TREE_PITCH).abs() < 0.1);
+        assert!(files.folds.is_empty());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -4081,7 +4469,7 @@ mod tests {
             },
             |ui| {
                 ui.set_width(520.0);
-                let _ = preview::draw(ui, &mut state, &mut icons, palette, Language::English, None, false);
+                let _ = preview::draw(ui, &mut state, &mut icons, palette, Language::English, false);
             },
         );
         let address = measured_field(&address_output.shapes, "example.com / localhost:3000", palette);
@@ -4461,15 +4849,7 @@ mod tests {
                 },
                 |ui| {
                     ui.set_width(500.0);
-                    let result = preview::draw(
-                        ui,
-                        &mut state,
-                        &mut icons,
-                        Palette::dark(),
-                        Language::English,
-                        None,
-                        true,
-                    );
+                    let result = preview::draw(ui, &mut state, &mut icons, Palette::dark(), Language::English, true);
                     if result.terminal {
                         clicked_shell = true;
                         wb.activate(Tab::Shell);

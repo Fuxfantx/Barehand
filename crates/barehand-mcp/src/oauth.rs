@@ -26,8 +26,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use barehand_core::CancelToken;
 use barehand_core::config::McpServerConfig;
+use barehand_core::{CancelToken, digest::sha256};
 use barehand_http::{
     HttpError, HttpErrorKind, HttpRequest as WireRequest, HttpTimeouts, ResponseSink, Transport as HttpTransport,
     WinHttpTransport,
@@ -1355,18 +1355,15 @@ fn access_token_in(
     Ok(Some(saved.access_token))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn renew_in(
     context: &Context,
     name: &str,
-    url: &str,
     spec: &McpServerConfig,
     stale: Option<&str>,
-    header: &str,
-    auto_signin: bool,
-    options: LoginOptions,
+    login: Option<LoginOptions>,
     notify: &mut dyn FnMut(&str),
 ) -> Result<Option<String>, OAuthError> {
+    let url = spec.url.as_deref().unwrap_or_default().trim();
     let _lock = Locked::acquire(&context.lock_path())?;
     if let Some(saved) = entry_in(&load(&context.store), name, url)
         && Some(saved.access_token.as_str()) != stale
@@ -1377,13 +1374,7 @@ fn renew_in(
     if let Some(token) = refresh_in(context, name, url, spec) {
         return Ok(Some(token));
     }
-    if !auto_signin {
-        return Ok(None);
-    }
-    let options = LoginOptions {
-        header: Some(header.to_owned()),
-        ..options
-    };
+    let Some(options) = login else { return Ok(None) };
     // This thread already holds the lock, so the login takes it again without waiting.
     login_in(context, name, spec, options, notify)?;
     Ok(entry_in(&load(&context.store), name, url).map(|saved| saved.access_token.clone()))
@@ -1417,60 +1408,16 @@ pub fn access_token(name: &str, url: &str, spec: &McpServerConfig) -> Result<Opt
     access_token_in(&Context::default(), name, url.trim(), spec)
 }
 
-/// A token to try again with after the server answered 401 to `stale_token` (none: no token was
-/// sent). Another call's new token if there is one, else a renewed one, else, when allowed, a new
-/// sign-in. `Ok(None)` if nothing works.
-#[allow(clippy::too_many_arguments)]
+/// After a 401, prefer a concurrently renewed token, then try refresh. Only
+/// start an interactive sign-in when the caller supplied login options.
 pub fn renew(
     name: &str,
-    url: &str,
     spec: &McpServerConfig,
-    stale_token: Option<&str>,
-    challenge_header: &str,
-    auto_signin: bool,
-    open_browser: bool,
+    stale: Option<&str>,
+    login: Option<LoginOptions>,
     notify: &mut dyn FnMut(&str),
 ) -> Result<Option<String>, OAuthError> {
-    let options = LoginOptions {
-        open_browser,
-        ..LoginOptions::default()
-    };
-    renew_with_options(
-        name,
-        url,
-        spec,
-        stale_token,
-        challenge_header,
-        auto_signin,
-        options,
-        notify,
-    )
-}
-
-/// Like [`renew`], with the whole set of sign-in options.
-#[allow(clippy::too_many_arguments)]
-pub fn renew_with_options(
-    name: &str,
-    url: &str,
-    spec: &McpServerConfig,
-    stale_token: Option<&str>,
-    challenge_header: &str,
-    auto_signin: bool,
-    options: LoginOptions,
-    notify: &mut dyn FnMut(&str),
-) -> Result<Option<String>, OAuthError> {
-    let context = Context::default();
-    renew_in(
-        &context,
-        name,
-        url.trim(),
-        spec,
-        stale_token,
-        challenge_header,
-        auto_signin,
-        options,
-        notify,
-    )
+    renew_in(&Context::default(), name, spec, stale, login, notify)
 }
 
 /// Sign in to the server called `name` and save the tokens. `notify` receives the sign-in link
@@ -1503,116 +1450,6 @@ pub fn login_with_options(
     notify: &mut dyn FnMut(&str),
 ) -> Result<LoginOutcome, OAuthError> {
     login_in(&Context::default(), name, spec, options, notify)
-}
-
-// ---- SHA-256 -------------------------------------------------------------------------------------- //
-
-/// SHA-256, so PKCE's `S256` challenge needs no extra crate. The barehand-core Base64 module
-/// provides the unpadded URL-safe encoding the challenge is sent in.
-struct Sha256 {
-    state: [u32; 8],
-    buffer: [u8; 64],
-    buffered: usize,
-    length: u64,
-}
-
-impl Sha256 {
-    #[allow(clippy::unreadable_literal)]
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
-        0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
-        0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8,
-        0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
-        0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819,
-        0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
-        0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-
-    fn new() -> Self {
-        Self {
-            state: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-            ],
-            buffer: [0; 64],
-            buffered: 0,
-            length: 0,
-        }
-    }
-
-    fn update(&mut self, input: &[u8]) {
-        self.length = self.length.wrapping_add(input.len() as u64);
-        let mut rest = input;
-        while !rest.is_empty() {
-            let take = (64 - self.buffered).min(rest.len());
-            self.buffer[self.buffered..self.buffered + take].copy_from_slice(&rest[..take]);
-            self.buffered += take;
-            rest = &rest[take..];
-            if self.buffered == 64 {
-                let block = self.buffer;
-                self.compress(&block);
-                self.buffered = 0;
-            }
-        }
-    }
-
-    fn finish(mut self) -> [u8; 32] {
-        let bit_length = self.length.wrapping_mul(8);
-        self.update(&[0x80]);
-        let padding = (64 - ((self.buffered + 8) % 64)) % 64;
-        self.update(&vec![0; padding]);
-        self.update(&bit_length.to_be_bytes());
-        let mut out = [0u8; 32];
-        for (index, word) in self.state.iter().enumerate() {
-            out[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
-        }
-        out
-    }
-
-    fn compress(&mut self, block: &[u8; 64]) {
-        let mut w = [0u32; 64];
-        for (index, word) in block.as_chunks::<4>().0.iter().enumerate() {
-            w[index] = u32::from_be_bytes(*word);
-        }
-        for index in 16..64 {
-            let s0 = w[index - 15].rotate_right(7) ^ w[index - 15].rotate_right(18) ^ (w[index - 15] >> 3);
-            let s1 = w[index - 2].rotate_right(17) ^ w[index - 2].rotate_right(19) ^ (w[index - 2] >> 10);
-            w[index] = w[index - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[index - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
-        for (word, constant) in w.iter().zip(Self::K.iter()) {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ (!e & g);
-            let temp1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(*constant)
-                .wrapping_add(*word);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-        for (slot, delta) in self.state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
-            *slot = slot.wrapping_add(delta);
-        }
-    }
-}
-
-fn sha256(input: &[u8]) -> [u8; 32] {
-    let mut digest = Sha256::new();
-    digest.update(input);
-    digest.finish()
 }
 
 /// Counts real calls to the OS browser launcher so tests can assert none happened.

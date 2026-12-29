@@ -8,41 +8,24 @@ use egui::Context;
 use crate::gui::background::Worker;
 
 pub(super) struct InitialIndex {
-    pub job: Worker<Vec<SessionMeta>>,
+    pub job: Worker<barehand_core::Result<Vec<SessionMeta>>>,
     pub removed: HashSet<String>,
     pub detached: HashSet<String>,
 }
 
 impl InitialIndex {
-    pub fn start(ctx: &Context, store: &SessionStore) -> (Vec<SessionMeta>, Option<Self>) {
+    pub fn start(ctx: &Context, store: &SessionStore) -> std::io::Result<Self> {
         let reader = store.clone();
-        let job = Worker::spawn(ctx, "barehand-session-index", move |cancel, tx| {
-            let mut rows = Vec::new();
-            reader.visit_metadata(Some(cancel), |meta| {
-                if !meta.archived {
-                    rows.push(meta);
-                }
-            });
-            if !cancel.is_cancelled() {
-                rows.sort_unstable_by(SessionMeta::list_order);
-                let _ = tx.send(rows);
-            }
-        });
-        match job {
-            Ok(job) => (
-                Vec::new(),
-                Some(Self {
-                    job,
-                    removed: HashSet::new(),
-                    detached: HashSet::new(),
-                }),
-            ),
-            Err(_) => {
-                let mut rows = store.list();
-                rows.retain(|meta| !meta.archived);
-                (rows, None)
-            }
-        }
+        let job = Worker::read(ctx, "barehand-session-index", move |cancel| {
+            let mut rows = reader.list_cancellable(cancel)?;
+            rows.retain(|meta| !meta.archived);
+            Ok(rows)
+        })?;
+        Ok(Self {
+            job,
+            removed: HashSet::new(),
+            detached: HashSet::new(),
+        })
     }
 
     pub fn merge(&self, live: &mut Vec<SessionMeta>, mut scanned: Vec<SessionMeta>) {
@@ -90,42 +73,99 @@ pub(super) fn update_session_index(sessions: &mut Vec<SessionMeta>, meta: Sessio
     }
 }
 
-/// Only derived fields can be deferred. A manual rename, pin or model switch may already be
-/// on disk when the writer wakes, so never queue a complete `SessionMeta` here.
-#[derive(Default)]
-pub(super) struct DerivedMeta {
+/// User and worker fields share a single coalescing queue, never a stale complete row.
+#[derive(Default, Clone)]
+pub(super) struct MetaEdit {
     pub updated: Option<f64>,
     pub asked: Option<f64>,
-    pub title: Option<(String, String)>,
+    pub title: Option<Title>,
+    pub pinned: Option<bool>,
 }
 
-pub(super) fn save_derived(store: &SessionStore, edits: HashMap<String, DerivedMeta>) -> std::io::Result<()> {
-    let mut result = Ok(());
-    for (id, edit) in edits {
-        match store.update_meta(&id, |meta| {
-            let mut changed = edit
-                .title
-                .as_ref()
-                .is_some_and(|(expected, title)| super::titles::apply(meta, expected, title));
-            if let Some(asked) = edit.asked
-                && meta.asked.is_none_or(|previous| previous < asked)
-            {
-                meta.asked = Some(asked);
-                changed = true;
-            }
-            if let Some(updated) = edit.updated
-                && updated > meta.updated
-            {
-                meta.touch(updated);
-                changed = true;
-            }
-            changed
-        }) {
-            Ok(_) => {}
-            // A late update cannot re-create a conversation now in Trash.
-            Err(barehand_core::Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => result = Err(std::io::Error::other(error)),
+#[derive(Clone)]
+pub(super) enum Title {
+    Manual(String),
+    Automatic { expected: String, title: String },
+}
+
+impl MetaEdit {
+    pub fn apply(&self, meta: &mut SessionMeta) -> bool {
+        let mut changed = match &self.title {
+            Some(Title::Manual(title)) => meta.rename(title, self.updated.unwrap_or(meta.updated)),
+            Some(Title::Automatic { expected, title }) => super::titles::apply(meta, expected, title),
+            None => false,
+        };
+        if let Some(pinned) = self.pinned
+            && pinned != meta.pinned
+        {
+            meta.pinned = pinned;
+            changed = true;
+        }
+        if let Some(asked) = self.asked
+            && meta.asked.is_none_or(|previous| previous < asked)
+        {
+            meta.asked = Some(asked);
+            changed = true;
+        }
+        if let Some(updated) = self.updated
+            && updated > meta.updated
+        {
+            meta.touch(updated);
+            changed = true;
+        }
+        changed
+    }
+
+    pub(super) fn generated(&mut self, expected: String, title: String) {
+        match &mut self.title {
+            Some(Title::Manual(_)) => {}
+            Some(Title::Automatic { title: current, .. }) => *current = title,
+            None => self.title = Some(Title::Automatic { expected, title }),
         }
     }
+
+    fn merge_older(&mut self, older: Self) {
+        // Collapse A→B and B→C into A→C, including when a failed write rejoins the queue.
+        match (&mut self.title, older.title) {
+            (None, title) => self.title = title,
+            (Some(Title::Automatic { expected, .. }), Some(Title::Automatic { expected: first, .. })) => {
+                *expected = first
+            }
+            (Some(Title::Automatic { .. }), manual @ Some(Title::Manual(_))) => self.title = manual,
+            _ => {}
+        }
+        self.pinned = self.pinned.or(older.pinned);
+        for (later, earlier) in [(&mut self.updated, older.updated), (&mut self.asked, older.asked)] {
+            if earlier > *later {
+                *later = earlier;
+            }
+        }
+    }
+}
+
+pub(super) type MetaEdits = HashMap<String, MetaEdit>;
+
+pub(super) fn merge_older(latest: &mut MetaEdits, older: MetaEdits) {
+    if latest.is_empty() {
+        *latest = older;
+    } else {
+        for (id, edit) in older {
+            latest.entry(id).or_default().merge_older(edit);
+        }
+    }
+}
+
+/// Remove only confirmed edits. Failed rows can be retried without replaying a
+/// different session's already-acknowledged rename over a later external change.
+pub(super) fn save_edits(store: &SessionStore, edits: &mut MetaEdits) -> std::io::Result<()> {
+    let mut result = Ok(());
+    edits.retain(|id, edit| match store.update_meta(id, |meta| edit.apply(meta)) {
+        Ok(_) => false,
+        Err(barehand_core::Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            result = Err(std::io::Error::other(error));
+            true
+        }
+    });
     result
 }

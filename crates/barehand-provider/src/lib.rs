@@ -7,15 +7,20 @@
 //! * `ApiStyle::Responses` — OpenAI `/responses` (the default for OpenAI).
 //! * `ApiStyle::Anthropic` — Anthropic `/messages`.
 //!
-//! Every call streams Server-Sent Events. A stream that ends without its provider-specific
+//! Streaming uses SSE or Responses over WebSockets. A stream that ends without its provider-specific
 //! completion marker is a [`ProviderErrorKind::Truncated`] error, never a successful short answer.
 
 mod anthropic;
 mod chat;
 mod convert;
 mod error;
+mod persistent;
 mod responses;
 mod usage;
+mod websocket;
+
+use error::from_stream_error as stream_error;
+pub use websocket::ResponsesTurn;
 
 use std::time::Instant;
 
@@ -28,6 +33,7 @@ use barehand_http::{
 use serde_json::{Value, json};
 
 pub use error::{ProviderError, ProviderErrorKind};
+pub use persistent::MAX_SLEEP_DURATION_MS;
 
 /// A tool the model may call.
 #[derive(Debug, Clone, PartialEq)]
@@ -64,7 +70,7 @@ impl ToolSpec {
 pub struct CompletionRequest {
     /// Wire API.
     pub style: ApiStyle,
-    /// The connection/service id, used only for diagnostics.
+    /// The connection identity. Persistent replay is scoped to this route and model.
     pub service_id: String,
     /// Base URL including `/v1` etc., without a trailing slash.
     pub base_url: String,
@@ -83,6 +89,7 @@ pub struct CompletionRequest {
     pub tools: Vec<ToolSpec>,
     /// Reasoning effort; empty/None lets the provider default apply.
     pub effort: Option<String>,
+    renew_deadline: bool,
     /// Extra top-level request-body fields the connection's settings add.
     pub extra_body: Vec<(String, Value)>,
     /// Output token ceiling, when configured.
@@ -116,6 +123,7 @@ impl CompletionRequest {
             items,
             tools: Vec::new(),
             effort: None,
+            renew_deadline: false,
             extra_body: Vec::new(),
             max_output_tokens: None,
             include_usage: true,
@@ -171,12 +179,21 @@ pub enum FinishReason {
     Stop,
     /// The model asked for one or more tools.
     ToolCalls,
+    /// Input filled the context window; even complete-looking tools are unusable.
+    ContextFull,
     /// The output-token limit was reached.
     Length,
     /// A safety filter ended the turn.
     ContentFilter,
     /// Any other provider string.
     Other(String),
+}
+
+fn context_exhausted(reason: &str) -> bool {
+    matches!(
+        reason,
+        "model_context_window_exceeded" | "context_window_exceeded" | "context_length_exceeded"
+    )
 }
 
 /// One requested tool call.
@@ -231,6 +248,8 @@ pub struct Completion {
     pub tool_calls: Vec<ToolCall>,
     /// Token usage.
     pub usage: Usage,
+    /// Ordered Responses items for stateless persistent continuations. Empty for other calls.
+    pub replay: Vec<Value>,
     /// How the response ended.
     pub finish: FinishReason,
 }
@@ -250,18 +269,46 @@ pub fn complete(
 pub struct PreparedCompletion {
     style: ApiStyle,
     http: HttpRequest,
+    socket: Option<std::sync::Arc<websocket::Params>>,
+    persistent: Option<String>,
+    renewed: bool,
 }
 
 impl PreparedCompletion {
     /// Convert and encode once. A pre-cancelled call skips preparation.
     pub fn new(request: &CompletionRequest, cancel: &CancelToken) -> Result<Self, ProviderError> {
+        Self::for_turn(request, cancel, false)
+    }
+
+    /// Keep the effective JSON parameters instead of encoding a full POST when a
+    /// turn can send only its new input. The original POST remains reconstructible.
+    pub fn for_turn(
+        request: &CompletionRequest,
+        cancel: &CancelToken,
+        websockets: bool,
+    ) -> Result<Self, ProviderError> {
         if cancel.is_cancelled() {
             return Err(ProviderError::from_http(HttpError::cancelled()));
         }
-        let wire = build_wire(request)?;
+        let persistent = request.persistent_scope();
+        let (mut http, body) = request_parts(request, false, persistent.as_deref())?;
+        let renewed = persistent.is_some()
+            && body["input"]
+                .as_array()
+                .and_then(|v| v.last())
+                .is_some_and(|v| v["type"] == "configuration_update");
+        let socket = if websockets && request.style == ApiStyle::Responses && websocket::eligible(request, &body) {
+            Some(std::sync::Arc::new(websocket::Params::new(body, &request.items)))
+        } else {
+            http.body = Some(encode(&body)?.into());
+            None
+        };
         Ok(Self {
             style: request.style,
-            http: wire.post(request.timeouts),
+            http,
+            socket,
+            persistent,
+            renewed,
         })
     }
 
@@ -273,6 +320,17 @@ impl PreparedCompletion {
         cancel: &CancelToken,
         sink: &mut dyn StreamSink,
     ) -> Result<Completion, ProviderError> {
+        self.complete_in_turn(transport, cancel, sink, None)
+    }
+
+    /// Perform a call with optional Responses connection state owned by the agent turn.
+    pub fn complete_in_turn(
+        &self,
+        transport: &dyn Transport,
+        cancel: &CancelToken,
+        sink: &mut dyn StreamSink,
+        turn: Option<&mut ResponsesTurn>,
+    ) -> Result<Completion, ProviderError> {
         if cancel.is_cancelled() {
             return Err(ProviderError::from_http(HttpError::cancelled()));
         }
@@ -281,8 +339,21 @@ impl PreparedCompletion {
             cancel,
             emitted: false,
             progress: None,
+            persistent: self.persistent.is_some(),
         };
-        let result = complete_http(transport, self.style, &self.http, cancel, &mut tracking);
+        let result = if let Some(params) = &self.socket {
+            turn.and_then(|turn| turn.try_complete(transport, &self.http, params, cancel, &mut tracking))
+                .unwrap_or_else(|| {
+                    let mut post = self.http.clone();
+                    post.body = Some(encode(&params.post())?.into());
+                    complete_http(transport, self.style, &post, cancel, &mut tracking)
+                })
+        } else {
+            if let Some(turn) = turn {
+                *turn = ResponsesTurn::default();
+            }
+            complete_http(transport, self.style, &self.http, cancel, &mut tracking)
+        };
         // JSON fallback emits after the transport returns. A callback may cancel there too;
         // never return a successful completion/tool batch after that cancellation.
         let result = if cancel.is_cancelled() {
@@ -290,14 +361,25 @@ impl PreparedCompletion {
         } else {
             result
         };
-        result.map_err(|mut error| {
-            // Visible output disables replay, including the caller's remote-network wait mode.
-            if tracking.emitted {
-                error.retryable = false;
-                error.connection_failure = false;
-            }
-            error
-        })
+        result
+            .map(|mut completion| {
+                if let Some(scope) = &self.persistent {
+                    persistent::finish(&mut completion, scope);
+                }
+                completion
+            })
+            .map_err(|mut error| {
+                // Visible output disables replay, including the caller's remote-network wait mode.
+                if tracking.emitted {
+                    if error.kind == ProviderErrorKind::DeadlineExceeded {
+                        error.kind = ProviderErrorKind::InvalidRequest;
+                    }
+                    error.retryable = false;
+                    error.retry_after = None;
+                    error.connection_failure = false;
+                }
+                error
+            })
     }
 }
 
@@ -306,9 +388,30 @@ struct OutputTrackingSink<'a> {
     cancel: &'a CancelToken,
     emitted: bool,
     progress: Option<Instant>,
+    persistent: bool,
 }
 
 impl OutputTrackingSink<'_> {
+    /// Once Responses has started, a reset spends the stream budget, not the
+    /// potentially unbounded offline wait. Only model output prevents replay.
+    fn transport_error(&self, error: HttpError) -> ProviderError {
+        if self.progress.is_some() {
+            let (kind, message) = match error.kind {
+                HttpErrorKind::Network => (ProviderErrorKind::Disconnected, error.to_string()),
+                _ if error.invalid_server_response() => (ProviderErrorKind::Disconnected, error.to_string()),
+                HttpErrorKind::Timeout => (
+                    ProviderErrorKind::Truncated,
+                    "the Responses stream stopped making progress".to_owned(),
+                ),
+                _ => return ProviderError::from_http(error),
+            };
+            return ProviderError::new(kind, message)
+                .retryable()
+                .with_retry_after(error.retry_after);
+        }
+        ProviderError::from_http(error)
+    }
+
     fn mark_output(&mut self) {
         self.emitted = true;
         if self.progress.is_some() {
@@ -402,26 +505,11 @@ fn complete_http(
         && let Err(error) = send_result
         && !(error.kind == HttpErrorKind::Sink && state.stream.as_ref().is_some_and(StreamState::is_done))
     {
-        // A successful SSE head followed by silence is a stalled stream even when
-        // WinHTTP has not received a single body byte yet.
-        if error.kind == HttpErrorKind::Timeout && state.idle_since().is_some() {
-            return Err(ProviderError::new(
-                ProviderErrorKind::Truncated,
-                "the Responses stream stopped making progress",
-            )
-            .retryable());
-        }
-        if error.kind == HttpErrorKind::Network && matches!(state.stream, Some(StreamState::Responses(_))) {
-            return Err(ProviderError::new(ProviderErrorKind::Truncated, error.to_string()).retryable());
-        }
-        return Err(ProviderError::from_http(error));
+        return Err(state.sink.transport_error(error).with_retry_after(state.retry_after));
     }
-    state.finish_success().map_err(|mut error| {
-        if error.retryable && error.retry_after.is_none() {
-            error.retry_after = state.retry_after;
-        }
-        error
-    })
+    state
+        .finish_success()
+        .map_err(|error| error.with_retry_after(state.retry_after))
 }
 
 #[derive(Default)]
@@ -490,8 +578,9 @@ impl PreparedKeepalive {
                 "prompt-cache keep-alive is Anthropic-only",
             ));
         }
-        let wire = build_wire_options(request, true)?;
-        Ok(Self(wire.post(request.timeouts)))
+        let (mut http, body) = request_parts(request, true, None)?;
+        http.body = Some(encode(&body)?.into());
+        Ok(Self(http))
     }
 
     /// Refresh once with fresh response state and the same encoded bytes. No internal retry.
@@ -550,8 +639,12 @@ fn send_keepalive(
 
 /// A non-streaming provider response, normally at most the last SSE event. Kept for the fallback
 /// path where a provider answers a streaming request with one JSON body.
-fn parse_complete_json(style: ApiStyle, raw: &[u8], sink: &mut dyn StreamSink) -> Result<Completion, ProviderError> {
-    let value: Value = serde_json::from_slice(raw).map_err(|_| {
+fn parse_complete_json(
+    style: ApiStyle,
+    raw: &[u8],
+    sink: &mut OutputTrackingSink<'_>,
+) -> Result<Completion, ProviderError> {
+    let mut value: Value = serde_json::from_slice(raw).map_err(|_| {
         ProviderError::new(
             ProviderErrorKind::MalformedResponse,
             format!(
@@ -562,11 +655,18 @@ fn parse_complete_json(style: ApiStyle, raw: &[u8], sink: &mut dyn StreamSink) -
     })?;
     match style {
         ApiStyle::Chat => chat::ChatState::from_json(&value, sink),
-        ApiStyle::Responses => responses::ResponsesState::from_json(&value, sink),
+        ApiStyle::Responses => {
+            let mut result = responses::ResponsesState::from_json(&value, sink)?;
+            if sink.persistent {
+                result.replay = persistent::output(&mut value);
+            }
+            Ok(result)
+        }
         ApiStyle::Anthropic => anthropic::AnthropicState::from_json(&value, sink),
     }
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 struct Wire {
     url: String,
@@ -574,24 +674,26 @@ struct Wire {
     body: Vec<u8>,
 }
 
-impl Wire {
-    fn post(self, timeouts: HttpTimeouts) -> HttpRequest {
-        HttpRequest {
-            method: "POST".into(),
-            url: self.url,
-            headers: self.headers,
-            body: Some(self.body.into()),
-            timeouts,
-            follow_redirects: false,
-        }
-    }
-}
-
+#[cfg(test)]
 fn build_wire(request: &CompletionRequest) -> Result<Wire, ProviderError> {
     build_wire_options(request, false)
 }
 
+#[cfg(test)]
 fn build_wire_options(request: &CompletionRequest, keepalive: bool) -> Result<Wire, ProviderError> {
+    let (http, body) = request_parts(request, keepalive, request.persistent_scope().as_deref())?;
+    Ok(Wire {
+        url: http.url,
+        headers: http.headers,
+        body: encode(&body)?,
+    })
+}
+
+fn request_parts(
+    request: &CompletionRequest,
+    keepalive: bool,
+    scope: Option<&str>,
+) -> Result<(HttpRequest, Value), ProviderError> {
     let url = match request.url.as_deref().map(str::trim).filter(|url| !url.is_empty()) {
         Some(url) => url.to_owned(),
         None => {
@@ -666,22 +768,35 @@ fn build_wire_options(request: &CompletionRequest, keepalive: bool) -> Result<Wi
     headers.extend_from_slice(&request.extra_headers);
     let body = match request.style {
         ApiStyle::Chat => build_chat_body(request, &url),
-        ApiStyle::Responses => build_responses_body(request),
+        ApiStyle::Responses => build_responses_body(request, scope),
         ApiStyle::Anthropic => build_anthropic_body(request),
     };
-    let mut body = merge_extra_body(body, &request.extra_body);
+    let mut body = merge_extra_body(body, &request.extra_body, scope.is_some());
     if keepalive {
         // Override connection extras too: refreshing the cache must never generate a reply.
         body["max_tokens"] = json!(0);
         body["stream"] = json!(false);
     }
-    let body = serde_json::to_vec(&body).map_err(|error| {
+    Ok((
+        HttpRequest {
+            method: "POST".into(),
+            url,
+            headers,
+            body: None,
+            timeouts: request.timeouts,
+            follow_redirects: false,
+        },
+        body,
+    ))
+}
+
+fn encode(body: &Value) -> Result<Vec<u8>, ProviderError> {
+    serde_json::to_vec(body).map_err(|error| {
         ProviderError::new(
             ProviderErrorKind::InvalidRequest,
             format!("could not encode the request: {error}"),
         )
-    })?;
-    Ok(Wire { url, headers, body })
+    })
 }
 
 // Select wire dialects from the effective host only. Paths, query parameters
@@ -705,14 +820,27 @@ fn matches_domain(host: &str, domain: &str) -> bool {
 /// Merge a connection's extra request fields over the body this dialect built. Nested objects
 /// merge one level so a connection can add to a provider object (for example a reasoning block)
 /// without replacing the fields the dialect needs.
-fn merge_extra_body(mut body: Value, extra: &[(String, Value)]) -> Value {
+fn merge_extra_body(mut body: Value, extra: &[(String, Value)], persistent: bool) -> Value {
     if extra.is_empty() || !body.is_object() {
         return body;
     }
     if let Some(map) = body.as_object_mut() {
         for (key, value) in extra {
             let key = key.trim();
-            if key.is_empty() {
+            if key.is_empty()
+                || (persistent
+                    && matches!(
+                        key,
+                        "model"
+                            | "input"
+                            | "reasoning"
+                            | "tools"
+                            | "store"
+                            | "include"
+                            | "previous_response_id"
+                            | "conversation"
+                    ))
+            {
                 continue;
             }
             match (map.get_mut(key), value) {
@@ -738,20 +866,9 @@ fn effort_text(request: &CompletionRequest) -> Option<&str> {
         .filter(|effort| !effort.is_empty())
 }
 
-/// The local `persistent` level (displayed as `∞`) is a Codex-compatible setting on the Responses
-/// API. In a local config and transcript it stays `persistent`; on the Responses wire every
-/// endpoint (OpenAI's official API and third-party Responses gateways alike) gets
-/// `reasoning.effort = "disabled"`, while the client drives the long-running turn through
-/// developer notes, the deadline and the `clock` namespace tool.
-pub(crate) const PERSISTENT_EFFORT: &str = "persistent";
-
-/// The wire value of an effort on the Responses API: `off` is `none`, `persistent` is `disabled`,
-/// and the local `ultra` level is `max`.
 fn responses_wire_effort(effort: &str) -> &str {
     if effort.eq_ignore_ascii_case("off") {
         "none"
-    } else if effort.eq_ignore_ascii_case(PERSISTENT_EFFORT) {
-        "disabled"
     } else if effort.eq_ignore_ascii_case("ultra") {
         "max"
     } else {
@@ -814,7 +931,7 @@ fn build_chat_body(request: &CompletionRequest, url: &str) -> Value {
     Value::Object(body)
 }
 
-fn build_responses_body(request: &CompletionRequest) -> Value {
+fn build_responses_body(request: &CompletionRequest, scope: Option<&str>) -> Value {
     let mut body = serde_json::Map::new();
     body.insert("model".into(), json!(request.model));
     let mut prefix = transcript::all_system_text(&request.items);
@@ -823,19 +940,21 @@ fn build_responses_body(request: &CompletionRequest) -> Value {
     {
         body.insert("instructions".into(), Value::String(system));
     }
-    let input = convert::responses_input_with(&request.items, request.input_type, prefix);
+    let mut input = convert::responses_input_with(&request.items, request.input_type, prefix, scope);
+    let mut tools = convert::responses_tools(&request.tools);
+    if scope.is_some() {
+        persistent::configure(request, &mut body, &mut input, &mut tools);
+    } else if let Some(effort) = effort_text(request) {
+        body.insert(
+            "reasoning".into(),
+            json!({"effort": responses_wire_effort(effort), "summary": "auto"}),
+        );
+    }
     body.insert("input".into(), Value::Array(input));
-    if !request.tools.is_empty() {
-        body.insert("tools".into(), Value::Array(convert::responses_tools(&request.tools)));
+    if !tools.is_empty() {
+        body.insert("tools".into(), Value::Array(tools));
     }
     body.insert("parallel_tool_calls".into(), json!(request.parallel_tool_calls));
-    if let Some(effort) = effort_text(request) {
-        // `persistent` keeps its local meaning in the config and transcript; the Responses wire
-        // value is `disabled` (the official Codex mapping), never an `experimental.persistent`
-        // field. The summary request stays on so reasoning summaries still stream.
-        let normalized = responses_wire_effort(effort);
-        body.insert("reasoning".into(), json!({"effort": normalized, "summary": "auto"}));
-    }
     body.insert("store".into(), json!(false));
     body.insert("include".into(), json!(["reasoning.encrypted_content"]));
     body.insert("stream".into(), json!(true));
@@ -926,10 +1045,10 @@ enum StreamState {
 }
 
 impl StreamState {
-    fn new(style: ApiStyle) -> Self {
+    fn new(style: ApiStyle, persistent: bool) -> Self {
         match style {
             ApiStyle::Chat => Self::Chat(chat::ChatState::new()),
-            ApiStyle::Responses => Self::Responses(responses::ResponsesState::new()),
+            ApiStyle::Responses => Self::Responses(responses::ResponsesState::for_request(persistent)),
             ApiStyle::Anthropic => Self::Anthropic(anthropic::AnthropicState::new()),
         }
     }
@@ -1010,7 +1129,7 @@ impl ResponseSink for CallState<'_, '_> {
                         .eq_ignore_ascii_case("text/event-stream")
                 });
             if is_sse {
-                self.stream = Some(StreamState::new(self.style));
+                self.stream = Some(StreamState::new(self.style, self.sink.persistent));
             }
         }
         Ok(())
@@ -1027,7 +1146,7 @@ impl ResponseSink for CallState<'_, '_> {
             ));
         };
         if !(200..300).contains(&status) {
-            if !extend_limited(&mut self.raw, data, 1_048_576) {
+            if !extend_limited(&mut self.raw, data, barehand_http::MAX_ERROR_BODY) {
                 return Err(HttpError::new(HttpErrorKind::Sink, "provider error body exceeds 1 MiB"));
             }
             return Ok(());
@@ -1063,7 +1182,7 @@ impl ResponseSink for CallState<'_, '_> {
                     self.sniffed += 1;
                 }
                 if body_starts_sse(&self.raw[self.sniffed..]) {
-                    self.stream = Some(StreamState::new(self.style));
+                    self.stream = Some(StreamState::new(self.style, self.sink.persistent));
                     let prefix = std::mem::take(&mut self.raw);
                     // Feed the same field start the sniffer recognized. Passing the leading
                     // spaces through would turn the first data/event field into an unknown one.
@@ -1136,8 +1255,14 @@ fn extend_limited(buffer: &mut Vec<u8>, data: &[u8], limit: usize) -> bool {
 
 /// Gateways can report failure in the SSE event name, the JSON discriminator
 /// or the envelope. Never mistake one of these for an ignorable extension.
-fn event_json(style: ApiStyle, event: &SseEvent, data: &str) -> Result<Value, ProviderError> {
-    let value: Value = serde_json::from_str(data).map_err(|_| {
+fn event_json(style: ApiStyle, event: Option<&str>, data: &str) -> Result<Value, ProviderError> {
+    let value = decode_event(style, data)?;
+    check_event_error(style, event, &value)?;
+    Ok(value)
+}
+
+fn decode_event(style: ApiStyle, data: &str) -> Result<Value, ProviderError> {
+    serde_json::from_str(data).map_err(|_| {
         let protocol = match style {
             ApiStyle::Chat => "Chat Completions",
             ApiStyle::Responses => "Responses",
@@ -1150,19 +1275,17 @@ fn event_json(style: ApiStyle, event: &SseEvent, data: &str) -> Result<Value, Pr
                 error::sanitize(data, 200)
             ),
         )
-    })?;
-    if event.event.as_deref() == Some("error")
+    })
+}
+
+fn check_event_error(style: ApiStyle, event: Option<&str>, value: &Value) -> Result<(), ProviderError> {
+    if event == Some("error")
         || value.get("type").and_then(Value::as_str) == Some("error")
         || value.get("error").is_some_and(|v| !v.is_null())
     {
-        return Err(stream_error(style, Some("error"), &value));
+        return Err(stream_error(style, Some("error"), value));
     }
-    Ok(value)
-}
-
-/// Classify an error carried by a provider's own error object inside a successful response stream.
-pub(crate) fn stream_error(style: ApiStyle, event: Option<&str>, payload: &Value) -> ProviderError {
-    error::from_stream_error(style, event, payload)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1449,9 +1572,7 @@ mod tests {
     }
 
     #[test]
-    fn persistent_maps_to_disabled_on_responses_for_official_and_third_party_hosts() {
-        // Every Responses endpoint — OpenAI's official API and third-party gateways — gets the
-        // official Codex mapping `disabled` plus client-driven clock/persistent instructions.
+    fn native_persistent_is_identical_on_auth_and_custom_responses() {
         for base_url in ["https://chatgpt.com/backend-api/codex", "https://relay.example/v1"] {
             let mut responses = CompletionRequest::new(
                 ApiStyle::Responses,
@@ -1460,10 +1581,22 @@ mod tests {
                 vec![transcript::user_message("hi", &[])],
             );
             responses.effort = Some("persistent".into());
+            responses.extra_body = vec![
+                ("model".into(), json!("other")),
+                ("reasoning".into(), json!({"effort":"low"})),
+                ("previous_response_id".into(), json!("other-session")),
+                ("metadata".into(), json!({"label":"ok"})),
+            ];
             let body: Value = serde_json::from_slice(&build_wire(&responses).unwrap().body).unwrap();
-            assert_eq!(body["reasoning"]["effort"], "disabled");
-            assert_eq!(body["reasoning"]["summary"], "auto");
-            assert!(body["reasoning"].get("experimental").is_none());
+            assert_eq!(body["model"], responses.model);
+            assert_eq!(body["metadata"]["label"], "ok");
+            assert!(body.get("previous_response_id").is_none());
+            assert_eq!(body["reasoning"]["experimental"]["persistent"]["deadline"], "24h");
+            assert!(body["reasoning"].get("effort").is_none());
+            assert_eq!(body["tools"][0], json!({"type":"clock"}));
+            assert_eq!(body["tools"][1]["name"], "sleep");
+            assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+            assert_eq!(body["store"], false);
             assert!(body.get("experimental").is_none());
         }
 
@@ -1533,7 +1666,7 @@ mod tests {
             transcript::developer_note("status"),
         ];
         let mut request = CompletionRequest::new(ApiStyle::Responses, "https://api.openai.com/v1", "m", items.clone());
-        let mut expected = build_responses_body(&request);
+        let mut expected = build_responses_body(&request, None);
         assert_eq!(expected["instructions"], "be exact");
         assert_eq!(expected["input"].as_array().unwrap().len(), 2);
         assert_eq!(expected["store"], false);
@@ -2074,6 +2207,7 @@ mod tests {
                 cancel: &cancel,
                 emitted: false,
                 progress: None,
+                persistent: false,
             },
             cancel: &cancel,
             status: Some(200),

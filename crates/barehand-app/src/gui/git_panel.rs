@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 #[cfg(test)]
@@ -22,7 +22,9 @@ use barehand_ui::fonts;
 use barehand_ui::icons::IconCache;
 use barehand_ui::motion;
 use barehand_ui::theme::{self, Palette};
-use barehand_ui::widgets::{self, ButtonKind, fold_body, layout_text, paint_galley, wash};
+use barehand_ui::widgets::{
+    self, ButtonKind, fold_body, layout_text, paint_galley, small_button, small_button_sized, wash,
+};
 use egui::epaint::ClippedShape;
 use egui::{Color32, CursorIcon, FontId, Id, Pos2, Rect, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2};
 
@@ -80,6 +82,7 @@ pub(crate) struct GitState {
     root: Option<PathBuf>,
     branch: String,
     upstream: String,
+    push_target: PushTarget,
     ahead: u32,
     behind: u32,
     files: Vec<GitFile>,
@@ -126,15 +129,11 @@ pub(crate) struct GitState {
     /// The folder and probe generation a queued repository read was started for, so a second ask
     /// for the same repository joins it instead of probing it twice.
     reading: Option<(PathBuf, u64)>,
-    /// The queued repository read, so a newer ask supersedes it before it starts.
-    read_stale: Option<Arc<AtomicBool>>,
     /// Where a queued patch read stores its outcome.
     patches: background::Slot<ReadPatches>,
     /// Set when the patch of the open selection is owed to the worker: a click, a refreshed file
     /// list, or a payload the closed drawer released.
     patch_wanted: bool,
-    /// The queued patch read, so a newer selection supersedes it before it starts.
-    patch_stale: Option<Arc<AtomicBool>>,
     /// The Workspace overview's quick Git action. There is no repository read on the UI thread.
     quick: Option<QuickAction>,
     quick_read: Option<background::Worker<QuickAction>>,
@@ -286,6 +285,7 @@ pub(crate) struct GitCatalog {
     commits: Vec<CommitInfo>,
     files: Vec<GitFile>,
     upstream: String,
+    push_target: PushTarget,
     ahead: u32,
     behind: u32,
     remotes: Vec<String>,
@@ -457,6 +457,7 @@ fn absent(_cwd: &Path, error: String) -> GitCatalog {
         commits: Vec::new(),
         files: Vec::new(),
         upstream: String::new(),
+        push_target: PushTarget::default(),
         ahead: 0,
         behind: 0,
         remotes: Vec::new(),
@@ -516,6 +517,46 @@ fn names(text: &str) -> Vec<String> {
 }
 
 /// Collect a repository's state, one `git` invocation per fact.
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+struct PushTarget {
+    branch: String,
+    track: bool,
+}
+
+/// The panel and the command must agree, especially when a new branch tracks origin/main.
+fn push_target(branch: &str, remotes: &[String], config: &str) -> (String, PushTarget) {
+    let get = |key: &str| {
+        config
+            .split_terminator('\0')
+            .rev()
+            .filter_map(|entry| entry.split_once('\n'))
+            .find_map(|(name, value)| (name == key && !value.is_empty()).then_some(value))
+    };
+    let local = |suffix: &str| get(&format!("branch.{branch}.{suffix}"));
+    let upstream = local("remote");
+    let remote = local("pushremote")
+        .or_else(|| get("remote.pushdefault"))
+        .or(upstream)
+        .or_else(|| remotes.iter().find(|name| *name == "origin").map(String::as_str))
+        .or_else(|| (remotes.len() == 1).then(|| remotes[0].as_str()));
+    let Some(remote) = remote.filter(|name| remotes.iter().any(|r| r == name)) else {
+        return Default::default();
+    };
+    let tracked = local("merge").and_then(|name| name.strip_prefix("refs/heads/"));
+    let same_remote = upstream == Some(remote);
+    let destination = tracked
+        .filter(|_| same_remote && matches!(get("push.default"), Some("upstream" | "tracking")))
+        .unwrap_or(branch);
+    let track = upstream.is_none() || (same_remote && tracked != Some(destination));
+    (
+        remote.to_owned(),
+        PushTarget {
+            branch: destination.to_owned(),
+            track,
+        },
+    )
+}
+
 fn repository_catalog(cwd: &Path, root: PathBuf) -> GitCatalog {
     let mut catalog = GitCatalog {
         reference_names: Vec::new(),
@@ -550,11 +591,6 @@ fn repository_catalog(cwd: &Path, root: PathBuf) -> GitCatalog {
     }
     if let Ok(upstream) = git(&root, &["rev-parse", "--abbrev-ref", "@{upstream}"]) {
         catalog.upstream = upstream.trim().to_owned();
-        catalog.remote = catalog
-            .upstream
-            .split_once('/')
-            .map(|(remote, _)| remote.to_owned())
-            .unwrap_or_default();
         if let Ok(counts) = git(&root, &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"]) {
             let mut parts = counts.split_whitespace();
             catalog.ahead = parts.next().and_then(|count| count.parse().ok()).unwrap_or(0);
@@ -562,13 +598,17 @@ fn repository_catalog(cwd: &Path, root: PathBuf) -> GitCatalog {
         }
     }
     catalog.remotes = git(&root, &["remote"]).map(|text| names(&text)).unwrap_or_default();
-    if catalog.remote.is_empty() {
-        catalog.remote = if catalog.remotes.iter().any(|remote| remote == "origin") {
-            "origin".to_owned()
-        } else {
-            catalog.remotes.first().cloned().unwrap_or_default()
-        };
-    }
+    let config = git(
+        &root,
+        &[
+            "config",
+            "--null",
+            "--get-regexp",
+            "^(branch\\..*\\.(remote|merge|pushremote)|remote\\.pushdefault|push\\.default)$",
+        ],
+    )
+    .unwrap_or_default();
+    (catalog.remote, catalog.push_target) = push_target(&catalog.branch, &catalog.remotes, &config);
     if !catalog.remote.is_empty() {
         catalog.web = git(&root, &["remote", "get-url", &catalog.remote])
             .ok()
@@ -726,10 +766,17 @@ impl GitState {
         Some(result)
     }
 
-    fn cancel_reads(&mut self) {
-        for stale in [self.read_stale.take(), self.patch_stale.take()].into_iter().flatten() {
-            stale.store(true, Ordering::Relaxed);
+    /// Keep the displayed snapshot, but yield the workbench queue to the visible
+    /// tab. A still-relevant read must be retried on return.
+    pub(super) fn suspend_reads(&mut self) {
+        if self.page.pending() || self.patches.pending() {
+            self.needs_refresh |= self.page.pending();
+            self.patch_wanted |= self.patches.pending();
+            self.cancel_reads();
         }
+    }
+
+    fn cancel_reads(&mut self) {
         self.reading = None;
         self.page = background::Slot::empty();
         self.patches = background::Slot::empty();
@@ -781,12 +828,10 @@ impl GitState {
     }
 
     pub(crate) fn quick_action(&self) -> QuickAction {
-        let to = if !self.upstream.is_empty() {
-            self.upstream.clone()
-        } else if !self.remote.is_empty() && !self.branch.is_empty() {
-            format!("{}/{}", self.remote, self.branch)
-        } else {
+        let to = if self.remote.is_empty() || self.branch.is_empty() {
             String::new()
+        } else {
+            format!("{}/{}", self.remote, self.push_target.branch)
         };
         let base = QuickAction {
             label: "Commit",
@@ -1076,17 +1121,12 @@ impl GitState {
         if self.reading.as_ref() == Some(&key) {
             return;
         }
-        if let Some(stale) = self.read_stale.take() {
-            stale.store(true, Ordering::Relaxed);
-        }
-        let land = self.page.fill();
         // A read that fails unexpectedly still lands, so the panel never waits on it.
-        let stale = queue.push_cancellable(Box::new(move || {
+        self.page.request(queue, move |_| {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| probe(&cwd)));
-            land(outcome.map_err(|_| "The repository read failed unexpectedly.".to_owned()));
-        }));
+            outcome.map_err(|_| "The repository read failed unexpectedly.".to_owned())
+        });
         self.reading = Some(key);
-        self.read_stale = Some(stale);
     }
 
     /// Read the patch the panel owes its open selection on the workbench worker: the file or the
@@ -1109,19 +1149,14 @@ impl GitState {
             .as_ref()
             .and_then(|selected| self.files.iter().find(|file| file.path == selected.path))
             .is_some_and(is_untracked);
-        if let Some(stale) = self.patch_stale.take() {
-            stale.store(true, Ordering::Relaxed);
-        }
-        let land = self.patches.fill();
-        let stale = queue.push_cancellable(Box::new(move || {
+        self.patches.request(queue, move |_| {
             let read =
                 std::panic::catch_unwind(|| read_patches(&root, selected.as_ref(), commit.as_deref(), untracked));
-            land(read.unwrap_or_else(|_| ReadPatches {
+            read.unwrap_or_else(|_| ReadPatches {
                 file: selected.map(|sel| (sel, Err("The file diff reader stopped unexpectedly.".to_owned()))),
                 commit: commit.map(|id| (id, Err("The commit diff reader stopped unexpectedly.".to_owned()))),
-            }));
-        }));
-        self.patch_stale = Some(stale);
+            })
+        });
     }
 
     /// Land a sync read: a result that is newer but equal keeps its allocations.
@@ -1143,9 +1178,6 @@ impl GitState {
     /// Drop the two large patch payloads while the drawer is closed. The selected file and
     /// commit stay; opening the drawer reads them again on the worker.
     pub(crate) fn release_payloads(&mut self) {
-        if let Some(stale) = self.patch_stale.take() {
-            stale.store(true, Ordering::Relaxed);
-        }
         // A running read may already have passed its cancellation check. Detach its landing slot
         // as well, so the next collect cannot reinstall the payload while the drawer is hidden.
         self.patches = background::Slot::empty();
@@ -1225,6 +1257,7 @@ impl GitState {
             commits,
             files,
             upstream,
+            push_target,
             ahead,
             behind,
             remotes,
@@ -1243,6 +1276,7 @@ impl GitState {
         publish(&mut self.branches, reference_names);
         publish(&mut self.commits, commits);
         publish(&mut self.upstream, upstream);
+        publish(&mut self.push_target, push_target);
         self.ahead = ahead;
         self.behind = behind;
         publish(&mut self.remotes, remotes);
@@ -1321,48 +1355,34 @@ impl GitState {
         self.patch_wanted = true;
     }
 
-    fn stage_chosen(&mut self) {
-        let Some(root) = self.root.clone() else {
-            return;
-        };
+    fn update_index(&mut self, stage: bool) {
+        let Some(root) = self.root.clone() else { return };
         if self.chosen.is_empty() {
             self.error = Some("Select at least one file.".to_owned());
             return;
         }
-        if let Some(error) = self.chosen.iter().find_map(|path| git_entry(&root, path).err()) {
+        let mut paths = self.chosen.iter().map(String::as_str).collect::<Vec<_>>();
+        if !stage {
+            // A rename stages a deletion and an addition. A copy leaves its source alone.
+            paths.extend(
+                self.files
+                    .iter()
+                    .filter(|file| file.index == 'R' && self.chosen.contains(&file.path))
+                    .filter_map(|file| file.from.as_deref()),
+            );
+        }
+        if let Some(error) = paths.iter().find_map(|path| git_entry(&root, path).err()) {
             self.error = Some(error);
             return;
         }
-        let mut args = vec!["add", "--"];
-        args.extend(self.chosen.iter().map(String::as_str));
-        match git(&root, &args) {
-            Ok(_) => {
-                self.chosen.clear();
-                self.refresh();
-            }
-            Err(error) => self.error = Some(error),
-        }
-    }
-
-    fn unstage_chosen(&mut self) {
-        let Some(root) = self.root.clone() else {
-            return;
-        };
-        if self.chosen.is_empty() {
-            self.error = Some("Select at least one file.".to_owned());
-            return;
-        }
-        if let Some(error) = self.chosen.iter().find_map(|path| git_entry(&root, path).err()) {
-            self.error = Some(error);
-            return;
-        }
-        let mut args: Vec<&str> = Vec::new();
-        if git(&root, &["rev-parse", "--verify", "HEAD"]).is_ok() {
-            args.extend(["restore", "--staged", "--"]);
+        let mut args = if stage {
+            vec!["add", "--"]
+        } else if git(&root, &["rev-parse", "--verify", "HEAD"]).is_ok() {
+            vec!["restore", "--staged", "--"]
         } else {
-            args.extend(["rm", "--cached", "--"]);
-        }
-        args.extend(self.chosen.iter().map(String::as_str));
+            vec!["rm", "--cached", "--"]
+        };
+        args.extend(paths);
         match git(&root, &args) {
             Ok(_) => {
                 self.chosen.clear();
@@ -1522,36 +1542,17 @@ impl GitState {
             self.error = Some("Check out a branch before pushing.".to_owned());
             return;
         }
-        let (remote, remote_branch) = if self.upstream.is_empty() {
-            let remote = self
-                .remotes
-                .iter()
-                .find(|remote| remote.as_str() == "origin")
-                .or_else(|| (self.remotes.len() == 1).then(|| &self.remotes[0]))
-                .cloned();
-            let Some(remote) = remote else {
-                self.error = Some("No usable remote is configured for this branch.".to_owned());
-                return;
-            };
-            (remote, self.branch.clone())
-        } else {
-            let Some((remote, branch)) = self.upstream.split_once('/') else {
-                self.error = Some("The configured upstream is not remote/branch.".to_owned());
-                return;
-            };
-            (remote.to_owned(), branch.to_owned())
-        };
-        if !valid_git_name(&remote) || !valid_git_name(&remote_branch) || !valid_git_name(&self.branch) {
-            self.error = Some("The branch or remote name is not safe to push.".to_owned());
+        let remote = self.remote.as_str();
+        let destination = self.push_target.branch.as_str();
+        if !valid_git_name(remote) || !valid_git_name(destination) || !valid_git_name(&self.branch) {
+            self.error = Some("No usable push target is configured for this branch.".to_owned());
             return;
         }
-        // One explicit refspec for the branch shown, so a repository's push configuration cannot
-        // redirect this push elsewhere or push other refs.
-        let refspec = format!("{}:{}", self.branch, remote_branch);
-        let result = if self.upstream.is_empty() {
-            self.remote_command(&["push", "--set-upstream", remote.as_str(), refspec.as_str()])
+        let refspec = format!("refs/heads/{}:refs/heads/{destination}", self.branch);
+        let result = if self.push_target.track {
+            self.remote_command(&["push", "--set-upstream", remote, &refspec])
         } else {
-            self.remote_command(&["push", remote.as_str(), refspec.as_str()])
+            self.remote_command(&["push", remote, &refspec])
         };
         match result {
             Ok(_) => self.refresh(),
@@ -2339,10 +2340,6 @@ fn commit_message_too_long_text(language: Language) -> &'static str {
     )
 }
 
-fn small_button(ui: &mut Ui, label: &str, primary: bool, danger: bool, palette: Palette) -> bool {
-    small_button_sized(ui, label, primary, danger, palette, 26.0)
-}
-
 /// Leave both list insets free, wrapping complete actions onto the next line before clipping them.
 fn action_row(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
     ui.horizontal(|ui| {
@@ -2400,29 +2397,6 @@ fn paint_segment(ui: &Ui, rect: Rect, response: &egui::Response, active: bool, p
         );
     }
     palette.soft.lerp_to_gamma(palette.ink, hover.max(selected))
-}
-
-fn small_button_sized(ui: &mut Ui, label: &str, primary: bool, danger: bool, palette: Palette, height: f32) -> bool {
-    let width = (label_width(ui, label, 12.0) + 20.0).min(ui.max_rect().width());
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height.max(26.0)), Sense::click());
-    let kind = match (primary, danger) {
-        (true, true) => ButtonKind::DangerPrimary,
-        (true, false) => ButtonKind::Primary,
-        (false, true) => ButtonKind::Danger,
-        (false, false) => ButtonKind::Secondary,
-    };
-    widgets::paint_button_label(
-        ui,
-        rect,
-        &response,
-        label,
-        FontId::new(12.0, fonts::regular()),
-        kind,
-        palette,
-    );
-    let clicked = response.clicked();
-    response.on_hover_cursor(CursorIcon::PointingHand);
-    clicked
 }
 
 /// Only the visible and selected rows need labels. Heights include all visual wraps, so the
@@ -2726,18 +2700,16 @@ fn draw_git_body(
         title: branch,
         leading_icon: Some("branch"),
         subtitle: Some(&sync),
-        text_action: None,
-        icon: "more",
-        tooltip: t(language, "Git actions", "Git 操作"),
+        action: Some(("more", t(language, "Git actions", "Git 操作"))),
     }
     .draw(ui, icons, palette);
-    let mut menu_open = menu_open_after_click(state.actions_menu, head.icon.clicked());
+    let mut menu_open = menu_open_after_click(state.actions_menu, head.clicked());
     let mut close_menu = false;
     let menu_out = crate::gui::dropdown::menu(
         ui,
         crate::gui::dropdown::MenuSpec::new(
             egui::Id::unique("git-actions-menu"),
-            head.icon.rect,
+            head.rect,
             238.0,
             egui::RectAlign::BOTTOM_END,
         )
@@ -2832,12 +2804,12 @@ fn draw_git_body(
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             ui.add_space(18.0);
-            if small_button(ui, t(language, "Create PR", "创建 PR"), false, false, palette) {
+            if small_button(ui, t(language, "Create PR", "创建 PR"), ButtonKind::Secondary, palette) {
                 create_pr = true;
             }
             if state.gh {
                 ui.add_space(4.0);
-                if small_button(ui, t(language, "View PR", "查看 PR"), false, false, palette) {
+                if small_button(ui, t(language, "View PR", "查看 PR"), ButtonKind::Secondary, palette) {
                     view_pr = true;
                 }
             }
@@ -2867,11 +2839,11 @@ fn draw_git_body(
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             ui.add_space(18.0);
-            if small_button(ui, t(language, "Continue", "继续"), true, false, palette) {
+            if small_button(ui, t(language, "Continue", "继续"), ButtonKind::Primary, palette) {
                 continue_pr = true;
             }
             ui.add_space(4.0);
-            if small_button(ui, t(language, "Cancel", "取消"), false, false, palette) {
+            if small_button(ui, t(language, "Cancel", "取消"), ButtonKind::Secondary, palette) {
                 cancel_pr = true;
             }
         });
@@ -3142,11 +3114,16 @@ fn draw_changes(ui: &mut Ui, state: &mut GitState, icons: &mut IconCache, palett
                     ui.disable();
                 }
                 action_row(ui, width, |ui| {
-                    if small_button(ui, t(language, "Stage selected", "暂存所选项"), true, false, palette) {
-                        state.dispatch(ui.ctx(), GitState::stage_chosen);
+                    if small_button(
+                        ui,
+                        t(language, "Stage selected", "暂存所选项"),
+                        ButtonKind::Primary,
+                        palette,
+                    ) {
+                        state.dispatch(ui.ctx(), |state| state.update_index(true));
                     }
-                    if small_button(ui, t(language, "Unstage", "取消暂存"), false, false, palette) {
-                        state.dispatch(ui.ctx(), GitState::unstage_chosen);
+                    if small_button(ui, t(language, "Unstage", "取消暂存"), ButtonKind::Secondary, palette) {
+                        state.dispatch(ui.ctx(), |state| state.update_index(false));
                     }
                 });
             },
@@ -3236,7 +3213,7 @@ fn draw_changes(ui: &mut Ui, state: &mut GitState, icons: &mut IconCache, palett
                         (commit_label, false),
                         (t(language, "Commit & push", "提交并推送"), true),
                     ] {
-                        if !small_button(ui, label, true, false, palette) {
+                        if !small_button(ui, label, ButtonKind::Primary, palette) {
                             continue;
                         }
                         if overlong {
@@ -3245,7 +3222,7 @@ fn draw_changes(ui: &mut Ui, state: &mut GitState, icons: &mut IconCache, palett
                             state.dispatch(ui.ctx(), move |git| git.commit(push));
                         }
                     }
-                    if small_button(ui, t(language, "Cancel", "取消"), false, false, palette) {
+                    if small_button(ui, t(language, "Cancel", "取消"), ButtonKind::Secondary, palette) {
                         state.confirm_commit = false;
                     }
                 });
@@ -3327,7 +3304,7 @@ fn draw_selected_section(ui: &mut Ui, state: &mut GitState, palette: Palette, la
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     ui.add_space(18.0);
-                    if small_button(ui, t(language, "Discard", "放弃改动"), false, true, palette) {
+                    if small_button(ui, t(language, "Discard", "放弃改动"), ButtonKind::Danger, palette) {
                         state.confirm_discard = Some(selected.path.clone());
                     }
                 });
@@ -3375,10 +3352,10 @@ fn draw_selected_section(ui: &mut Ui, state: &mut GitState, palette: Palette, la
                 Some(18.0),
             );
             action_row(ui, width, |ui| {
-                if small_button(ui, t(language, "Discard", "放弃改动"), false, true, palette) {
+                if small_button(ui, t(language, "Discard", "放弃改动"), ButtonKind::Danger, palette) {
                     discard = Some(path.clone());
                 }
-                if small_button(ui, t(language, "Cancel", "取消"), false, false, palette) {
+                if small_button(ui, t(language, "Cancel", "取消"), ButtonKind::Secondary, palette) {
                     state.confirm_discard = None;
                 }
             });
@@ -3617,10 +3594,10 @@ fn draw_branches(ui: &mut Ui, state: &mut GitState, palette: Palette, language: 
             Some(18.0),
         );
         action_row(ui, width, |ui| {
-            if small_button(ui, t(language, "Delete", "删除"), false, true, palette) {
+            if small_button(ui, t(language, "Delete", "删除"), ButtonKind::Danger, palette) {
                 state.dispatch(ui.ctx(), move |git| git.delete_branch(&branch));
             }
-            if small_button(ui, t(language, "Cancel", "取消"), false, false, palette) {
+            if small_button(ui, t(language, "Cancel", "取消"), ButtonKind::Secondary, palette) {
                 state.confirm_branch = None;
             }
         });
@@ -3660,7 +3637,7 @@ fn draw_branches(ui: &mut Ui, state: &mut GitState, palette: Palette, language: 
         });
     } else {
         let remove_label = t(language, "Remove", "移除");
-        let remove_w = label_width(ui, remove_label, 12.0) + 20.0;
+        let remove_w = widgets::button_label_width(ui.ctx(), remove_label, FontId::new(12.0, fonts::regular()));
         for remote in &state.remotes {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
@@ -3676,7 +3653,7 @@ fn draw_branches(ui: &mut Ui, state: &mut GitState, palette: Palette, language: 
                 let (slot, _) = ui.allocate_exact_size(name.size(), Sense::hover());
                 widgets::paint_galley_midline_centered(ui.painter(), slot.left(), slot.center().y, name);
                 ui.add_space(6.0);
-                if small_button(ui, remove_label, false, true, palette) {
+                if small_button(ui, remove_label, ButtonKind::Danger, palette) {
                     remove_remote = Some(remote.clone());
                 }
             });
@@ -3704,17 +3681,17 @@ fn draw_branches(ui: &mut Ui, state: &mut GitState, palette: Palette, language: 
             Some(18.0),
         );
         action_row(ui, width, |ui| {
-            if small_button(ui, t(language, "Remove", "移除"), false, true, palette) {
+            if small_button(ui, t(language, "Remove", "移除"), ButtonKind::Danger, palette) {
                 state.dispatch(ui.ctx(), move |git| git.remove_remote(&remote));
             }
-            if small_button(ui, t(language, "Cancel", "取消"), false, false, palette) {
+            if small_button(ui, t(language, "Cancel", "取消"), ButtonKind::Secondary, palette) {
                 state.confirm_remote = None;
             }
         });
     }
     ui.add_space(8.0);
     let add_label = t(language, "Add", "添加");
-    let add_w = label_width(ui, add_label, 12.0) + 20.0;
+    let add_w = widgets::button_label_width(ui.ctx(), add_label, FontId::new(12.0, fonts::regular()));
     let name = TextEdit::singleline(&mut state.new_remote)
         .id(Id::unique("git-remote-name"))
         .hint_text(t(language, "Remote name", "远程名称"));
@@ -3732,7 +3709,7 @@ fn draw_branches(ui: &mut Ui, state: &mut GitState, palette: Palette, language: 
             ui.add_space(4.0);
             text_field(ui, url_width, url, palette);
             ui.add_space(4.0);
-            small_button_sized(ui, add_label, true, false, palette, 30.0)
+            small_button_sized(ui, add_label, ButtonKind::Primary, palette, 30.0)
         })
     };
     if add_remote {
@@ -3810,15 +3787,17 @@ fn text_field(ui: &mut Ui, width: f32, edit: TextEdit<'_>, palette: Palette) {
 /// Stack the action rather than forcing a minimum-width input past the right inset. The edit's
 /// explicit id stays the same across a reflow, so resizing preserves the caret and keyboard focus.
 fn field_action(ui: &mut Ui, width: f32, edit: TextEdit<'_>, label: &str, palette: Palette) -> bool {
-    let inline_width = width - label_width(ui, label, 12.0) - 20.0 - 6.0;
+    let inline_width = width - widgets::button_label_width(ui.ctx(), label, FontId::new(12.0, fonts::regular())) - 6.0;
     if inline_width < MIN_FIELD_WIDTH {
         field_row(ui, |ui| text_field(ui, width, edit, palette));
-        field_row(ui, |ui| small_button_sized(ui, label, true, false, palette, 30.0))
+        field_row(ui, |ui| {
+            small_button_sized(ui, label, ButtonKind::Primary, palette, 30.0)
+        })
     } else {
         field_row(ui, |ui| {
             text_field(ui, inline_width, edit, palette);
             ui.add_space(6.0);
-            small_button_sized(ui, label, true, false, palette, 30.0)
+            small_button_sized(ui, label, ButtonKind::Primary, palette, 30.0)
         })
     }
 }
@@ -3888,10 +3867,15 @@ fn draw_worktrees(
             );
         });
         action_row(ui, width, |ui| {
-            if small_button(ui, t(language, "Open project", "打开项目"), false, false, palette) {
+            if small_button(
+                ui,
+                t(language, "Open project", "打开项目"),
+                ButtonKind::Secondary,
+                palette,
+            ) {
                 open = Some(worktree.path.clone());
             }
-            if !worktree.current && small_button(ui, t(language, "Remove", "移除"), false, true, palette) {
+            if !worktree.current && small_button(ui, t(language, "Remove", "移除"), ButtonKind::Danger, palette) {
                 confirm = Some(worktree.path.clone());
             }
         });
@@ -3936,11 +3920,11 @@ fn draw_worktrees(
             Some(18.0),
         );
         action_row(ui, width, |ui| {
-            if small_button(ui, t(language, "Remove", "移除"), false, true, palette) {
+            if small_button(ui, t(language, "Remove", "移除"), ButtonKind::Danger, palette) {
                 let protected: Vec<_> = in_use.iter().map(|meta| PathBuf::from(&meta.cwd)).collect();
                 state.dispatch(ui.ctx(), move |git| git.remove_worktree(&path, &protected));
             }
-            if small_button(ui, t(language, "Cancel", "取消"), false, false, palette) {
+            if small_button(ui, t(language, "Cancel", "取消"), ButtonKind::Secondary, palette) {
                 state.confirm_worktree = None;
             }
         });
@@ -4226,10 +4210,11 @@ mod tests {
         assert_eq!(title.galley.job.sections[0].format.font_id.size, 15.0);
         // 18 px left inset + 18 px icon slot + 8 px gap.
         assert!((title.pos.x - 44.0).abs() < 0.01, "{}", title.pos.x);
-        let title_axis = title.pos.y + widgets::ink_bounds(&title.galley).center().y;
-        let sync_axis = sync.pos.y + widgets::ink_bounds(&sync.galley).center().y;
-        assert!((title_axis - row_center).abs() < 0.1, "title axis {title_axis}");
-        assert!((sync_axis - row_center).abs() < 0.1, "sync axis {sync_axis}");
+        let atlas = ctx.fonts(|f| f.image());
+        for text in [title, sync] {
+            let axis = crate::test_support::text_body(text, &atlas, 1.0).center().y;
+            assert!((axis - row_center).abs() <= 0.51, "{}: {axis}", text.galley.text());
+        }
         assert_eq!(icon_centers.len(), 2, "branch and overflow icons");
         for center in icon_centers {
             assert!((center - row_center).abs() < 0.1, "icon center {center}");
@@ -4735,7 +4720,7 @@ mod tests {
         state.at(&root);
         let mut queue = background::Queue::start(Arc::new(|| {})).unwrap();
         state.request(&mut queue);
-        let first = state.read_stale.clone().expect("a read is queued");
+        let first = state.page.ticket().expect("a read is queued");
         let key = state.reading.clone().expect("the read in flight is remembered");
         state.request(&mut queue);
         assert!(!first.load(Ordering::Relaxed), "the same ask does not supersede it");
@@ -4815,6 +4800,10 @@ mod tests {
             root: Some(PathBuf::from("C:\\repo")),
             branch: "feature".into(),
             upstream: "origin/feature".into(),
+            push_target: PushTarget {
+                branch: "feature".into(),
+                track: false,
+            },
             remote: "origin".into(),
             default_branch: "main".into(),
             gh: true,
@@ -4829,6 +4818,34 @@ mod tests {
             worktree: 'M',
             path: path.to_owned(),
             from: None,
+        }
+    }
+
+    #[test]
+    fn push_is_not_implicitly_redirected_to_the_branch_point() {
+        let remotes = ["origin".to_owned(), "fork".to_owned()];
+        let config = "branch.topic.remote\norigin\0branch.topic.merge\nrefs/heads/main\0";
+        for (extra, remote, branch, track) in [
+            ("", "origin", "topic", true),
+            ("push.default\nupstream\0", "origin", "main", false),
+            (
+                "push.default\ntracking\0remote.pushdefault\nfork\0",
+                "fork",
+                "topic",
+                false,
+            ),
+            (
+                "remote.pushdefault\nfork\0branch.topic.pushremote\norigin\0",
+                "origin",
+                "topic",
+                true,
+            ),
+        ] {
+            let (name, target) = push_target("topic", &remotes, &format!("{config}{extra}"));
+            assert_eq!(
+                (name.as_str(), target.branch.as_str(), target.track),
+                (remote, branch, track)
+            );
         }
     }
 
@@ -4910,13 +4927,31 @@ mod tests {
         assert!(state.diff.as_ref().is_some_and(|diff| diff.text.contains("-one")));
         state.chosen.insert("tracked.txt".into());
         state.chosen.insert("new.txt".into());
-        state.stage_chosen();
+        state.update_index(true);
         assert!(state.files.iter().all(is_staged));
         state.message = "second".into();
         state.confirm_commit = true;
         state.commit(false);
         assert!(state.error.is_none(), "{:?}", state.error);
         assert!(state.files.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unstage_rename_keeps_the_worktree_and_clears_both_index_entries() {
+        let Some(root) = temp_repo("unstage-rename") else {
+            return;
+        };
+        let original = git(&root, &["ls-files"]).unwrap().lines().next().unwrap().to_owned();
+        git(&root, &["mv", "--", &original, "moved.txt"]).unwrap();
+        let mut state = GitState::default();
+        state.at(&root);
+        state.refresh();
+        state.chosen.insert("moved.txt".into());
+        state.update_index(false);
+        assert!(state.error.is_none(), "{:?}", state.error);
+        assert!(git(&root, &["diff", "--cached"]).unwrap().is_empty());
+        assert!(root.join("moved.txt").is_file());
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -4944,6 +4979,14 @@ mod tests {
         state.push();
         assert!(state.error.is_none(), "{:?}", state.error);
         assert!(state.upstream.starts_with("origin/"), "upstream {:?}", state.upstream);
+        let original = state.branch.clone();
+        git(&root, &["switch", "-c", "topic", "--track", &state.upstream]).unwrap();
+        state.refresh();
+        assert_eq!(state.quick_action().to, "origin/topic");
+        state.push();
+        assert_eq!(state.upstream, "origin/topic");
+        git(&root, &["switch", &original]).unwrap();
+        state.refresh();
 
         assert!(
             git(&root, &["clone", remote_text.as_str(), other_text.as_str()]).is_ok(),

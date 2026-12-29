@@ -47,17 +47,24 @@ pub fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
 }
 
-/// Parse the UTC form this module emits. Returns seconds since the Unix epoch.
+/// UTC RFC 3339 to whole Unix seconds. Truncate fractional seconds, never round a deadline up.
 pub fn parse_rfc3339(text: &str) -> Option<u64> {
     let text = text.trim();
     let bytes = text.as_bytes();
-    if bytes.len() != 20
+    let valid_suffix = match bytes.get(19..) {
+        Some(b"Z" | b"+00:00") => true,
+        Some([b'.', tail @ ..]) => tail
+            .strip_suffix(b"Z")
+            .or_else(|| tail.strip_suffix(b"+00:00"))
+            .is_some_and(|digits| !digits.is_empty() && digits.iter().all(u8::is_ascii_digit)),
+        _ => false,
+    };
+    if !valid_suffix
         || bytes[4] != b'-'
         || bytes[7] != b'-'
         || bytes[10] != b'T'
         || bytes[13] != b':'
         || bytes[16] != b':'
-        || bytes[19] != b'Z'
     {
         return None;
     }
@@ -128,6 +135,8 @@ mod tests {
     #[test]
     fn known_epoch_values() {
         assert_eq!(parse_rfc3339("1970-01-01T00:00:01Z"), Some(1));
+        assert_eq!(parse_rfc3339("1970-01-01T00:00:01.999999Z"), Some(1));
+        assert_eq!(parse_rfc3339("1970-01-01T00:00:01.1+00:00"), Some(1));
         assert_eq!(parse_rfc3339("2000-01-01T00:00:00Z"), Some(946_684_800));
     }
 
@@ -153,7 +162,10 @@ mod tests {
             "2026-01-01T24:00:00Z",
             "2026-01-01T00:60:00Z",
             "2026-01-01T00:00:60Z",
-            "2026-01-01T00:00:00.123Z",
+            "2026-01-01T00:00:00.Z",
+            "2026-01-01T00:00:00.0xZ",
+            "2026-01-01T00:00:00.3+05:30",
+            "2026-01-01T00:00:00.123",
         ] {
             assert_eq!(parse_rfc3339(bad), None, "{bad:?} must be refused");
         }

@@ -35,6 +35,8 @@ const ATLAS_PAD: usize = 1;
 struct IconEntry {
     texture: TextureHandle,
     uv: Rect,
+    offset: egui::Vec2,
+    ink_width: f32,
 }
 
 /// A cached icon as painting needs it: no handle clone (and its texture-manager write lock) per
@@ -43,6 +45,8 @@ struct IconEntry {
 struct IconRef {
     texture: TextureId,
     uv: Rect,
+    offset: egui::Vec2,
+    ink_width: f32,
 }
 
 impl IconEntry {
@@ -50,6 +54,8 @@ impl IconEntry {
         IconRef {
             texture: self.texture.id(),
             uv: self.uv,
+            offset: self.offset,
+            ink_width: self.ink_width,
         }
     }
 }
@@ -79,7 +85,7 @@ impl IconAtlas {
 
     /// Place a padded image and return the atlas handle and the normalized UV of the image
     /// itself (excluding the padding). `pixels` covers `(w + 2*PAD) x (h + 2*PAD)`.
-    fn insert(&mut self, w: usize, h: usize, pixels: &[u8]) -> Option<(TextureHandle, Rect)> {
+    fn insert(&mut self, w: usize, h: usize, alpha: &[u8]) -> Option<(TextureHandle, Rect)> {
         let padded_w = w + 2 * ATLAS_PAD;
         let padded_h = h + 2 * ATLAS_PAD;
         if padded_w > self.size || padded_h > self.size {
@@ -98,7 +104,7 @@ impl IconAtlas {
         self.row_height = self.row_height.max(padded_h);
         self.texture.set_partial(
             [x, y],
-            AlphaImage::new([padded_w, padded_h], pixels.to_vec()),
+            AlphaImage::new([padded_w, padded_h], padded_alpha(alpha, w, h)),
             TextureOptions::LINEAR,
         );
         let inv = 1.0 / self.size as f32;
@@ -146,8 +152,7 @@ pub struct GlyphStyle {
 pub struct IconCache {
     textures: HashMap<CacheKey, IconEntry>,
     marks: HashMap<(&'static str, u32), IconEntry>,
-    mark_images: HashMap<&'static str, TextureHandle>,
-    optical: HashMap<(&'static str, u32), Option<egui::Vec2>>,
+    mark_images: HashMap<&'static str, IconEntry>,
     atlas: Option<IconAtlas>,
 }
 
@@ -180,21 +185,39 @@ impl IconCache {
         self.paint(ctx, painter, name, rect, color.gamma_multiply(alpha));
     }
 
-    /// Paint an interface glyph with its *actual path bounds* centred in `rect`, instead of the
-    /// 24-unit viewBox. Several FreeHand paths do not fill their viewBox symmetrically; the plus
-    /// is centred, but search and activity are not. Aligning a label to the box edge therefore
-    /// leaves a visible optical offset. Callers that share a row with text use this entry point.
+    /// Center the covered pixels rather than the SVG viewBox.
     pub fn paint_optical(&mut self, ctx: &Context, painter: &Painter, name: &str, rect: Rect, color: Color32) {
-        let weight = if name == "more" || name == "moreVertical" {
-            2.6
-        } else {
-            BASE_STROKE
+        self.paint_styled_optical(ctx, painter, name, rect, color, GlyphStyle::default());
+    }
+
+    /// Center the mark and return its visible right edge, excluding viewBox padding.
+    pub fn paint_leading(&mut self, painter: &Painter, name: &str, rect: Rect, color: Color32) -> f32 {
+        let Some(entry) = self.lookup(painter.ctx(), name, rect, GlyphStyle::default()) else {
+            return rect.right();
         };
-        let center = self
-            .optical_center(name, weight)
-            .unwrap_or_else(|| egui::vec2(0.5, 0.5));
-        let shift = egui::vec2((0.5 - center.x) * rect.width(), (0.5 - center.y) * rect.height());
-        self.paint_styled(ctx, painter, name, rect.translate(shift), color, GlyphStyle::default());
+        entry.paint_centered(painter, rect, color);
+        rect.center().x + rect.width() * 0.5 * entry.ink_width
+    }
+
+    pub fn paint_styled_optical(
+        &mut self,
+        ctx: &Context,
+        painter: &Painter,
+        name: &str,
+        rect: Rect,
+        color: Color32,
+        style: GlyphStyle,
+    ) {
+        if color.a() != 0
+            && let Some(entry) = self.lookup(ctx, name, rect, style)
+        {
+            entry.paint_centered(painter, rect, color);
+        }
+    }
+
+    fn lookup(&mut self, ctx: &Context, name: &str, rect: Rect, style: GlyphStyle) -> Option<IconRef> {
+        let key = key_for(name, rect, ctx.pixels_per_point(), style)?;
+        self.icon_entry(ctx, key)
     }
 
     /// Paint with a chosen stroke width and fill.
@@ -207,10 +230,7 @@ impl IconCache {
         color: Color32,
         style: GlyphStyle,
     ) {
-        let Some(key) = key_for(name, rect, ctx.pixels_per_point(), style) else {
-            return;
-        };
-        let Some(entry) = self.icon_entry(ctx, key) else {
+        let Some(entry) = self.lookup(ctx, name, rect, style) else {
             return;
         };
         painter.add(Shape::image(entry.texture, rect, entry.uv, color));
@@ -218,7 +238,7 @@ impl IconCache {
 
     /// Paint a glyph rotated clockwise by `angle` radians around `rect.center()`.
     ///
-    /// The actual SVG path bounds are centred first. Rotating the `up` chevron by `PI` therefore
+    /// The actual raster bounds are centred first. Rotating the `up` chevron by `PI` therefore
     /// produces the `down` chevron with the same stroke and optical size.
     pub fn paint_rotated(
         &mut self,
@@ -233,22 +253,10 @@ impl IconCache {
             self.paint_optical(ctx, painter, name, rect, color);
             return;
         }
-        let weight = if name == "more" || name == "moreVertical" {
-            2.6
-        } else {
-            BASE_STROKE
-        };
-        let center = self
-            .optical_center(name, weight)
-            .unwrap_or_else(|| egui::vec2(0.5, 0.5));
-        let shift = egui::vec2((0.5 - center.x) * rect.width(), (0.5 - center.y) * rect.height());
-        let textured = rect.translate(shift);
-        let Some(key) = key_for(name, rect, ctx.pixels_per_point(), GlyphStyle::default()) else {
+        let Some(entry) = self.lookup(ctx, name, rect, GlyphStyle::default()) else {
             return;
         };
-        let Some(entry) = self.icon_entry(ctx, key) else {
-            return;
-        };
+        let textured = entry.centered(rect);
         let pivot = rect.center();
         let (sin, cos) = angle.sin_cos();
         let rotate = |point: Pos2| {
@@ -288,18 +296,17 @@ impl IconCache {
             .round()
             .clamp(1.0, 2048.0) as u32;
         if let Some((key, bytes)) = PROVIDER_IMAGES.iter().find(|(candidate, _)| *candidate == name) {
-            let texture_id = if let Some(texture) = self.mark_images.get(key) {
-                texture.id()
-            } else {
-                let Some(texture) = render_mark_image(ctx, key, bytes) else {
+            if !self.mark_images.contains_key(key) {
+                let Some(image) = render_mark_image(ctx, key, bytes) else {
                     return;
                 };
-                let id = texture.id();
-                self.mark_images.insert(key, texture);
-                id
-            };
-            let uv = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
-            painter.add(Shape::image(texture_id, rect, uv, Color32::WHITE));
+                self.mark_images.insert(key, image);
+            }
+            self.mark_images[key].icon_ref().paint_centered(
+                painter,
+                rect,
+                Color32::WHITE.gamma_multiply(color.a() as f32 / 255.0),
+            );
             return;
         }
         let Some((key, path, evenodd)) = PROVIDER_MARKS
@@ -323,7 +330,7 @@ impl IconCache {
             self.marks.insert(cache_key, entry);
             view
         };
-        painter.add(Shape::image(entry.texture, rect, entry.uv, color));
+        entry.paint_centered(painter, rect, color);
     }
 }
 
@@ -357,17 +364,19 @@ impl IconCache {
         if width == 0 || height == 0 {
             return None;
         }
-        if self.atlas.is_none() {
-            self.atlas = Some(IconAtlas::new(ctx));
+        let (offset, ink_width) = ink_metrics(width as usize, height as usize, |i| alpha[i]);
+        if let Some((texture, uv)) =
+            self.atlas
+                .get_or_insert_with(|| IconAtlas::new(ctx))
+                .insert(width as usize, height as usize, alpha)
+        {
+            return Some(IconEntry {
+                texture,
+                uv,
+                offset,
+                ink_width,
+            });
         }
-        if let Some(atlas) = self.atlas.as_mut() {
-            let padded = padded_alpha(alpha, width as usize, height as usize);
-            if let Some((texture, uv)) = atlas.insert(width as usize, height as usize, &padded) {
-                return Some(IconEntry { texture, uv });
-            }
-        }
-        // Too large for the atlas, or the atlas is full: keep the old one-texture behavior. R8
-        // keeps even these oversized masks at one byte per texel.
         let texture = ctx.load_texture(
             name,
             AlphaImage::new([width as usize, height as usize], alpha.to_vec()),
@@ -375,57 +384,10 @@ impl IconCache {
         );
         Some(IconEntry {
             texture,
+            offset,
+            ink_width,
             uv: Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
         })
-    }
-
-    fn optical_center(&mut self, name: &str, weight: f32) -> Option<egui::Vec2> {
-        let tenths = (weight * 10.0).round() as u32;
-        let &(name, path) = ICONS.iter().find(|(candidate, _)| *candidate == name)?;
-        let key = (name, tenths);
-        if let Some(value) = self.optical.get(&key) {
-            return *value;
-        }
-        let source =
-            format!("<svg><path d=\"{path}\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"{weight}\"/></svg>");
-        let value = parse(&source, &[], &[]).ok().and_then(|doc| {
-            let mut bounds: Option<tiny_skia::Rect> = None;
-            for item in &doc.items {
-                if let Item::Node(node) = item {
-                    if node.path.bounds().width() <= 0.0 && node.path.bounds().height() <= 0.0 {
-                        continue;
-                    }
-                    let mut rect = node.path.bounds();
-                    if matches!(node.stroke, Paint::Line) {
-                        let half = weight * 0.5;
-                        rect = tiny_skia::Rect::from_xywh(
-                            rect.x() - half,
-                            rect.y() - half,
-                            rect.width() + weight,
-                            rect.height() + weight,
-                        )?;
-                    }
-                    bounds = Some(match bounds {
-                        Some(current) => {
-                            let left = current.x().min(rect.x());
-                            let top = current.y().min(rect.y());
-                            let right = (current.x() + current.width()).max(rect.x() + rect.width());
-                            let bottom = (current.y() + current.height()).max(rect.y() + rect.height());
-                            tiny_skia::Rect::from_xywh(left, top, right - left, bottom - top)?
-                        }
-                        None => rect,
-                    });
-                }
-            }
-            bounds.map(|rect| {
-                egui::vec2(
-                    (rect.x() + rect.width() * 0.5) / VIEWBOX,
-                    (rect.y() + rect.height() * 0.5) / VIEWBOX,
-                )
-            })
-        });
-        self.optical.insert(key, value);
-        value
     }
 }
 
@@ -515,11 +477,49 @@ fn render_mark_alpha(path: &'static str, evenodd: bool, pixels: u32) -> Option<(
     Some((pixels, alpha))
 }
 
-fn render_mark_image(ctx: &Context, name: &'static str, bytes: &[u8]) -> Option<TextureHandle> {
+impl IconRef {
+    fn centered(self, rect: Rect) -> Rect {
+        rect.translate(self.offset * rect.size())
+    }
+    fn paint_centered(self, painter: &Painter, rect: Rect, color: Color32) {
+        painter.add(Shape::image(self.texture, self.centered(rect), self.uv, color));
+    }
+}
+
+// Measure once at rasterization, including stroke width and transparent margins.
+fn ink_metrics(width: usize, height: usize, alpha: impl Fn(usize) -> u8) -> (egui::Vec2, f32) {
+    let (mut left, mut right, mut top, mut bottom) = (width, 0, height, 0);
+    for y in 0..height {
+        for x in 0..width {
+            if alpha(y * width + x) >= 96 {
+                left = left.min(x);
+                right = right.max(x + 1);
+                top = top.min(y);
+                bottom = bottom.max(y + 1);
+            }
+        }
+    }
+    (
+        egui::vec2(
+            0.5 - (left + right) as f32 / (2 * width) as f32,
+            0.5 - (top + bottom) as f32 / (2 * height) as f32,
+        ),
+        right.saturating_sub(left) as f32 / width as f32,
+    )
+}
+
+fn render_mark_image(ctx: &Context, name: &'static str, bytes: &[u8]) -> Option<IconEntry> {
     let image = image::load_from_memory(bytes).ok()?.to_rgba8();
     let (width, height) = image.dimensions();
     let pixels = ColorImage::from_rgba_unmultiplied([width as usize, height as usize], image.as_raw());
-    Some(ctx.load_texture(format!("provider-image:{name}"), pixels, TextureOptions::LINEAR))
+    let (offset, ink_width) = ink_metrics(width as usize, height as usize, |i| pixels.pixels[i].a());
+    let texture = ctx.load_texture(format!("provider-image:{name}"), pixels, TextureOptions::LINEAR);
+    Some(IconEntry {
+        texture,
+        uv: Rect::from_min_max(Pos2::ZERO, egui::pos2(1., 1.)),
+        offset,
+        ink_width,
+    })
 }
 
 #[cfg(test)]
@@ -696,18 +696,11 @@ mod tests {
     }
 
     #[test]
-    fn optical_center_reuses_static_key_without_allocating_per_call() {
-        let mut cache = IconCache::new();
-        let first = cache.optical_center("up", BASE_STROKE);
-        assert!(first.is_some());
-        assert_eq!(cache.optical.len(), 1);
-        for _ in 0..100 {
-            // A fresh heap String each call must still hit the same static-path cache slot.
-            let dynamic = String::from("up");
-            assert_eq!(cache.optical_center(dynamic.as_str(), BASE_STROKE), first);
-        }
-        assert_eq!(cache.optical.len(), 1, "repeated lookups must not add map entries");
-        assert_eq!(cache.optical_center("missing-icon-name", BASE_STROKE), None);
-        assert_eq!(cache.optical.len(), 1, "unknown names must not bloat the cache");
+    fn optical_center_tracks_covered_pixels_not_the_viewbox() {
+        let alpha = [0, 0, 0, 0, 0, 255, 255, 0, 0, 128, 64, 0];
+        let (offset, ink_width) = ink_metrics(4, 3, |i| alpha[i]);
+        assert!(offset.x.abs() < 1e-6 && (offset.y + 1.0 / 6.0).abs() < 1e-6);
+        assert_eq!(ink_width, 0.5);
+        assert_eq!(ink_metrics(4, 3, |_| 0), (egui::Vec2::ZERO, 0.0));
     }
 }

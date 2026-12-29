@@ -403,16 +403,16 @@ impl ImageViewer {
                     close = true;
                 }
                 if self.texture.is_some() && area_response.hovered() {
-                    // Zero the consumed scroll so a background ScrollArea later in the frame
-                    // cannot also apply the same wheel delta to the conversation underneath.
-                    let scroll = ui.input_mut(|input| {
-                        let y = input.smooth_scroll_delta.y;
-                        input.smooth_scroll_delta.y = 0.0;
-                        y
+                    ui.input_mut(|input| {
+                        let focus = input.pointer.hover_pos().unwrap_or(image_area.center()) - image_area.center();
+                        input.consume_vertical_wheel(|delta| {
+                            let zoom = clamp_zoom(self.zoom * (delta * 0.0015).exp(), fit);
+                            self.offset = zoom_offset(self.offset, focus, zoom / self.zoom);
+                            let limit = zoom == self.zoom;
+                            self.zoom = zoom;
+                            limit
+                        });
                     });
-                    if scroll != 0.0 {
-                        self.zoom = clamp_zoom(self.zoom * (scroll * 0.0015).exp(), fit);
-                    }
                 }
                 if let Some(texture) = &self.texture {
                     let (width, height) = (self.image_size.x.max(1.0), self.image_size.y.max(1.0));
@@ -508,6 +508,10 @@ fn fit_scale(image_size: Vec2, area: Rect) -> f32 {
 /// against the image's own pixels. Clamp the drawn scale to 10%..4000% (or to the fit scale when
 /// a large picture already fits below 10%), so the fixed relative clamp cannot hide the range or
 /// magnify a small picture far past its own pixels.
+fn zoom_offset(offset: Vec2, focus: Vec2, ratio: f32) -> Vec2 {
+    offset + (focus - offset) * (1.0 - ratio)
+}
+
 fn clamp_zoom(zoom: f32, fit: f32) -> f32 {
     let fit = fit.clamp(0.01, 1.0);
     let min_scale = fit.min(0.1);
@@ -677,6 +681,15 @@ mod tests {
         assert!((drawn_percent(native, square, square, 1.5) - 100.0).abs() < 1e-3);
         // A fit-to-stage preview of the downscaled picture reads 50% at half scale.
         assert!((drawn_percent(1.0, preview, original, 1.0) - 50.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn zoom_preserves_the_pixel_under_the_pointer_after_panning() {
+        let offset = Vec2::new(17.0, -23.0);
+        let focus = Vec2::new(63.0, 10.0);
+        let enlarged = zoom_offset(offset, focus, 2.0);
+        assert_eq!((focus - enlarged) / 2.0, focus - offset);
+        assert_eq!(zoom_offset(enlarged, focus, 0.5), offset);
     }
 
     #[test]

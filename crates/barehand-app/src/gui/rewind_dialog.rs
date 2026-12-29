@@ -2,7 +2,6 @@
 //! revert that turn's file changes.
 
 use crate::gui::conversation::RewindRequest;
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::TryRecvError;
@@ -15,11 +14,11 @@ use egui::{
 
 use super::{
     App,
-    overlays::{SheetLayout, SheetPop, dialog_button_with_id, sheet_backdrop, sheet_content},
+    overlays::{SheetLayout, begin_sheet, sheet_content},
 };
 use crate::gui::background::Worker;
 use crate::gui::i18n::t;
-use crate::rewind::{FileNote, RewindPreview};
+use crate::rewind::RewindPreview;
 
 pub(crate) struct RewindState {
     session_id: String,
@@ -29,8 +28,7 @@ pub(crate) struct RewindState {
     conflicts: usize,
     restore_files: bool,
     error: Option<String>,
-    /// Per-path effect of a file restore on the person's own hand edits, read on the preview worker.
-    notes: BTreeMap<String, FileNote>,
+    annotated: usize,
     unavailable: bool,
     preview: Option<Worker<Result<Option<RewindPreview>, String>>>,
 }
@@ -46,7 +44,7 @@ impl RewindState {
             conflicts: 0,
             restore_files: false,
             error: None,
-            notes: BTreeMap::new(),
+            annotated: 0,
             unavailable: false,
             preview: None,
         }
@@ -95,7 +93,7 @@ impl RewindState {
                 });
                 self.files = preview.files;
                 self.conflicts = preview.conflicts;
-                self.notes = preview.notes;
+                self.annotated = preview.annotated;
             }
             Ok(None) => {
                 self.unavailable = true;
@@ -110,15 +108,14 @@ struct Part {
     text: Arc<Galley>,
     toggle: bool,
     height: f32,
-    file: Option<FileRowPart>,
 }
 
-struct FileRowPart {
-    path: String,
+struct FileRowPart<'a> {
+    path: &'a str,
     dir: Arc<Galley>,
     base: Arc<Galley>,
     base_offset: f32,
-    effects: Vec<EffectPiece>,
+    effects: [Option<EffectPiece>; 2],
     effect_width: f32,
     note: Option<Arc<Galley>>,
 }
@@ -142,11 +139,9 @@ struct FileColumns {
 }
 
 // Three-column row: 16 px icon, flexible path, right-aligned effect; the sub-line starts in the
-// path column like upstream's `grid-column: 2 / -1`. A 12 px right inset keeps the floating
-// scrollbar off the effect digits.
+// path column like upstream. SheetLayout already reserves the floating scrollbar gutter.
 const FILE_ICON_WIDTH: f32 = 16.0;
 const FILE_COLUMN_GAP: f32 = 8.0;
-const FILE_SCROLLBAR_ROOM: f32 = 12.0;
 const FILE_LINE_HEIGHT: f32 = 20.0;
 const FILE_NOTE_LINE_HEIGHT: f32 = 16.0;
 const FILE_ROW_TOP_PAD: f32 = 5.0;
@@ -208,19 +203,19 @@ fn effect_pieces(
     language: Language,
     dimmed: bool,
     palette: Palette,
-) -> (Vec<EffectPiece>, f32) {
+) -> ([Option<EffectPiece>; 2], f32) {
     let font = FontId::new(12.0, fonts::regular());
     let mono = FontId::new(12.0, fonts::named(fonts::MONO));
     let text_color = |color: Color32| if dimmed { palette.muted } else { color };
     if file.status == 'A' {
         let galley = widgets::line(ctx, t(language, "Delete", "删除"), font, text_color(palette.red));
         let width = galley.size().x;
-        return (vec![EffectPiece { galley, offset: 0.0 }], width);
+        return ([Some(EffectPiece { galley, offset: 0.0 }), None], width);
     }
     if file.status == 'D' {
         let galley = widgets::line(ctx, t(language, "Restore", "还原"), font, text_color(palette.ok));
         let width = galley.size().x;
-        return (vec![EffectPiece { galley, offset: 0.0 }], width);
+        return ([Some(EffectPiece { galley, offset: 0.0 }), None], width);
     }
     if file.binary {
         let galley = widgets::line(
@@ -230,7 +225,7 @@ fn effect_pieces(
             if dimmed { palette.muted } else { palette.soft },
         );
         let width = galley.size().x;
-        return (vec![EffectPiece { galley, offset: 0.0 }], width);
+        return ([Some(EffectPiece { galley, offset: 0.0 }), None], width);
     }
     let added = widgets::line(ctx, &format!("+{}", file.added), mono.clone(), text_color(palette.ok));
     let removed = widgets::line(
@@ -244,21 +239,80 @@ fn effect_pieces(
     let added_width = added.size().x;
     let width = added_width + FILE_COLUMN_GAP + removed_slot;
     (
-        vec![
-            EffectPiece {
+        [
+            Some(EffectPiece {
                 galley: added,
                 offset: 0.0,
-            },
-            EffectPiece {
+            }),
+            Some(EffectPiece {
                 galley: removed,
                 offset: added_width + FILE_COLUMN_GAP,
-            },
+            }),
         ],
         width,
     )
 }
 
-fn paint_file_row(ui: &Ui, row: Rect, row_part: &FileRowPart, restore_files: bool, palette: Palette, id: Id) {
+const PLAIN_HEIGHT: f32 = FILE_ROW_TOP_PAD + FILE_LINE_HEIGHT + FILE_ROW_BOTTOM_PAD;
+const ANNOTATED_HEIGHT: f32 = PLAIN_HEIGHT + FILE_NOTE_LINE_HEIGHT;
+
+impl RewindState {
+    fn file_top(&self, index: usize) -> f32 {
+        index as f32 * PLAIN_HEIGHT + index.min(self.annotated) as f32 * FILE_NOTE_LINE_HEIGHT
+    }
+
+    fn file_at(&self, offset: f32) -> usize {
+        let split = self.file_top(self.annotated);
+        if offset < split {
+            (offset / ANNOTATED_HEIGHT) as usize
+        } else {
+            self.annotated + ((offset - split) / PLAIN_HEIGHT) as usize
+        }
+        .min(self.files.len())
+    }
+
+    fn row(&self, ctx: &Context, index: usize, width: f32, language: Language, palette: Palette) -> FileRowPart<'_> {
+        let file = &self.files[index];
+        let (effects, effect_width) = effect_pieces(ctx, file, language, !self.restore_files, palette);
+        let cols = file_columns(
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(width, FILE_LINE_HEIGHT)),
+            effect_width,
+        );
+        let paths = layout_path(
+            ctx,
+            &file.path,
+            FontId::new(12.0, fonts::regular()),
+            palette.muted,
+            if self.restore_files { palette.ink } else { palette.muted },
+            cols.path.width(),
+        );
+        let note = (index < self.annotated && self.restore_files).then(|| {
+            let (label, color) = if index < self.conflicts {
+                (t(language, "Overwrites your changes", "将覆盖你的更改"), palette.red)
+            } else {
+                (t(language, "Keeps your changes", "保留你的更改"), palette.muted)
+            };
+            widgets::truncated_line(
+                ctx,
+                label,
+                FontId::new(11.5, fonts::regular()),
+                color,
+                (cols.effect.right() - cols.path.left()).max(1.0),
+            )
+        });
+        FileRowPart {
+            path: &file.path,
+            dir: paths.dir,
+            base: paths.base,
+            base_offset: paths.base_offset,
+            effects,
+            effect_width,
+            note,
+        }
+    }
+}
+
+fn paint_file_row(ui: &Ui, row: Rect, row_part: FileRowPart<'_>, restore_files: bool, palette: Palette, id: Id) {
     let band = Rect::from_min_size(
         Pos2::new(row.left(), row.top() + FILE_ROW_TOP_PAD),
         Vec2::new(row.width(), FILE_LINE_HEIGHT),
@@ -266,18 +320,13 @@ fn paint_file_row(ui: &Ui, row: Rect, row_part: &FileRowPart, restore_files: boo
     let cols = file_columns(band, row_part.effect_width);
     let path_painter = ui.painter().with_clip_rect(cols.path.intersect(ui.clip_rect()));
     if !row_part.dir.text().is_empty() {
-        widgets::paint_galley_text_band_centered(
-            &path_painter,
-            cols.path.left(),
-            band.center().y,
-            row_part.dir.clone(),
-        );
+        widgets::paint_galley_text_band_centered(&path_painter, cols.path.left(), band.center().y, row_part.dir);
     }
     widgets::paint_galley_text_band_centered(
         &path_painter,
         cols.path.left() + row_part.base_offset,
         band.center().y,
-        row_part.base.clone(),
+        row_part.base,
     );
 
     // A small document outline with a folded corner in the icon column.
@@ -304,32 +353,32 @@ fn paint_file_row(ui: &Ui, row: Rect, row_part: &FileRowPart, restore_files: boo
     ));
 
     let effect_painter = ui.painter().with_clip_rect(cols.effect.intersect(ui.clip_rect()));
-    for (index, piece) in row_part.effects.iter().enumerate() {
+    let mut effects = row_part.effects.into_iter().flatten().peekable();
+    while let Some(piece) = effects.next() {
         // Right-align each piece inside its slot; slots start at effect.left() and tile effect_width.
-        let slot_end = row_part
-            .effects
-            .get(index + 1)
+        let slot_end = effects
+            .peek()
             .map(|next| next.offset - FILE_COLUMN_GAP)
             .unwrap_or(row_part.effect_width);
         let slot_width = (slot_end - piece.offset).max(piece.galley.size().x);
         let draw_x = cols.effect.left() + piece.offset + (slot_width - piece.galley.size().x).max(0.0);
-        widgets::paint_galley_text_band_centered(&effect_painter, draw_x, band.center().y, piece.galley.clone());
+        widgets::paint_galley_text_band_centered(&effect_painter, draw_x, band.center().y, piece.galley);
     }
 
-    if let Some(note) = &row_part.note {
+    if let Some(note) = row_part.note {
         let note_y = band.bottom() + FILE_NOTE_LINE_HEIGHT * 0.5;
         let note_clip = Rect::from_min_max(Pos2::new(cols.path.left(), band.bottom()), row.max);
         let note_painter = ui.painter().with_clip_rect(note_clip.intersect(ui.clip_rect()));
-        widgets::paint_galley_text_band_centered(&note_painter, cols.path.left(), note_y, note.clone());
+        widgets::paint_galley_text_band_centered(&note_painter, cols.path.left(), note_y, note);
     }
 
     ui.interact(row, id, Sense::hover())
-        .on_hover_text(&row_part.path)
-        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, restore_files, &row_part.path));
+        .on_hover_text(row_part.path)
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, restore_files, row_part.path));
 }
 
 fn contents(ctx: &Context, state: &RewindState, language: Language, palette: Palette, width: f32) -> Vec<Part> {
-    let mut parts = Vec::new();
+    let mut parts = Vec::with_capacity(7);
     let add = |parts: &mut Vec<Part>, text: &str, size: f32, color: Color32, heading: bool, toggle: bool| {
         let text = widgets::layout_text(
             ctx,
@@ -347,16 +396,11 @@ fn contents(ctx: &Context, state: &RewindState, language: Language, palette: Pal
             Some(size * 1.5),
         );
         let height = text.size().y.max(if toggle { 34.0 } else { 0.0 }) + 8.0;
-        parts.push(Part {
-            text,
-            toggle,
-            height,
-            file: None,
-        });
+        parts.push(Part { text, toggle, height });
     };
     add(
         &mut parts,
-        t(language, "Confirm undo", "确认撤销"),
+        t(language, "Confirm rewind", "确认回退"),
         15.5,
         palette.ink,
         true,
@@ -414,86 +458,21 @@ fn contents(ctx: &Context, state: &RewindState, language: Language, palette: Pal
     if !state.files.is_empty() {
         let count = state.files.len();
         let label = match language {
-            Language::English => format!("{count} file(s) changed by this turn"),
+            Language::English => format!(
+                "{count} {} changed by this turn",
+                if count == 1 { "file" } else { "files" }
+            ),
             Language::Chinese => format!("此轮更改了 {count} 个文件"),
         };
         add(&mut parts, &label, 11.5, palette.muted, false, false);
-        let dimmed = !state.restore_files;
-        let base_color = if state.restore_files {
-            palette.ink
-        } else {
-            palette.muted
-        };
-        let path_font = FontId::new(12.0, fonts::regular());
-        let row_width = (width - FILE_SCROLLBAR_ROOM).max(1.0);
-        for file in state.files.iter().take(7) {
-            let (effects, effect_width) = effect_pieces(ctx, file, language, dimmed, palette);
-            let band_width = row_width.max(1.0);
-            let cols = file_columns(
-                Rect::from_min_size(Pos2::ZERO, Vec2::new(band_width, FILE_LINE_HEIGHT)),
-                effect_width,
-            );
-            let path_width = cols.path.width();
-            let paths = layout_path(
-                ctx,
-                &file.path,
-                path_font.clone(),
-                palette.muted,
-                base_color,
-                path_width,
-            );
-            let note = state.notes.get(&file.path).map(|note_kind| {
-                let (label, color) = match note_kind {
-                    FileNote::Kept => (t(language, "Keeps your changes", "保留你的更改"), palette.muted),
-                    FileNote::Conflict => (
-                        t(language, "Overwrites your changes", "将覆盖你的更改"),
-                        if state.restore_files {
-                            palette.red
-                        } else {
-                            palette.muted
-                        },
-                    ),
-                };
-                widgets::truncated_line(
-                    ctx,
-                    label,
-                    FontId::new(11.5, fonts::regular()),
-                    color,
-                    cols.path.width() + cols.effect.width() + FILE_COLUMN_GAP,
-                )
-            });
-            let height = FILE_ROW_TOP_PAD
-                + FILE_LINE_HEIGHT
-                + if note.is_some() { FILE_NOTE_LINE_HEIGHT } else { 0.0 }
-                + FILE_ROW_BOTTOM_PAD;
-            parts.push(Part {
-                text: paths.base.clone(),
-                toggle: false,
-                height,
-                file: Some(FileRowPart {
-                    path: file.path.clone(),
-                    dir: paths.dir,
-                    base: paths.base,
-                    base_offset: paths.base_offset,
-                    effects,
-                    effect_width,
-                    note,
-                }),
-            });
-        }
-        let more = count.saturating_sub(7);
-        if more > 0 {
-            let label = match language {
-                Language::English => format!("… and {more} more"),
-                Language::Chinese => format!("…另有 {more} 个文件"),
-            };
-            add(&mut parts, &label, 11.5, palette.faint, false, false);
-        }
     }
     if state.restore_files && state.conflicts > 0 {
         let count = state.conflicts;
         let warning = match language {
-            Language::English => format!("{count} conflicting hand edit(s): Confirm overwrites them."),
+            Language::English => format!(
+                "Confirming will overwrite your edits in {count} {}.",
+                if count == 1 { "file" } else { "files" }
+            ),
             Language::Chinese => format!("有 {count} 处手动编辑冲突：确认将覆盖这些更改。"),
         };
         add(&mut parts, &warning, 12.0, palette.amber, false, false);
@@ -532,17 +511,16 @@ fn draw_state(
 ) -> Outcome {
     let identity = Id::unique(("rewind", state.session_id.as_str(), state.message.user_index));
     let parts = contents(ctx, state, language, palette, SheetLayout::text_width(screen, 560.0));
-    let height = parts.iter().map(|part| part.height).sum::<f32>();
+    let height = parts.iter().map(|part| part.height).sum::<f32>() + state.file_top(state.files.len());
     let cancel_label = t(language, "Cancel", "取消");
     let confirm_label = if state.restore_files && state.conflicts > 0 {
-        t(language, "Revert anyway", "仍然还原")
+        t(language, "Rewind anyway", "仍然回退")
     } else {
-        t(language, "Rewind", "撤回")
+        t(language, "Rewind", "回退")
     };
     let labels = [cancel_label, confirm_label];
     let blocked = state.restore_files && (state.preview.is_some() || state.error.is_some());
-    let labels = &labels[..if blocked { 1 } else { 2 }];
-    let layout = SheetLayout::new(ctx, screen, 560.0, height, labels);
+    let layout = SheetLayout::new(ctx, screen, 560.0, height, Some(labels));
     let mut outcome = Outcome::default();
     egui::Area::new(identity.with("area"))
         .fade_in(false)
@@ -554,20 +532,14 @@ fn draw_state(
         .show(ctx, |ui| {
             // Area remembers its previous size. Establish this frame's viewport before any
             // painting, including when a long error arrives or the window is resized.
-            ui.set_min_size(screen.size());
-            ui.set_clip_rect(screen);
-            ui.multiply_opacity(motion::appear(ctx, identity.with("enter")));
+            let (backdrop, pop) = begin_sheet(ui, screen, identity);
             let painter = ui.painter().clone();
-            // Every sheet dims the page by the same amount: the shared backdrop, not a private
-            // 120-alpha scrim.
-            let backdrop = sheet_backdrop(ui, screen, "rewind");
-            let pop = SheetPop::begin(ui, "rewind-area");
             widgets::elevated_panel(&painter, layout.panel, 14.0, palette.dark, palette.raised);
             painter.rect_stroke(layout.panel, 14.0, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
-            let _ = ui.interact(layout.panel, identity.with("panel"), Sense::click());
+            let _ = ui.interact(layout.panel, identity.with("panel"), Sense::CLICK);
             sheet_content(ui, layout.body, identity.with("body"), height, |ui, origin| {
                 let mut y = origin.y;
-                for (part_index, part) in parts.iter().enumerate() {
+                for part in parts {
                     if part.toggle {
                         let rect = Rect::from_min_size(
                             Pos2::new(origin.x, y),
@@ -606,34 +578,44 @@ fn draw_state(
                         // the whole label up and off the dot; `midline` is top-of-ink to baseline.
                         ui.painter().galley(
                             widgets::midline_centered_top(&part.text, rect.left() + 24.0, rect.center().y),
-                            part.text.clone(),
+                            part.text,
                             Color32::PLACEHOLDER,
                         );
-                    } else if let Some(file) = &part.file {
-                        let row = Rect::from_min_size(
-                            Pos2::new(origin.x, y),
-                            Vec2::new((layout.text_width - FILE_SCROLLBAR_ROOM).max(1.0), part.height),
-                        );
+                    } else {
+                        ui.painter()
+                            .galley(Pos2::new(origin.x, y), part.text, Color32::PLACEHOLDER);
+                    }
+                    y += part.height;
+                }
+                let clip = ui.clip_rect();
+                let first = state.file_at(clip.top() - y);
+                let last = state
+                    .file_at(clip.bottom() - y)
+                    .saturating_add(1)
+                    .min(state.files.len());
+                for index in first..last {
+                    let row = Rect::from_min_max(
+                        Pos2::new(origin.x, y + state.file_top(index)),
+                        Pos2::new(origin.x + layout.text_width, y + state.file_top(index + 1)),
+                    );
+                    if row.intersects(clip) {
+                        let file = state.row(ctx, index, row.width(), language, palette);
                         paint_file_row(
                             ui,
                             row,
                             file,
                             state.restore_files,
                             palette,
-                            identity.with(("rewind-file", part_index)),
+                            identity.with(("rewind-file", index)),
                         );
-                    } else {
-                        ui.painter()
-                            .galley(Pos2::new(origin.x, y), part.text.clone(), Color32::PLACEHOLDER);
                     }
-                    y += part.height;
                 }
             });
             for (index, label) in labels.iter().copied().enumerate() {
                 let rect = layout.buttons[index];
                 // The same button grammar as every other sheet: the destructive confirm takes the
                 // danger primary weight, so Rewind and Delete match.
-                let clicked = dialog_button_with_id(
+                let clicked = widgets::button_at_enabled(
                     ui,
                     rect,
                     label,
@@ -642,8 +624,9 @@ fn draw_state(
                     } else {
                         widgets::ButtonKind::DangerPrimary
                     },
-                    palette,
                     identity.with(if index == 0 { "cancel" } else { "confirm" }),
+                    palette,
+                    !suppress && (index == 0 || !blocked),
                 );
                 if clicked {
                     if index == 0 {
@@ -677,7 +660,7 @@ fn draw_rewinding(ctx: &Context, screen: Rect, language: Language, palette: Pale
         SheetLayout::text_width(screen, 420.0),
         Some(13.0 * 1.55),
     );
-    let layout = SheetLayout::new(ctx, screen, 420.0, text.size().y, &[]);
+    let layout = SheetLayout::new(ctx, screen, 420.0, text.size().y, None);
     egui::Area::new(id.with("area"))
         .fade_in(false)
         .order(Order::Foreground)
@@ -686,18 +669,11 @@ fn draw_rewinding(ctx: &Context, screen: Rect, language: Language, palette: Pale
         .constrain(false)
         .interactable(true)
         .show(ctx, |ui| {
-            ui.set_min_size(screen.size());
-            ui.set_clip_rect(screen);
-            ui.multiply_opacity(motion::appear(
-                ctx,
-                Id::unique(("overlay-enter", "rewind-in-progress-area")),
-            ));
+            let (_backdrop, pop) = begin_sheet(ui, screen, id);
             let painter = ui.painter().clone();
-            let _backdrop = sheet_backdrop(ui, screen, "rewind-in-progress");
-            let pop = SheetPop::begin(ui, "rewind-in-progress-area");
             widgets::elevated_panel(&painter, layout.panel, 14.0, palette.dark, palette.raised);
             painter.rect_stroke(layout.panel, 14.0, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
-            let _ = ui.interact(layout.panel, id.with("panel"), Sense::click());
+            let _ = ui.interact(layout.panel, id.with("panel"), Sense::CLICK);
             sheet_content(ui, layout.body, id.with("body"), text.size().y, |ui, origin| {
                 ui.painter().galley(origin, text.clone(), Color32::PLACEHOLDER);
             });
@@ -828,10 +804,8 @@ mod tests {
             })
             .collect();
         let mut output = ctx.run_ui(Default::default(), |_| {
-            let parts = contents(&ctx, &state, Language::English, Palette::dark(), 188.0);
-            let files: Vec<_> = parts.iter().filter_map(|part| part.file.as_ref()).collect();
-            assert_eq!(files.len(), 7);
-            for file in files {
+            for index in 0..state.files.len() {
+                let file = state.row(&ctx, index, 188.0, Language::English, Palette::dark());
                 // The base name gives way last: it is whole even though the directory is 24 folders deep.
                 assert_eq!(file.base.text(), "fixture.txt", "base name must not be ellipsized");
                 assert!(!file.base.elided, "a base name that fits is never elided");
@@ -839,10 +813,10 @@ mod tests {
                 assert!(file.dir.elided, "the directory part ellipsizes");
                 assert!(file.dir.size().x <= file.base_offset + 0.01);
                 assert_eq!(file.effects.len(), 2);
-                assert_eq!(file.effects[0].galley.text(), "+7");
-                assert_eq!(file.effects[1].galley.text(), "−2");
+                assert_eq!(file.effects[0].as_ref().unwrap().galley.text(), "+7");
+                assert_eq!(file.effects[1].as_ref().unwrap().galley.text(), "−2");
                 // Geometry: icon, path, effect tile the row with gaps and no overlap.
-                let band = Rect::from_min_size(Pos2::ZERO, Vec2::new(188.0 - FILE_SCROLLBAR_ROOM, FILE_LINE_HEIGHT));
+                let band = Rect::from_min_size(Pos2::ZERO, Vec2::new(188.0, FILE_LINE_HEIGHT));
                 let cols = file_columns(band, file.effect_width);
                 assert_eq!(cols.icon.width(), FILE_ICON_WIDTH);
                 assert!((cols.path.left() - cols.icon.right() - FILE_COLUMN_GAP).abs() < 0.01);
@@ -850,7 +824,21 @@ mod tests {
                 assert!(cols.effect.right() <= band.right() + 0.01);
                 assert!(file.base_offset + file.base.size().x <= cols.path.width() + 0.5);
             }
-            assert!(parts.last().unwrap().text.text().contains("13 more"));
+            state.annotated = 9;
+            state.conflicts = 8;
+            for index in 0..state.files.len() {
+                assert_eq!(state.file_at(state.file_top(index)), index);
+                assert_eq!(state.file_at(state.file_top(index + 1) - 0.5), index);
+                let file = state.row(&ctx, index, 350.0, Language::English, Palette::dark());
+                let expected = match index {
+                    0..8 => Some("Overwrites your changes"),
+                    8 => Some("Keeps your changes"),
+                    _ => None,
+                };
+                assert_eq!(file.note.as_ref().map(|g| g.text()), expected);
+            }
+            assert_eq!(state.file_at(-40.0), 0);
+            assert_eq!(state.file_at(10_000.0), state.files.len());
         });
         output.textures_delta.clear();
     }
@@ -888,8 +876,8 @@ mod tests {
                 binary: false,
             },
         ];
-        state.notes.insert(state.files[0].path.clone(), FileNote::Kept);
-        state.notes.insert(state.files[1].path.clone(), FileNote::Conflict);
+        state.files.swap(0, 1);
+        state.annotated = 2;
         state.conflicts = 1;
         state.restore_files = true;
 
@@ -950,7 +938,7 @@ mod tests {
             .iter()
             .find(|(_, _, s)| s == "Overwrites your changes")
             .expect("conflict note painted");
-        assert!(conflict_note.0.y > kept_note.0.y, "rows stack without overlapping");
+        assert!(conflict_note.0.y < kept_note.0.y, "rows stack without overlapping");
 
         // Effects sit at the right and align to a common right edge inside the scrollbar gutter.
         assert!(
@@ -971,8 +959,8 @@ mod tests {
             (deleted_right - restore_right).abs() < 0.5,
             "{deleted_right} vs {restore_right}"
         );
-        let layout = SheetLayout::new(&ctx, screen, 560.0, 100.0, &["Cancel"]);
-        let expected_row_right = layout.body.left() + layout.text_width - FILE_SCROLLBAR_ROOM;
+        let layout = SheetLayout::new(&ctx, screen, 560.0, 100.0, Some(["Cancel", "Rewind"]));
+        let expected_row_right = layout.body.left() + layout.text_width;
         assert!(
             (deleted_right - expected_row_right).abs() < 1.5,
             "effect column ends before the scrollbar room: {deleted_right} vs expected {expected_row_right}"
@@ -1003,7 +991,7 @@ mod tests {
                     let cancel = ctx.read_response(identity.with("cancel")).unwrap();
                     assert!(screen.contains_rect(cancel.rect), "{screen:?} {:?}", cancel.rect);
                     assert_eq!(cancel.rect, cancel.interact_rect);
-                    assert!(ctx.read_response(identity.with("confirm")).is_none());
+                    assert!(!ctx.read_response(identity.with("confirm")).unwrap().enabled());
                 },
             );
             output.textures_delta.clear();
@@ -1133,21 +1121,27 @@ mod tests {
         let identity = Id::unique(("rewind", state.session_id.as_str(), state.message.user_index));
         assert!(!state.restore_files && state.preview.is_none());
         let check = |state: &mut RewindState, loading: bool| {
-            for _ in 0..2 {
+            // Assert inside the pass that registered the buttons, not between passes
+            // where read_response can still see the initial disabled Area sizing pass.
+            for pass in 0..2 {
                 ctx.run_ui(
                     egui::RawInput {
                         screen_rect: Some(screen),
                         ..Default::default()
                     },
                     |_| {
-                        draw_state(&ctx, screen, state, Language::English, Palette::dark(), false);
+                        let outcome = draw_state(&ctx, screen, state, Language::English, Palette::dark(), false);
+                        assert!(!outcome.confirm);
+                        if pass > 0 {
+                            for action in ["restore", "cancel"] {
+                                assert!(ctx.read_response(identity.with(action)).unwrap().enabled());
+                            }
+                            assert_eq!(ctx.read_response(identity.with("confirm")).unwrap().enabled(), !loading);
+                        }
                     },
                 )
                 .drop_without_applying_deltas();
             }
-            assert!(ctx.read_response(identity.with("restore")).is_some());
-            assert!(ctx.read_response(identity.with("cancel")).is_some());
-            assert_eq!(ctx.read_response(identity.with("confirm")).is_none(), loading);
             let parts = contents(&ctx, state, Language::English, Palette::dark(), 400.0);
             assert_eq!(
                 parts.iter().any(|p| p.text.text().contains("Checking the files")),

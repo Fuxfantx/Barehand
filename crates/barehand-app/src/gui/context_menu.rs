@@ -10,7 +10,7 @@
 use barehand_ui::fonts;
 use barehand_ui::icons::IconCache;
 use barehand_ui::theme::{self, Palette};
-use barehand_ui::widgets::{self, line, paint_galley_midline_centered, truncated_line, wash};
+use barehand_ui::widgets::{self, line, paint_label, truncated_line, wash};
 use egui::{Context, CursorIcon, FontId, Id, Key, Modifiers, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 use super::conversation::{BranchRequest, WorkKey};
@@ -20,6 +20,17 @@ const ROW_HEIGHT: f32 = 32.0;
 const PANEL_RADIUS: f32 = theme::MENU_RADIUS as f32;
 const ITEM_INSET: f32 = theme::MENU_INSET;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditAction {
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    PasteGo,
+    SelectAll,
+}
+
 /// An action chosen from a context menu. The shell interprets these because most need
 /// conversation state that would otherwise be cloned into every menu.
 #[derive(Clone, Debug)]
@@ -27,6 +38,7 @@ pub enum ContextAction {
     CopySelectedOr(String),
     Copy(String),
     RenameCurrent,
+    Address(Id, EditAction),
     ComposerUndo,
     ComposerRedo,
     ComposerCut,
@@ -278,7 +290,7 @@ impl MenuLabel<'_> {
                 (rect.width() * 0.45).min(right - left - 48.0),
             );
             right -= shortcut.size().x;
-            paint_galley_midline_centered(painter, right, rect.center().y, shortcut);
+            paint_label(painter, right, rect.center().y, shortcut);
             right -= 12.0;
         }
         widgets::paint_weighted_label(
@@ -639,22 +651,23 @@ mod tests {
                     );
                     let mut words = Vec::new();
                     let mut centers = Vec::new();
+                    let atlas = ctx.fonts(|fonts| fonts.image());
                     for shape in &output.shapes {
                         if let egui::Shape::Text(text) = &shape.shape
                             && text.galley.job.text != "Context"
                         {
                             words.push(barehand_ui::widgets::ink_bounds(&text.galley).translate(text.pos.to_vec2()));
-                            centers.push(text.pos.y + barehand_ui::widgets::midline_center(&text.galley));
+                            centers.push(crate::test_support::text_body(text, &atlas, 1.0).center().y);
                         }
                     }
+                    output.textures_delta.clear();
                     if words.len() == 2 {
                         words.sort_by(|a, b| a.left().total_cmp(&b.left()));
                         assert!(words[0].right() + 8.0 <= words[1].left(), "{words:?}");
-                        assert!((centers[0] - centers[1]).abs() < 0.1, "{centers:?}");
+                        assert!((centers[0] - centers[1]).abs() <= 1.0, "{centers:?}");
                         assert!(screen.contains_rect(menu.panel));
                         checked = true;
                     }
-                    output.textures_delta.clear();
                 }
                 assert!(checked, "menu text was not painted");
             }
@@ -756,6 +769,7 @@ mod tests {
                         Vec2::new(menu.panel.width() - 10.0, ROW_HEIGHT),
                     );
                     let mut images = Vec::new();
+                    let atlas = ctx.fonts(|fonts| fonts.image());
                     let mut text_centers = Vec::new();
                     for shape in &output.shapes {
                         let bounds = shape.shape.visual_bounding_rect();
@@ -765,7 +779,7 @@ mod tests {
                         {
                             images.push(bounds);
                         } else if let egui::Shape::Text(text) = &shape.shape {
-                            text_centers.push(text.pos.y + barehand_ui::widgets::midline_center(&text.galley));
+                            text_centers.push(crate::test_support::text_body(text, &atlas, 1.0).center().y);
                         }
                     }
                     assert_eq!(images.len(), 2, "{images:?}");
@@ -776,7 +790,7 @@ mod tests {
                     assert!(!text_centers.is_empty());
                     for center in text_centers {
                         assert!(
-                            (center - row.center().y).abs() < 0.1,
+                            (center - row.center().y).abs() <= 0.51,
                             "label midline {center} does not match the icon row axis {}",
                             row.center().y
                         );

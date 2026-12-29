@@ -37,21 +37,21 @@ pub(crate) fn renewed_token(
     challenge: &str,
     options: &LoginOptions,
 ) -> Result<Option<String>, oauth::OAuthError> {
-    let url = spec.url.as_deref().unwrap_or_default().trim();
-    let auto = auto_signin(challenge);
+    let login = auto_signin(challenge).then(|| LoginOptions {
+        header: Some(challenge.to_owned()),
+        ..options.clone()
+    });
     #[cfg(test)]
     if let Some(sender) = TEST_SENDER.lock().ok().and_then(|guard| guard.clone()) {
-        // A test sink means the test thread itself plays the browser by visiting the link it
-        // receives. Never also launch the person's real browser through ShellExecuteW.
-        let mut options = options.clone();
-        options.open_browser = false;
-        return oauth::renew_with_options(name, url, spec, stale, challenge, auto, options, &mut |text| {
+        let login = login.map(|options| LoginOptions {
+            open_browser: false,
+            ..options
+        });
+        return oauth::renew(name, spec, stale, login, &mut |text| {
             let _ = sender.send(text.to_owned());
         });
     }
-    oauth::renew_with_options(name, url, spec, stale, challenge, auto, options.clone(), &mut |text| {
-        eprintln!("{text}");
-    })
+    oauth::renew(name, spec, stale, login, &mut |text| eprintln!("{text}"))
 }
 
 /// Where a test collects the link instead of stderr: a sender it set for the calls it drives.

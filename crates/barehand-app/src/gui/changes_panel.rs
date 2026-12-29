@@ -12,12 +12,13 @@ use std::sync::OnceLock;
 use std::sync::mpsc::TryRecvError;
 
 use barehand_core::config::Language;
-use barehand_snapshot::{Entry, Layout, Patch, Policy, Store, patch, preview, restore};
+use barehand_snapshot::restore::Counts;
+use barehand_snapshot::{Entry, Layout, Patch, Policy, SnapshotId, Store, patch, preview, restore};
 use barehand_ui::fonts;
 use barehand_ui::icons::IconCache;
 use barehand_ui::motion;
 use barehand_ui::theme::Palette;
-use barehand_ui::widgets::{self, ButtonKind, SegFit, SegMetrics, SegOption, fold_body, layout_text, paint_galley};
+use barehand_ui::widgets::{self, ButtonKind, fold_body, layout_text, paint_galley, small_button};
 use egui::{Color32, Context, CursorIcon, FontId, Id, Pos2, Rect, Sense, Ui, Vec2};
 
 use super::workbench_header;
@@ -62,14 +63,15 @@ fn open_store(layout: Layout, workdir: &Path) -> Result<Store, String> {
     Ok(store)
 }
 
-/// What the worker read: the checkpoint list, and the selected turn's patch when one is selected.
-struct Readout {
-    entries: Vec<Entry>,
-    selected: Option<u32>,
-    patch: Option<Patch>,
-    /// The selected patch split into per-file sections, in the same order as `patch.files`.
-    diffs: Vec<FileDiff>,
-    error: Option<String>,
+enum Readout {
+    ListOnly(Vec<Entry>),
+    Full {
+        entries: Vec<Entry>,
+        selected: Option<u32>,
+        patch: Option<Patch>,
+        diffs: Vec<FileDiff>,
+        error: Option<String>,
+    },
 }
 
 fn patch_fingerprint(patch: &str) -> (usize, u64) {
@@ -81,20 +83,11 @@ fn patch_fingerprint(patch: &str) -> (usize, u64) {
     (patch.len(), hash)
 }
 
-/// What a background preview answers: the summary plus the turn and policy it was computed for, so an
-/// answer that was superseded while it ran (the person changed the policy or picked another turn)
-/// can never be shown as the current plan.
-struct PreviewOutcome {
-    turn: u32,
-    policy: Policy,
-    result: Result<String, String>,
-}
-
-/// A preview running off the UI thread. Dropping it cancels its worker and ignores a late answer.
-struct PendingPreview {
-    turn: u32,
-    policy: Policy,
-    worker: background::Worker<PreviewOutcome>,
+/// Owned by the selected patch. Changing that patch or dismissing the dialog
+/// drops the receiver, so a late result cannot arm a different confirmation.
+enum Undo {
+    Preparing(background::Worker<Result<usize, String>>),
+    Ready { conflicts: usize },
 }
 
 /// A receipt points back to the pre-write snapshot. It is only valid while the
@@ -140,7 +133,8 @@ impl FileAction {
 
 pub(crate) struct ChangesState {
     session: Option<PathBuf>,
-    pub(crate) needs_refresh: bool,
+    watch: background::FileWatch,
+    needs_refresh: bool,
     entries: Vec<Entry>,
     selected: Option<u32>,
     patch: Option<Patch>,
@@ -161,13 +155,8 @@ pub(crate) struct ChangesState {
     /// without retaining the patch and parsed diffs while the drawer is closed.
     released_patch: Option<(Option<u32>, usize, u64)>,
     error: Option<String>,
-    policy: Policy,
-    confirm: Option<u32>,
-    /// The confirmation only displays a summary; the worker revalidates the checkpoint on apply.
-    plan: Option<String>,
-    /// The preview currently being computed for `confirm`; `None` once its plan (or error) landed.
-    preview: Option<PendingPreview>,
-    result: Option<String>,
+    undo: Option<Undo>,
+    result: Option<Counts>,
     /// Indices into `patch.files` whose per-file diff is expanded. Every file starts collapsed.
     expanded: HashSet<usize>,
     auto_confirm: bool,
@@ -185,13 +174,8 @@ pub(crate) struct ChangesState {
     /// longest ago instead of whichever key the map happens to yield first.
     saved_recoveries_order: std::collections::VecDeque<(PathBuf, PathBuf)>,
     file_job: Option<PendingRestore>,
-    /// Last undo presentation painted (loading or plan summary), kept for the duration of the
-    /// confirmation fold so closing frames never measure an empty shell.
-    undo_retained: Option<(Language, String)>,
-    /// Eased crossfade between the loading line (0) and the plan summary (1).
-    undo_plan_mix: f32,
     /// Last action result line, kept while its fold closes.
-    result_retained: Option<String>,
+    result_retained: Option<(Counts, Language, String)>,
     /// Last error line, kept while its fold closes.
     error_retained: Option<String>,
 }
@@ -222,14 +206,38 @@ struct PendingRestore {
 
 enum Applied {
     File(Option<FileAction>),
-    Turn(String),
+    Turn { turn: u32, counts: Counts },
+}
+
+pub(super) struct RestoreReceipt {
+    pub session: PathBuf,
+    pub result: Result<Option<Counts>, String>,
+}
+
+fn restore_details(counts: Counts, language: Language) -> String {
+    let Counts {
+        restored,
+        merged,
+        removed,
+        conflicts,
+        untouched,
+    } = counts;
+    match language {
+        Language::English => format!(
+            "Restored: {restored} · Merged: {merged} · Removed: {removed} · Conflicts: {conflicts} · Unchanged: {untouched}"
+        ),
+        Language::Chinese => {
+            format!("已还原 {restored} · 已合并 {merged} · 已移除 {removed} · 冲突 {conflicts} · 未更改 {untouched}")
+        }
+    }
 }
 
 impl Default for ChangesState {
     fn default() -> Self {
         Self {
             session: None,
-            needs_refresh: true,
+            watch: background::FileWatch::default(),
+            needs_refresh: false,
             entries: Vec::new(),
             selected: None,
             patch: None,
@@ -240,10 +248,7 @@ impl Default for ChangesState {
             last_ctx: None,
             released_patch: None,
             error: None,
-            policy: Policy::Merge,
-            confirm: None,
-            plan: None,
-            preview: None,
+            undo: None,
             result: None,
             expanded: HashSet::new(),
             auto_confirm: false,
@@ -254,8 +259,6 @@ impl Default for ChangesState {
             saved_recoveries: Default::default(),
             saved_recoveries_order: Default::default(),
             file_job: None,
-            undo_retained: None,
-            undo_plan_mix: 0.0,
             result_retained: None,
             error_retained: None,
         }
@@ -264,7 +267,7 @@ impl Default for ChangesState {
 
 impl ChangesState {
     /// Mark the checkpoint list stale; the next frame reads it on the worker.
-    pub(crate) fn request_refresh(&mut self) {
+    fn request_refresh(&mut self) {
         self.needs_refresh = true;
     }
 
@@ -274,12 +277,7 @@ impl ChangesState {
     pub(crate) fn release_payloads(&mut self) {
         self.auto_confirm = false;
         let slot_had_result = self.slot.pending();
-        let heavy = self.patch.is_some()
-            || !self.diffs.is_empty()
-            || self.leaving.is_some()
-            || self.plan.is_some()
-            || self.confirm.is_some()
-            || self.preview.is_some();
+        let heavy = self.patch.is_some() || !self.diffs.is_empty() || self.leaving.is_some() || self.undo.is_some();
         if !slot_had_result && !heavy {
             return;
         }
@@ -293,12 +291,8 @@ impl ChangesState {
         self.cancel_departure();
         self.table_rect = None;
         self.last_departure_viewport = None;
-        self.plan = None;
-        self.confirm = None;
-        self.preview = None;
+        self.undo = None;
         self.result = None;
-        self.undo_retained = None;
-        self.undo_plan_mix = 0.0;
         self.result_retained = None;
         self.file_action = None;
         self.needs_refresh = true;
@@ -355,7 +349,6 @@ impl ChangesState {
         *self = Self {
             session: session.map(Path::to_owned),
             requested_for: workdir.map(Path::to_owned),
-            policy: self.policy,
             file_job: self.file_job.take(),
             recoveries: recoveries.unwrap_or_default(),
             saved_recoveries: saved,
@@ -383,103 +376,140 @@ impl ChangesState {
         }
     }
 
-    /// Read the manifest and the patch of `selected` (the latest checkpoint when `None`).
-    fn read(session: PathBuf, workdir: PathBuf, selected: Option<u32>) -> Readout {
-        let layout = Layout::for_session(&session, &workdir);
+    pub(super) fn update(&mut self, ctx: &Context, queue: Option<&mut background::Queue>) {
+        let Some(queue) = queue else {
+            self.watch.stop();
+            if self.slot.pending() {
+                self.drop_queued_read();
+            }
+            return;
+        };
+        let (Some(session), Some(workdir)) = (&self.session, &self.requested_for) else {
+            return;
+        };
+        if self.slot.pending() || self.busy() {
+            return;
+        }
+        match self.watch.changed(ctx, session, Layout::INDEX_NAME) {
+            Ok(changed) => self.needs_refresh |= changed,
+            Err(error) => self.error = Some(error.to_string()),
+        }
+        if !std::mem::take(&mut self.needs_refresh) {
+            return;
+        }
+        let (session, workdir) = (session.clone(), workdir.clone());
+        let selected = self.selected;
+        let collapsed = selected.is_none() && !self.entries.is_empty();
+        let cached = self.patch.as_ref().map(|p| (p.from.clone(), p.to.clone()));
+        self.slot.request(queue, move |_| {
+            std::panic::catch_unwind(|| Self::read(&session, &workdir, selected, collapsed, cached))
+                .unwrap_or_else(|_| Err("The checkpoint reader stopped unexpectedly.".to_owned()))
+        });
+    }
+
+    fn read(
+        session: &Path,
+        workdir: &Path,
+        selected: Option<u32>,
+        collapsed: bool,
+        cached: Option<(SnapshotId, SnapshotId)>,
+    ) -> Result<Readout, String> {
+        let layout = Layout::for_session(session, workdir);
         let repo = layout.repo_dir.clone();
-        let outcome = barehand_snapshot::with_repo_io(&repo, || {
-            let mut store = open_store(layout, &workdir)?;
-            let entries = &store.manifest().entries;
-            let turn = selected
-                .filter(|turn| entries.iter().any(|entry| entry.turn == *turn))
-                .or_else(|| entries.last().map(|entry| entry.turn));
-            let (patch, error) = match turn {
-                Some(turn) => load_patch(&store, entries, turn),
+        let mut readout = barehand_snapshot::with_repo_io(&repo, || {
+            let mut store = open_store(layout, workdir)?;
+            let entries = std::mem::take(&mut store.manifest_mut().entries);
+            if collapsed {
+                return Ok::<_, String>(Readout::ListOnly(entries));
+            }
+            let entry = selected
+                .and_then(|t| entries.iter().find(|e| e.turn == t))
+                .or_else(|| entries.last());
+            // Snapshot endpoints are immutable. Appending another turn must not run Git
+            // or invalidate the measured diff and confirmation for the selected turn.
+            if let Some(e) = entry
+                && selected == Some(e.turn)
+                && let Some((from, to)) = cached
+                && e.commit == from
+                && e.end.as_ref() == Some(&to)
+            {
+                return Ok(Readout::ListOnly(entries));
+            }
+            let selected = entry.map(|e| e.turn);
+            let (patch, error) = match entry {
+                Some(e) => load_patch(&store, e),
                 None => (None, None),
             };
-            let entries = std::mem::take(&mut store.manifest_mut().entries);
-            Ok::<_, String>((entries, turn, patch, error))
-        });
-        match outcome {
-            Ok((entries, selected, patch, error)) => Readout {
+            Ok(Readout::Full {
                 entries,
                 selected,
-                // Inline character comparisons are worker work, but need no repository lock.
-                diffs: patch
-                    .as_ref()
-                    .map(|p| changes_diff::parse(&p.patch))
-                    .unwrap_or_default(),
                 patch,
-                error,
-            },
-            Err(error) => Readout {
-                entries: Vec::new(),
-                selected: None,
-                patch: None,
                 diffs: Vec::new(),
-                error: Some(error),
-            },
+                error,
+            })
+        })?;
+        // Character comparisons need no repository lock.
+        if let Readout::Full {
+            patch: Some(patch),
+            diffs,
+            ..
+        } = &mut readout
+        {
+            *diffs = changes_diff::parse(&patch.patch);
         }
+        Ok(readout)
     }
 
-    /// Read the checkpoints on the workbench worker, when this tab has a conversation folder.
-    pub(crate) fn request(&mut self, queue: &mut background::Queue) {
-        let selected = self.selected;
-        let Some(session) = self.session.clone() else {
-            self.clear();
-            return;
-        };
-        let Some(workdir) = self.requested_for.clone() else {
-            self.clear();
-            return;
-        };
-        let land = self.slot.fill();
-        queue.push(Box::new(move || {
-            land(
-                std::panic::catch_unwind(|| Self::read(session, workdir, selected))
-                    .map_err(|_| "The checkpoint reader stopped unexpectedly.".to_owned()),
-            );
-        }));
-    }
-
-    /// Publish the readout the worker stored, if one arrived. Called once per frame first.
     pub(crate) fn collect(&mut self) {
         self.poll_preview();
         match self.slot.take() {
-            Some(Ok(readout)) => {
-                if self.confirm.is_some()
-                    && self.patch.as_ref().map(|p| (&p.from, &p.to)) != readout.patch.as_ref().map(|p| (&p.from, &p.to))
-                {
-                    self.cancel_confirm();
-                }
-                let same_patch = self.selected == readout.selected
-                    && match (&self.patch, &readout.patch) {
+            Some(Ok(Readout::ListOnly(entries))) => self.entries = entries,
+            Some(Ok(Readout::Full {
+                entries,
+                selected,
+                patch,
+                diffs,
+                error,
+            })) => {
+                let same_patch = self.selected == selected
+                    && match (&self.patch, &patch) {
                         (Some(current), Some(incoming)) => current.patch == incoming.patch,
                         (None, Some(incoming)) => self.released_patch.is_some_and(|(turn, len, hash)| {
-                            turn == readout.selected && patch_fingerprint(&incoming.patch) == (len, hash)
+                            turn == selected && patch_fingerprint(&incoming.patch) == (len, hash)
                         }),
                         (None, None) => true,
                         (Some(_), None) => false,
                     };
+                if !same_patch
+                    || self
+                        .patch
+                        .as_ref()
+                        .zip(patch.as_ref())
+                        .is_some_and(|(old, new)| old.from != new.from || old.to != new.to)
+                {
+                    self.undo = None;
+                    self.result = None;
+                    self.result_retained = None;
+                }
                 if !same_patch {
                     // A new file can occupy the old index after a refresh. Do not reveal a different
                     // file or leave a pending destructive action attached to the wrong disclosure.
                     self.expanded.retain(|&index| {
                         let old = self.patch.as_ref().and_then(|p| p.files.get(index));
-                        let new = readout.patch.as_ref().and_then(|p| p.files.get(index));
+                        let new = patch.as_ref().and_then(|p| p.files.get(index));
                         old.zip(new).is_some_and(|(a, b)| a.path == b.path)
                     });
                     self.file_action = None;
                 }
                 if !same_patch || self.patch.is_none() {
                     // Equal refreshes retain the parsed payload and its measured wrap heights.
-                    self.diffs = readout.diffs;
+                    self.diffs = diffs;
                 }
-                self.entries = readout.entries;
-                self.selected = readout.selected;
-                self.patch = readout.patch;
+                self.entries = entries;
+                self.selected = selected;
+                self.patch = patch;
                 self.released_patch = None;
-                self.error = readout.error;
+                self.error = error;
             }
             Some(Err(error)) => {
                 self.clear();
@@ -498,11 +528,8 @@ impl ChangesState {
         self.table_rect = None;
         self.released_patch = None;
         self.expanded.clear();
-        self.confirm = None;
-        self.plan = None;
-        self.preview = None;
-        self.undo_retained = None;
-        self.undo_plan_mix = 0.0;
+        self.undo = None;
+        self.result = None;
         self.result_retained = None;
         self.file_action = None;
     }
@@ -549,9 +576,7 @@ impl ChangesState {
         self.auto_confirm = false;
         self.park_leaving(now);
         self.selected = Some(turn);
-        self.confirm = None;
-        self.plan = None;
-        self.preview = None;
+        self.undo = None;
         self.result = None;
         self.file_action = None;
         // The patch on screen belongs to the turn being left; the heading is painted from the
@@ -566,107 +591,99 @@ impl ChangesState {
     /// The open turn was clicked again: close it, keeping its table as the departure ghost so it
     /// fades and sinks instead of disappearing in the click frame.
     fn collapse(&mut self, now: f64) {
+        // A discarded read may also carry a new checkpoint list.
+        self.needs_refresh |= self.slot.pending();
         self.drop_queued_read();
         self.park_leaving(now);
         self.selected = None;
-        self.confirm = None;
-        self.plan = None;
-        self.preview = None;
+        self.undo = None;
         self.result = None;
         self.expanded.clear();
         self.file_action = None;
     }
 
-    /// Open the confirmation for `turn` immediately and compute its plan on a background worker.
-    /// The panel paints a loading state until [`Self::poll_preview`] takes the answer, so opening
-    /// the confirmation never waits on the snapshot store or a three-way merge.
     fn open_confirm(&mut self, turn: u32, session: &Path, workdir: &Path, ctx: &Context) {
-        // A previous preview (an older policy, or a reopened confirmation) is superseded: dropping
-        // its worker cancels it, and any answer already in flight is discarded.
-        self.preview = None;
-        self.confirm = Some(turn);
-        self.plan = None;
         self.error = None;
-        let policy = self.policy;
-        let session = session.to_path_buf();
-        let workdir = workdir.to_path_buf();
-        let started = background::Worker::spawn(ctx, "barehand-changes-preview", move |_cancel, sender| {
+        self.file_action = None;
+        let session = session.to_owned();
+        let workdir = workdir.to_owned();
+        match background::Worker::read(ctx, "barehand-changes-preview", move |cancel| {
             let layout = Layout::for_session(&session, &workdir);
             let repo = layout.repo_dir.clone();
-            let result = barehand_snapshot::with_repo_io(&repo, || {
+            barehand_snapshot::with_repo_io(&repo, || {
+                // A cancelled request may have waited for another operation on this repo.
+                if cancel.is_cancelled() {
+                    return Err("Undo preview cancelled".into());
+                }
                 let mut store = open_store(layout, &workdir)?;
-                preview(&mut store, turn, policy).map_err(|error| error.to_string())
-            });
-            // The receiver may already be gone (the panel was closed); the outcome is then moot.
-            let _ = sender.send(PreviewOutcome {
-                turn,
-                policy,
-                result: result.map(|plan| plan.summary()),
-            });
-        });
-        match started {
-            Ok(worker) => {
-                self.preview = Some(PendingPreview { turn, policy, worker });
-            }
-            Err(error) => {
-                self.confirm = None;
-                self.plan = None;
-                self.error = Some(format!("The undo preview could not start: {error}"));
-            }
+                let plan = preview(&mut store, turn, Policy::Merge).map_err(|error| error.to_string())?;
+                if matches!(plan, barehand_snapshot::Restore::Blocked { .. }) {
+                    return Err(plan.summary());
+                }
+                Ok(plan.conflicts().len())
+            })
+        }) {
+            Ok(worker) => self.undo = Some(Undo::Preparing(worker)),
+            Err(error) => self.error = Some(error.to_string()),
         }
     }
 
-    /// Take the preview's answer if it landed. A result for a turn or policy that is no longer
-    /// current is dropped; a failure closes the confirmation and reports the error.
     fn poll_preview(&mut self) {
-        let Some(pending) = self.preview.as_mut() else {
+        let Some(Undo::Preparing(worker)) = &self.undo else {
             return;
         };
-        let outcome = match pending.worker.try_recv() {
-            Ok(outcome) => outcome,
-            Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => PreviewOutcome {
-                turn: pending.turn,
-                policy: pending.policy,
-                result: Err("The undo preview stopped unexpectedly.".to_owned()),
+        match worker.try_recv() {
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => self.finish_preview(Err("Undo preview stopped unexpectedly.".into())),
+            Ok(result) => self.finish_preview(result),
+        }
+    }
+
+    fn finish_preview(&mut self, result: Result<usize, String>) {
+        self.undo = match result {
+            Ok(conflicts) => Some(Undo::Ready { conflicts }),
+            Err(error) => {
+                self.error = Some(error);
+                None
+            }
+        };
+    }
+
+    pub(super) fn confirming(&self) -> bool {
+        self.undo.is_some()
+    }
+
+    pub(super) fn undo_prompt(&self, language: Language) -> Option<(String, bool)> {
+        let undo = self.undo.as_ref()?;
+        let desc = t(
+            language,
+            "Keep changes: merge your later edits and mark conflicts. Overwrite: restore the affected files to their state before this turn, discarding later edits.",
+            "“保留更改”会合并你后续的编辑并标记冲突。“覆盖”将受影响的文件恢复到本轮之前，丢弃后续编辑。",
+        );
+        let status = match undo {
+            Undo::Preparing(_) => t(language, "Checking for conflicts…", "正在检查冲突…").to_owned(),
+            Undo::Ready { conflicts } => match language {
+                Language::English => format!("Conflicts found: {conflicts}"),
+                Language::Chinese => format!("发现 {conflicts} 处冲突"),
             },
         };
-        self.preview = None;
-        if self.confirm != Some(outcome.turn) || self.policy != outcome.policy {
-            return;
-        }
-        match outcome.result {
-            Ok(plan) => {
-                self.plan = Some(plan);
-                self.undo_retained = None;
-                self.error = None;
-            }
-            Err(error) => {
-                self.confirm = None;
-                self.plan = None;
-                self.error = Some(error);
-            }
-        }
+        Some((format!("{desc}\n{status}"), matches!(undo, Undo::Ready { .. })))
     }
 
-    /// Close the confirmation and cancel any preview still running for it.
-    fn cancel_confirm(&mut self) {
-        self.preview = None;
-        self.confirm = None;
-        self.plan = None;
-    }
-
-    fn undo(&mut self, ctx: &Context, session: &Path, workdir: &Path) {
-        let (Some(turn), Some(patch)) = (self.confirm, self.patch.as_ref()) else {
+    pub(super) fn resolve_undo(&mut self, ctx: &Context, choice: Option<Policy>) {
+        let (Some(policy), Some(Undo::Ready { .. })) = (choice, self.undo.take()) else {
             return;
         };
-        if self.file_job.is_some() || self.plan.is_none() {
+        let (Some(turn), Some(patch), Some(session), Some(workdir)) = (
+            self.selected,
+            self.patch.as_ref(),
+            self.session.clone(),
+            self.requested_for.clone(),
+        ) else {
             return;
-        }
+        };
         let (from, to) = (patch.from.clone(), patch.to.clone());
-        let policy = self.policy;
-        self.cancel_confirm();
-        self.start_restore(ctx, session, workdir, None, move |session, workdir| {
+        self.start_restore(ctx, &session, &workdir, None, move |session, workdir| {
             let layout = Layout::for_session(session, workdir);
             let repo = layout.repo_dir.clone();
             barehand_snapshot::with_repo_io(&repo, || {
@@ -679,10 +696,8 @@ impl ChangesState {
                     return Err("The checkpoint changed. Review the latest changes and try again.".into());
                 }
                 let result = restore(&mut store, turn, policy).map_err(|error| error.to_string())?;
-                if !result.applied() {
-                    return Err(result.summary());
-                }
-                Ok(Applied::Turn(result.summary()))
+                let counts = result.counts().map_err(|reason| reason.message())?;
+                Ok(Applied::Turn { turn, counts })
             })
         });
     }
@@ -733,7 +748,7 @@ impl ChangesState {
         self.file_job.is_some()
     }
 
-    pub(crate) fn poll_restore(&mut self) -> Option<Result<Option<String>, String>> {
+    pub(super) fn poll_restore(&mut self) -> Option<RestoreReceipt> {
         let job = self.file_job.as_ref()?;
         let outcome = match job.worker.try_recv() {
             Err(TryRecvError::Empty) => return None,
@@ -746,13 +761,13 @@ impl ChangesState {
             self.drop_queued_read();
             self.request_refresh();
         }
-        Some(match outcome {
+        let result = match outcome {
             Err(error) => Err(error),
-            Ok(Applied::Turn(summary)) => {
-                if same {
-                    self.result = Some(summary.clone());
+            Ok(Applied::Turn { turn, counts }) => {
+                if same && self.selected == Some(turn) {
+                    self.result = Some(counts);
                 }
-                Ok(Some(summary))
+                Ok(Some(counts))
             }
             Ok(Applied::File(receipt)) => {
                 if same {
@@ -779,14 +794,15 @@ impl ChangesState {
                 }
                 Ok(None)
             }
+        };
+        Some(RestoreReceipt {
+            session: job.session,
+            result,
         })
     }
 }
 
-fn load_patch(store: &Store, entries: &[Entry], turn: u32) -> (Option<Patch>, Option<String>) {
-    let Some(entry) = entries.iter().find(|entry| entry.turn == turn) else {
-        return (None, Some(format!("Turn {turn} has no checkpoint.")));
-    };
+fn load_patch(store: &Store, entry: &Entry) -> (Option<Patch>, Option<String>) {
     let Some(end) = &entry.end else {
         return (None, Some("This turn has no end checkpoint yet.".to_owned()));
     };
@@ -814,95 +830,6 @@ fn status_line(ui: &mut Ui, width: f32, text: &str, color: Color32) {
         Pos2::new(row.left() + CHANGES_LIST_INSET, row.top()),
         galley,
     );
-}
-
-fn label_width(ui: &Ui, text: &str, size: f32) -> f32 {
-    ui.painter()
-        .layout_no_wrap(text.to_owned(), FontId::new(size, fonts::regular()), Color32::WHITE)
-        .size()
-        .x
-}
-
-fn small_button(ui: &mut Ui, label: &str, primary: bool, danger: bool, palette: Palette) -> bool {
-    let width = (label_width(ui, label, 12.0) + 20.0).min(ui.max_rect().width());
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
-    let kind = match (primary, danger) {
-        (true, true) => ButtonKind::DangerPrimary,
-        (true, false) => ButtonKind::Primary,
-        (false, true) => ButtonKind::Danger,
-        (false, false) => ButtonKind::Secondary,
-    };
-    widgets::paint_button_label(
-        ui,
-        rect,
-        &response,
-        label,
-        FontId::new(12.0, fonts::regular()),
-        kind,
-        palette,
-    );
-    let clicked = response.clicked();
-    response.on_hover_cursor(CursorIcon::PointingHand);
-    clicked
-}
-
-fn policy_controls(ui: &mut Ui, width: f32, policy: Policy, palette: Palette, language: Language) -> (bool, Policy) {
-    let mut undo = false;
-    let mut next = policy;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.add_space(18.0);
-        ui.scope(|ui| {
-            ui.set_width(width);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                if small_button(ui, t(language, "Undo these", "撤销这些"), true, false, palette) {
-                    undo = true;
-                }
-                if let Some(choice) = policy_segment(ui, policy, palette, language) {
-                    next = choice;
-                }
-            });
-        });
-    });
-    (undo, next)
-}
-
-/// The undo policy as the shared segmented pill: its inner plate slides between "Keep my later
-/// edits" and "Overwrite" on the row clock instead of one button changing its kind in a frame.
-/// A pill narrower than the row hugs its right edge (the Settings grammar); on a narrow row it
-/// wraps under "Undo these" and stretches across the row, so both labels stay readable.
-fn policy_segment(ui: &mut Ui, policy: Policy, palette: Palette, language: Language) -> Option<Policy> {
-    let metrics = SegMetrics {
-        padding_x: 10.0,
-        ..SegMetrics::compact()
-    };
-    let labels = [
-        t(language, "Keep my later edits", "保留我后来的修改"),
-        t(language, "Overwrite", "覆盖"),
-    ];
-    let options = labels.map(|label| SegOption { label, glyph: None });
-    let natural = widgets::seg_width(ui, &options, metrics);
-    // The pill spans the content width when it does not fit beside the Undo button, and otherwise
-    // keeps its measured width, right-aligned to the row edge.
-    let available = ui.available_width().max(0.0);
-    let pill_width = natural.min(available);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(pill_width.max(1.0), 28.0), Sense::hover());
-    let selected = usize::from(policy == Policy::Force);
-    let clicked = widgets::paint_segmented(
-        ui,
-        rect,
-        widgets::SegControl {
-            options: &options,
-            selected,
-            metrics,
-            id: "changes-undo-policy",
-        },
-        palette,
-        None,
-        SegFit::Natural,
-    )?;
-    Some(if clicked == 0 { Policy::Merge } else { Policy::Force })
 }
 
 fn checkpoint_labels(ui: &Ui, rect: Rect, title: &str, turn: &str, palette: Palette) {
@@ -1098,9 +1025,6 @@ pub(crate) fn draw(
     state.last_ctx = Some(ui.ctx().clone());
     let now = ui.input(|input| input.time);
     state.expire_leaving(now);
-    // A preview may have landed since `collect` ran (or the caller drew without collecting): take
-    // it before deciding what the confirmation shows this frame.
-    state.poll_preview();
     if state.auto_confirm && !state.needs_refresh && !state.slot.pending() && !state.busy() {
         state.auto_confirm = false;
         if let (Some(session), Some(workdir)) = (session, workdir)
@@ -1137,19 +1061,14 @@ pub(crate) fn draw(
     } else {
         t(language, "Changes · checkpoints", "改动 · 检查点")
     };
-    let head = workbench_header::Header {
+    workbench_header::Header {
         site: "changes",
         title: title_text,
         leading_icon: None,
         subtitle: None,
-        text_action: None,
-        icon: "refresh",
-        tooltip: t(language, "Refresh checkpoints", "刷新检查点"),
+        action: None,
     }
     .draw(ui, icons, palette);
-    if head.icon.clicked() {
-        state.request_refresh();
-    }
     // The restoring line eases in and out of the layout on the slide clock instead of pushing the
     // list down in one frame. The closed target is registered every frame so a restore opens from
     // zero rather than jumping open.
@@ -1239,7 +1158,6 @@ pub(crate) fn draw(
                 );
                 return;
             }
-            let mut choose_undo: Option<u32> = None;
             let mut choose_select: Option<u32> = None;
             let mut collapse = false;
             for (index, outer) in changes_diff::visible_rows(ui, state.entries.len(), 34.0) {
@@ -1301,7 +1219,7 @@ pub(crate) fn draw(
                     // Borrow only during the table pass; actions below may mutate the rest of the state.
                     let Some(patch) = &state.patch else { return };
                     ui.multiply_opacity(opacity);
-                    if opacity <= 0.0 || ghost_leaving {
+                    if opacity <= 0.0 || ghost_leaving || state.busy() {
                         // An invisible incoming table under the ghost never answers a pointer.
                         ui.disable();
                     }
@@ -1330,7 +1248,7 @@ pub(crate) fn draw(
                                 }
                                 // Destructive actions live inside the expanded file, never on top of
                                 // its counts, disclosure or click target. Keep confirmation beside it.
-                                if state.confirm.is_none() && matches!(file.status, 'A' | 'D' | 'M') {
+                                if matches!(file.status, 'A' | 'D' | 'M') {
                                     ui.push_id(("file-action", index), |ui| {
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 0.0;
@@ -1352,8 +1270,7 @@ pub(crate) fn draw(
                                                     if small_button(
                                                         ui,
                                                         t(language, "Put it back", "找回改动"),
-                                                        false,
-                                                        false,
+                                                        ButtonKind::Secondary,
                                                         palette,
                                                     ) {
                                                         execute = Some(receipt.clone());
@@ -1408,104 +1325,17 @@ pub(crate) fn draw(
                     }
                     // The layout's own item spacing already adds 4 px after the last row.
                     ui.add_space((CHANGES_ACTIONS_GAP - ui.spacing().item_spacing.y).max(0.0));
-                    let (undo, policy) = policy_controls(ui, width, state.policy, palette, language);
-                    if policy != state.policy {
-                        state.policy = policy;
-                        if state.confirm.is_some() {
-                            state.open_confirm(selected, session, workdir, ui.ctx());
-                        }
-                    }
+                    let undo = ui
+                        .horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.add_space(CHANGES_LIST_INSET);
+                            small_button(ui, t(language, "Undo these", "撤销这些"), ButtonKind::Primary, palette)
+                        })
+                        .inner;
                     if let Some(action) = execute {
                         state.start_file_action(ui.ctx(), action, session, workdir);
-                    } else if undo && state.file_job.is_none() {
-                        state.file_action = None;
+                    } else if undo && !state.busy() {
                         state.open_confirm(selected, session, workdir, ui.ctx());
-                    }
-                    let preview_running = state.confirm == Some(selected) && state.preview.is_some();
-                    let has_plan = state.confirm == Some(selected) && state.plan.is_some();
-                    // The confirmation block is one region that eases open when "Undo these" starts the
-                    // preview and closes when the plan is accepted, the policy changes or Cancel is
-                    // pressed. Its two states — the loading line and the plan summary with its Undo
-                    // button — crossfade on one shared `motion::fraction` clock (the slide clock), and
-                    // the last rendered body is retained for the fold's closing frames so Cancel never
-                    // overwrites `fold_body`'s stored height with an empty shell's residual height.
-                    let confirm_open = preview_running || has_plan;
-                    if confirm_open {
-                        if preview_running {
-                            state.undo_retained = None;
-                        } else if let Some(summary) = &state.plan
-                            && state.undo_retained.as_ref().is_none_or(|(lang, _)| *lang != language)
-                        {
-                            let prefix = t(language, "Plan: ", "计划：");
-                            state.undo_retained = Some((language, format!("{prefix}{summary}")));
-                        }
-                        state.undo_plan_mix =
-                            motion::fraction(ui.ctx(), Id::unique("changes-undo-plan-mix"), f32::from(has_plan));
-                    }
-                    let plan_mix = state.undo_plan_mix;
-                    let mut cancel_plan = false;
-                    fold_body(
-                        ui,
-                        Id::unique("changes-undo-confirm"),
-                        confirm_open,
-                        full_width,
-                        0.0,
-                        true,
-                        |ui| {
-                            ui.add_space(10.0);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 0.0;
-                                ui.add_space(18.0);
-                                ui.vertical(|ui| {
-                                    ui.set_max_width(width);
-                                    if let Some((_, summary)) = &state.undo_retained {
-                                        let loading_alpha = (1.0 - plan_mix).max(0.0);
-                                        if loading_alpha > 0.0 {
-                                            // Outgoing loading body overlaps the incoming plan at the
-                                            // exact cursor origin. It is paint-only while it fades.
-                                            let origin = ui.cursor().min;
-                                            let mut overlay = ui.new_child(
-                                                egui::UiBuilder::new()
-                                                    .id_salt("changes-undo-loading-overlay")
-                                                    .max_rect(Rect::from_min_size(origin, Vec2::new(width, 120.0)))
-                                                    .layout(egui::Layout::top_down(egui::Align::Min)),
-                                            );
-                                            overlay.set_clip_rect(ui.clip_rect());
-                                            overlay.multiply_opacity(loading_alpha);
-                                            overlay.disable();
-                                            let _ = draw_undo_body(&mut overlay, width, None, palette, language);
-                                        }
-                                        let scope = ui.scope(|ui| {
-                                            ui.multiply_opacity(plan_mix);
-                                            if !confirm_open || plan_mix <= 0.0 {
-                                                ui.disable();
-                                            }
-                                            draw_undo_body(ui, width, Some(summary), palette, language)
-                                        });
-                                        if confirm_open {
-                                            cancel_plan |= scope.inner.cancel;
-                                            if scope.inner.undo {
-                                                choose_undo = Some(selected);
-                                            }
-                                        }
-                                    } else {
-                                        // Loading presentation (also retained while Cancel closes it).
-                                        let scope = ui.scope(|ui| {
-                                            if !confirm_open {
-                                                ui.disable();
-                                            }
-                                            draw_undo_body(ui, width, None, palette, language)
-                                        });
-                                        if confirm_open {
-                                            cancel_plan |= scope.inner.cancel;
-                                        }
-                                    }
-                                });
-                            });
-                        },
-                    );
-                    if cancel_plan {
-                        state.cancel_confirm();
                     }
                 });
                 // Opacity-only entrance: hit rectangles and painted positions stay identical.
@@ -1513,8 +1343,13 @@ pub(crate) fn draw(
             }
             // The action's result line eases in and out on the slide clock, keeping its last text while
             // closing so starting another action does not cut it off in one frame.
-            if state.result.is_some() && state.result != state.result_retained {
-                state.result_retained.clone_from(&state.result);
+            if let Some(counts) = state.result
+                && state
+                    .result_retained
+                    .as_ref()
+                    .is_none_or(|(old, lang, _)| (*old, *lang) != (counts, language))
+            {
+                state.result_retained = Some((counts, language, restore_details(counts, language)));
             }
             fold_body(
                 ui,
@@ -1524,17 +1359,18 @@ pub(crate) fn draw(
                 0.0,
                 true,
                 |ui| {
-                    if let Some(result) = &state.result_retained {
+                    if let Some((counts, _, text)) = &state.result_retained {
                         ui.add_space(10.0);
-                        status_line(ui, width, result, palette.muted);
+                        let color = if counts.conflicts == 0 {
+                            palette.muted
+                        } else {
+                            palette.amber
+                        };
+                        status_line(ui, width, text, color);
                     }
                 },
             );
             paint_changes_departure(ui, state, departure_key, stage, palette, language, width);
-            if let Some(turn) = choose_undo {
-                state.confirm = Some(turn);
-                state.undo(ui.ctx(), session, workdir);
-            }
         },
     );
 }
@@ -1583,7 +1419,7 @@ fn file_confirmation(
             && action.from == patch.from
             && action.expected == patch.to
     });
-    if !confirming && small_button(ui, label, false, true, palette) {
+    if !confirming && small_button(ui, label, ButtonKind::Danger, palette) {
         *pending = Some(FileAction {
             turn: Some(turn),
             from: patch.from.clone(),
@@ -1608,10 +1444,10 @@ fn file_confirmation(
             ui.label(warning);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                if small_button(ui, label, true, true, palette) && confirming {
+                if small_button(ui, label, ButtonKind::DangerPrimary, palette) && confirming {
                     execute = pending.take();
                 }
-                if small_button(ui, t(language, "Cancel", "取消"), false, false, palette) && confirming {
+                if small_button(ui, t(language, "Cancel", "取消"), ButtonKind::Secondary, palette) && confirming {
                     *pending = None;
                 }
             });
@@ -1623,52 +1459,6 @@ fn file_confirmation(
 /// The departure cache key of a checkpoint table, keyed by the turn that left.
 fn turn_departure_key(turn: Option<u32>) -> Id {
     Id::unique(("changes-table-departure", turn.unwrap_or(u32::MAX)))
-}
-
-#[derive(Default)]
-struct UndoClicks {
-    cancel: bool,
-    undo: bool,
-}
-
-/// One inner body of the undo confirmation: `summary: None` paints the loading line and its
-/// Cancel row; `Some(text)` paints the plan summary with `Undo` and `Cancel`. Both share the same
-/// line and button geometry so crossfading them at a shared origin never jitters the layout.
-fn draw_undo_body(ui: &mut Ui, width: f32, summary: Option<&str>, palette: Palette, language: Language) -> UndoClicks {
-    let mut clicks = UndoClicks::default();
-    let text = summary.unwrap_or_else(|| {
-        t(
-            language,
-            "Preparing undo — checking what would change…",
-            "正在准备撤销 — 正在检查会改动哪些文件…",
-        )
-    });
-    let color = if summary.is_some() { palette.soft } else { palette.muted };
-    let galley = layout_text(
-        ui.ctx(),
-        text,
-        FontId::new(12.0, fonts::regular()),
-        color,
-        width,
-        Some(18.0),
-    );
-    let size = galley.size();
-    paint_galley(&ui.painter().clone(), ui.cursor().min, galley);
-    ui.allocate_space(size);
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        if summary.is_some() {
-            if small_button(ui, t(language, "Undo", "撤销"), true, false, palette) {
-                clicks.undo = true;
-            }
-            ui.add_space(8.0);
-        }
-        if small_button(ui, t(language, "Cancel", "取消"), false, false, palette) {
-            clicks.cancel = true;
-        }
-    });
-    clicks
 }
 
 /// Replay the table of the turn that was left: the first frame paints it in place and captures it
@@ -1848,7 +1638,6 @@ fn paint_changes_table(ui: &mut Ui, leaving: &LeavingTurn, width: f32, palette: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use barehand_snapshot::Restore;
 
     #[test]
     fn the_changes_head_title_matches_the_context_head_metrics() {
@@ -1875,7 +1664,15 @@ mod tests {
         let mut context = crate::gui::context_view::ContextState::default();
         let mut context_output = ctx.run_ui(egui::RawInput::default(), |ui| {
             ui.set_width(420.0);
-            crate::gui::context_view::draw(ui, &mut icons, &mut context, None, None, palette, language);
+            crate::gui::context_view::draw(
+                ui,
+                &mut icons,
+                &mut context,
+                None,
+                crate::gui::context_view::TrimMode::Idle,
+                palette,
+                language,
+            );
         });
         changes_output.textures_delta.clear();
         context_output.textures_delta.clear();
@@ -1910,8 +1707,8 @@ mod tests {
             })
             .expect("Changes title");
         let axis = workbench_header::TOP_INSET + workbench_header::ROW_HEIGHT * 0.5;
-        let ink = widgets::ink_bounds(&shape.galley).translate(shape.pos.to_vec2());
-        assert!((ink.center().y - axis).abs() < 0.1);
+        let ink = crate::test_support::text_body(shape, &ctx.fonts(|f| f.image()), 1.0);
+        assert!((ink.center().y - axis).abs() <= 0.51);
         assert!(ink.top() >= workbench_header::TOP_INSET, "title ink top {}", ink.top());
         assert!(
             ink.bottom() <= workbench_header::TOP_INSET + workbench_header::ROW_HEIGHT,
@@ -1964,80 +1761,6 @@ mod tests {
             assert!((axes[0] - axes[1]).abs() < 0.01);
             output.textures_delta.clear();
         }
-    }
-
-    #[test]
-    fn policy_controls_wrap_without_changing_the_policy_on_repaint() {
-        let ctx = egui::Context::default();
-        barehand_ui::fonts::install(&ctx);
-        for width in [120.0, 164.0, 280.0, 500.0] {
-            for language in [Language::English, Language::Chinese] {
-                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                    ui.set_width(width + 36.0);
-                    let left = ui.cursor().left();
-                    let (undo, policy) = policy_controls(ui, width, Policy::Merge, Palette::dark(), language);
-                    assert!(!undo);
-                    assert_eq!(policy, Policy::Merge);
-                    assert!(ui.min_rect().right() <= left + width + 36.0 + 0.01);
-                    if width <= 164.0 {
-                        assert!(ui.min_rect().height() >= 56.0);
-                    }
-                });
-                output.textures_delta.clear();
-            }
-        }
-    }
-
-    #[test]
-    fn the_undo_policy_pill_selects_overwrite_on_a_click() {
-        use egui::Shape;
-
-        let ctx = egui::Context::default();
-        barehand_ui::fonts::install(&ctx);
-        barehand_ui::theme::apply(&ctx, true);
-        barehand_ui::motion::set_enabled(&ctx, false);
-        let mut now = 0.0_f64;
-        let mut frame = |events: Vec<egui::Event>, policy: Policy| {
-            now += 0.02;
-            let mut picked = policy;
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    time: Some(now),
-                    events,
-                    ..Default::default()
-                },
-                |ui| {
-                    ui.set_width(536.0);
-                    let (_undo, next) = policy_controls(ui, 500.0, policy, Palette::dark(), Language::English);
-                    if next != policy {
-                        picked = next;
-                    }
-                },
-            );
-            output.textures_delta.clear();
-            (output, picked)
-        };
-        let (first, _) = frame(Vec::new(), Policy::Merge);
-        let overwrite = first
-            .shapes
-            .iter()
-            .find_map(|shape| match &shape.shape {
-                Shape::Text(text) if text.galley.text() == "Overwrite" => Some(text.pos + text.galley.size() * 0.5),
-                _ => None,
-            })
-            .expect("the Overwrite segment was painted");
-        // Press and release on the Overwrite segment: the pill reports Policy::Force.
-        let button = |pressed| egui::Event::PointerButton {
-            pos: overwrite,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        frame(vec![egui::Event::PointerMoved(overwrite)], Policy::Merge);
-        let (_, still) = frame(vec![button(true)], Policy::Merge);
-        assert_eq!(still, Policy::Merge, "pressing alone does not change the policy");
-        let (_, picked) = frame(vec![button(false)], Policy::Merge);
-        assert_eq!(picked, Policy::Force, "clicking Overwrite selects the overwrite policy");
     }
 
     #[test]
@@ -2293,7 +2016,7 @@ mod tests {
         let mut state = checkpoint_state(Path::new("session"), Path::new("work"), patch_for_path("old.rs"));
         state.expanded.insert(0);
         let patch = patch_for_path("new.rs");
-        let readout = Readout {
+        let readout = Readout::Full {
             entries: state.entries.clone(),
             selected: state.selected,
             diffs: changes_diff::parse(&patch.patch),
@@ -2335,7 +2058,7 @@ mod tests {
         };
         let mut state = checkpoint_state(Path::new("session"), Path::new("work"), patch);
         state.expanded.insert(0);
-        let readout = Readout {
+        let readout = Readout::Full {
             entries: state.entries.clone(),
             selected: state.selected,
             patch: state.patch.clone(),
@@ -2365,7 +2088,7 @@ mod tests {
     /// folder the panel has already left would be published before the new read is even queued.
     #[test]
     fn a_readout_that_lands_after_the_selection_or_folder_changed_is_dropped() {
-        let readout_of = |state: &ChangesState| Readout {
+        let readout_of = |state: &ChangesState| Readout::Full {
             entries: state.entries.clone(),
             selected: state.selected,
             patch: state.patch.clone(),
@@ -2392,7 +2115,7 @@ mod tests {
 
         let mut state = checkpoint_state(Path::new("session"), Path::new("work"), one_file_patch());
         // An answer for another folder: publishing it would replace the list and the patch.
-        let elsewhere = Readout {
+        let elsewhere = Readout::Full {
             entries: Vec::new(),
             selected: Some(7),
             patch: None,
@@ -2406,15 +2129,53 @@ mod tests {
         assert_eq!(state.selected, None, "the folder that was left must not be published");
         assert!(state.entries.is_empty());
         assert!(state.patch.is_none());
-        assert!(state.needs_refresh);
+        assert!(!state.slot.pending());
     }
 
-    fn empty_plan() -> Restore {
-        Restore::Clean {
-            changes: Vec::new(),
-            backup: None,
-            kept: Vec::new(),
-        }
+    #[test]
+    fn changes_follow_the_index_even_across_hidden_replacements() {
+        let (root, work, session, _, _) = file_revert_fixture();
+        let index = session.join(Layout::INDEX_NAME);
+        let parked = root.join("parked.json");
+        let ctx = egui::Context::default();
+        let mut queue = background::Queue::start(std::sync::Arc::new(|| {})).unwrap();
+        let mut state = ChangesState::default();
+        state.set_context(Some(&session), Some(&work));
+        let mut wait = |state: &mut ChangesState, ready: fn(&ChangesState) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                state.collect();
+                state.update(&ctx, Some(&mut queue));
+                if !state.slot.pending() && ready(state) {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "Changes not updated: {:?}",
+                    state.error
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        wait(&mut state, |s| s.patch.is_some());
+        let patch = state.patch.as_ref().unwrap();
+        let endpoints = Some((patch.from.clone(), patch.to.clone()));
+        assert!(matches!(
+            ChangesState::read(&session, &work, state.selected, false, endpoints),
+            Ok(Readout::ListOnly(_))
+        ));
+        assert!(matches!(
+            ChangesState::read(&session, &work, None, true, None),
+            Ok(Readout::ListOnly(_))
+        ));
+        std::fs::rename(&index, &parked).unwrap();
+        wait(&mut state, |s| s.entries.is_empty());
+        state.update(&ctx, None);
+        std::fs::rename(&parked, &index).unwrap();
+        wait(&mut state, |s| s.patch.is_some());
+        assert_eq!(state.selected, Some(0));
+        state.update(&ctx, None);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     fn one_file_patch() -> Patch {
@@ -2446,163 +2207,57 @@ mod tests {
         }
     }
 
-    /// Queue a stand-in preview whose result the test controls, the way `open_confirm` queues a
-    /// real one. `turn` and `policy` are the request the answer belongs to.
-    fn start_preview(
-        state: &mut ChangesState,
-        ctx: &Context,
-        turn: u32,
-        policy: Policy,
-        result: impl FnOnce() -> Result<Restore, String> + Send + 'static,
-    ) {
-        let worker = background::Worker::spawn(ctx, "test-changes-preview", move |_cancel, sender| {
-            let _ = sender.send(PreviewOutcome {
-                turn,
-                policy,
-                result: result().map(|plan| plan.summary()),
-            });
-        })
-        .unwrap();
-        state.preview = Some(PendingPreview { turn, policy, worker });
-        state.confirm = Some(turn);
-        state.policy = policy;
-        state.plan = None;
-    }
-
     fn settle_preview(state: &mut ChangesState) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while state.preview.is_some() {
-            assert!(std::time::Instant::now() < deadline, "the preview worker timed out");
-            state.poll_preview();
-            std::thread::sleep(std::time::Duration::from_millis(1));
+        if let Some(Undo::Preparing(worker)) = &state.undo {
+            let result = worker.recv_timeout(std::time::Duration::from_secs(5));
+            state.finish_preview(result.expect("Undo preview did not finish in 5s"));
         }
     }
 
     #[test]
-    fn the_undo_confirmation_opens_with_a_loading_state_until_its_plan_is_ready() {
+    fn pending_preview_cannot_apply_or_arm_a_new_selection() {
         let ctx = egui::Context::default();
-        fonts::install(&ctx);
-        // Each phase is checked on one frame at rest; the crossfade itself is covered by its own test.
-        barehand_ui::motion::set_enabled(&ctx, false);
-        let session = Path::new("session");
-        let workdir = Path::new("work");
-        let mut state = checkpoint_state(session, workdir, one_file_patch());
-        let (release, gate) = std::sync::mpsc::channel::<()>();
-        start_preview(&mut state, &ctx, 1, Policy::Merge, move || {
-            gate.recv().unwrap();
-            Ok(empty_plan())
-        });
-        let mut icons = IconCache::default();
-        let mut frame = |state: &mut ChangesState| {
-            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                ui.set_width(520.0);
-                draw(
-                    ui,
-                    state,
-                    Some(session),
-                    Some(workdir),
-                    &mut icons,
-                    Palette::dark(),
-                    Language::English,
-                );
-            });
-            let texts = painted_texts(&output);
-            output.textures_delta.clear();
-            texts
-        };
-
-        // While the worker is blocked the confirmation is already open, shows its loading line,
-        // and offers Cancel but neither a plan nor the Rewind/Undo action.
-        let texts = frame(&mut state);
-        assert!(texts.iter().any(|text| text.contains("Preparing undo")), "{texts:?}");
-        assert!(!texts.iter().any(|text| text == "Undo"), "{texts:?}");
-        assert!(!texts.iter().any(|text| text.starts_with("Plan:")), "{texts:?}");
-        assert_eq!(state.confirm, Some(1));
-        assert!(state.plan.is_none());
-        assert!(state.preview.is_some(), "the preview must still be running");
-
-        release.send(()).unwrap();
-        settle_preview(&mut state);
-        let texts = frame(&mut state);
-        assert!(texts.iter().any(|text| text.starts_with("Plan:")), "{texts:?}");
-        assert!(texts.iter().any(|text| text == "Undo"), "{texts:?}");
-        assert!(!texts.iter().any(|text| text.contains("Preparing undo")), "{texts:?}");
+        for action in 0..4 {
+            let mut state = checkpoint_state(Path::new("session"), Path::new("work"), one_file_patch());
+            let (release, gate) = std::sync::mpsc::channel::<()>();
+            let worker = background::Worker::spawn(&ctx, "test-preview", move |_, sender| {
+                gate.recv().unwrap();
+                let _ = sender.send(Ok(2));
+            })
+            .unwrap();
+            state.undo = Some(Undo::Preparing(worker));
+            assert!(!state.undo_prompt(Language::English).unwrap().1);
+            match action {
+                0 => state.resolve_undo(&ctx, None),
+                1 => state.resolve_undo(&ctx, Some(Policy::Force)),
+                2 => state.release_payloads(),
+                _ => state.collapse(0.0),
+            }
+            release.send(()).unwrap();
+            state.poll_preview();
+            assert!(!state.confirming());
+            assert!(!state.busy());
+        }
     }
 
     #[test]
-    fn preview_answers_for_a_superseded_turn_or_policy_are_discarded() {
+    fn preview_reports_conflicts_or_closes_with_error() {
         let ctx = egui::Context::default();
         let mut state = ChangesState::default();
-
-        // The person switches the policy while the old preview is still running.
-        start_preview(&mut state, &ctx, 1, Policy::Merge, || Ok(empty_plan()));
-        state.policy = Policy::Force;
-        settle_preview(&mut state);
-        assert!(state.plan.is_none(), "a stale policy's plan was shown");
-        assert_eq!(state.confirm, Some(1));
-        assert!(state.error.is_none());
-
-        // The person moves to a different turn before the old answer lands.
-        start_preview(&mut state, &ctx, 1, Policy::Merge, || Ok(empty_plan()));
-        state.confirm = Some(2);
-        settle_preview(&mut state);
-        assert!(state.plan.is_none(), "a stale turn's plan was shown");
-        assert_eq!(state.confirm, Some(2));
-
-        // The current request's answer is applied and the preview is cleared.
-        start_preview(&mut state, &ctx, 2, Policy::Merge, || Ok(empty_plan()));
-        settle_preview(&mut state);
-        assert!(state.plan.is_some());
-        assert_eq!(state.confirm, Some(2));
-        assert!(state.preview.is_none());
-        assert!(state.error.is_none());
-    }
-
-    #[test]
-    fn a_failed_preview_closes_the_confirmation_and_reports_the_error() {
-        let ctx = egui::Context::default();
-        let mut state = ChangesState::default();
-        start_preview(&mut state, &ctx, 1, Policy::Merge, || {
-            Err("the turn has no end checkpoint".to_owned())
-        });
-        settle_preview(&mut state);
-        assert!(state.confirm.is_none());
-        assert!(state.plan.is_none());
-        assert!(state.preview.is_none());
-        assert_eq!(state.error.as_deref(), Some("the turn has no end checkpoint"));
-    }
-
-    #[test]
-    fn cancel_closes_the_confirmation_and_drops_the_running_preview() {
-        let ctx = egui::Context::default();
-        let mut state = ChangesState::default();
-        let (release, gate) = std::sync::mpsc::channel::<()>();
-        start_preview(&mut state, &ctx, 1, Policy::Merge, move || {
-            gate.recv().unwrap();
-            Ok(empty_plan())
-        });
-        state.cancel_confirm();
-        assert!(state.preview.is_none(), "Cancel must drop the worker");
-        assert!(state.confirm.is_none());
-        assert!(state.plan.is_none());
-        // Let the orphaned worker finish; its answer has nowhere to go and must not panic.
-        release.send(()).unwrap();
-    }
-
-    #[test]
-    fn releasing_a_closed_panel_cancels_a_running_preview() {
-        let ctx = egui::Context::default();
-        let mut state = checkpoint_state(Path::new("session"), Path::new("work"), one_file_patch());
-        let (release, gate) = std::sync::mpsc::channel::<()>();
-        start_preview(&mut state, &ctx, 1, Policy::Merge, move || {
-            gate.recv().unwrap();
-            Ok(empty_plan())
-        });
-        state.release_payloads();
-        assert!(state.preview.is_none());
-        assert!(state.confirm.is_none());
-        assert!(state.plan.is_none());
-        release.send(()).unwrap();
+        for result in [Ok(2), Err("no checkpoint".to_owned())] {
+            let worker = background::Worker::spawn(&ctx, "test-preview", move |_, sender| {
+                let _ = sender.send(result);
+            })
+            .unwrap();
+            state.undo = Some(Undo::Preparing(worker));
+            settle_preview(&mut state);
+            if state.error.is_none() {
+                let (prompt, ready) = state.undo_prompt(Language::English).unwrap();
+                assert!(ready && prompt.contains("Conflicts found: 2"));
+            }
+        }
+        assert!(!state.confirming());
+        assert_eq!(state.error.as_deref(), Some("no checkpoint"));
     }
 
     #[test]
@@ -2882,7 +2537,7 @@ mod tests {
         state.request_undo_latest();
         state.needs_refresh = false;
         let land = state.slot.fill();
-        land(Ok(ChangesState::read(session.clone(), work.clone(), state.selected)));
+        land(ChangesState::read(&session, &work, state.selected, false, None));
         state.collect();
         let ctx = egui::Context::default();
         fonts::install(&ctx);
@@ -2902,11 +2557,125 @@ mod tests {
         });
         output.drop_without_applying_deltas();
         settle_preview(&mut state);
-        assert_eq!(state.confirm, Some(0), "{:?}", state.error);
-        assert!(state.plan.is_some());
+        assert!(matches!(state.undo, Some(Undo::Ready { .. })), "{:?}", state.error);
         assert!(state.patch.is_some() && state.table_rect.is_some());
         assert!(state.leaving.is_none());
         assert_eq!(std::fs::read_to_string(work.join("a.txt")).unwrap(), "agent\n");
+        // Change an addition after preview but before confirmation. Merge must
+        // preserve this new revision, undo the other paths, and leave history alone.
+        let files = barehand_core::session::SessionFiles::new(&session);
+        let journal = files.journal();
+        std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        std::fs::write(&journal, b"{\"type\":\"fixture\"}\n").unwrap();
+        let before = std::fs::read(&journal).unwrap();
+        std::fs::write(work.join("added.txt"), b"local added\n").unwrap();
+        state.resolve_undo(&ctx, Some(Policy::Merge));
+        assert!(state.busy());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(result) = state.poll_restore() {
+                assert_eq!(result.session, session);
+                let counts = result.result.unwrap().unwrap();
+                assert_eq!(
+                    counts,
+                    Counts {
+                        restored: 2,
+                        conflicts: 1,
+                        untouched: 1,
+                        ..Counts::default()
+                    }
+                );
+                assert_eq!(state.result, Some(counts));
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(std::fs::read(work.join("added.txt")).unwrap(), b"local added\n");
+        assert_eq!(std::fs::read(work.join("a.txt")).unwrap(), b"original\n");
+        assert_eq!(std::fs::read(work.join("removed.txt")).unwrap(), b"removed\n");
+        assert_eq!(std::fs::read(journal).unwrap(), before);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn file_confirmation_still_dispatches_an_independent_background_restore() {
+        let (root, work, session, _, _) = file_revert_fixture();
+        let mut state = ChangesState::default();
+        state.set_context(Some(&session), Some(&work));
+        let land = state.slot.fill();
+        land(ChangesState::read(&session, &work, Some(0), false, None));
+        state.collect();
+        let patch = state.patch.as_ref().unwrap();
+        let index = patch.files.iter().position(|file| file.path == "a.txt").unwrap();
+        state.expanded.insert(index);
+        state.file_action = Some(FileAction {
+            turn: Some(0),
+            from: patch.from.clone(),
+            expected: patch.to.clone(),
+            path: "a.txt".into(),
+        });
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        motion::set_enabled(&ctx, false);
+        let mut icons = IconCache::default();
+        let mut frame = |events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(520.0);
+                    draw(
+                        ui,
+                        &mut state,
+                        Some(&session),
+                        Some(&work),
+                        &mut icons,
+                        Palette::dark(),
+                        Language::English,
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            output
+        };
+        frame(vec![]);
+        let output = frame(vec![]);
+        assert!(
+            !painted_texts(&output)
+                .iter()
+                .any(|t| t == "Overwrite" || t == "Keep changes")
+        );
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Revert entire file" => Some(t.pos + 0.5 * t.galley.size()),
+                _ => None,
+            })
+            .unwrap();
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(pos), button(true), button(false)]);
+        assert!(state.busy() && !state.confirming());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(result) = state.poll_restore() {
+                assert_eq!(result.session, session);
+                assert_eq!(result.result.unwrap(), None);
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(std::fs::read_to_string(work.join("a.txt")).unwrap(), "original\n");
+        assert!(work.join("added.txt").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -3119,79 +2888,6 @@ mod tests {
     }
 
     #[test]
-    fn the_undo_confirmation_crossfades_from_loading_to_plan_instead_of_swapping() {
-        let ctx = egui::Context::default();
-        fonts::install(&ctx);
-        barehand_ui::motion::set_enabled(&ctx, true);
-        let session = Path::new("session");
-        let workdir = Path::new("work");
-        let mut state = checkpoint_state(session, workdir, one_file_patch());
-        let (release, gate) = std::sync::mpsc::channel::<()>();
-        start_preview(&mut state, &ctx, 1, Policy::Merge, move || {
-            gate.recv().unwrap();
-            Ok(empty_plan())
-        });
-        let mut icons = IconCache::default();
-        let mut now = 0.0_f64;
-        let plan_text = format!("Plan: {}", empty_plan().summary());
-        let mut frame = |state: &mut ChangesState| {
-            now += 0.05;
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    time: Some(now),
-                    ..Default::default()
-                },
-                |ui| {
-                    ui.set_width(520.0);
-                    draw(
-                        ui,
-                        state,
-                        Some(session),
-                        Some(workdir),
-                        &mut icons,
-                        Palette::dark(),
-                        Language::English,
-                    );
-                },
-            );
-            let texts = painted_texts(&output);
-            let loading = text_alpha(&output, "Preparing undo — checking what would change…");
-            let plan = text_alpha(&output, &plan_text);
-            output.textures_delta.clear();
-            (texts, loading, plan)
-        };
-        let mut saw_loading = false;
-        for _ in 0..6 {
-            let (texts, loading, _) = frame(&mut state);
-            if texts.iter().any(|text| text.contains("Preparing undo")) && loading.is_some() {
-                saw_loading = true;
-            }
-        }
-        assert!(saw_loading, "the loading line must be visible while the preview runs");
-        // The plan lands: the block crossfades from the loading line to the plan.
-        release.send(()).unwrap();
-        settle_preview(&mut state);
-        let (_, _, plan) = frame(&mut state);
-        assert!(
-            plan.is_none_or(|alpha| alpha < 255),
-            "the plan fades in instead of appearing at once"
-        );
-        let mut saw_partial = false;
-        let mut settled = None;
-        for _ in 0..10 {
-            let (_, _, plan) = frame(&mut state);
-            if let Some(alpha) = plan {
-                if alpha > 0 && alpha < 255 {
-                    saw_partial = true;
-                }
-                settled = Some(alpha);
-            }
-        }
-        assert!(saw_partial, "the plan must pass through a translucent frame");
-        assert_eq!(settled, Some(255), "the plan settles opaque");
-    }
-
-    #[test]
     fn the_reading_placeholder_folds_away_as_the_checkpoint_list_arrives() {
         let ctx = egui::Context::default();
         barehand_ui::fonts::install(&ctx);
@@ -3208,7 +2904,7 @@ mod tests {
             "turn": 1, "commit": commit, "end": end, "label": "Checkpoint", "time": 1.0
         }))
         .unwrap();
-        let readout = Readout {
+        let readout = Readout::Full {
             entries: vec![entry],
             selected: Some(1),
             patch: Some(patch.clone()),
@@ -3661,105 +3357,6 @@ mod tests {
     }
 
     #[test]
-    fn undo_loading_and_plan_crossfade_and_cancel_keeps_the_retained_height() {
-        let ctx = egui::Context::default();
-        fonts::install(&ctx);
-        barehand_ui::motion::set_enabled(&ctx, true);
-        let session = Path::new("session");
-        let workdir = Path::new("work");
-        let mut state = checkpoint_state(session, workdir, one_file_patch());
-        let (release, gate) = std::sync::mpsc::channel::<()>();
-        start_preview(&mut state, &ctx, 1, Policy::Merge, move || {
-            gate.recv().unwrap();
-            Ok(empty_plan())
-        });
-        let mut icons = IconCache::default();
-        let mut now = 0.0_f64;
-        let plan_text = format!("Plan: {}", empty_plan().summary());
-        let loading_text = "Preparing undo — checking what would change…";
-        let mut frame = |state: &mut ChangesState| {
-            now += 0.03;
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    time: Some(now),
-                    ..Default::default()
-                },
-                |ui| {
-                    ui.set_width(520.0);
-                    draw(
-                        ui,
-                        state,
-                        Some(session),
-                        Some(workdir),
-                        &mut icons,
-                        Palette::dark(),
-                        Language::English,
-                    );
-                },
-            );
-            let loading = text_alpha(&output, loading_text);
-            let plan = text_alpha(&output, &plan_text);
-            output.textures_delta.clear();
-            (loading, plan)
-        };
-        for _ in 0..8 {
-            frame(&mut state);
-        }
-        release.send(()).unwrap();
-        settle_preview(&mut state);
-        let mut saw_both_partial = false;
-        for _ in 0..10 {
-            let (loading, plan) = frame(&mut state);
-            if let (Some(loading), Some(plan)) = (loading, plan)
-                && loading > 0
-                && loading < 255
-                && plan > 0
-                && plan < 255
-            {
-                saw_both_partial = true;
-            }
-        }
-        assert!(
-            saw_both_partial,
-            "loading and plan overlap at partial alphas during the crossfade"
-        );
-
-        for _ in 0..10 {
-            frame(&mut state);
-        }
-        let fold_id = Id::unique("changes-undo-confirm");
-        let height_id = fold_id.with("height");
-        let progress_id = fold_id.with("progress");
-        let full_height = ctx
-            .data(|data| data.get_temp::<f32>(height_id))
-            .expect("fold measured its open height");
-        assert!(
-            full_height > 40.0,
-            "open confirmation has its full body height: {full_height}"
-        );
-
-        state.cancel_confirm();
-        let (_, first_plan_alpha) = frame(&mut state);
-        let stored_after_cancel = ctx
-            .data(|data| data.get_temp::<f32>(height_id))
-            .expect("stored height retained");
-        assert!(
-            (stored_after_cancel - full_height).abs() < 0.5,
-            "Cancel must not overwrite stored height with a residual shell: {full_height} -> {stored_after_cancel}"
-        );
-        assert!(
-            first_plan_alpha.is_some_and(|alpha| alpha > 0),
-            "plan text still painted on first Cancel frame"
-        );
-        assert!(!barehand_ui::motion::fraction_at_rest(&ctx, progress_id, 0.0));
-        for _ in 0..25 {
-            frame(&mut state);
-        }
-        assert!(barehand_ui::motion::fraction_at_rest(&ctx, progress_id, 0.0));
-        assert_eq!(frame(&mut state).1, None, "closed confirmation releases its body");
-    }
-
-    #[test]
     fn changes_error_and_result_lines_ease_out_with_their_last_text() {
         let ctx = egui::Context::default();
         fonts::install(&ctx);
@@ -3768,7 +3365,12 @@ mod tests {
         let workdir = Path::new("work");
         let mut state = checkpoint_state(session, workdir, one_file_patch());
         state.error = Some("header boom".to_owned());
-        state.result = Some("Restored cleanly".to_owned());
+        let counts = Counts {
+            restored: 2,
+            ..Counts::default()
+        };
+        let details = restore_details(counts, Language::English);
+        state.result = Some(counts);
         let mut icons = IconCache::default();
         let mut now = 0.0_f64;
         let mut frame = |state: &mut ChangesState| {
@@ -3806,7 +3408,7 @@ mod tests {
             "error line stays painted while its fold closes: {first_close:?}"
         );
         assert!(
-            first_close.iter().any(|text| text == "Restored cleanly"),
+            first_close.iter().any(|text| text == &details),
             "result line stays painted while its fold closes: {first_close:?}"
         );
         for _ in 0..20 {
@@ -3814,6 +3416,6 @@ mod tests {
         }
         let settled = frame(&mut state);
         assert!(!settled.iter().any(|text| text == "header boom"));
-        assert!(!settled.iter().any(|text| text == "Restored cleanly"));
+        assert!(!settled.iter().any(|text| text == &details));
     }
 }

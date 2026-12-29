@@ -198,7 +198,6 @@ impl InputOptions {
                 ui.label("surrender_focus_on");
                 surrender_focus_on.ui(ui);
                 ui.end_row();
-
             });
     }
 }
@@ -447,24 +446,8 @@ impl InputState {
                         keys_down.remove(key);
                     }
                 }
-                Event::MouseWheel {
-                    time: packet_time,
-                    unit,
-                    delta,
-                    phase,
-                    source,
-                    modifiers,
-                } => {
-                    self.wheel.on_wheel_event(
-                        viewport_rect,
-                        &options,
-                        packet_time.filter(|t| t.is_finite() && *t <= time).unwrap_or(time),
-                        *unit,
-                        *delta,
-                        *phase,
-                        *source,
-                        *modifiers,
-                    );
+                Event::MouseWheel { .. } => {
+                    self.wheel.on_wheel_event(viewport_rect, &options, time, event);
                 }
                 Event::ModifiersChanged(new_modifiers) => {
                     modifiers = *new_modifiers;
@@ -476,6 +459,7 @@ impl InputState {
                     rotation_radians += *radians;
                 }
                 Event::WindowFocused(false) => {
+                    self.wheel.cancel();
                     // Example: pressing `Cmd+S` brings up a save-dialog (e.g. using rfd),
                     // but we get no key-up event for the `S` key (in winit).
                     // This leads to `S` being mistakenly marked as down when we switch back to the app.
@@ -505,6 +489,7 @@ impl InputState {
                 // Ctrl+wheel is a zoom gesture, not a queued scroll. Do not let its pending
                 // low-pass tail leak into the next ordinary scroll after Ctrl is released.
                 self.wheel.unprocessed_wheel_delta = Vec2::ZERO;
+                self.wheel.steps.clear();
             } else {
                 smooth_scroll_delta = self.wheel.smooth_wheel_delta;
             }
@@ -639,6 +624,42 @@ impl InputState {
 
     pub(crate) fn has_wheel_motion(&self) -> bool {
         self.has_vertical_wheel_motion() || self.smooth_scroll_delta.x != 0.0 || self.has_cancelled_path(0, false)
+    }
+
+    /// Consume Y for a custom view with hard limits. Apply direct packets in order:
+    /// dragging out of a limit and back can move the view even if the net delta is zero.
+    /// Return `true` from `apply` when the packet reaches a limit in its direction.
+    pub fn consume_vertical_wheel(&mut self, mut apply: impl FnMut(f32) -> bool) -> bool {
+        let direct = self.scroll_source() == Some(MouseWheelSource::Trackpad);
+        let mut consumed = false;
+        let mut at_limit = false;
+        if direct && !self.wheel.steps.is_empty() {
+            for step in &self.wheel.steps {
+                if step.y != 0.0 {
+                    at_limit = apply(step.y);
+                    consumed = true;
+                }
+            }
+        } else if self.smooth_scroll_delta.y != 0.0 {
+            at_limit = apply(self.smooth_scroll_delta.y);
+            consumed = true;
+        }
+        if consumed {
+            self.consume_wheel(1, false);
+            if at_limit {
+                self.wheel.stop_at_limit(1);
+            }
+        }
+        consumed
+    }
+
+    /// Scroll a clipped region without elastic overscroll. The offset is measured
+    /// from its top. A hovered region keeps ownership even at its limits.
+    pub fn scroll_vertical(&mut self, offset: &mut f32, max: f32) -> bool {
+        self.consume_vertical_wheel(|dy| {
+            *offset = (*offset - dy).clamp(0.0, max);
+            if dy > 0.0 { *offset == 0.0 } else { *offset == max }
+        })
     }
 
     pub(crate) fn consume_wheel(&mut self, axis: usize, both: bool) {
@@ -987,8 +1008,12 @@ impl InputState {
     /// pointer subsequently moved or the entire gesture arrived in one pass.
     pub fn pointer_button_event(&self, button: PointerButton, pressed: bool) -> Option<(Pos2, Modifiers)> {
         self.events.iter().rev().find_map(|event| match event {
-            Event::PointerButton { pos, button: b, pressed: down, modifiers }
-                if *b == button && *down == pressed => Some((*pos, *modifiers)),
+            Event::PointerButton {
+                pos,
+                button: b,
+                pressed: down,
+                modifiers,
+            } if *b == button && *down == pressed => Some((*pos, *modifiers)),
             _ => None,
         })
     }
@@ -1000,8 +1025,14 @@ impl InputState {
         let mut pressed_by_touch = false;
         for event in &self.events {
             match event {
-                Event::Touch { phase, .. } => touch = matches!(phase, crate::TouchPhase::Start | crate::TouchPhase::Move),
-                Event::PointerButton { button: PointerButton::Primary, pressed: true, .. } => pressed_by_touch = touch,
+                Event::Touch { phase, .. } => {
+                    touch = matches!(phase, crate::TouchPhase::Start | crate::TouchPhase::Move)
+                }
+                Event::PointerButton {
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    ..
+                } => pressed_by_touch = touch,
                 _ => {}
             }
         }
@@ -1170,6 +1201,10 @@ pub struct PointerState {
     /// When tapping a touch screen, this will be the location of the touch.
     interact_pos: Option<Pos2>,
 
+    /// Final displacement and launch velocity, sampled before PointerGone
+    /// clears touch history. A cancelled gesture has no release sample.
+    pub(crate) scroll_release: Option<(Vec2, Vec2)>,
+
     /// How much the pointer moved compared to last frame, in points.
     delta: Vec2,
 
@@ -1247,6 +1282,7 @@ impl Default for PointerState {
             time: -f64::INFINITY,
             latest_pos: None,
             interact_pos: None,
+            scroll_release: None,
             delta: Vec2::ZERO,
             motion: None,
             velocity: Vec2::ZERO,
@@ -1278,6 +1314,7 @@ impl PointerState {
 
         self.pointer_events.clear();
 
+        self.scroll_release = None;
         let old_pos = self.latest_pos;
         self.interact_pos = self.latest_pos;
         if self.motion.is_some() {
@@ -1316,6 +1353,7 @@ impl PointerState {
                     self.interact_pos = Some(pos);
 
                     if pressed {
+                        self.scroll_release = None;
                         // Start of a drag: we want to track the velocity for during the drag
                         // and ignore any incoming movement
                         self.pos_history.clear();
@@ -1342,6 +1380,17 @@ impl PointerState {
                             self.has_moved_too_much_for_a_click |= origin.distance(pos) > self.options.max_click_dist;
                         }
                         let clicked = self.could_any_button_be_click();
+                        if !clicked && let Some(old) = old_pos {
+                            let history = self.pos_history.iter();
+                            let points = history.chain(std::iter::once((time, pos)));
+                            let packets = self
+                                .pos_history
+                                .iter()
+                                .zip(points.skip(1))
+                                .map(|((start, a), (end, b))| (start, end, b - a));
+                            let velocity = crate::scroll_kinematics::fling_velocity(time, packets);
+                            self.scroll_release = Some((pos - old, velocity));
+                        }
 
                         let click = if clicked {
                             let count = self.click_count(time, pos, button);
@@ -1367,6 +1416,18 @@ impl PointerState {
                     }
 
                     self.down[button as usize] = pressed; // must be done after the above call to `could_any_button_be_click`
+                }
+                Event::PointerCancelled(button) => {
+                    // Unlike leaving the client area, a cancelled contact ends
+                    // capture, but must never synthesize a click or a throw.
+                    self.down[*button as usize] = false;
+                    self.press_origin = None;
+                    self.press_start_time = None;
+                    self.scroll_release = None;
+                    self.pointer_events.push(PointerEvent::Released {
+                        click: None,
+                        button: *button,
+                    });
                 }
                 Event::PointerGone => {
                     self.latest_pos = None;
@@ -1868,6 +1929,7 @@ impl PointerState {
             time: _,
             latest_pos,
             interact_pos,
+            scroll_release: _,
             delta,
             motion,
             velocity,

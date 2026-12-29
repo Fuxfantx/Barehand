@@ -191,39 +191,6 @@ pub fn read_paste(plain: bool) -> Result<Paste, String> {
     Ok(Paste::Text(read_text_inner().unwrap_or_default()))
 }
 
-/// Snapshot of pasteable clipboard content in one open/close session.
-pub struct ClipboardContent {
-    pub files: Vec<PathBuf>,
-    pub image_png: Option<Vec<u8>>,
-    pub audio_wav: Option<Vec<u8>>,
-    pub text: String,
-}
-
-impl ClipboardContent {
-    pub fn read() -> Self {
-        let Ok(_session) = ClipboardSession::open() else {
-            return Self {
-                files: Vec::new(),
-                image_png: None,
-                audio_wav: None,
-                text: String::new(),
-            };
-        };
-        let files = read_files_inner().unwrap_or_default();
-        let image = read_native_image();
-        let audio_wav = read_audio_wav_inner();
-        let text = read_text_inner().unwrap_or_default();
-        drop(_session);
-        let image_png = image_png(image).ok().flatten();
-        Self {
-            files,
-            image_png,
-            audio_wav,
-            text,
-        }
-    }
-}
-
 struct ClipboardSession;
 
 impl ClipboardSession {

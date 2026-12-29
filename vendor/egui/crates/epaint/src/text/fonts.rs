@@ -3,9 +3,9 @@ use alloc::{collections::BTreeMap, sync::Arc};
 use crate::{
     Color32, ColorImage, TextureAtlas,
     text::{
-        FontDefinitions, FontFamily, FontId, FontInsert, FontPriority, FontProvider, Galley,
-        GlyphBitmap, GlyphRasterizer, GlyphRasterizerRequest, LayoutJob, RasterizedGlyph,
-        TextOptions, VariationCoords,
+        FontDefinitions, FontFamily, FontId, FontInsert, FontPriority, FontProvider, Galley, GlyphBitmap,
+        GlyphRasterizer, GlyphRasterizerRequest, LayoutJob, LayoutSection, RasterizedGlyph, TextFormat, TextOptions,
+        TextWrapping, VariationCoords,
         face_store::{FaceStore, FontFaceKey},
         family::{Family, FamilyKey},
         font_face::{FontFace, GlyphInfo, ShapedGlyph},
@@ -413,14 +413,30 @@ impl FontsView<'_> {
     /// The implementation uses memoization so repeated calls are cheap.
     #[inline]
     pub fn layout_job(&mut self, job: LayoutJob) -> Arc<Galley> {
+        self.layout_cached(job, None)
+    }
+
+    /// Lay out a uniform run without allocating a string and section list on cache hits.
+    pub fn layout_text(
+        &mut self,
+        text: &str,
+        format: TextFormat,
+        wrap: TextWrapping,
+        break_on_newline: bool,
+    ) -> Arc<Galley> {
+        let job = LayoutJob {
+            wrap,
+            break_on_newline,
+            ..Default::default()
+        };
+        self.layout_cached(job, Some((text, LayoutSection::whole(text, format))))
+    }
+
+    fn layout_cached(&mut self, job: LayoutJob, plain: Option<(&str, LayoutSection)>) -> Arc<Galley> {
         *self.used_since_begin_pass = true;
-        let allow_split_paragraphs = true; // Optimization for editing text with many paragraphs.
-        self.galley_cache.layout(
-            self.fonts,
-            self.pixels_per_point,
-            job,
-            allow_split_paragraphs,
-        )
+        self.galley_cache
+            .layout(self.fonts, job, self.pixels_per_point, true, plain)
+            .1
     }
 
     pub fn num_galleys_in_cache(&self) -> usize {

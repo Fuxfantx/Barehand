@@ -598,12 +598,97 @@ struct MathSpan {
     display: bool,
 }
 
-/// Provider summaries use the existing Markdown/inline-chip renderer and bounded parse cache,
-/// but stay quieter than a reply. No new fetching or embedded document surface is introduced.
-pub(super) fn render_summary(ui: &mut Ui, text: &str, width: f32, palette: Palette, id: Id, icons: &mut IconCache) {
-    let mut renderer = Renderer::new(palette, FontChoice::System, 13.0, id, icons);
-    renderer.text_override = Some(palette.muted);
-    renderer.top_blocks(ui, text, width);
+/// One selectable note with a hard line between summaries. Only Strong delimiters
+/// have markup semantics here; code, links, fences and list markers stay literal.
+#[derive(Default)]
+pub(super) struct SummaryText {
+    pub text: String,
+    bold: Vec<std::ops::Range<usize>>,
+}
+
+impl SummaryText {
+    pub fn parse(raw: &str) -> Self {
+        let mut out = Self {
+            text: String::with_capacity(raw.len()),
+            bold: Vec::new(),
+        };
+        for line in raw.lines().map(str::trim).filter(|line| !line.is_empty()) {
+            if !out.text.is_empty() {
+                out.text.push('\n');
+            }
+            if !line.contains("**") && !line.contains("__") {
+                out.text.push_str(line);
+                continue;
+            }
+            let mut last = 0;
+            for (event, span) in Parser::new(line).into_offset_iter() {
+                if !matches!(event, Event::Start(Tag::Strong)) || span.start < last || span.len() < 4 {
+                    continue;
+                }
+                out.text.push_str(&line[last..span.start]);
+                let from = out.text.len();
+                out.text.push_str(&line[span.start + 2..span.end - 2]);
+                out.bold.push(from..out.text.len());
+                last = span.end;
+            }
+            out.text.push_str(&line[last..]);
+        }
+        out
+    }
+
+    fn job(raw: &str, size: f32, color: Color32, line: f32) -> LayoutJob {
+        let mut body = Self::parse(raw);
+        let mut regular = TextFormat::simple(fonts::font_named(size, fonts::READING), color);
+        regular.line_height = Some(line);
+        let strong = TextFormat {
+            font_id: fonts::font_named(size, fonts::BOLD),
+            ..regular.clone()
+        };
+        let mut job = LayoutJob::default();
+        let mut last = 0;
+        for bold in body.bold.drain(..) {
+            if bold.start > last {
+                job.append(&body.text[last..bold.start], 0.0, regular.clone());
+            }
+            job.append(&body.text[bold.clone()], 0.0, strong.clone());
+            last = bold.end;
+        }
+        if last < body.text.len() {
+            job.append(&body.text[last..], 0.0, regular);
+        }
+        job
+    }
+}
+
+#[derive(Default)]
+struct SummaryLayout;
+impl egui::cache::ComputerMut<(&str, u32, Color32, u32), LayoutJob> for SummaryLayout {
+    fn compute(&mut self, (raw, size, color, line): (&str, u32, Color32, u32)) -> LayoutJob {
+        SummaryText::job(raw, f32::from_bits(size), color, f32::from_bits(line))
+    }
+}
+
+pub(super) fn reasoning_galley(ctx: &Context, text: &str, summary: bool, width: f32, color: Color32) -> Arc<Galley> {
+    let size = 13.5;
+    let line = size * 1.55;
+    if !summary || !text.contains(['*', '_', '\n', '\r']) {
+        return widgets::layout_text(
+            ctx,
+            text,
+            fonts::font_named(size, fonts::READING),
+            color,
+            width,
+            Some(line),
+        );
+    }
+    let mut job = ctx.memory_mut(|mem| {
+        mem.caches
+            .cache::<egui::cache::FrameCache<LayoutJob, SummaryLayout>>()
+            .get((text, size.to_bits(), color, line.to_bits()))
+            .clone()
+    });
+    job.wrap.max_width = width;
+    ctx.fonts_mut(|fonts| fonts.layout_job(job))
 }
 
 // Parsing is independent of width, fonts and palette. Streaming replaces a widget's prefix.
@@ -1224,8 +1309,6 @@ pub(crate) enum LinkTarget {
     },
 }
 
-/// A left-click on a rendered link, handed to the app so it can show the Author-style Link menu
-/// instead of opening the destination immediately.
 #[derive(Clone, Debug)]
 pub(crate) struct LinkMenuRequest {
     pub target: LinkTarget,
@@ -1257,7 +1340,7 @@ fn web_link(url: &str) -> Option<&str> {
         return None;
     }
     let host = rest.split(['/', '?', '#']).next()?;
-    (!host.is_empty() && !url.contains(['\0', '\r', '\n'])).then_some(url)
+    (!host.is_empty() && url.len() <= 2048 && !url.chars().any(|c| c.is_control() || c.is_whitespace())).then_some(url)
 }
 
 fn is_local_link_syntax(url: &str) -> bool {
@@ -2211,10 +2294,6 @@ impl<'resources> Renderer<'resources> {
         if response.clicked()
             && let Some(target) = target_at(response.interact_pointer_pos())
         {
-            // A left click asks for the link's action menu, not an immediate external open. The
-            // menu is owned by the app's shared context-menu surface (hover, icons, keyboard and
-            // focus behavior), so hand the destination over instead of duplicating that surface
-            // inside the Markdown renderer.
             ui.ctx().data_mut(|data| {
                 data.insert_temp(
                     link_menu_id(),
@@ -2768,6 +2847,45 @@ mod tests {
     }
 
     #[test]
+    fn summary_and_reasoning_share_typography_without_block_markdown() {
+        let ctx = egui::Context::default();
+        barehand_ui::install(&ctx, false);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx();
+            let color = Color32::LIGHT_GRAY;
+            let raw = "**Checking** A\r\n\r\n **确认** B\n\n\nC";
+            let summary = reasoning_galley(ctx, raw, true, 550.0, color);
+            let plain = reasoning_galley(ctx, "Checking A\n确认 B\nC", false, 550.0, color);
+            assert_eq!(summary.text(), plain.text());
+            assert_eq!(summary.rows.len(), 3);
+            assert_eq!(summary.size().y, plain.size().y);
+            let body = &plain.job.sections[0].format;
+            let bold: Vec<_> = summary
+                .job
+                .sections
+                .iter()
+                .filter_map(|s| {
+                    assert_eq!(s.format.color, body.color);
+                    assert_eq!(s.format.font_id.size, body.font_id.size);
+                    assert_eq!(s.format.line_height, body.line_height);
+                    (s.format.font_id.family != body.font_id.family)
+                        .then(|| &summary.text()[s.byte_range.start.0..s.byte_range.end.0])
+                })
+                .collect();
+            assert_eq!(bold, ["Checking", "确认"]);
+            assert!(Arc::ptr_eq(
+                &plain,
+                &reasoning_galley(ctx, plain.text(), true, 550.0, color)
+            ));
+            assert_eq!(reasoning_galley(ctx, raw, false, 550.0, color).text(), raw);
+            assert!(reasoning_galley(ctx, raw, true, 39.0, color).rows.len() > 3);
+        });
+        output.textures_delta.clear();
+        let raw = r"# A `**code**` and **unfinished";
+        assert_eq!(SummaryText::parse(raw).text, raw);
+    }
+
+    #[test]
     fn plain_shortcut_is_identical_to_the_markdown_parser_and_search_projection() {
         for text in [
             "中文内容。",
@@ -3125,13 +3243,14 @@ mod tests {
     }
 
     #[test]
-    fn tables_split_cells() {
-        let blocks = parse("| a | b |\n| - | - |\n| 1 | 2 |\n");
+    fn tables_keep_data_rows_with_or_without_outer_pipes() {
+        let blocks = parse("| a | b |\n| - | - |\n| 1 | 2 |\n3 | 4\n");
         let Block::Table { header, rows, .. } = &blocks[0] else {
             panic!("expected a table");
         };
         assert_eq!(header.len(), 2);
-        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1][1][0].text, "4");
     }
 
     #[test]
@@ -3196,6 +3315,9 @@ mod tests {
         assert_eq!(web_link("javascript:alert(1)"), None);
         assert_eq!(web_link("README.md"), None);
         assert_eq!(web_link("mailto:someone@example.com"), None);
+        assert_eq!(web_link("https://example.com/a b"), None);
+        assert_eq!(web_link("https://example.com/\u{1b}"), None);
+        assert_eq!(web_link(&format!("https://example.com/{}", "x".repeat(2048))), None);
         assert_eq!(web_link("https:///missing-host"), None);
         assert_eq!(web_link("https://example.com/\0hidden"), None);
         assert_eq!(web_link("HtTpS://例子.测试/文件"), Some("HtTpS://例子.测试/文件"));
@@ -3206,6 +3328,9 @@ mod tests {
         let root = temp_root("local");
         let docs = root.join("docs");
         std::fs::create_dir_all(&docs).expect("docs folder");
+        let (path, explicit) = local_link_target("docs/", &root).unwrap();
+        assert_eq!(path, docs);
+        assert!(!explicit);
         let page = docs.join("My File.md");
         std::fs::write(&page, "# page").expect("page");
         let absolute = page.to_string_lossy().into_owned();
@@ -3539,6 +3664,30 @@ mod tests {
             })
             .drop_without_applying_deltas();
         }
+    }
+
+    #[test]
+    fn punctuation_before_han_can_finish_a_line_but_openers_stay_with_the_text() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let font = FontId::new(14.0, fonts::regular());
+            for mark in [":", ",", ".", ")", "-", "，", "：", "(", "《"] {
+                let prefix = format!("a long_word{mark}");
+                let width = ui
+                    .painter()
+                    .layout_no_wrap(prefix.clone(), font.clone(), Color32::WHITE)
+                    .size()
+                    .x;
+                let text = ui
+                    .painter()
+                    .layout(format!("{prefix}汉字"), font.clone(), Color32::WHITE, width + 0.5);
+                let first: String = text.rows[0].glyphs.iter().map(|glyph| glyph.chr).collect();
+                let expected = if matches!(mark, "(" | "《") { "a " } else { &prefix };
+                assert_eq!(first, expected, "{mark}");
+            }
+        })
+        .drop_without_applying_deltas();
     }
 
     fn mixed_job(width: f32, size: f32) -> LayoutJob {

@@ -7,6 +7,7 @@ use super::{
 use barehand_core::{
     CancelToken,
     config::Language,
+    paths::{entries, retry_file_busy},
     session::{SessionMeta, SessionStore, load_meta},
 };
 use barehand_platform::system::free_space;
@@ -22,6 +23,7 @@ pub(super) struct Storage {
 }
 
 pub(super) enum Change {
+    Restored(Box<barehand_core::session::SessionMeta>),
     Trimmed(barehand_snapshot::TrimReport),
     MoveReady { source: PathBuf, target: PathBuf },
     Project(PathBuf),
@@ -73,12 +75,17 @@ impl Storage {
         if matches!(result, Ok(Change::Trimmed(_))) {
             self.workspaces.clear();
         } else if matches!(result, Ok(Change::Project(_) | Change::Cleaned(_) | Change::Deleted(_))) {
-            self.workspaces.clear();
-            self.trash.clear();
+            self.clear_inventories();
         } else {
             self.invalidate();
         }
         Some(result)
+    }
+
+    /// A successful move or deletion retires IDs in both lists immediately.
+    pub fn clear_inventories(&mut self) {
+        self.workspaces.clear();
+        self.trash.clear();
     }
 
     /// Re-read both inventories; the old rows stay visible until the new ones land.
@@ -118,24 +125,12 @@ impl TrashItem {
     }
 }
 
-fn entries(path: &Path) -> std::io::Result<Option<std::fs::ReadDir>> {
-    match std::fs::read_dir(path) {
-        Ok(entries) => Ok(Some(entries)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-fn trash_dir(store: &SessionStore) -> PathBuf {
-    store.paths().root().join("trash")
-}
-
 pub(super) fn collect_trash(store: &SessionStore, cancel: &CancelToken) -> std::io::Result<Vec<TrashItem>> {
     let mut items = Vec::new();
     if cancel.is_cancelled() {
         return Ok(items);
     }
-    for entry in entries(&trash_dir(store))?.into_iter().flatten() {
+    for entry in entries(&store.paths().trash_dir())? {
         if cancel.is_cancelled() {
             break;
         }
@@ -238,15 +233,19 @@ pub(super) struct WorkspaceItem {
 
 /// Index folders once, then assign each conversation to its folder. Live rows precede Trash
 /// so a single live owner stays openable even when older branches are in Trash.
-fn bind_workspace_owners(store: &SessionStore, items: &mut [WorkspaceItem], cancel: &CancelToken) {
+fn bind_workspace_owners(
+    store: &SessionStore,
+    items: &mut [WorkspaceItem],
+    cancel: &CancelToken,
+) -> std::io::Result<()> {
     if items.is_empty() || cancel.is_cancelled() {
-        return;
+        return Ok(());
     }
     let mut by_path = HashMap::with_capacity(items.len());
     let mut by_name = HashMap::with_capacity(items.len());
     for (i, item) in items.iter().enumerate() {
         if cancel.is_cancelled() {
-            return;
+            return Ok(());
         }
         let canonical = item.path.canonicalize().ok();
         by_name.insert(item.id.to_ascii_lowercase(), (i, canonical.is_some()));
@@ -293,28 +292,19 @@ fn bind_workspace_owners(store: &SessionStore, items: &mut [WorkspaceItem], canc
         });
         item.owners += 1;
     };
-    for meta in store.list_cancellable(cancel) {
-        if cancel.is_cancelled() {
-            return;
-        }
-        bind(meta, false);
-    }
-    let trash = trash_dir(store);
-    for id in store.trashed() {
-        if cancel.is_cancelled() {
-            return;
-        }
-        if let Ok(meta) = load_meta(&trash.join(id)) {
-            bind(meta, true);
-        }
-    }
+    store
+        .visit_metadata(Some(cancel), |meta| bind(meta, false))
+        .map_err(std::io::Error::other)?;
+    store
+        .visit_trash(cancel, |meta| bind(meta, true))
+        .map_err(std::io::Error::other)
 }
 
 pub(super) fn collect_workspaces(store: &SessionStore, cancel: &CancelToken) -> std::io::Result<WorkspaceListing> {
     let root = store.paths().root();
     let workspace_root = root.join("conversations");
     let mut items = Vec::new();
-    for entry in entries(&workspace_root)?.into_iter().flatten() {
+    for entry in entries(&workspace_root)? {
         if cancel.is_cancelled() {
             break;
         }
@@ -345,7 +335,7 @@ pub(super) fn collect_workspaces(store: &SessionStore, cancel: &CancelToken) -> 
             can_promote: false,
         });
     }
-    bind_workspace_owners(store, &mut items, cancel);
+    bind_workspace_owners(store, &mut items, cancel)?;
     items.sort_by_cached_key(|item| {
         (
             item.labels
@@ -384,8 +374,8 @@ pub(super) fn workspace_has_other_owner(
 ) -> std::io::Result<bool> {
     let canonical = workspace.canonicalize().ok();
     let id = workspace.file_name().and_then(|name| name.to_str()).unwrap_or_default();
-    for (root, live) in [(store.paths().sessions_dir(), true), (trash_dir(store), false)] {
-        for entry in entries(&root)?.into_iter().flatten() {
+    for (root, live) in [(store.paths().sessions_dir(), true), (store.paths().trash_dir(), false)] {
+        for entry in entries(&root)? {
             let entry = entry?;
             if !entry.file_type()?.is_dir() {
                 continue;
@@ -418,11 +408,11 @@ pub(super) fn remove_trashed(store: &SessionStore, id: &str) -> std::io::Result<
             "invalid conversation ID",
         ));
     }
-    remove_directory(&trash_dir(store).join(id))
+    remove_directory(&store.paths().trash_dir().join(id))
 }
 
 pub(super) fn remove_directory(path: &Path) -> std::io::Result<()> {
-    match std::fs::remove_dir_all(path) {
+    match retry_file_busy(|| std::fs::remove_dir_all(path)) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         result => result,
     }
@@ -557,6 +547,32 @@ mod tests {
             workspace_inventory_with_limit(&f.0.join("missing"), 100, &CancelToken::new()),
             (0, 0, true)
         );
+    }
+
+    #[test]
+    fn permanent_delete_waits_for_a_reader_and_preserves_shared_workspaces() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let f = Fixture::new();
+        let store = f.store();
+        let meta = store.create("C:/work").unwrap();
+        let id = &meta.id;
+        store.trash(id).unwrap();
+        let folder = store.paths().trash_dir().join(id);
+        let workspace = f.0.join("conversations").join(id);
+        std::fs::create_dir_all(&workspace).unwrap();
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(folder.join("session.json"))
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            drop(reader);
+        });
+        remove_trashed(&store, id).unwrap();
+        release.join().unwrap();
+        assert!(!folder.exists());
+        assert!(workspace.is_dir());
     }
 
     #[test]

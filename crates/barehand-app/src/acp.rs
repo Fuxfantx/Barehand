@@ -20,7 +20,7 @@ use barehand_core::CancelToken;
 use barehand_core::config::{Config, McpServerConfig};
 use barehand_core::models::{ApiStyle, ModelRef, efforts_for_model, fit_effort_choice};
 use barehand_core::paths::Paths;
-use barehand_core::session::{MediaFolder, SessionMeta, SessionStore, title_from_message};
+use barehand_core::session::{MediaFolder, SessionMeta, SessionStore, TitleSource, title_from_message};
 use barehand_core::transcript;
 use barehand_http::{RetryPolicy, Transport, WinHttpTransport};
 use barehand_mcp::{Client, result_text};
@@ -464,7 +464,7 @@ impl Runtime {
             .store
             .create_interactive(cwd, |meta| {
                 meta.title = NEW_SESSION_TITLE.into();
-                meta.title_auto = true;
+                meta.title_source = TitleSource::Fallback;
                 set_session_model(meta, choice, connection, effort);
                 Ok(())
             })
@@ -589,11 +589,7 @@ impl Runtime {
             .sessions
             .get_mut(session_id)
             .ok_or_else(|| (INVALID_PARAMS, format!("unknown session `{session_id}`")))?;
-        let mut meta = self
-            .store
-            .load(session_id)
-            .map_err(|_| (RESOURCE_NOT_FOUND, format!("unknown session `{session_id}`")))?;
-        let new_choice = if config_id == "model" {
+        let (new_choice, effort) = if config_id == "model" {
             let choice = resolve_request_choice(&self.connections, value)?;
             let connection = self
                 .connections
@@ -603,10 +599,7 @@ impl Runtime {
             // explicit effort keeps following its connection/config defaults.
             let offered = efforts_for_model(connection.style, &choice.model.efforts);
             let effort = fit_effort_choice(session.effort.as_deref(), &offered);
-            // Picking a model again takes a fresh snapshot of the connection's settings.
-            meta.connection = None;
-            set_session_model(&mut meta, &choice, connection, effort);
-            Some(choice)
+            (Some((choice, connection)), effort)
         } else {
             let choice = session.choice.as_ref().or(self.choice.as_ref());
             if value != "default"
@@ -621,17 +614,23 @@ impl Runtime {
                     format!("unknown effort `{value}`; choose default or one of the model's levels"),
                 ));
             }
-            meta.effort = (value != "default").then(|| value.to_owned());
-            None
+            (None, (value != "default").then(|| value.to_owned()))
         };
-        // Publish the live choice and notify the client only after the metadata is durable.
+        // Publish and notify only after the metadata is durable.
         self.store
-            .save_meta(&meta)
-            .map_err(|error| (INTERNAL_ERROR, format!("the {config_id} could not be saved: {error}")))?;
-        if let Some(choice) = new_choice {
+            .update_meta(session_id, |meta| {
+                let Some((choice, connection)) = &new_choice else {
+                    return meta.set_effort(&effort);
+                };
+                meta.connection = None;
+                set_session_model(meta, choice, connection, effort.clone());
+                true
+            })
+            .map_err(|error| session_edit_error(session_id, config_id, error))?;
+        if let Some((choice, _)) = new_choice {
             session.choice = Some(choice);
         }
-        session.effort = meta.effort;
+        session.effort = effort;
         let options = self.config_options_for(session_id);
         update(
             &self.link.writer,
@@ -703,7 +702,8 @@ impl Runtime {
                 || meta.effort != effort
                 || snapshot.is_none_or(|snapshot| !snapshot.matches(&connection.id, connection.service.id))
         });
-        let update_title = meta.is_some_and(|meta| meta.title == NEW_SESSION_TITLE);
+        let update_title =
+            meta.is_some_and(|meta| meta.title_source == TitleSource::Fallback && meta.title == NEW_SESSION_TITLE);
         let (cache_keepalive_s, cache_keepalive_max) = connection.cache_keepalive(&self.config);
         let mut turn = TurnConfig::base(
             session.transcript.clone(),
@@ -720,6 +720,7 @@ impl Runtime {
         turn.api_key = connection.api_key.clone();
         turn.effort = effort;
         turn.extra_body = extra_body;
+        turn.supports_websockets = connection.websockets(style, &turn.base_url);
         turn.max_output_tokens = choice.model.max_output;
         turn.prompt_cache_key = Some(prompt_cache_key(&session.id));
         if let Err(error) = connection.authenticate(&mut turn, &cancel) {
@@ -813,21 +814,18 @@ impl Runtime {
             call_denied(&hook_permissions).then(|| "Permission denied by the ACP client.".to_owned())
         }));
 
-        // Setup can take time. Only re-read before a write, so a rename or pin in the window
-        // during setup is not overwritten by the old metadata used to select the wire settings.
         let user_images = self.store_prompt_images(session, &images);
         if update_model || update_title {
-            let saved = self.store.load(session_id).and_then(|mut meta| {
+            let saved = self.store.update_meta(session_id, |meta| {
                 if update_model {
-                    set_session_model(&mut meta, choice, connection, turn.effort.clone());
+                    set_session_model(meta, choice, connection, turn.effort.clone());
                 }
-                if update_title && meta.title == NEW_SESSION_TITLE {
+                if update_title && meta.title_source == TitleSource::Fallback && meta.title == NEW_SESSION_TITLE {
                     meta.title = title_from_message(if text.trim().is_empty() { "Image" } else { &text });
-                    meta.title_auto = false;
-                } else if !update_model {
-                    return Ok(());
+                    meta.title_source = TitleSource::Manual;
+                    return true;
                 }
-                self.store.save_meta(&meta)
+                update_model
             });
             if let Err(error) = saved {
                 eprintln!("barehand: the session metadata could not be saved: {error}");
@@ -865,17 +863,12 @@ impl Runtime {
         let Some(title) = normalize_title(title) else {
             return Err((INVALID_PARAMS, "the title is empty after trimming".into()));
         };
-        let mut meta = self
-            .store
-            .load(session_id)
-            .map_err(|_| (RESOURCE_NOT_FOUND, format!("unknown session `{session_id}`")))?;
-        meta.title = title;
-        meta.title_auto = false;
+        let now = barehand_core::time::now_unix();
         self.store
-            .save_meta(&meta)
-            .map_err(|error| (INTERNAL_ERROR, format!("the title could not be stored: {error}")))?;
-        let active = self.sessions.contains_key(session_id).then_some(meta.id);
-        Ok((meta.title, active))
+            .update_meta(session_id, |meta| meta.rename(&title, now))
+            .map_err(|error| session_edit_error(session_id, "title", error))?;
+        let active = self.sessions.contains_key(session_id).then(|| session_id.to_owned());
+        Ok((title, active))
     }
 
     /// Remove a session from future listings by moving it to the Trash, as the window's delete
@@ -1040,7 +1033,7 @@ impl Runtime {
 
 /// One page of stored sessions for `session/list`, filtered by `cwd` and paged by an opaque cursor.
 fn list_sessions(store: &SessionStore, params: &Value) -> Result<(Vec<Value>, Option<String>), (i64, String)> {
-    let metas = store.list();
+    let metas = store.list().map_err(|e| (INTERNAL_ERROR, e.to_string()))?;
     page_sessions(
         &metas,
         params.get("cwd").and_then(Value::as_str),
@@ -1580,6 +1573,15 @@ fn set_session_model(
     capture_connection(meta, connection);
 }
 
+fn session_edit_error(id: &str, field: &str, error: barehand_core::Error) -> (i64, String) {
+    match error {
+        barehand_core::Error::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound => {
+            (RESOURCE_NOT_FOUND, format!("unknown session `{id}`"))
+        }
+        _ => (INTERNAL_ERROR, format!("the {field} could not be saved: {error}")),
+    }
+}
+
 /// The single mode Barehand offers to ACP clients.
 fn modes_json() -> Value {
     json!({
@@ -1896,6 +1898,7 @@ fn emit_event(
         | AgentEvent::ToolPreparing { .. }
         | AgentEvent::TurnStarted { .. }
         | AgentEvent::Retrying { .. }
+        | AgentEvent::ContextTrimmed(_)
         | AgentEvent::UserSteer { .. }
         | AgentEvent::TurnEnd { .. } => {}
     }
@@ -2647,7 +2650,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         let session_id = state["sessionId"].as_str().expect("a session starts");
         let meta = runtime.store.load(session_id).unwrap();
         assert_eq!(meta.title, "ACP session");
-        assert!(meta.title_auto);
+        assert_eq!(meta.title_source, TitleSource::Fallback);
         assert_eq!(meta.provider.as_deref(), Some("ollama"));
         assert_eq!(meta.model.as_deref(), Some("m1"));
         assert_eq!(meta.effort.as_deref(), Some("max"), "the requested effort is stored");
@@ -2680,7 +2683,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             .unwrap_err();
         assert_eq!(code, INVALID_PARAMS);
         assert!(message.contains("nowhere"), "{message}");
-        assert!(runtime.store.list().is_empty());
+        assert!(runtime.store.list().unwrap().is_empty());
         assert!(runtime.sessions.is_empty());
         assert!(runtime.cancels.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(root);
@@ -3177,6 +3180,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             "s1",
             None,
             AgentEvent::ToolCall {
+                started_at: std::time::Instant::now(),
                 id: "call-1".into(),
                 name: "write_file".into(),
                 arguments: "{}".into(),
@@ -3203,6 +3207,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             "s1",
             None,
             AgentEvent::ToolEnd {
+                sleep_end: None,
                 id: "call-1".into(),
                 name: "write_file".into(),
                 exit_code: None,
@@ -3225,6 +3230,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             "s1",
             None,
             AgentEvent::ToolCall {
+                started_at: std::time::Instant::now(),
                 id: "call-2".into(),
                 name: "shell".into(),
                 arguments: "{}".into(),

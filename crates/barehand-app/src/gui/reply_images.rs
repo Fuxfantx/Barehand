@@ -111,7 +111,7 @@ impl ReplyImage {
         if !self.source.is_absolute() || file_links::link_outside_roots(&self.source, &roots) {
             return Err(file_links::RevealError::Outside.message().0.into());
         }
-        let path = file_links::resolve_reveal(&self.source, &roots, false).map_err(|e| e.message().0)?;
+        let path = file_links::resolve_file(&self.source, &roots, false).map_err(|e| e.message().0)?;
         let bytes = crate::read_bounded(&path, MAX_DECODE_BYTES)?;
         let image = decode_image(&bytes)?;
         Ok((bytes, image))

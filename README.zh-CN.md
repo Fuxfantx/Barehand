@@ -85,7 +85,7 @@ cargo build --locked --release -p barehand-app
 
 ## 问题反馈
 
-本仓库不再接受外部 Pull Request。如果你发现了 Bug，欢迎在 [GitHub Issues](https://github.com/Fuxfantx/Barehand/issues) 里说明[复现步骤](CONTRIBUTING.md#reporting-a-bug)。涉及安全漏洞时，请[私下报告](SECURITY.md)。
+本仓库暂不接受外部 Pull Request。如果你发现了 Bug，欢迎在 [GitHub Issues](https://github.com/Fuxfantx/Barehand/issues) 里说明[复现步骤](CONTRIBUTING.md#reporting-a-bug)。涉及安全漏洞时，请[私下报告](SECURITY.md)。
 
 ## 许可与致谢
 

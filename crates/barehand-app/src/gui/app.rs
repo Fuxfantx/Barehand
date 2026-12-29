@@ -8,17 +8,17 @@ use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::gui::markdown::LinkTarget;
+use crate::gui::markdown::{LinkMenuRequest, LinkTarget};
 use barehand_agent::{
-    AgentEvent, ModelUpdate, Start, SteerMessage, TurnConfig, TurnOutcome, TurnStatus, prompt_cache_key, run_turn,
-    run_turn_with_steer, shell_tool,
+    AgentEvent, ModelUpdate, Start, SteerMessage, SteerQueue, TurnConfig, TurnOutcome, TurnStatus, prompt_cache_key,
+    run_turn, run_turn_with_steer, shell_tool,
 };
 use barehand_core::CancelToken;
-use barehand_core::config::{Config, Density, FontChoice, Language, LeaveMode, Project, ThemeMode};
+use barehand_core::config::{AutoTitles, Config, Density, FontChoice, Language, LeaveMode, Project, ThemeMode};
 use barehand_core::models::{ConnectionConfig, ModelEntry, ModelRef, ServiceAuth};
 use barehand_core::paths::Paths;
 use barehand_core::script::ShellInstance;
-use barehand_core::session::{SessionMeta, SessionStore, title_from_message};
+use barehand_core::session::{SessionMeta, SessionStore, TitleSource, title_from_message};
 use barehand_core::time::now_unix;
 use barehand_core::transcript;
 use barehand_http::{HttpTimeouts, WinHttpTransport};
@@ -53,6 +53,8 @@ use crate::shells;
 
 #[path = "branch_chip.rs"]
 mod branch_chip;
+#[path = "confirmation.rs"]
+mod confirmation;
 #[path = "dispatch.rs"]
 mod dispatch;
 #[path = "image_viewer.rs"]
@@ -107,7 +109,6 @@ const OUTBOX_GAP: f32 = 8.0;
 const CAPTION_WIDTH: f32 = 12.0 + 3.0 * 34.0;
 const PANEL_TOGGLE_SPACE: f32 = 30.0 + 8.0;
 /// Depth of the soft transition from the header into the conversation.
-const HEADER_FADE: f32 = 14.0;
 const HEADER_CRUMB_SIZE: f32 = 11.0;
 const HEADER_TITLE_SIZE: f32 = 14.0;
 const HEADER_TITLE_LINE: f32 = 21.0;
@@ -229,7 +230,7 @@ fn header_title_galley(ctx: &Context, text: &str, color: Color32, width: f32) ->
 /// Both the New Conversation page and a regular session title use this one bottom-anchored block:
 /// the same type scale, line box and vertical position.
 fn header_title_positions(title_x: f32, header_height: f32, crumb_height: f32) -> (Pos2, Pos2) {
-    let safe_bottom = (header_height - HEADER_FADE - 2.0).max(0.0);
+    let safe_bottom = (header_height - widgets::EDGE_FADE - 2.0).max(0.0);
     let block_top = (safe_bottom - (crumb_height + HEADER_TITLE_LINE)).max(0.0);
     (
         Pos2::new(title_x, block_top),
@@ -467,6 +468,7 @@ struct SessionTransfer {
 }
 
 enum TransferResult {
+    Trashed(String),
     Branch(Box<SessionMeta>),
     Export(PathBuf),
 }
@@ -501,7 +503,8 @@ enum WorkerMessage {
     TitleDone {
         session_id: String,
         expected_title: String,
-        title: String,
+        cancel: CancelToken,
+        title: Option<String>,
     },
     AuthModels {
         connection_id: String,
@@ -628,41 +631,52 @@ fn auxiliary_request(
     request
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToastMark {
+    Success,
+    Warning,
+    Failure,
+}
+
+impl ToastMark {
+    fn appearance(self, palette: Palette) -> (&'static str, Color32) {
+        match self {
+            Self::Success => ("check", palette.ok),
+            Self::Warning => ("alert", palette.amber),
+            Self::Failure => ("close", palette.red),
+        }
+    }
+}
+
 struct Toast {
     text: String,
     started: Instant,
     until: Instant,
-    mark: Option<&'static str>,
+    mark: Option<ToastMark>,
     session: Option<String>,
 }
 
-/// Return offset, opacity and time to the next repaint. Sleep through the plateau;
-/// during either transition, opacity and position follow the same curve.
-fn toast_pose(toast: &Toast, now: Instant, animate: bool) -> (f32, egui::emath::TSTransform, Duration) {
+/// Sleep through the plateau. Scale locally so the flight path is independent of the window size.
+fn toast_pose(toast: &Toast, now: Instant, center: Pos2, animate: bool) -> (f32, egui::emath::TSTransform, Duration) {
     let remaining = toast.until.saturating_duration_since(now);
+    let still = egui::emath::TSTransform::IDENTITY;
     if !animate {
-        return (1.0, egui::emath::TSTransform::IDENTITY, remaining);
+        return (1.0, still, remaining);
     }
-    let leave = Duration::from_secs_f32(barehand_ui::motion::ENTER_SECONDS);
-    if remaining < leave {
-        let out = barehand_ui::motion::ease(1.0 - remaining.as_secs_f32() / leave.as_secs_f32());
-        let pose = egui::emath::TSTransform {
-            scaling: 1.0 - 0.02 * out,
-            translation: Vec2::new(0.0, 4.0 * out),
-        };
-        return (1.0 - out, pose, Duration::ZERO);
-    }
-    let enter = (now.saturating_duration_since(toast.started).as_secs_f32() / barehand_ui::motion::TOAST_SECONDS)
-        .clamp(0.0, 1.0);
-    if enter < 1.0 {
-        let arrive = barehand_ui::motion::toast_ease(enter);
-        let pose = egui::emath::TSTransform {
-            scaling: 0.96 + 0.04 * arrive,
-            translation: Vec2::new(0.0, 10.0 * (1.0 - arrive)),
-        };
-        return (arrive.clamp(0.0, 1.0), pose, Duration::ZERO);
-    }
-    (1.0, egui::emath::TSTransform::IDENTITY, remaining - leave)
+    let leave = Duration::from_secs_f32(motion::ENTER_SECONDS);
+    let (alpha, scale, offset) = if remaining < leave {
+        let out = motion::ease(1.0 - remaining.as_secs_f32() / leave.as_secs_f32());
+        (1.0 - out, 0.98, 6.0)
+    } else {
+        let enter = now.saturating_duration_since(toast.started).as_secs_f32() / motion::TOAST_SECONDS;
+        if enter >= 1.0 {
+            return (1.0, still, remaining - leave);
+        }
+        (motion::toast_ease(enter), 0.96, -10.0)
+    };
+    let mut pose = motion::scale_around(alpha, center, scale);
+    pose.translation += Vec2::splat(offset * (1.0 - alpha));
+    (alpha.clamp(0.0, 1.0), pose, Duration::ZERO)
 }
 
 fn dock_sidebar(width: f32, preferred: bool, drawer_open: bool) -> bool {
@@ -787,7 +801,6 @@ struct ChipInfo {
     label: String,
     efforts: Vec<String>,
     effort: Option<String>,
-    effort_label: Option<String>,
     initial: String,
     /// False when the conversation's saved model reference no longer resolves: the chip shows
     /// the saved model as unavailable instead of presenting the default it also cannot use.
@@ -796,13 +809,16 @@ struct ChipInfo {
 
 struct WorkerHandle {
     cancel: CancelToken,
-    steer: Sender<SteerMessage>,
+    steer: Weak<SteerQueue>,
     model_updates: Arc<Mutex<Option<ModelUpdate>>>,
+    trim_requests: barehand_agent::TrimRequests,
     unconfirmed: Option<Submitted>,
 }
 
 enum Submitted {
-    Draft(ComposerDraft),
+    // When the composer changed during preparation the recoverable draft no longer
+    // contains the submitted text. Retain just the title excerpt in that case.
+    Draft(ComposerDraft, Option<Box<str>>),
     Queued(outbox::WaitingMessage),
 }
 
@@ -913,10 +929,18 @@ const FINISH_ANCHOR_MAX_SECONDS: f32 = 4.0;
 /// What a reading jump was asked for.
 #[derive(Clone, Copy)]
 enum ReadingJumpKind {
+    Latest {
+        origin: f32,
+    },
     /// A timeline tick: bring the item to the middle of the viewport.
-    Timeline { index: usize },
+    Timeline {
+        index: usize,
+    },
     /// A find occurrence: centre the matched text, following it while a fold finishes opening.
-    Find { target: usize, ordinal: usize },
+    Find {
+        target: usize,
+        ordinal: usize,
+    },
 }
 
 /// Follow the target as image sizes and folds settle during a reading jump.
@@ -1032,7 +1056,9 @@ struct ProfileWrites {
     drafts: bool,
     drafts_on_disk: bool,
     retry_ui_on_exit: bool,
-    derived: HashMap<String, session_index::DerivedMeta>,
+    edits: session_index::MetaEdits,
+    // Also overlays disk reads while the worker is writing, or after a failed batch.
+    unconfirmed: session_index::MetaEdits,
     config: bool,
     open: bool,
     writing_config: bool,
@@ -1043,6 +1069,7 @@ struct ProfileResult {
     version: Option<crate::config_health::Version>,
     config: Option<barehand_core::Result<()>>,
     state: std::io::Result<()>,
+    failed_edits: Option<session_index::MetaEdits>,
     editor: Option<std::io::Result<PathBuf>>,
 }
 
@@ -1475,6 +1502,7 @@ pub struct App {
     file_drag_active: bool,
     composer: String,
     mention: mentions::State,
+    completion_folder: Option<super::background::Worker<Option<(String, String)>>>,
     slash: slash::State,
     /// Personal Markdown commands, independent of the current project.
     user_commands: super::background::Snapshot<Vec<user_commands::Command>>,
@@ -1486,6 +1514,7 @@ pub struct App {
     next_side_worker: u64,
     /// Conversations that already used their one automatic title request in this run.
     title_attempted: HashSet<String>,
+    title_workers: HashMap<String, CancelToken>,
     /// Conversations whose `on_session_start` hooks have already run in this app run.
     hooks_started: HashSet<String>,
     history_nav: Option<HistoryNav>,
@@ -1593,12 +1622,9 @@ pub struct App {
     /// A model and effort chosen in the open picker, applied only when the picker closes.
     pending_picker_model: Option<PendingPickerModel>,
     toasts: Vec<Toast>,
-    toast_clear_above: Option<f32>,
-    toast_dock_rect: Option<Rect>,
+    toast_obstacle: Rect,
     power_guard: Option<PowerGuard>,
     power_guard_mode: LeaveMode,
-    composer_card_top: Option<f32>,
-    toast_back_latest_top: Option<f32>,
     settings: Option<settings::SettingsState>,
     storage: super::storage::Storage,
     shortcut_recording: Option<shortcuts::ShortcutAction>,
@@ -1637,7 +1663,7 @@ pub struct App {
     /// Workers detaching a removed project's label from conversation metadata on disk. The scan
     /// and the writes are theirs; the window only takes their results.
     project_detach: Vec<super::background::Worker<(bool, Option<String>)>>,
-    shell_actions: Vec<super::background::Worker<Result<(), String>>>,
+    shell_actions: Vec<super::background::Worker<Result<Option<String>, String>>>,
     menu: Option<overlays::MenuState>,
     context_menu: Option<ContextMenu>,
     context_focus_before: Option<egui::Id>,
@@ -1679,7 +1705,7 @@ impl App {
         config_recovery: Option<crate::config_health::Recovery>,
     ) -> Self {
         let store = SessionStore::new(paths.clone());
-        let (sessions, initial_index) = InitialIndex::start(ctx, &store);
+
         let connections = resolve_connections(&cfg);
         let engine = shells::default_engine();
         let (tx, worker_rx) = mpsc::sync_channel(WORKER_QUEUE_LIMIT);
@@ -1709,9 +1735,9 @@ impl App {
             connections,
             auth_catalogues: AuthCatalogues::default(),
             engine,
-            sessions,
+            sessions: Vec::new(),
             session_revision: 0,
-            initial_index,
+            initial_index: None,
             delegates: Vec::new(),
             delegate_monitor_stop,
             activity_details: HashMap::new(),
@@ -1727,6 +1753,7 @@ impl App {
             file_drag_active: false,
             composer: String::new(),
             mention: mentions::State::default(),
+            completion_folder: None,
             slash: slash::State::default(),
             user_commands: super::background::Snapshot::default(),
             side_chats: HashMap::new(),
@@ -1734,6 +1761,7 @@ impl App {
             // Avoid reusing a crashed worker's directory if Windows has recycled this PID.
             next_side_worker: (now_unix() * 1_000_000.0) as u64,
             title_attempted: HashSet::new(),
+            title_workers: HashMap::new(),
             hooks_started: HashSet::new(),
             history_nav: None,
             sent_history: Vec::new(),
@@ -1814,12 +1842,9 @@ impl App {
             next_effort: None,
             pending_picker_model: None,
             toasts: Vec::new(),
-            toast_clear_above: None,
-            toast_dock_rect: None,
+            toast_obstacle: Rect::NOTHING,
             power_guard: None,
             power_guard_mode: LeaveMode::Off,
-            composer_card_top: None,
-            toast_back_latest_top: None,
             settings: None,
             storage: super::storage::Storage::default(),
             shortcut_recording: None,
@@ -1874,6 +1899,11 @@ impl App {
             workbench,
             branch_chip: branch_chip::BranchChip::default(),
         };
+        match InitialIndex::start(ctx, &app.store) {
+            Ok(index) => app.initial_index = Some(index),
+            Err(error) => app.notice_with("The conversation index could not be loaded", "无法加载对话索引", error),
+        }
+
         app.load_drafts();
         app.load_ui_state();
         app.restore_last_view();
@@ -2056,7 +2086,7 @@ impl App {
     /// The floating find bar never changes the log's layout.
     fn draw_find_bar(&mut self, ctx: &Context, top_left: Pos2, width: f32, palette: Palette) {
         let dark = self.dark;
-        let arrival = barehand_ui::motion::Entrance::swift(Id::unique("find-bar"));
+        let arrival = motion::Entrance::swift(Id::unique("find-bar"));
         let mut layer = None;
         let mut close = false;
         egui::Area::new(Id::unique("find-bar-area"))
@@ -2073,7 +2103,7 @@ impl App {
                 self.draw_find_bar_contents(ui, panel, palette, &mut close);
             });
         if let Some(layer) = layer {
-            arrival.settle_layer(ctx, layer, Vec2::new(0.0, barehand_ui::motion::RISE_FROM));
+            arrival.settle_layer(ctx, layer, Vec2::new(0.0, motion::RISE_FROM));
         }
         // A modal (Settings, the command palette, a dialog) owns Escape; the find bar sitting
         // under it must not close behind it.
@@ -2394,6 +2424,7 @@ impl App {
 
     /// Stop any work when the window is going away.
     pub fn shutdown(&mut self) {
+        self.cancel_titles();
         self.storage.invalidate();
         self.project_availability.invalidate();
         let _ = self.delegate_monitor_stop.send(());
@@ -2402,8 +2433,7 @@ impl App {
         self.palette_search.invalidate();
         // A forced shutdown may bypass the normal file-operation close gate. Commit the
         // reserved queue slots before snapshotting drafts, without dispatching any turns.
-        while !self.queue_writes.is_empty() {
-            let write = self.queue_writes.remove(0);
+        for write in std::mem::take(&mut self.queue_writes) {
             let result = write
                 .job
                 .finish_writer()
@@ -2444,6 +2474,9 @@ impl App {
         // An older rename cannot be allowed to overwrite the final profile on exit.
         if let Some(writer) = self.profile_writes.pending.take() {
             if let Some(result) = writer.finish_writer() {
+                if let Some(failed) = result.failed_edits {
+                    self.profile_writes.unconfirmed = failed;
+                }
                 self.profile_writes.retry_ui_on_exit |= result.state.is_err();
                 if let Some(version) = result.version {
                     self.config_version = version;
@@ -2459,7 +2492,9 @@ impl App {
         if self.profile_writes.config || self.config_error.is_some() {
             let _ = self.config_version.save(&self.cfg, &self.paths);
         }
-        let _ = session_index::save_derived(&self.store, std::mem::take(&mut self.profile_writes.derived));
+        let writes = &mut self.profile_writes;
+        session_index::merge_older(&mut writes.edits, std::mem::take(&mut writes.unconfirmed));
+        let _ = session_index::save_edits(&self.store, &mut writes.edits);
         self.remember_view();
         if self.profile_writes.ui || self.profile_writes.retry_ui_on_exit {
             let _ = crate::ui_state::save(&self.ui_state_path(), &self.ui_state);
@@ -2528,12 +2563,18 @@ impl App {
                     match &event {
                         AgentEvent::InputAccepted => {
                             self.record_input(session_id);
-                            if let Some(Submitted::Draft(_)) =
-                                self.workers.get_mut(session_id).and_then(|w| w.unconfirmed.take())
-                            {
-                                self.persist_drafts();
+                            if let Some(input) = self.workers.get_mut(session_id).and_then(|w| w.unconfirmed.take()) {
+                                let text = match &input {
+                                    Submitted::Draft(draft, typed) => typed.as_deref().unwrap_or(&draft.text),
+                                    Submitted::Queued(message) => &message.text,
+                                };
+                                self.title_for_input(session_id, text);
+                                if matches!(input, Submitted::Draft(..)) {
+                                    self.persist_drafts();
+                                }
                             }
                         }
+                        AgentEvent::ContextTrimmed(result) => self.report_trim(session_id, result),
                         AgentEvent::TurnStarted { .. } => {
                             self.failed_sessions.remove(session_id);
                             if self.view_session.as_deref() == Some(session_id) {
@@ -2544,8 +2585,9 @@ impl App {
                         AgentEvent::Notice { text } => {
                             self.notice(text);
                         }
-                        AgentEvent::UserSteer { id, .. } => {
+                        AgentEvent::UserSteer { id, text } => {
                             self.record_input(session_id);
+                            self.title_for_input(session_id, text);
                             if let Some(waiting) = self.waiting.get_mut(session_id) {
                                 waiting.retain(|message| message.id != *id);
                                 if waiting.is_empty() {
@@ -2574,8 +2616,9 @@ impl App {
                 WorkerMessage::TitleDone {
                     session_id,
                     expected_title,
+                    cancel,
                     title,
-                } => self.apply_auto_title(&session_id, &expected_title, title),
+                } => self.finish_title(&session_id, expected_title, &cancel, title),
                 WorkerMessage::AuthModels {
                     connection_id,
                     cancel,
@@ -2589,6 +2632,7 @@ impl App {
 
     /// Draw one frame.
     pub fn ui(&mut self, ui: &mut Ui) {
+        self.toast_obstacle = Rect::NOTHING;
         let palette = self.palette;
         let rect = ui.max_rect();
         let ctx = ui.ctx().clone();
@@ -2672,7 +2716,7 @@ impl App {
         }
         self.refresh_scrollbar_policy(ui.ctx());
         self.draw(ui, rect);
-        if let Some(request) = crate::gui::markdown::take_link_menu_request(&ctx) {
+        if let Some(request) = super::markdown::take_link_menu_request(&ctx) {
             self.open_link_menu(&ctx, request);
         }
         if self.pick_files_requested {
@@ -2767,6 +2811,7 @@ impl App {
         });
         overlays::draw(self, &ctx, rect);
         rewind_dialog::draw(self, &ctx, rect);
+        workbench::confirm(self, &ctx);
         if let Some(job) = &self.image_copy
             && let Some(result) = job.poll()
         {
@@ -2775,7 +2820,7 @@ impl App {
             } else if let Err(error) = result {
                 self.notice(&error);
             } else {
-                self.notify_l("Copied the image", "图片已复制", 2.0, Some("check"));
+                self.notify_l("Copied the image", "图片已复制", 2.0, Some(ToastMark::Success));
             }
             self.image_copy = None;
         }
@@ -2786,7 +2831,7 @@ impl App {
                 viewer.finished(result);
             } else {
                 match result {
-                    Ok(message) => self.notify(message, 4.0, Some("check")),
+                    Ok(message) => self.notify(message, 4.0, Some(ToastMark::Success)),
                     Err(error) => self.notice(&error),
                 }
             }
@@ -2803,7 +2848,7 @@ impl App {
         // other overlay: it arrives with `motion::appear` and its release is mirrored as an exit.
         self.draw_drag_ghost(&ctx, rect);
         // Capture exits after every foreground layer has painted.
-        barehand_ui::motion::sweep_foreground(&ctx, rect);
+        motion::sweep_foreground(&ctx, rect);
         // Informational maps to the Windows tray flash (FLASHW_TRAY | FLASHW_TIMERNOFG):
         // the taskbar button flashes until the window comes forward, then the reset below stops it.
         if self.request_attention {
@@ -2820,13 +2865,6 @@ impl App {
             self.attention_reset = false;
             self.attention_active = false;
         }
-        self.toast_clear_above = if self.any_modal() {
-            None
-        } else if !self.conversation_at_bottom {
-            self.toast_back_latest_top
-        } else {
-            self.composer_card_top
-        };
         self.draw_toasts(&ctx, rect);
         splash::draw(self, &ctx, rect);
         // Stop is the last Escape handler. Give completions, menus, IME and text
@@ -2853,10 +2891,12 @@ impl App {
         self.poll_git_write(ui.ctx());
         self.poll_project_detach();
         self.poll_shell_actions();
-        match self.workbench.poll_restore() {
-            Some(Err(error)) => self.notice(&error),
-            Some(Ok(Some(summary))) => self.notify(summary, 5.0, Some("check")),
-            _ => {}
+        self.poll_completion_folder();
+        if let Some((session, result)) = self.workbench.poll_trim() {
+            self.report_trim(&session, &result);
+        }
+        if let Some(receipt) = self.workbench.poll_restore() {
+            self.report_restore(receipt);
         }
         if let Some(outcome) = self.workbench.poll_save_copy() {
             match outcome {
@@ -2869,7 +2909,7 @@ impl App {
                             format!("Saved a copy to {}", destination.display())
                         }
                     };
-                    self.notify(text, 4.0, Some("check"));
+                    self.notify(text, 4.0, Some(ToastMark::Success));
                 }
                 workbench::CopyOutcome::Failed {
                     source,
@@ -2888,7 +2928,7 @@ impl App {
                             )
                         }
                     };
-                    self.notify(text, 5.0, None);
+                    self.notify(text, 5.0, Some(ToastMark::Failure));
                 }
             }
         }
@@ -2911,17 +2951,16 @@ impl App {
         let sidebar_visible = dock_sidebar(width, self.cfg.window.sidebar_visible, drawer_open);
         // Share one clock between the sidebar edge and the main page's left gutter.
         let sidebar_seconds = if sidebar_visible {
-            barehand_ui::motion::CALM_SECONDS
+            motion::CALM_SECONDS
         } else {
-            barehand_ui::motion::SIDEBAR_EXIT_SECONDS
+            motion::SIDEBAR_EXIT_SECONDS
         };
         let sidebar_target = if sidebar_visible { 1.0 } else { 0.0 };
         let sidebar_progress =
-            barehand_ui::motion::fraction_with(&ctx, Id::unique("sidebar-dock-open"), sidebar_target, sidebar_seconds);
+            motion::fraction_with(&ctx, Id::unique("sidebar-dock-open"), sidebar_target, sidebar_seconds);
         // Sampled after `fraction_with`, which registers this frame's target: a toggle is already
         // "in flight" on the frame it starts, when the eased value still sits at the old end.
-        let sidebar_at_rest =
-            barehand_ui::motion::fraction_at_rest(&ctx, Id::unique("sidebar-dock-open"), sidebar_target);
+        let sidebar_at_rest = motion::fraction_at_rest(&ctx, Id::unique("sidebar-dock-open"), sidebar_target);
         let sidebar_target_width = self.cfg.window.sidebar_width;
         let sidebar_layout_width = sidebar_target_width * sidebar_progress;
         // Wrap text at the settled width from the first frame of a slide.
@@ -2931,22 +2970,21 @@ impl App {
             self.nav_open = false;
         }
         let overlay_target = self.nav_open && !sidebar_visible;
-        let overlay_progress = barehand_ui::motion::fraction_with(
+        let overlay_progress = motion::fraction_with(
             &ctx,
             Id::unique("sidebar-overlay-open"),
             if overlay_target { 1.0 } else { 0.0 },
-            barehand_ui::motion::CALM_SECONDS,
+            motion::CALM_SECONDS,
         );
         self.sidebar_overlay_progress = overlay_progress;
         let drawer_target = if drawer_open { 1.0 } else { 0.0 };
-        let workbench_progress = barehand_ui::motion::fraction_with(
+        let workbench_progress = motion::fraction_with(
             &ctx,
             Id::unique("workbench-dock-open"),
             drawer_target,
-            barehand_ui::motion::CALM_SECONDS,
+            motion::CALM_SECONDS,
         );
-        let workbench_at_rest =
-            barehand_ui::motion::fraction_at_rest(&ctx, Id::unique("workbench-dock-open"), drawer_target);
+        let workbench_at_rest = motion::fraction_at_rest(&ctx, Id::unique("workbench-dock-open"), drawer_target);
         // The closed layout has zero width. Keep the last open width for the exit slide.
         let drawer_target_width = if drawer_open {
             let drawer_width = drawer_settled_width(width, sidebar_settled_width, self.cfg.window.drawer_width);
@@ -2971,22 +3009,15 @@ impl App {
         let menu_weight = (1.0 - sidebar_progress).clamp(0.0, 1.0);
         self.draw_header(ui, main_rect, rect.right(), drawer_left, menu_weight);
 
-        if narrow && drawer_open && drawer_target_width >= width {
-            // The drawer covers every pixel below the title bar. Do not register invisible
-            // composer and log controls or spend frames laying them out underneath it.
-            self.composer_card_top = None;
-            // The composer and its dock are not drawn under the drawer; a toast must not anchor
-            // to a card that is not there.
-            self.toast_dock_rect = None;
-            self.toast_back_latest_top = None;
-        } else if self.view_new {
-            if self.has_usable_model() {
+        // A full-width drawer covers every control below the header.
+        if !(narrow && drawer_open && drawer_target_width >= width) {
+            if !self.view_new {
+                self.draw_session(ui, main_rect, layout_main_width);
+            } else if self.has_usable_model() {
                 self.draw_ready_welcome(ui, main_rect, layout_main_width);
             } else {
                 self.draw_setup_welcome(ui, main_rect, layout_main_width);
             }
-        } else {
-            self.draw_session(ui, main_rect, layout_main_width);
         }
         self.sidebar_brand_rect = None;
         if sidebar_progress > 0.01 {
@@ -3065,7 +3096,7 @@ impl App {
         self.finish_titlebar(&ctx, rect);
         if !sidebar_visible && !self.nav_open {
             // The whole sidebar is leaving; do not replay its children as separate ghosts.
-            barehand_ui::motion::cancel_slides(&ctx, sidebar_slide_group());
+            motion::cancel_slides(&ctx, sidebar_slide_group());
         }
     }
 
@@ -3191,6 +3222,7 @@ impl App {
         let (style, base_url, extra_body) = turn_wire(meta.connection.as_ref(), connection);
         let (cache_keepalive_s, cache_keepalive_max) = connection.cache_keepalive(&self.cfg);
         Ok(ModelUpdate {
+            supports_websockets: connection.websockets(style, &base_url),
             setup: connection.setup(),
             service_id: connection.service.id.to_owned(),
             style,
@@ -3363,10 +3395,6 @@ impl App {
         } else {
             String::new()
         };
-        let effort_label = effort
-            .as_deref()
-            .filter(|_| !efforts.is_empty())
-            .map(|effort| effort_label(effort, &efforts));
         Some((
             key,
             ChipInfo {
@@ -3378,7 +3406,6 @@ impl App {
                 initial,
                 efforts,
                 effort,
-                effort_label,
                 available,
             },
         ))
@@ -3487,35 +3514,37 @@ impl App {
             );
         }
         if let Some(session_id) = self.view_session.clone() {
-            // The saved reference (not a resolved fallback) is what changes against the pick.
-            let previous_ref = self
-                .current_model()
-                .map(|choice| choice.reference)
-                .or_else(|| self.unavailable_model());
-            let Some(mut meta) = self.sessions.iter().find(|session| session.id == session_id).cloned() else {
+            let Some(current) = self.current_meta() else {
                 return;
             };
+            let previous_ref = current
+                .model_ref()
+                .or_else(|| self.current_model().map(|choice| choice.reference));
             let model_changed = previous_ref
                 .as_ref()
                 .is_none_or(|previous| previous.provider != pending.provider || previous.model != pending.model);
-            let effort_changed = meta.effort != pending.effort;
+            let effort_changed = current.effort != pending.effort;
             if !model_changed && !effort_changed {
                 self.remember_picker_model(&pending.provider, &pending.model);
                 return;
             }
-            if model_changed {
-                meta.provider = Some(pending.provider.clone());
-                meta.model = Some(pending.model.clone());
-                // Picking a model again takes a fresh snapshot of the connection's settings.
-                meta.connection = None;
-            }
-            meta.effort = pending.effort.clone();
-            let busy = self.workers.contains_key(&session_id);
-            if let Err(error) = self.store.save_meta(&meta) {
-                self.notice_with("The model could not be saved", "无法保存模型", error);
-                return;
-            }
-            if busy {
+            let meta = match self.store.edit_meta(&session_id, |saved| {
+                if !model_changed {
+                    return saved.set_effort(&pending.effort);
+                }
+                saved.provider = Some(pending.provider.clone());
+                saved.model = Some(pending.model.clone());
+                saved.connection = None;
+                saved.effort.clone_from(&pending.effort);
+                true
+            }) {
+                Ok(meta) => meta,
+                Err(error) => {
+                    self.notice_with("The model could not be saved", "无法保存模型", error);
+                    return;
+                }
+            };
+            if self.workers.contains_key(&session_id) {
                 // A prepared insertion still belongs to the old model. Keep its
                 // outbox entry intact for an explicit retry on the new target.
                 if model_changed {
@@ -3523,10 +3552,7 @@ impl App {
                 }
                 self.deliver_running_model_change(&meta, previous_ref);
             }
-            if let Some(slot) = self.sessions.iter_mut().find(|session| session.id == session_id) {
-                *slot = meta;
-                self.session_revision = self.session_revision.wrapping_add(1);
-            }
+            self.index_session(meta);
             self.remember_picker_model(&pending.provider, &pending.model);
         } else {
             self.next_model = Some(ModelRef {
@@ -3571,7 +3597,8 @@ impl App {
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.notice_l("The conversation index could not be loaded.", "无法加载对话索引。");
             }
-            Ok(scanned) => {
+            Ok(Err(error)) => self.notice_with("The conversation index could not be loaded", "无法加载对话索引", error),
+            Ok(Ok(scanned)) => {
                 index.merge(&mut self.sessions, scanned);
                 self.prune_unread();
                 self.invalidate_session_index();
@@ -3603,14 +3630,18 @@ impl App {
         let now = now_unix();
         meta.asked = Some(now);
         meta.updated = now;
-        let pending = self.profile_writes.derived.entry(id.to_owned()).or_default();
+        let pending = self.profile_writes.edits.entry(id.to_owned()).or_default();
         pending.asked = Some(now);
         pending.updated = Some(now);
         self.index_session(meta);
     }
 
-    /// Publish the snapshot just saved, without opening and parsing it again.
-    fn index_session(&mut self, meta: SessionMeta) {
+    fn index_session(&mut self, mut meta: SessionMeta) {
+        for batch in [&self.profile_writes.unconfirmed, &self.profile_writes.edits] {
+            if let Some(edit) = batch.get(&meta.id) {
+                edit.apply(&mut meta);
+            }
+        }
         if meta.archived
             && let Some(index) = &mut self.initial_index
         {
@@ -3621,17 +3652,17 @@ impl App {
         self.invalidate_session_queries();
     }
 
-    fn notify(&mut self, text: impl Into<String>, seconds: f32, mark: Option<&'static str>) {
+    fn notify(&mut self, text: impl Into<String>, seconds: f32, mark: Option<ToastMark>) {
         self.push_toast(text.into(), seconds, mark, None);
     }
 
-    fn notify_open(&mut self, text: impl Into<String>, seconds: f32, mark: Option<&'static str>, session: &str) {
+    fn notify_open(&mut self, text: impl Into<String>, seconds: f32, mark: Option<ToastMark>, session: &str) {
         let mut text: String = text.into();
         text.push_str(t(self.cfg.language, " · Open", " · 打开"));
         self.push_toast(text, seconds, mark, Some(session.to_owned()));
     }
 
-    fn push_toast(&mut self, text: String, seconds: f32, mark: Option<&'static str>, session: Option<String>) {
+    fn push_toast(&mut self, text: String, seconds: f32, mark: Option<ToastMark>, session: Option<String>) {
         if text.trim().is_empty() {
             return;
         }
@@ -3645,6 +3676,67 @@ impl App {
         });
     }
 
+    fn report_restore(&mut self, receipt: super::changes_panel::RestoreReceipt) {
+        let language = self.cfg.language;
+        let (text, mark) = match receipt.result {
+            Ok(None) => return,
+            Ok(Some(counts)) if counts.conflicts > 0 => {
+                let n = counts.conflicts;
+                let text = match language {
+                    Language::English if n == 1 => "Undo: review 1 file with conflicts".to_owned(),
+                    Language::English => format!("Undo: review {n} files with conflicts"),
+                    Language::Chinese => format!("撤销后有 {n} 个文件存在冲突，请检查"),
+                };
+                (text, ToastMark::Warning)
+            }
+            Ok(Some(counts)) => {
+                let changed = counts.restored + counts.removed + counts.merged;
+                let text = match language {
+                    Language::English if changed == 0 => "No files changed".to_owned(),
+                    Language::English if changed == 1 => "Undid changes to 1 file".to_owned(),
+                    Language::English => format!("Undid changes to {changed} files"),
+                    Language::Chinese if changed == 0 => "文件未更改".to_owned(),
+                    Language::Chinese => format!("已撤销 {changed} 个文件的更改"),
+                };
+                (text, ToastMark::Success)
+            }
+            Err(error) => (error, ToastMark::Failure),
+        };
+        let session = receipt.session.file_name().and_then(|name| name.to_str());
+        self.notify_session(session, text, 5.0, Some(mark));
+    }
+
+    fn notify_session(
+        &mut self,
+        session: Option<&str>,
+        text: impl Into<String>,
+        seconds: f32,
+        mark: Option<ToastMark>,
+    ) {
+        if let Some(id) = session
+            && self.view_session.as_deref() != session
+        {
+            self.notify_open(text, 5.0, mark, id);
+        } else {
+            self.notify(text, seconds, mark);
+        }
+    }
+
+    fn report_trim(&mut self, session: &str, result: &Result<bool, String>) {
+        let language = self.cfg.language;
+        let (text, mark) = match result {
+            Ok(true) => (t(language, "Context trimmed", "已精简上下文"), Some(ToastMark::Success)),
+            Ok(false) => (t(language, "Nothing to trim.", "没有需要精简的内容。"), None),
+            Err(error) => (error.as_str(), Some(ToastMark::Failure)),
+        };
+        self.notify_session(
+            Some(session),
+            text,
+            if matches!(result, Ok(true)) { 2.0 } else { 4.0 },
+            mark,
+        );
+    }
+
     fn notice(&mut self, text: &str) {
         self.notify(text, 4.0, None);
     }
@@ -3656,11 +3748,15 @@ impl App {
 
     /// A notice whose prefix follows the interface language, followed by a system detail.
     fn notice_with(&mut self, english: &'static str, chinese: &'static str, detail: impl std::fmt::Display) {
-        self.notify(detail_text(self.cfg.language, english, chinese, &detail), 4.0, None);
+        self.notify(
+            detail_text(self.cfg.language, english, chinese, &detail),
+            4.0,
+            Some(ToastMark::Failure),
+        );
     }
 
     /// A toast whose wording follows the interface language.
-    fn notify_l(&mut self, english: &'static str, chinese: &'static str, seconds: f32, mark: Option<&'static str>) {
+    fn notify_l(&mut self, english: &'static str, chinese: &'static str, seconds: f32, mark: Option<ToastMark>) {
         self.notify(t(self.cfg.language, english, chinese), seconds, mark);
     }
 
@@ -3704,7 +3800,6 @@ impl App {
         self.mention.clear();
         self.slash.clear();
         self.welcome_picker = None;
-        // The reply menu belongs to the conversation that was showing when it opened.
         self.context_menu = None;
         self.context_focus_before = None;
         self.close_sidebar_filter();
@@ -3888,7 +3983,11 @@ impl App {
             // One id per jump: a new one must start from the reader's offset, never from the
             // resting place of the last one.
             id: Id::unique(("reading-jump", session_id, ctx.cumulative_frame_nr())),
-            seconds: 0.0,
+            seconds: if matches!(kind, ReadingJumpKind::Latest { .. }) {
+                motion::JUMP_SECONDS_MAX
+            } else {
+                0.0
+            },
             started: ctx.input(|input| input.time),
             aim: None,
             settled_frames: 0,
@@ -3913,7 +4012,19 @@ impl App {
         if jump.session != session_id {
             return None;
         }
+        let elapsed = (ctx.input(|input| input.time) - jump.started).max(0.0) as f32;
         let band = match jump.kind {
+            ReadingJumpKind::Latest { origin } => {
+                // The end can move on every streamed token. Follow it without restarting the clock.
+                if elapsed >= jump.seconds || origin >= max_offset || !motion::enabled(ctx) {
+                    self.scroll_conversation_to_latest();
+                    return None;
+                }
+                let t = motion::glide(elapsed / jump.seconds);
+                self.reading_jump = Some(jump);
+                ctx.request_repaint();
+                return Some(egui::lerp(origin..=max_offset, t));
+            }
             ReadingJumpKind::Timeline { index } => self
                 .conversation_ui
                 .item_content_top_or_page(index)
@@ -3952,13 +4063,10 @@ impl App {
         let aim = ((top + bottom) * 0.5 + top_pad - viewport.height() * 0.5).clamp(0.0, max_offset.max(0.0));
         if jump.seconds <= 0.0 {
             // The distance of the first aim fixes the clock; a refining aim must not restart it.
-            jump.seconds =
-                ((aim - self.conversation_scroll_offset).abs() / barehand_ui::motion::JUMP_POINTS_PER_SECOND).clamp(
-                    barehand_ui::motion::JUMP_SECONDS_MIN,
-                    barehand_ui::motion::JUMP_SECONDS_MAX,
-                );
+            jump.seconds = ((aim - self.conversation_scroll_offset).abs() / motion::JUMP_POINTS_PER_SECOND)
+                .clamp(motion::JUMP_SECONDS_MIN, motion::JUMP_SECONDS_MAX);
         }
-        let offset = barehand_ui::motion::travel(ctx, jump.id, self.conversation_scroll_offset, aim, jump.seconds);
+        let offset = motion::travel(ctx, jump.id, self.conversation_scroll_offset, aim, jump.seconds);
         let at_rest = (offset - aim).abs() < 0.5;
         let aim_held = jump.aim.is_some_and(|last| (last - aim).abs() < 0.5);
         jump.aim = Some(aim);
@@ -3967,11 +4075,10 @@ impl App {
         } else {
             0
         };
-        let elapsed = (ctx.input(|input| input.time) - jump.started).max(0.0) as f32;
-        let (min_seconds, waiting) = match jump.kind {
-            // Images arriving above the target move it; the final history layout takes a moment.
-            ReadingJumpKind::Timeline { .. } => (READING_JUMP_MIN_SECONDS, self.attachment_images.has_pending()),
-            ReadingJumpKind::Find { .. } => (0.0, !jump.exact_seen),
+        let (min_seconds, waiting) = if matches!(jump.kind, ReadingJumpKind::Timeline { .. }) {
+            (READING_JUMP_MIN_SECONDS, self.attachment_images.has_pending())
+        } else {
+            (0.0, !jump.exact_seen)
         };
         if elapsed > READING_JUMP_MAX_SECONDS
             || (jump.settled_frames >= READING_JUMP_SETTLE_FRAMES && elapsed >= min_seconds && !waiting)
@@ -4079,7 +4186,8 @@ impl App {
 
     fn open_session(&mut self, id: &str) {
         self.keep_project_in_sidebar();
-        if !self.sessions.iter().any(|session| session.id == id) {
+        let already_open = self.view_session.as_deref() == Some(id);
+        if !already_open && !self.sessions.iter().any(|session| session.id == id) {
             self.reload_session(id);
             if !self.sessions.iter().any(|session| session.id == id) {
                 self.notice_l("That conversation is no longer available.", "该对话已不存在。");
@@ -4087,11 +4195,18 @@ impl App {
             }
         }
         self.dismiss_model_picker();
-        if self.view_session.as_deref() != Some(id) {
-            self.discard_pending_final();
-            self.clear_reading_state();
-            self.cancel_direct_prep();
+        self.context_menu = None;
+        self.context_focus_before = None;
+        self.close_sidebar_filter();
+        self.clear_session_unread(id);
+        self.focus_composer = true;
+        self.nav_open = false;
+        if already_open {
+            return;
         }
+        self.discard_pending_final();
+        self.clear_reading_state();
+        self.cancel_direct_prep();
         self.stash_draft();
         self.attachment_images.clear();
         self.view_new = false;
@@ -4105,15 +4220,8 @@ impl App {
         self.mention.clear();
         self.slash.clear();
         self.welcome_picker = None;
-        // The reply menu belongs to the conversation that was showing when it opened.
-        self.context_menu = None;
-        self.context_focus_before = None;
-        self.close_sidebar_filter();
         self.scroll_conversation_to_latest();
-        self.clear_session_unread(id);
         self.restore_draft();
-        self.focus_composer = true;
-        self.nav_open = false;
         self.pick_files_requested = false;
         self.pending_folder = None;
         self.remember_view();
@@ -4153,15 +4261,18 @@ impl App {
         ctx: &Context,
         source: String,
         work: impl FnOnce() -> Result<TransferResult, String> + Send + 'static,
-    ) {
+    ) -> bool {
         match super::background::Worker::spawn(ctx, "barehand-session-files", move |_, tx| {
             let _ = tx.send(work());
         }) {
             Ok(job) => {
                 self.transfer = Some(SessionTransfer { source, job });
-                self.notify_l("Copying conversation…", "正在复制对话…", 2.0, None);
+                true
             }
-            Err(error) => self.notice_with("The copy could not start", "无法开始复制", error),
+            Err(error) => {
+                self.notice_with("The file operation could not start", "无法开始文件操作", error);
+                false
+            }
         }
     }
 
@@ -4171,26 +4282,29 @@ impl App {
         let result = match transfer.job.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => {
-                Err(t(self.cfg.language, "The copy stopped unexpectedly.", "复制意外中止。").to_owned())
-            }
+            Err(TryRecvError::Disconnected) => Err(t(
+                self.cfg.language,
+                "The file operation stopped unexpectedly.",
+                "文件操作意外中止。",
+            )
+            .to_owned()),
         };
         let still_here = self.view_session.as_deref() == Some(transfer.source.as_str());
         self.transfer = None;
         match result {
+            Ok(TransferResult::Trashed(id)) => self.finish_trash(&id),
             Ok(TransferResult::Branch(meta)) => {
                 let id = meta.id.clone();
                 self.index_session(*meta);
                 self.storage.workspaces.invalidate();
                 if still_here && !self.any_modal() {
                     self.open_session(&id);
-                    self.workbench.refresh_changes();
                     self.notice_l("Branched in a new chat.", "已在新对话中创建分支。");
                 } else {
                     self.notify_open(
                         t(self.cfg.language, "Open new branch", "打开新分支"),
                         5.0,
-                        Some("check"),
+                        Some(ToastMark::Success),
                         &id,
                     );
                 }
@@ -4200,7 +4314,7 @@ impl App {
                     Language::Chinese => format!("已导出到 {}", path.display()),
                     Language::English => format!("Exported to {}", path.display()),
                 };
-                self.notify(text, 4.0, Some("check"));
+                self.notify(text, 4.0, Some(ToastMark::Success));
             }
             Err(error) => self.notice(&error),
         }
@@ -4234,11 +4348,13 @@ impl App {
         };
         let store = self.store.clone();
         let language = self.cfg.language;
-        self.start_session_transfer(ctx, source_id, move || {
+        if self.start_session_transfer(ctx, source_id, move || {
             branch_session(&store, &meta, &request)
                 .map(|meta| TransferResult::Branch(Box::new(meta)))
                 .map_err(|error| detail_text(language, "The branch could not be created", "无法创建分支", &error))
-        });
+        }) {
+            self.notify_l("Copying conversation…", "正在复制对话…", 2.0, None);
+        }
     }
 
     fn overlay_open(&self) -> bool {
@@ -4254,6 +4370,7 @@ impl App {
             || self.image_viewer.is_some()
             || self.rewinding.is_some()
             || self.rewind_dialog.is_some()
+            || self.workbench.confirming()
     }
 
     /// True while every click in the top strip must stay client-side. Menus, sheets and the
@@ -4300,6 +4417,7 @@ impl App {
     /// True while an in-window surface must cover the WebView2 child.
     pub(super) fn preview_blocked(&self) -> bool {
         self.any_modal()
+            || self.context_menu.is_some()
             || self.workbench.preview_covered()
             || self.model_picker_open
             || self.splash.is_some()
@@ -4322,10 +4440,28 @@ impl App {
     /// The Shell reports a WebView2 startup/content failure here for the Preview tab to show.
     pub(super) fn update_preview_state(&mut self, ctx: &Context, state: barehand_platform::webview::PreviewSnapshot) {
         self.workbench.update_preview_state(ctx, state, self.cfg.language);
+        self.preview_notices();
+    }
+
+    pub(super) fn preview_notices(&mut self) {
+        while let Some(error) = self.workbench.take_preview_notice() {
+            self.notify(error, 4.0, Some(ToastMark::Failure));
+        }
     }
 
     pub(super) fn set_preview_host_error(&mut self, error: Option<String>) {
-        self.preview_host_error = error;
+        if error != self.preview_host_error {
+            if let Some(message) = &error {
+                self.notice_with("Browser unavailable", "浏览器不可用", message);
+            }
+            self.preview_host_error = error;
+        }
+    }
+
+    pub(super) fn open_in_workbench(&mut self, url: String) {
+        if !self.workbench.open_preview_url(url) {
+            self.notice_l("All eight browser tabs are in use.", "已打开 8 个浏览器标签页。");
+        }
     }
 
     fn open_sidebar_filter(&mut self) {
@@ -4435,7 +4571,7 @@ impl App {
         });
     }
 
-    fn show_context_menu(&mut self, ctx: &Context, menu: ContextMenu) {
+    pub(super) fn show_context_menu(&mut self, ctx: &Context, menu: ContextMenu) {
         if self.context_menu.as_ref().is_some_and(|current| current.selection) {
             return;
         }
@@ -4543,7 +4679,7 @@ impl App {
             .fixed_pos(pos)
             .interactable(false)
             .show(ctx, |ui| {
-                ui.multiply_opacity(barehand_ui::motion::appear(ctx, Id::unique("text-drag-ghost")));
+                ui.multiply_opacity(motion::appear(ctx, Id::unique("text-drag-ghost")));
                 egui::Frame::new()
                     .fill(palette.raised)
                     .stroke(Stroke::new(1.0, palette.hair))
@@ -4585,7 +4721,7 @@ impl App {
     }
 
     fn open_header_context(&mut self, ctx: &Context, anchor: Pos2, rename: bool) {
-        if self.settings.is_some() || self.overlay_open() {
+        if self.any_modal() {
             return;
         }
         let language = self.cfg.language;
@@ -4625,14 +4761,18 @@ impl App {
         self.show_context_menu(ctx, menu);
     }
 
-    /// The link menu shared by every Markdown surface. A left click on a link only records a
-    /// destination; this is the one place that turns it into a small, keyboard-accessible menu.
-    fn open_link_menu(&mut self, ctx: &Context, request: crate::gui::markdown::LinkMenuRequest) {
+    fn open_link_menu(&mut self, ctx: &Context, request: LinkMenuRequest) {
         let language = self.cfg.language;
         let mut menu = ContextMenu::new(request.anchor);
+        menu.heading = Some(t(language, "Link", "链接").to_owned());
         match &request.target {
-            LinkTarget::Web(_) => {
-                menu.heading = Some("Link".to_owned());
+            LinkTarget::Web(url) => {
+                menu.item(
+                    t(language, "Copy link", "复制链接"),
+                    Some("copy"),
+                    None,
+                    ContextAction::Copy(url.clone()),
+                );
                 menu.item(
                     t(language, "Open in Preview", "在Preview打开"),
                     Some("panel"),
@@ -4647,36 +4787,12 @@ impl App {
                 );
             }
             LinkTarget::Local { path, explicit } => {
-                let roots = self.local_link_roots();
-                let outside = super::file_links::link_outside_roots(path, &roots);
+                let outside = super::file_links::link_outside_roots(path, &self.local_link_roots());
                 if outside {
-                    // Outside workspace roots: no in-app preview or open, matching upstream.
-                    // Only Explorer reveal (for explicitly named absolute paths) and copy.
-                    menu.heading = Some(
-                        path.file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .filter(|name| !name.is_empty())
-                            .unwrap_or_else(|| t(language, "Link", "链接").to_owned()),
-                    );
-                    if *explicit {
-                        menu.item(
-                            t(language, "Show in folder", "在文件夹中显示"),
-                            Some("folder"),
-                            None,
-                            ContextAction::RevealFileLocation {
-                                path: path.clone(),
-                                explicit: true,
-                            },
-                        );
+                    if let Some(name) = path.file_name() {
+                        menu.heading = Some(name.to_string_lossy().into_owned());
                     }
-                    menu.item(
-                        t(language, "Copy path", "复制路径"),
-                        Some("copy"),
-                        None,
-                        ContextAction::Copy(path.display().to_string()),
-                    );
                 } else {
-                    menu.heading = Some(t(language, "Link", "链接").to_owned());
                     menu.item(
                         t(language, "Show in Files", "在文件中显示"),
                         Some("file"),
@@ -4689,8 +4805,10 @@ impl App {
                         None,
                         ContextAction::OpenLinkExternal(request.target.clone()),
                     );
+                }
+                if !outside || *explicit {
                     menu.item(
-                        t(language, "Show in folder", "在文件夹中显示"),
+                        t(language, "Show in Explorer", "在资源管理器中显示"),
                         Some("folder"),
                         None,
                         ContextAction::RevealFileLocation {
@@ -4698,91 +4816,28 @@ impl App {
                             explicit: *explicit,
                         },
                     );
-                    menu.separator();
-                    menu.item(
-                        t(language, "Copy path", "复制路径"),
-                        Some("copy"),
-                        None,
-                        ContextAction::Copy(path.display().to_string()),
-                    );
                 }
+                if !outside {
+                    menu.separator();
+                }
+                menu.item(
+                    t(language, "Copy path", "复制路径"),
+                    Some("copy"),
+                    None,
+                    ContextAction::Copy(path.display().to_string()),
+                );
             }
         }
         self.show_context_menu(ctx, menu);
     }
 
     fn open_composer_context(&mut self, ctx: &Context, anchor: Pos2) {
-        if self.settings.is_some() || self.overlay_open() {
+        if self.any_modal() {
             return;
         }
         let language = self.cfg.language;
         let id = Id::unique("composer-input");
-        let has_selection = egui::text_edit::TextEditState::load(ctx, id)
-            .and_then(|state| state.cursor.char_range())
-            .is_some_and(|range| !range.is_empty());
-        let has_text = !self.composer.is_empty();
-        let (can_undo, can_redo) = self.composer_history(ctx);
-        let mut menu = if has_selection {
-            ContextMenu::selection(language, anchor)
-        } else {
-            ContextMenu::new(anchor)
-        };
-        // Keep unavailable editing actions visible but disabled.
-        if can_undo {
-            menu.item(
-                t(language, "Undo", "撤销"),
-                Some("undo"),
-                Some("Ctrl+Z".to_owned()),
-                ContextAction::ComposerUndo,
-            );
-        } else {
-            menu.disabled(t(language, "Undo", "撤销"), Some("undo"), Some("Ctrl+Z".to_owned()));
-        }
-        if can_redo {
-            menu.item(
-                t(language, "Redo", "重做"),
-                Some("redo"),
-                Some("Ctrl+Y".to_owned()),
-                ContextAction::ComposerRedo,
-            );
-        } else {
-            menu.disabled(t(language, "Redo", "重做"), Some("redo"), Some("Ctrl+Y".to_owned()));
-        }
-        menu.separator();
-        if has_selection {
-            menu.item(
-                t(language, "Cut", "剪切"),
-                Some("cut"),
-                Some("Ctrl+X".to_owned()),
-                ContextAction::ComposerCut,
-            );
-            menu.item(
-                t(language, "Copy", "复制"),
-                Some("copy"),
-                Some("Ctrl+C".to_owned()),
-                ContextAction::ComposerCopy,
-            );
-        } else {
-            menu.disabled(t(language, "Cut", "剪切"), Some("cut"), Some("Ctrl+X".to_owned()));
-            menu.disabled(t(language, "Copy", "复制"), Some("copy"), Some("Ctrl+C".to_owned()));
-        }
-        menu.item(
-            t(language, "Paste", "粘贴"),
-            Some("paste"),
-            Some("Ctrl+V".to_owned()),
-            ContextAction::ComposerPaste,
-        );
-        menu.separator();
-        if has_text {
-            menu.item(
-                t(language, "Select all", "全选"),
-                None,
-                Some("Ctrl+A".to_owned()),
-                ContextAction::ComposerSelectAll,
-            );
-        } else {
-            menu.disabled(t(language, "Select all", "全选"), None, Some("Ctrl+A".to_owned()));
-        }
+        let mut menu = editor_menu(ctx, anchor, language, id, &self.composer, false);
         menu.separator();
         menu.item(
             t(language, "Attach images or files", "添加图片或文件"),
@@ -4821,6 +4876,14 @@ impl App {
                     self.open_rename_dialog(&id);
                 }
             }
+            ContextAction::Address(id, action) => {
+                self.context_focus_before = None;
+                self.focus_composer = false;
+                if let Err(message) = self.workbench.edit_address(ctx, id, action, self.cfg.language) {
+                    self.notify(message, 4.0, Some(ToastMark::Failure));
+                }
+                self.preview_notices();
+            }
             ContextAction::ComposerCut => self.composer_cut(ctx),
             ContextAction::ComposerCopy => self.composer_copy(ctx),
             ContextAction::ComposerPaste => self.composer_paste(ctx),
@@ -4845,18 +4908,6 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             ContextAction::CiteInComposer(text) => {
-                // Never replace a draft selection left behind when focus moved to the log.
-                let id = Id::unique("composer-input");
-                let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
-                let mut undo = state.undoer();
-                undo.add_undo(&editor_undo_point(&state, &self.composer));
-                state.set_undoer(undo);
-                state
-                    .cursor
-                    .set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(
-                        self.composer.chars().count(),
-                    ))));
-                state.store(ctx, id);
                 let mut quote = String::with_capacity(text.len() + 8);
                 if !self.composer.is_empty() && !self.composer.ends_with('\n') {
                     quote.push('\n');
@@ -4868,7 +4919,14 @@ impl App {
                 }
                 quote.push('\n');
                 self.context_focus_before = None;
-                self.composer_insert_text(ctx, &quote);
+                editor_insert(
+                    ctx,
+                    Id::unique("composer-input"),
+                    &mut self.composer,
+                    &quote,
+                    Insertion::Append,
+                );
+                self.focus_composer = true;
                 self.persist_drafts();
                 self.finish_text_drag(ctx);
                 ctx.request_repaint();
@@ -4883,21 +4941,19 @@ impl App {
                 self.workbench.show_file(path);
                 ctx.request_repaint();
             }
-            ContextAction::OpenLinkPreview(LinkTarget::Web(url)) => {
-                if !self.workbench.open_preview_url(url) {
-                    self.notice_l("All eight browser tabs are in use.", "已打开 8 个浏览器标签页。");
-                }
-            }
+            ContextAction::OpenLinkPreview(LinkTarget::Web(url)) => self.open_in_workbench(url),
             ContextAction::OpenLinkExternal(LinkTarget::Local { path, .. }) => {
                 self.start_link_action(ctx, path, false, barehand_platform::system::open_path);
             }
-            ContextAction::OpenLinkExternal(LinkTarget::Web(url)) => {
-                if let Err(error) = barehand_platform::system::open_url(&url) {
-                    self.notice(&error);
-                }
-            }
+            ContextAction::OpenLinkExternal(LinkTarget::Web(url)) => self.open_browser(ctx, url),
             ContextAction::RevealFileLocation { path, explicit } => {
-                self.start_link_action(ctx, path, explicit, barehand_platform::system::reveal_path);
+                self.start_link_action(ctx, path, explicit, |path| {
+                    if path.is_dir() {
+                        barehand_platform::system::open_folder(path)
+                    } else {
+                        barehand_platform::system::reveal_path(path)
+                    }
+                });
             }
             ContextAction::Branch(request) => self.branch_in_new_chat(ctx, request),
             ContextAction::Retry(failed_at) => self.retry_turn(failed_at),
@@ -4914,11 +4970,8 @@ impl App {
         }
     }
 
-    fn composer_range(&self, ctx: &Context) -> Option<(egui::text::CCursorRange, String)> {
-        let id = Id::unique("composer-input");
-        let state = egui::text_edit::TextEditState::load(ctx, id)?;
-        let range = state.cursor.char_range().filter(|range| !range.is_empty())?;
-        Some((range, range.slice_str(&self.composer).to_owned()))
+    fn composer_selection(&self, ctx: &Context) -> Option<&str> {
+        editor_selection(ctx, Id::unique("composer-input"), &self.composer)
     }
 
     /// Give the composer editor the draft `owner`'s state, parking the outgoing draft's selection
@@ -4959,11 +5012,6 @@ impl App {
         }
     }
 
-    /// Whether the composer has an undo or a redo step to take, for the menu's dimmed rows.
-    fn composer_history(&self, ctx: &Context) -> (bool, bool) {
-        editor_history(ctx, Id::unique("composer-input"), &self.composer)
-    }
-
     /// Take one step through the composer's own history, the same one Ctrl+Z and Ctrl+Y take.
     fn composer_history_step(&mut self, ctx: &Context, redo: bool) {
         if self.composer_state_owner.as_deref() != Some(self.draft_id()) {
@@ -4979,33 +5027,16 @@ impl App {
         ctx.request_repaint();
     }
 
-    fn composer_copy(&mut self, ctx: &Context) {
-        if let Some((_, selected)) = self.composer_range(ctx) {
-            ctx.copy_text(selected);
-            self.notice_l("Copied", "已复制");
+    fn composer_copy(&self, ctx: &Context) {
+        if let Some(selected) = self.composer_selection(ctx) {
+            ctx.copy_text(selected.to_owned());
         }
     }
 
     fn composer_cut(&mut self, ctx: &Context) {
-        let Some((range, selected)) = self.composer_range(ctx) else {
-            return;
-        };
-        let id = Id::unique("composer-input");
-        let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
-        let [min, max] = range.sorted_cursors();
-        let start = min.index.0;
-        let end = max.index.0;
-        if let (Some(start_byte), Some(end_byte)) =
-            (char_offset(&self.composer, start), char_offset(&self.composer, end))
-        {
-            ctx.copy_text(selected);
-            self.composer.replace_range(start_byte..end_byte, "");
-            state
-                .cursor
-                .set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(start))));
-            state.store(ctx, id);
-            ctx.memory_mut(|memory| memory.request_focus(id));
-            self.focus_composer = true;
+        if let Some(selected) = self.composer_selection(ctx) {
+            ctx.copy_text(selected.to_owned());
+            self.composer_insert_text(ctx, "");
         }
     }
 
@@ -5051,41 +5082,18 @@ impl App {
     }
 
     fn composer_insert_text(&mut self, ctx: &Context, text: &str) {
-        let id = Id::unique("composer-input");
-        let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
-        let (start, end) = state
-            .cursor
-            .char_range()
-            .map(|range| {
-                let [min, max] = range.sorted_cursors();
-                (min.index.0, max.index.0)
-            })
-            .unwrap_or_else(|| {
-                let end = self.composer.chars().count();
-                (end, end)
-            });
-        if let (Some(start_byte), Some(end_byte)) =
-            (char_offset(&self.composer, start), char_offset(&self.composer, end))
-        {
-            self.composer.replace_range(start_byte..end_byte, text);
-            let caret = start + text.chars().count();
-            state
-                .cursor
-                .set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(caret))));
-            state.store(ctx, id);
-            ctx.memory_mut(|memory| memory.request_focus(id));
-            self.focus_composer = true;
-        }
+        editor_insert(
+            ctx,
+            Id::unique("composer-input"),
+            &mut self.composer,
+            text,
+            Insertion::Selection,
+        );
+        self.focus_composer = true;
     }
 
     fn composer_select_all(&mut self, ctx: &Context) {
-        let id = Id::unique("composer-input");
-        let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
-        state
-            .cursor
-            .set_char_range(Some(egui::text::CCursorRange::select_all_str(&self.composer)));
-        state.store(ctx, id);
-        ctx.memory_mut(|memory| memory.request_focus(id));
+        egui::text_edit::TextEditState::select_all(ctx, Id::unique("composer-input"), &self.composer);
         self.focus_composer = true;
     }
 
@@ -5252,11 +5260,9 @@ impl App {
         self.conversation_ui = ConversationUiState::default();
         self.scroll_conversation_to_latest();
         if done.restored_files {
-            self.workbench.refresh_changes();
             self.workbench.refresh_files();
             self.workbench.refresh_git();
         }
-        self.workbench.refresh_context();
         self.invalidate_session_index();
         self.restore_submitted_draft(&done.session, done.draft);
         self.notice_l(
@@ -5313,7 +5319,7 @@ impl App {
             let mut save_error = None;
             // Include archived and not-yet-indexed sessions, but never write a
             // pre-scan snapshot over a newer title, pin, model or archive state.
-            store.visit_metadata(None, |meta| {
+            if let Err(error) = store.visit_metadata(None, |meta| {
                 if !meta.project.as_ref().is_some_and(|name| removed.contains(name)) {
                     return;
                 }
@@ -5327,7 +5333,9 @@ impl App {
                     Ok(updated) => changed |= updated,
                     Err(error) => save_error = Some(error.to_string()),
                 }
-            });
+            }) {
+                save_error = Some(error.to_string());
+            }
             let _ = sender.send((changed, save_error));
         }) {
             Ok(job) => self.project_detach.push(job),
@@ -5388,40 +5396,61 @@ impl App {
     ) {
         let roots = self.local_link_roots();
         let language = self.cfg.language;
-        self.start_shell_action(ctx, action, move || {
-            super::file_links::resolve_reveal(&path, &roots, allow_external).map_err(|reason| {
+        self.start_shell_action(ctx, move |cancel| {
+            let path = super::file_links::resolve(&path, &roots, allow_external).map_err(|reason| {
                 let (en, zh) = reason.message();
                 t(language, en, zh).to_owned()
-            })
-        });
-    }
-
-    /// File associations and Explorer lookups can block on network drives. Check capacity first:
-    /// dropping a receiver would not interrupt a Shell call that is already in progress.
-    fn start_shell_action(
-        &mut self,
-        ctx: &Context,
-        action: fn(&Path) -> Result<(), String>,
-        resolve: impl FnOnce() -> Result<PathBuf, String> + Send + 'static,
-    ) {
-        if self.shell_actions.len() >= 8 {
-            return self.notice_l(
-                "Wait for Explorer to finish opening files.",
-                "请等待资源管理器打开文件。",
-            );
-        }
-        let language = self.cfg.language;
-        match super::background::Worker::spawn(ctx, "barehand-shell-action", move |cancel, sender| {
-            let result = resolve().and_then(|path| {
-                if cancel.is_cancelled() {
-                    return Ok(());
-                }
+            })?;
+            if !cancel.is_cancelled() {
                 action(&path).map_err(|error| match language {
                     Language::Chinese => format!("无法打开 {}：{error}", path.display()),
                     Language::English => format!("Could not open {}: {error}", path.display()),
-                })
-            });
-            let _ = sender.send(result);
+                })?;
+            }
+            Ok(None)
+        });
+    }
+
+    fn open_browser(&mut self, ctx: &Context, url: String) {
+        self.start_shell_action(ctx, move |_| barehand_platform::system::open_url(&url).map(|()| None));
+    }
+
+    fn open_in_editor(&mut self, ctx: &Context, path: PathBuf) {
+        let program = self.cfg.editor.clone();
+        let language = self.cfg.language;
+        self.start_shell_action(ctx, move |_| {
+            barehand_platform::system::open_with(&program, &path)?;
+            let name = overlays::editor_label(&program);
+            Ok(Some(match language {
+                Language::Chinese => format!("正在用 {name} 打开 {}", path.display()),
+                Language::English => format!("Opening {} in {name}", path.display()),
+            }))
+        });
+    }
+
+    fn open_external(&mut self, ctx: &Context, path: PathBuf, action: fn(&Path) -> Result<(), String>) {
+        self.start_shell_action(ctx, move |_| action(&path).map(|()| None));
+    }
+
+    /// File associations, browser dispatch and Explorer lookups may block. Bound the work
+    /// before spawning: dropping a receiver can't interrupt a Shell call already in progress.
+    fn start_shell_action(
+        &mut self,
+        ctx: &Context,
+        action: impl FnOnce(&CancelToken) -> Result<Option<String>, String> + Send + 'static,
+    ) {
+        if self.shell_actions.len() >= 8 {
+            return self.notice_l(
+                "Wait for Windows to finish opening items.",
+                "请等待 Windows 完成打开操作。",
+            );
+        }
+        match super::background::Worker::read(ctx, "barehand-shell-action", move |cancel| {
+            if cancel.is_cancelled() {
+                Ok(None)
+            } else {
+                action(cancel)
+            }
         }) {
             Ok(job) => self.shell_actions.push(job),
             Err(error) => self.notice(&error.to_string()),
@@ -5434,23 +5463,23 @@ impl App {
                 Err(mpsc::TryRecvError::Empty) => continue,
                 Ok(Err(error)) => self.notice(&error),
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.notice_l("Explorer failed to start.", "无法启动资源管理器。")
+                    self.notice_l("Windows could not open the item.", "Windows 无法打开该项目。")
                 }
-                Ok(Ok(())) => {}
+                Ok(Ok(Some(message))) => self.notify(message, 4.0, None),
+                Ok(Ok(None)) => {}
             }
             self.shell_actions.swap_remove(i);
         }
     }
 
     fn pin_session(&mut self, id: &str, pinned: bool) {
-        let Some(mut meta) = self.sessions.iter().find(|session| session.id == id).cloned() else {
+        let Some(meta) = self.sessions.iter().find(|session| session.id == id).cloned() else {
             return;
         };
-        meta.pinned = pinned;
-        if let Err(error) = self.store.save_meta(&meta) {
-            self.notice_with("The conversation could not be saved", "无法保存对话", error);
+        if meta.pinned == pinned {
             return;
         }
+        self.profile_writes.edits.entry(id.to_owned()).or_default().pinned = Some(pinned);
         self.index_session(meta);
         self.notify(
             match (self.cfg.language, pinned) {
@@ -5470,7 +5499,7 @@ impl App {
             || self.imports.pending(id)
             || self.send_prep_for(id)
             || self.transfer_reads(id)
-            || self.rewinding.is_some()
+            || self.history_mutating()
             || self.waiting.contains_key(id)
         {
             self.notice_l(
@@ -5482,25 +5511,19 @@ impl App {
         if self.view_session.as_deref() == Some(id) {
             self.dismiss_model_picker();
         }
-        let Some(mut meta) = self.sessions.iter().find(|session| session.id == id).cloned() else {
-            return;
-        };
-        meta.archived = true;
-        if let Err(error) = self.store.save_meta(&meta) {
-            self.notice_with("The conversation could not be saved", "无法保存对话", error);
+        if !self.sessions.iter().any(|session| session.id == id) || !self.set_archived(id, true) {
             return;
         }
         if self.view_session.as_deref() == Some(id) {
             self.new_conversation();
         }
         self.clear_session_unread(id);
-        self.index_session(meta);
         self.forget_draft_edit_state(id);
         self.notify_l("archived", "已归档", 4.0, None);
     }
 
     fn export_session(&mut self, ctx: &Context, id: &str, format: crate::export::Format) {
-        if self.transfer.is_some() || self.rewinding.is_some() || self.send_prep_for(id) {
+        if self.transfer.is_some() || self.history_mutating() || self.send_prep_for(id) {
             self.notice_l(
                 "Wait for the current file operation to finish.",
                 "请等待当前文件操作完成。",
@@ -5534,7 +5557,7 @@ impl App {
         let store = self.store.clone();
         let language = self.cfg.language;
         let source = id.to_owned();
-        self.start_session_transfer(ctx, id.to_owned(), move || {
+        if self.start_session_transfer(ctx, id.to_owned(), move || {
             let meta = store.load(&source).map_err(|e| e.to_string())?;
             let files = store.files(&source).map_err(|e| e.to_string())?;
             let content = crate::export::render_session(&meta, &files, format)
@@ -5542,7 +5565,9 @@ impl App {
             barehand_core::paths::atomic_write(&destination, content.as_bytes())
                 .map_err(|e| detail_text(language, "The export could not be written", "无法写入导出文件", &e))?;
             Ok(TransferResult::Export(destination))
-        });
+        }) {
+            self.notify_l("Copying conversation…", "正在复制对话…", 2.0, None);
+        }
     }
 
     fn show_context_view(&mut self, id: &str) {
@@ -5558,10 +5583,13 @@ impl App {
         self.workbench.stop_terminals_for_workspace(cwd);
     }
 
-    /// Every foreground action that can change a working tree shares the same exclusion gate.
+    fn history_mutating(&self) -> bool {
+        self.rewinding.is_some() || self.workbench.trimming()
+    }
+
     /// Workers continue when their originating tab closes, so visibility is not a busy flag.
     fn file_operation_busy(&self) -> bool {
-        self.rewinding.is_some()
+        self.history_mutating()
             || self.workbench.restoring()
             || self.workbench.git_busy()
             || self.branch_chip.busy()
@@ -5597,7 +5625,7 @@ impl App {
             self.workbench.refresh_files();
             match result {
                 WriteResult::Done => {}
-                WriteResult::Notice(text) => self.notify(text, 4.0, Some("check")),
+                WriteResult::Notice(text) => self.notify(text, 4.0, Some(ToastMark::Success)),
                 WriteResult::Failed(error) => self.notice(&error),
                 WriteResult::OpenProject(path) => self.check_project(ctx, path, ProjectAction::Open),
             }
@@ -5605,19 +5633,26 @@ impl App {
     }
 
     fn unarchive_session(&mut self, id: &str) -> bool {
-        let Ok(mut meta) = self.store.load(id) else {
-            return false;
-        };
-        if meta.id != id || !meta.archived {
-            return false;
+        self.set_archived(id, false)
+    }
+
+    fn set_archived(&mut self, id: &str, archived: bool) -> bool {
+        match self
+            .store
+            .edit_meta(id, |meta| std::mem::replace(&mut meta.archived, archived) != archived)
+        {
+            Ok(meta) => {
+                if archived {
+                    self.cancel_title(id);
+                }
+                self.index_session(meta);
+                true
+            }
+            Err(error) => {
+                self.notice_with("The conversation could not be saved", "无法保存对话", error);
+                false
+            }
         }
-        meta.archived = false;
-        if let Err(error) = self.store.save_meta(&meta) {
-            self.notice_with("The conversation could not be saved", "无法保存对话", error);
-            return false;
-        }
-        self.index_session(meta);
-        true
     }
 
     fn rename_session(&mut self, id: &str, title: &str) {
@@ -5629,18 +5664,18 @@ impl App {
         let Some(mut meta) = self.sessions.iter().find(|session| session.id == id).cloned() else {
             return;
         };
-        title.clone_into(&mut meta.title);
-        meta.title_auto = false;
-        meta.touch(now_unix());
-        if let Err(error) = self.store.save_meta(&meta) {
-            self.notice_with("The conversation could not be saved", "无法保存对话", error);
+        self.cancel_title(id);
+        if !meta.rename(title, now_unix()) {
             return;
         }
+        let edit = self.profile_writes.edits.entry(id.to_owned()).or_default();
+        edit.updated = Some(meta.updated);
+        edit.title = Some(session_index::Title::Manual(title.to_owned()));
         self.index_session(meta);
     }
 
-    fn delete_session(&mut self, id: &str) -> bool {
-        if self.transfer_reads(id) || self.file_operation_busy() {
+    fn delete_session(&mut self, ctx: &Context, id: &str) -> bool {
+        if self.transfer.is_some() || self.file_operation_busy() {
             self.notice_l("Wait for the file operation to finish.", "请等待文件操作完成。");
             return false;
         }
@@ -5651,18 +5686,29 @@ impl App {
             );
             return false;
         }
-        if let Err(error) = self.store.trash(id) {
-            self.notice_with(
-                "The conversation could not be moved to the trash",
-                "无法将对话移入回收站",
-                error,
-            );
-            return false;
-        }
+        let store = self.store.clone();
+        let language = self.cfg.language;
+        let id = id.to_owned();
+        self.start_session_transfer(ctx, id.clone(), move || {
+            store.trash(&id).map_err(|error| {
+                detail_text(
+                    language,
+                    "The conversation could not be moved to the trash",
+                    "无法将对话移入回收站",
+                    &error,
+                )
+            })?;
+            Ok(TransferResult::Trashed(id))
+        })
+    }
+
+    fn finish_trash(&mut self, id: &str) {
         self.clear_side_lane(id);
         self.workbench.stop_terminals_for_session(id);
+        self.cancel_title(id);
         self.title_attempted.remove(id);
-        self.profile_writes.derived.remove(id);
+        self.profile_writes.edits.remove(id);
+        self.profile_writes.unconfirmed.remove(id);
         self.failed_sessions.remove(id);
         self.hooks_started.remove(id);
         self.drafts.remove(id);
@@ -5685,7 +5731,6 @@ impl App {
         self.activity_details.remove(id);
         self.persist_drafts();
         self.notify(t(self.cfg.language, "moved to the trash", "已移入回收站"), 4.0, None);
-        true
     }
 
     /// Keep the actual cwd spelling: the terminal key distinguishes, for example, a folder
@@ -5879,6 +5924,7 @@ impl App {
         turn.api_key = connection.api_key.clone();
         turn.effort = effort;
         turn.extra_body = extra_body;
+        turn.supports_websockets = connection.websockets(style, &turn.base_url);
         turn.prompt_cache_key = Some(prompt_cache_key(&turn.session_id));
         turn.setup = connection.setup();
         turn.engine = self.engine.clone();
@@ -5944,7 +5990,11 @@ impl App {
         true
     }
 
-    fn edit_completion_folders(&mut self, add: bool, argument: &str) {
+    fn edit_completion_folders(&mut self, ctx: &Context, add: bool, argument: &str) {
+        if self.completion_folder.is_some() {
+            self.notice_l("Still checking the previous folder.", "仍在检查上一个文件夹。");
+            return;
+        }
         let Some(cwd) = self.current_folder() else {
             self.notice_l("Choose a project first.", "请先选择项目。");
             return;
@@ -5966,11 +6016,32 @@ impl App {
         let Ok(folder) = std::path::absolute(folder) else {
             return self.notice_l("Invalid folder path.", "文件夹路径无效。");
         };
-        if add && !folder.is_dir() {
-            return self.notice_l("Folder not found.", "未找到该文件夹。");
-        }
         let key = mentions::folder_key(cwd);
-        let path = folder.to_string_lossy().into_owned();
+        if !add {
+            // A disconnected root must still be removable without probing it.
+            self.apply_completion_folder(key, folder.to_string_lossy().into_owned(), false);
+            return;
+        }
+        match super::background::Worker::read(ctx, "barehand-check-folder", move |_| {
+            folder.is_dir().then(|| (key, folder.to_string_lossy().into_owned()))
+        }) {
+            Ok(worker) => self.completion_folder = Some(worker),
+            Err(error) => self.notice(&error.to_string()),
+        }
+    }
+
+    fn poll_completion_folder(&mut self) {
+        let Some(worker) = &self.completion_folder else { return };
+        match worker.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => self.notice_l("Folder check failed.", "无法检查文件夹。"),
+            Ok(None) => self.notice_l("Folder not found.", "未找到该文件夹。"),
+            Ok(Some((key, path))) => self.apply_completion_folder(key, path, true),
+        }
+        self.completion_folder = None;
+    }
+
+    fn apply_completion_folder(&mut self, key: String, path: String, add: bool) {
         let target = mentions::folder_key(&path);
         let folders = self.cfg.completion_folders.entry(key.clone()).or_default();
         let existing = folders.iter().position(|entry| mentions::folder_key(entry) == target);
@@ -6001,7 +6072,9 @@ impl App {
     fn execute_slash(&mut self, ctx: &Context, command: slash::Command, argument: &str) {
         use slash::Command;
         match command {
-            Command::AddDir | Command::RemoveDir => self.edit_completion_folders(command == Command::AddDir, argument),
+            Command::AddDir | Command::RemoveDir => {
+                self.edit_completion_folders(ctx, command == Command::AddDir, argument)
+            }
             Command::New => self.new_conversation_like_current(),
             Command::Model => self.open_model_chooser(ctx, true),
             Command::Effort => self.open_model_chooser(ctx, false),
@@ -6192,69 +6265,71 @@ impl App {
         let max_width = (rect.width() - 32.0).clamp(1.0, 520.0);
         let text_color = Color32::from_rgb(0xf4, 0xf4, 0xf5);
         let font = FontId::new(13.0, fonts::named(fonts::SEMIBOLD));
-        let dock = self.toast_dock_rect;
-        let clear_above = self.toast_clear_above;
-        let mut bottom = if !self.any_modal() && self.splash.is_none() && self.view_session.is_some() {
-            if let Some(top) = clear_above {
-                (top - 12.0).max(rect.top() + 80.0)
-            } else if let Some(dock) = dock {
-                (dock.top() - 12.0).max(rect.top() + 80.0)
-            } else {
-                rect.bottom() - 24.0
-            }
-        } else {
-            rect.bottom() - 24.0
-        };
-        let center_x = if !self.any_modal() && self.splash.is_none() && self.view_session.is_some() {
-            dock.map_or(rect.center().x, |dock| dock.center().x)
-        } else {
-            rect.center().x
-        };
+        let obstacle = self.toast_obstacle;
+        let avoid = obstacle.is_positive() && !self.any_modal() && self.splash.is_none();
+        let center_x = if avoid { obstacle.center().x } else { rect.center().x };
+        let mut bottom = rect.bottom() - 24.0;
+        let layer = egui::LayerId::new(egui::Order::Foreground, Id::unique("toast-layer"));
+        let animate = motion::enabled(ctx);
         let mut clicked_session = None;
         for toast in self.toasts.iter().rev() {
-            let line_height = 13.0 * 1.45;
-            let room = bottom - rect.top() - 16.0;
-            if room < line_height + 18.0 {
-                break;
-            }
-            let (opacity, pose, next) = toast_pose(toast, now, barehand_ui::motion::enabled(ctx));
-            ctx.request_repaint_after(next);
-            let layer = egui::LayerId::new(egui::Order::Foreground, Id::unique("toast-layer"));
-            let mark = barehand_ui::motion::mark(ctx, layer);
-            let mut painter = ctx.layer_painter(layer);
-            if opacity <= 0.0 {
-                // Invisible: the toast has not arrived yet (its first frame) or has fully faded.
-                // Nothing is painted and the hit target below is disabled.
-                continue;
-            }
-            painter.set_opacity(opacity);
+            const LINE_HEIGHT: f32 = 13.0 * 1.45;
+            const PAD_Y: f32 = 18.0;
+            let rows = |bottom: f32| (((bottom - rect.top() - 16.0 - PAD_Y) / LINE_HEIGHT) as usize).min(8);
             let gutter = if toast.mark.is_some() { 37.0 } else { 15.0 };
-            let mut job = egui::text::LayoutJob::default();
-            job.wrap.max_width = (max_width - gutter - 15.0).max(1.0);
-            job.wrap.max_rows = (((room - 18.0) / line_height).floor() as usize).clamp(1, 8);
-            job.wrap.overflow_character = Some('…');
-            job.append(
-                &toast.text,
-                0.0,
-                egui::TextFormat {
+            let layout = |max_rows| {
+                let wrap = egui::text::TextWrapping {
+                    max_width: (max_width - gutter - 15.0).max(1.0),
+                    max_rows,
+                    overflow_character: Some('…'),
+                    ..Default::default()
+                };
+                let format = egui::TextFormat {
                     font_id: font.clone(),
                     color: text_color,
-                    line_height: Some(line_height),
+                    line_height: Some(LINE_HEIGHT),
                     ..Default::default()
-                },
-            );
-            let galley = ctx.fonts_mut(|fonts| fonts.layout_job(job));
-            let height = galley.size().y + 18.0;
-            let width = (gutter + galley.size().x + 15.0).min(max_width);
-            let inset = (16.0 + width * 0.5).min(rect.width() * 0.5);
-            let center = center_x.clamp(rect.left() + inset, rect.right() - inset);
-            let toast_rect = Rect::from_center_size(Pos2::new(center, bottom - height * 0.5), Vec2::new(width, height));
+                };
+                ctx.fonts_mut(|fonts| fonts.layout_text(&toast.text, format, wrap, true))
+            };
+            let place = |size: Vec2, bottom: f32| {
+                let width = (gutter + size.x + 15.0).min(max_width);
+                let inset = (16.0 + width * 0.5).min(rect.width() * 0.5);
+                let center = center_x.clamp(rect.left() + inset, rect.right() - inset);
+                let height = size.y + PAD_Y;
+                Rect::from_center_size(Pos2::new(center, bottom - height * 0.5), Vec2::new(width, height))
+            };
+            let available = rows(bottom);
+            if available == 0 {
+                break;
+            }
+            let mut galley = layout(available);
+            let mut toast_rect = place(galley.size(), bottom);
+            if avoid && toast_rect.intersect(obstacle).is_positive() {
+                bottom = obstacle.top() - 12.0;
+                let above = rows(bottom);
+                if above == 0 {
+                    break;
+                }
+                if galley.rows.len() > above {
+                    galley = layout(above);
+                }
+                toast_rect = place(galley.size(), bottom);
+            }
+            let (opacity, pose, next) = toast_pose(toast, now, toast_rect.center(), animate);
+            ctx.request_repaint_after(next);
+            bottom = toast_rect.top() - 8.0;
+            if opacity <= 0.0 {
+                continue;
+            }
+            let mark = motion::mark(ctx, layer);
+            let mut painter = ctx.layer_painter(layer);
+            painter.set_opacity(opacity);
             let background = if self.dark {
                 Color32::from_rgba_unmultiplied(46, 46, 52, 235)
             } else {
                 Color32::from_rgba_unmultiplied(24, 24, 27, 235)
             };
-            // A toast is a floating panel: the shared panel radius, not a value of its own.
             let radius = f32::from(barehand_ui::theme::PANEL_RADIUS);
             painter.add(barehand_ui::theme::popup_shadow(self.dark).as_shape(toast_rect, radius));
             painter.rect_filled(toast_rect, radius, background);
@@ -6269,13 +6344,18 @@ impl App {
             );
             if let Some(mark) = toast.mark {
                 let center = Pos2::new(toast_rect.left() + 20.0, toast_rect.center().y);
-                painter.circle_filled(center, 9.0, Color32::from_rgb(0x30, 0xa4, 0x6c));
-                self.icons.paint(
+                let (icon, color) = mark.appearance(self.palette);
+                painter.circle_filled(center, 9.0, color);
+                self.icons.paint_styled(
                     ctx,
                     &painter,
-                    mark,
+                    icon,
                     Rect::from_center_size(center, Vec2::splat(11.0)),
                     Color32::WHITE,
+                    barehand_ui::icons::GlyphStyle {
+                        weight: Some(2.8),
+                        fill: false,
+                    },
                 );
             }
             barehand_ui::widgets::paint_galley_text_band_centered(
@@ -6284,20 +6364,24 @@ impl App {
                 toast_rect.center().y,
                 galley,
             );
-            barehand_ui::motion::transform_since(ctx, layer, mark, pose);
+            motion::transform_since(ctx, layer, mark, pose);
             // A toast accepts clicks only at its settled, visible position.
             let settled = opacity >= 1.0 && pose == egui::emath::TSTransform::IDENTITY;
             if let Some(session) = &toast.session
-                && !self.any_modal()
+                && !self.drop_blocked()
+                && self.welcome_picker.is_none()
                 && settled
             {
-                let clicked = egui::Area::new(Id::unique(("toast-open", toast.started)))
+                let clicked = egui::Area::new(Id::unique(("toast-open", session, toast.started)))
                     .order(egui::Order::Foreground)
                     .fade_in(false)
                     .fixed_pos(toast_rect.min)
                     .interactable(true)
                     .show(ctx, |ui| {
-                        let (_, response) = ui.allocate_exact_size(toast_rect.size(), Sense::click());
+                        let (hit, response) = ui.allocate_exact_size(toast_rect.size(), Sense::click());
+                        response
+                            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, toast.text.as_str()));
+                        widgets::focus_ring(ui, response.id, hit, radius, response.has_focus(), self.palette);
                         response.on_hover_cursor(CursorIcon::PointingHand).clicked()
                     })
                     .inner;
@@ -6305,7 +6389,6 @@ impl App {
                     clicked_session = Some(session.clone());
                 }
             }
-            bottom = toast_rect.top() - 8.0;
         }
         if let Some(session) = clicked_session {
             self.toasts
@@ -6353,7 +6436,7 @@ impl App {
             || !self.queue_writes.is_empty()
             || self.workbench.saving_copy()
             || self.workbench.restoring()
-            || self.rewinding.is_some()
+            || self.history_mutating()
         {
             self.notice_l(
                 "Wait for the file operation to finish before closing.",
@@ -6439,6 +6522,13 @@ impl App {
                 color,
                 menu_reveal,
             );
+            if live {
+                menu.clone().on_hover_cursor(CursorIcon::PointingHand).on_hover_text(t(
+                    self.cfg.language,
+                    "Expand menu",
+                    "展开菜单",
+                ));
+            }
             if menu.clicked() {
                 if window_right <= 760.0 {
                     self.nav_open = !self.nav_open;
@@ -6667,14 +6757,8 @@ impl App {
             let hint = match id {
                 "header-more" => t(self.cfg.language, "Session menu", "对话菜单"),
                 "header-workspace" => t(self.cfg.language, "Workspace overview", "工作区概览"),
-                "header-panel" => {
-                    if self.workbench.open {
-                        t(self.cfg.language, "Collapse right panel", "收起右侧面板")
-                    } else {
-                        t(self.cfg.language, "Expand right panel", "展开右侧面板")
-                    }
-                }
-                _ => t(self.cfg.language, "Right panel", "右侧面板"),
+                "header-panel" if self.workbench.open => t(self.cfg.language, "Collapse workbench", "收起工作台"),
+                _ => t(self.cfg.language, "Expand workbench", "展开工作台"),
             };
             response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint);
             x += 34.0;
@@ -6851,7 +6935,10 @@ impl App {
     }
 
     fn side_placeholder_galley(&self, ctx: &Context, composer_width: f32) -> Option<Arc<egui::Galley>> {
-        let (text, tone) = self.current_side_chat()?.display()?;
+        let chat = self.current_side_chat()?;
+        let (text, tone) = chat.display()?;
+        let retry = chat.retry_note(ctx, self.cfg.language);
+        let text = retry.as_deref().unwrap_or(text);
         let color = if tone == side_chat::Tone::Error {
             self.palette.red
         } else {
@@ -6888,21 +6975,15 @@ impl App {
             return;
         };
         let running = chat.is_running();
+        chat.scroll = chat.scroll.min(max_scroll);
         if max_scroll > 0.0 && !running {
-            let delta = ctx.input_mut(|input| {
+            ctx.input_mut(|input| {
                 if input.pointer.hover_pos().is_some_and(|pointer| rect.contains(pointer)) {
-                    std::mem::take(&mut input.smooth_scroll_delta.y)
-                } else {
-                    0.0
+                    input.scroll_vertical(&mut chat.scroll, max_scroll);
                 }
             });
-            chat.scroll = (chat.scroll - delta).clamp(0.0, max_scroll);
         }
-        let offset = if running {
-            max_scroll
-        } else {
-            chat.scroll.min(max_scroll)
-        };
+        let offset = if running { max_scroll } else { chat.scroll };
         // The placeholder is paint-only; progress updates never move the caret.
         Self::paint_placeholder_swap(ctx, painter, rect, Pos2::new(rect.left(), rect.top() - offset), galley);
         // The thumb fades with the shared toggle rather than appearing or vanishing in one frame.
@@ -7385,13 +7466,8 @@ impl App {
         let max_label = (content_w * 0.55)
             .clamp(80.0, 220.0)
             .min((content_w - fixed - prefix_width).max(0.0));
-        let name_galley = widgets::truncated_line(
-            &ctx,
-            current.unwrap_or(t(language, "Conversation", "对话")),
-            bold_font,
-            palette.ink,
-            max_label,
-        );
+        let label = current.unwrap_or(t(language, "Conversation", "对话"));
+        let name_galley = widgets::truncated_line(&ctx, label, bold_font, palette.ink, max_label);
         let content_width = fixed + prefix_width + name_galley.size().x;
         let chip_width = content_width.max(96.0);
         let chip_rect = Rect::from_min_size(
@@ -7399,10 +7475,10 @@ impl App {
             Vec2::new(chip_width, chip_height),
         );
         let chip = ui.interact(chip_rect, Id::unique("welcome-project-chip"), Sense::click());
-        // The chip is a selector trigger like the composer's model chip: one raised pill with the
-        // shared radius scale that eases its hover and press wash.
-        let hover = barehand_ui::motion::hover(&ctx, chip.id.with("hover"), chip.hovered());
-        let press = barehand_ui::motion::hover(&ctx, chip.id.with("press"), chip.is_pointer_button_down_on());
+        widgets::disclosure_info(&chip, label, self.welcome_picker.is_some());
+        self.toast_obstacle = chip_rect.intersect(ui.clip_rect());
+        let hover = motion::hover(&ctx, chip.id.with("hover"), chip.hovered() || chip.has_focus());
+        let press = motion::hover(&ctx, chip.id.with("press"), chip.is_pointer_button_down_on());
         let chip_radius = barehand_ui::theme::control_radius(chip_height);
         let pill = Rect::from_center_size(chip_rect.center(), chip_rect.size() * (1.0 - 0.02 * press));
         painter.rect_filled(pill, chip_radius, palette.raised_state(hover, press));
@@ -7437,9 +7513,15 @@ impl App {
             ),
             palette.faint,
         );
-        let chip_clicked = chip.clicked();
-        chip.on_hover_cursor(CursorIcon::PointingHand);
-        if chip_clicked {
+        widgets::focus_ring(
+            ui,
+            chip.id,
+            pill.expand(2.0),
+            chip_radius + 2.0,
+            chip.has_focus(),
+            palette,
+        );
+        if chip.on_hover_cursor(CursorIcon::PointingHand).clicked() {
             if self.welcome_picker.is_some() {
                 self.welcome_picker = None;
                 self.focus_composer = true;
@@ -7531,11 +7613,9 @@ impl App {
         let art_available = (art_bottom - body_rect.top() - 12.0).max(0.0);
         let full_art_height = brand_w / LOCKUP_ASPECT + 5.05 + 22.0 + tagline_w / TAGLINE_ASPECT;
         let brand_alpha = brand.map_or(0.0, |_| {
-            barehand_ui::motion::smoothstep(
-                (art_available - full_art_height * 0.72) / (full_art_height * 0.12).max(1.0),
-            )
+            motion::smoothstep((art_available - full_art_height * 0.72) / (full_art_height * 0.12).max(1.0))
         });
-        let tagline_alpha = tagline.map_or(0.0, |_| barehand_ui::motion::smoothstep((art_available - 24.0) / 24.0));
+        let tagline_alpha = tagline.map_or(0.0, |_| motion::smoothstep((art_available - 24.0) / 24.0));
         if let Some(rect) = brand
             && let Some(texture) = self.brand.lockup(&ctx, self.dark, rect.width())
         {
@@ -7722,7 +7802,7 @@ impl App {
         // view above both the composer and the waiting list.
         let log_bottom = main_rect.bottom();
         let log_rect = Rect::from_min_max(
-            Pos2::new(main_rect.left(), (HEADER_HEIGHT - HEADER_FADE).max(0.0)),
+            Pos2::new(main_rect.left(), (HEADER_HEIGHT - widgets::EDGE_FADE).max(0.0)),
             Pos2::new(main_rect.right(), log_bottom),
         );
         let mut log_marks = None;
@@ -7760,8 +7840,8 @@ impl App {
             let scroll_to_bottom = self.conversation_scroll_to_bottom;
             let scroll_override = self.conversation_scroll_override.take();
             let log_layer = ui.layer_id();
-            let flight_stage = flight_id.and_then(|id| barehand_ui::motion::departure_progress(&ctx, id));
-            let log_mark = barehand_ui::motion::mark(&ctx, log_layer);
+            let flight_stage = flight_id.and_then(|id| motion::departure_progress(&ctx, id));
+            let log_mark = motion::mark(&ctx, log_layer);
             ui.scope_builder(
                 egui::UiBuilder::new()
                     // A sidebar or header changing its widget count must not
@@ -7804,7 +7884,7 @@ impl App {
                         self.log_column_now = (left, viewport);
                         // 20px log padding plus the 14px the log extends under the header
                         // fade, so unscrolled content keeps its position.
-                        ui.add_space(20.0 + HEADER_FADE);
+                        ui.add_space(20.0 + widgets::EDGE_FADE);
                         ui.horizontal(|ui| {
                             ui.add_space(left);
                             ui.vertical(|ui| {
@@ -7830,9 +7910,7 @@ impl App {
                                     || self.history.dirty
                                     || !self.history.optimistic.is_empty()
                                     || self.rewinding.is_some();
-                                ui.multiply_opacity(
-                                    barehand_ui::motion::Entrance::swift(base_id.with("arrive")).opacity(&ctx),
-                                );
+                                ui.multiply_opacity(motion::Entrance::swift(base_id.with("arrive")).opacity(&ctx));
                                 let actions = conversation::render(
                                     ui,
                                     conversation::LogView {
@@ -7878,6 +7956,9 @@ impl App {
                                 }
                                 if let Some(image) = actions.open_reply_image {
                                     self.image_viewer = Some(image_viewer::ImageViewer::open_reply(image));
+                                }
+                                if let Some(path) = actions.open_audio {
+                                    self.start_link_action(ui.ctx(), path, false, barehand_platform::system::open_path);
                                 }
                                 if let Some(path) = actions.open_file {
                                     self.workbench.open_file(path);
@@ -7939,23 +8020,23 @@ impl App {
                 },
             );
             self.conversation_scroll_to_bottom = false;
-            let log_end = barehand_ui::motion::mark(&ctx, log_layer);
+            let log_end = motion::mark(&ctx, log_layer);
             log_marks = Some((log_layer, log_mark..log_end));
             if let Some(stage) = flight_stage
                 && stage.leaving >= 1.0
             {
-                barehand_ui::motion::transform_since(
+                motion::transform_since(
                     &ctx,
                     log_layer,
                     log_mark,
                     egui::emath::TSTransform::from_translation(Vec2::new(
                         0.0,
-                        barehand_ui::motion::RISE_FROM * (1.0 - stage.arriving),
+                        motion::RISE_FROM * (1.0 - stage.arriving),
                     )),
                 );
             }
             if let Some(id) = flight_id {
-                barehand_ui::motion::paint_departure(&ctx, id, log_layer);
+                motion::paint_departure(&ctx, id, log_layer);
             }
             if self.find.open {
                 let width = (log_rect.width() - 32.0).clamp(0.0, 388.0);
@@ -7972,6 +8053,9 @@ impl App {
                     outbox::QueueView {
                         session_id,
                         messages: waiting,
+                        can_steer: !waiting.is_empty()
+                            && self.workers.contains_key(session_id)
+                            && !self.send_prep_for(session_id),
                         expanded: &self.waiting_expanded,
                         images_dir: &paths.images,
                     },
@@ -7997,21 +8081,7 @@ impl App {
             }
             self.view_paths = paths;
         }
-        // The conversation can scroll into the last few pixels of the header. A short page
-        // gradient there hides it gradually instead of ending the log at a hard line.
-        let header_bottom = HEADER_HEIGHT;
-        for step in 0..HEADER_FADE as usize {
-            let fraction = 1.0 - step as f32 / (HEADER_FADE - 1.0).max(1.0);
-            let alpha = (fraction * 255.0).round() as u8;
-            ui.painter().rect_filled(
-                Rect::from_min_size(
-                    Pos2::new(main_rect.left(), header_bottom - HEADER_FADE + step as f32),
-                    Vec2::new(main_rect.width(), 1.0),
-                ),
-                0.0,
-                Color32::from_rgba_unmultiplied(palette.bg.r(), palette.bg.g(), palette.bg.b(), alpha),
-            );
-        }
+        widgets::paint_edge_fades(ui.painter(), log_rect, palette.bg, widgets::EDGE_FADE, 0.0);
         self.draw_composer(
             ui,
             Rect::from_min_size(
@@ -8021,9 +8091,9 @@ impl App {
             composer,
             composer_tray,
         );
-        self.toast_back_latest_top = show_back_to_latest.then(|| (dock_top - 10.0 - 31.0).max(HEADER_HEIGHT + 4.0));
+        self.toast_obstacle.min.y = dock_top;
         if show_back_to_latest {
-            let label = t(self.cfg.language, "Back to latest ↓", "回到最新 ↓");
+            let label = t(self.cfg.language, "Back to latest", "回到最新");
             let galley = layout_text(
                 &ctx,
                 label,
@@ -8032,7 +8102,9 @@ impl App {
                 f32::INFINITY,
                 Some(18.5),
             );
-            let chip = Vec2::new((galley.size().x + 24.0).max(96.0), 31.0);
+            const ARROW: f32 = 16.0;
+            let content_width = galley.size().x + 5.0 + ARROW;
+            let chip = Vec2::new((content_width + 24.0).max(96.0), 31.0);
             let rect = Rect::from_min_size(
                 Pos2::new(
                     dock_x + dock_w * 0.5 - chip.x * 0.5,
@@ -8040,18 +8112,22 @@ impl App {
                 ),
                 chip,
             );
+            self.toast_obstacle = self.toast_obstacle.union(rect);
             let response = ui
                 .interact(rect, Id::unique("back-to-latest-chip"), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
-            let arrival = barehand_ui::motion::Entrance::swift(Id::unique("back-to-latest"));
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+            let arrival = motion::Entrance::swift(Id::unique("back-to-latest"));
             let layer = ui.layer_id();
-            let mark = barehand_ui::motion::mark(&ctx, layer);
+            let mark = motion::mark(&ctx, layer);
             let mut painter = ui.painter().clone();
             painter.multiply_opacity(arrival.opacity(&ctx));
-            // Lift the painted pill without moving its hit target.
-            let hover = barehand_ui::motion::hover(&ctx, response.id.with("hover"), response.hovered());
-            let press =
-                barehand_ui::motion::hover(&ctx, response.id.with("press"), response.is_pointer_button_down_on());
+            let hover = motion::hover(
+                &ctx,
+                response.id.with("hover"),
+                response.hovered() || response.has_focus(),
+            );
+            let press = motion::hover(&ctx, response.id.with("press"), response.is_pointer_button_down_on());
             let emphasis = hover.max(press);
             let lift = press - hover;
             let painted = rect.translate(Vec2::new(0.0, lift));
@@ -8079,44 +8155,66 @@ impl App {
             let fill = palette.raised_state(hover, press);
             painter.rect_filled(painted, pill_radius, fill);
             painter.rect_stroke(painted, pill_radius, Stroke::new(1.0, palette.hair), StrokeKind::Inside);
-            painter.galley(
-                Pos2::new(
-                    painted.center().x - galley.size().x * 0.5,
-                    barehand_ui::widgets::text_band_centered_top(&galley, 0.0, painted.center().y).y,
-                ),
+            barehand_ui::widgets::label_with_icon(
+                &painter,
+                &mut self.icons,
+                Rect::from_center_size(painted.center(), Vec2::new(content_width, chip.y)),
                 galley,
+                "arrow-down",
+                ARROW,
                 palette.soft.lerp_to_gamma(palette.ink, emphasis),
             );
-            arrival.settle(&ctx, layer, mark, Vec2::new(0.0, barehand_ui::motion::RISE_FROM));
-            let end = barehand_ui::motion::mark(&ctx, layer);
-            barehand_ui::motion::remember_slide(
+            widgets::focus_ring(
+                ui,
+                response.id,
+                painted.expand(2.0),
+                pill_radius + 2.0,
+                response.has_focus(),
+                palette,
+            );
+            arrival.settle(&ctx, layer, mark, Vec2::new(0.0, motion::RISE_FROM));
+            let end = motion::mark(&ctx, layer);
+            motion::remember_slide(
                 &ctx,
                 Id::unique("back-to-latest-presence"),
                 layer,
                 mark..end,
-                Vec2::new(0.0, barehand_ui::motion::RISE_FROM),
-                barehand_ui::motion::ENTER_SECONDS,
+                Vec2::new(0.0, motion::RISE_FROM),
+                motion::ENTER_SECONDS,
             );
             if response.clicked() {
-                // Use a viewport transition only for jumps longer than one screen.
-                let animate = barehand_ui::motion::enabled(&ctx);
+                let animate = motion::enabled(&ctx);
                 let far = back_to_latest_is_a_flight(back_to_latest_remaining, back_to_latest_viewport);
-                let _flight = animate
-                    && far
-                    && log_marks.as_ref().is_some_and(|(layer, range)| {
-                        flight_id.is_some_and(|key| {
-                            barehand_ui::motion::remember_departure(
-                                &ctx,
-                                key,
-                                *layer,
-                                range.clone(),
-                                log_rect,
-                                palette.bg,
-                                Vec2::new(0.0, barehand_ui::motion::SINK_TO),
-                            )
-                        })
-                    });
-                self.scroll_conversation_to_latest();
+                if animate
+                    && !far
+                    && let Some(session) = self.view_session.clone()
+                {
+                    self.finish_anchor = None;
+                    self.conversation_scroll_override = None;
+                    self.start_reading_jump(
+                        &ctx,
+                        &session,
+                        ReadingJumpKind::Latest {
+                            origin: self.conversation_scroll_offset,
+                        },
+                    );
+                } else {
+                    if animate
+                        && far
+                        && let (Some(key), Some((layer, range))) = (flight_id, log_marks)
+                    {
+                        motion::remember_departure(
+                            &ctx,
+                            key,
+                            layer,
+                            range,
+                            log_rect,
+                            palette.bg,
+                            Vec2::new(0.0, motion::SINK_TO),
+                        );
+                    }
+                    self.scroll_conversation_to_latest();
+                }
                 ctx.request_repaint();
             }
         }
@@ -8166,11 +8264,7 @@ impl App {
             }
         }
         let text_height = layout.text_height;
-        self.composer_card_top = Some(card_rect.top());
-        self.toast_dock_rect = Some(Rect::from_min_max(
-            Pos2::new(x, card_rect.top()),
-            Pos2::new(x + width, card_rect.bottom() + 40.0),
-        ));
+        self.toast_obstacle = self.toast_obstacle.union(card_rect);
         // Keep the controls at the bottom while the editor grows upward.
         let bar_top = card_rect.bottom() - 39.0;
         // Extend the solid backdrop behind the rounded corners to prevent text bleed.
@@ -8190,11 +8284,8 @@ impl App {
         // The drop target highlight eases in and out on the shared control clock instead of
         // flipping the card tint and its violet ring in one frame.
         let drop_t = motion::toggle(&ctx, Id::unique("composer-drop"), drop_highlight);
-        painter.rect_filled(
-            card_rect,
-            COMPOSER_RADIUS,
-            mix(palette.raised, palette.violet, 0.10 * drop_t),
-        );
+        let card_fill = mix(palette.raised, palette.violet, 0.10 * drop_t);
+        painter.rect_filled(card_rect, COMPOSER_RADIUS, card_fill);
         if drop_t > 0.01 {
             painter.rect_stroke(
                 card_rect.expand(2.0),
@@ -8226,7 +8317,7 @@ impl App {
             scroll.floating = true;
             scroll.floating_allocated_width = 0.0;
             scroll.content_margin = egui::Margin::ZERO;
-            let (removed, open_image) = egui::ScrollArea::vertical()
+            let tray = egui::ScrollArea::vertical()
                 .id_salt(("composer-attachments", self.draft_id()))
                 .auto_shrink([false, false])
                 .min_scrolled_height(0.0)
@@ -8243,8 +8334,9 @@ impl App {
                         &mut self.icons,
                         palette,
                     )
-                })
-                .inner;
+                });
+            widgets::paint_scroll_fades(child.painter(), &tray, card_fill);
+            let (removed, open_image) = tray.inner;
             if let Some(id) = removed {
                 self.remove_attachment(id);
             }
@@ -8380,17 +8472,18 @@ impl App {
             }
         }
 
-        // A completion click reaches the editor before its popup. Preserve focus
-        // through release so the popup can still accept it. Route Escape separately.
-        let completion_open = slash_active || mention_active;
-        let surrender = completion_open.then(|| {
+        // Popup clicks reach TextEdit before the popup handles release. Losing focus
+        // here collapses the selection that Cut, Copy and Paste are about to use.
+        let popup_open =
+            slash_active || mention_active || self.context_menu.as_ref().is_some_and(|menu| menu.selection);
+        let surrender = popup_open.then(|| {
             ctx.options_mut(|options| {
                 let previous = options.input_options.surrender_focus_on;
                 options.input_options.surrender_focus_on = egui::SurrenderFocusOn::Never;
                 previous
             })
         });
-        let response = composer_editor(
+        let editor = composer_editor(
             ui,
             text_rect,
             input_id,
@@ -8401,10 +8494,9 @@ impl App {
                 palette.ink,
             ),
             bar_top,
-        )
-        .inner
-        .response
-        .response;
+        );
+        widgets::paint_scroll_fades(&painter.with_clip_rect(text_rect), &editor, card_fill);
+        let response = editor.inner.response.response;
         if let Some(previous) = surrender {
             ctx.options_mut(|options| options.input_options.surrender_focus_on = previous);
         }
@@ -8502,51 +8594,58 @@ impl App {
             Vec2::new(30.0, bar_height),
         );
 
+        const ICON: f32 = 14.0;
+        const INSET: f32 = 9.0 + ICON * 0.5;
+        const TEXT_START: f32 = INSET + ICON * 0.5 + 6.0;
+        const TEXT_END: f32 = INSET + ICON * 0.5 + 5.0;
+        const GAP: f32 = 5.0;
         let mut chip_present = false;
         let chip_budget = (send_rect.left() - attach_rect.right() - 12.0).max(0.0);
-        if chip_budget >= 32.0
+        if chip_budget >= 2.0 * INSET
             && let Some((key, chip)) = self.take_model_chip()
         {
             chip_present = true;
             let model_font = FontId::new(12.5, fonts::regular());
-            let compact = chip_budget < 100.0;
             let picker_open = self.model_picker_open;
             let hide_text = t(language, "Hide", "隐藏");
-            let effort_text = chip.effort_label.as_deref().filter(|_| chip_budget > 220.0);
-            let effort_galley = effort_text.map(|effort| line(&ctx, effort, model_font.clone(), Color32::PLACEHOLDER));
-            let hide_galley = (!compact).then(|| line(&ctx, hide_text, model_font.clone(), Color32::PLACEHOLDER));
-            // The tail reserves one stable slot for both labels, so the effort can become
-            // `Hide` in place without moving the name, the mark or the chevron.
-            let tail_width = effort_galley
-                .as_ref()
-                .map(|galley| galley.size().x)
-                .unwrap_or(0.0)
-                .max(hide_galley.as_ref().map(|galley| galley.size().x).unwrap_or(0.0));
-            let tail = if compact { 0.0 } else { tail_width + 5.0 + 19.0 };
-            let fixed = 18.0 + 14.0 + 6.0 + tail;
-            let available_name = (chip_budget.min(width * 0.78) - fixed).max(0.0);
+            let room = chip_budget - TEXT_START - TEXT_END;
+            let min_name = 2.0 * model_font.size;
+            let compact = room < min_name;
+            let tail = |label: &str| line(&ctx, label, model_font.clone(), Color32::PLACEHOLDER);
+            let effort = chip
+                .effort
+                .as_deref()
+                .filter(|_| !chip.efforts.is_empty() && room > min_name + GAP)
+                .map(|id| tail(effort_label(id, &chip.efforts)))
+                .filter(|galley| galley.size().x + GAP + min_name <= room);
+            // Only the closed label sets the falling content's origin. Hide has its own
+            // trailing alignment and hit area, so toggling cannot shift the mark sideways.
+            let reserved = effort.as_ref().map_or(0.0, |g| g.size().x + GAP);
             let name_galley = (!compact).then(|| {
                 widgets::truncated_line(
                     &ctx,
                     &chip.label,
                     model_font.clone(),
                     Color32::PLACEHOLDER,
-                    available_name,
+                    room - reserved,
                 )
             });
-            let name_width = name_galley.as_ref().map_or(0.0, |galley| galley.size().x);
-            let total = if compact {
-                32.0
-            } else {
-                (fixed + name_width).min(chip_budget)
-            };
+            let total = name_galley.as_ref().map_or(2.0 * INSET, |name| {
+                (TEXT_START + name.size().x + reserved + TEXT_END).min(chip_budget)
+            });
             let chip_rect = Rect::from_min_size(
                 Pos2::new(send_rect.left() - 6.0 - total, bar_top + 1.0),
                 Vec2::new(total, 28.0),
             );
-            // When the label fades away, only the visible picker tail remains interactive.
-            let text_x = chip_rect.left() + 29.0;
-            let tail_x = text_x + name_width + 5.0;
+            let axis = chip_rect.center().y;
+            let text_x = chip_rect.left() + TEXT_START;
+            let words_right = chip_rect.right() - TEXT_END;
+            let tail_galley = if picker_open && !compact {
+                Some(tail(hide_text))
+            } else {
+                effort
+            };
+            let tail_x = words_right - tail_galley.as_ref().map_or(0.0, |g| g.size().x);
             let active_rect = model_chip_hit_rect(chip_rect, tail_x, compact, picker_open);
             let chip_response = ui
                 .interact(active_rect, Id::unique("composer-model-chip"), Sense::click())
@@ -8582,23 +8681,18 @@ impl App {
             let tail_base = if picker_open { palette.ink } else { palette.muted };
             let tail_color = model_chip_color(tail_base, palette.accent, emphasis);
             let chevron_color = model_chip_color(palette.faint, palette.accent, emphasis);
-            // An unresolved saved model is painted in the warning tint so the chip reads as
-            // "choose a model", not as a working selection.
             let name_color = if chip.available { name_color } else { palette.violet };
-            // Hover is a tinted highlight rather than a rounded hover plate.
-            if chip_response.has_focus() {
-                let radius = barehand_ui::theme::control_radius(active_rect.height());
-                painter.rect_stroke(
-                    active_rect.expand(2.0),
-                    radius + 2.0,
-                    Stroke::new(1.5, palette.accent),
-                    StrokeKind::Inside,
-                );
-            }
+            widgets::focus_ring(
+                ui,
+                chip_response.id,
+                active_rect.expand(2.0),
+                barehand_ui::theme::control_radius(active_rect.height()) + 2.0,
+                chip_response.has_focus(),
+                palette,
+            );
             if chip_response.clicked() && !modal_open {
                 if self.model_picker_open {
-                    self.commit_pending_picker_model();
-                    self.model_picker_open = false;
+                    self.dismiss_model_picker();
                     self.focus_composer = true;
                 } else {
                     self.pending_picker_model = None;
@@ -8608,10 +8702,11 @@ impl App {
                     self.refresh_auth_models(None);
                 }
             }
+            widgets::disclosure_info(&chip_response, &chip.label, self.model_picker_open);
             let chip_open = motion::fraction_with(
                 &ctx,
                 Id::unique("composer-model-chip-open"),
-                if self.model_picker_open { 1.0 } else { 0.0 },
+                f32::from(self.model_picker_open),
                 motion::MODEL_CHIP_SECONDS,
             );
             let fall = (card_rect.bottom() - chip_rect.top() + 30.0).max(36.0);
@@ -8624,64 +8719,42 @@ impl App {
                     motion::model_chip_swing(chip_open, motion::MODEL_CHIP_NAME_START, -4.0),
                 )
             };
-            // The content falls inside the composer and is clipped by its bottom edge; the
-            // button stays as the anchor for the open picker and the chevron remains visible.
-            let content_clip = Rect::from_min_max(
-                Pos2::new(chip_rect.left(), chip_rect.top()),
-                Pos2::new(chip_rect.right(), card_rect.bottom()),
-            )
-            .intersect(ui.clip_rect());
+            let mut content_clip = chip_rect;
+            content_clip.max.y = card_rect.bottom();
+            if !compact && tail_galley.is_some() {
+                content_clip.max.x = tail_x - GAP * 0.5;
+            }
             let falling_painter = painter.with_clip_rect(content_clip);
-            let mark_rect = Rect::from_center_size(
-                Pos2::new(chip_rect.left() + 9.0 + 7.0, chip_rect.center().y + icon_drop),
-                Vec2::splat(14.0),
-            );
+            let mark_rect =
+                Rect::from_center_size(Pos2::new(chip_rect.left() + INSET, axis + icon_drop), Vec2::splat(ICON));
             if let Some(mark) = chip.mark {
                 self.icons
                     .paint_mark(&ctx, &falling_painter, mark, mark_rect, name_color);
             } else {
-                falling_painter.circle_filled(mark_rect.center(), 7.0, palette.fill_strong);
+                falling_painter.circle_filled(mark_rect.center(), ICON * 0.5, palette.fill_strong);
                 let letter = line(
                     &ctx,
                     &chip.initial,
                     FontId::new(9.0, fonts::named(fonts::SEMIBOLD)),
                     name_color,
                 );
-                falling_painter.galley(
-                    Pos2::new(
-                        mark_rect.center().x - letter.size().x * 0.5,
-                        mark_rect.center().y - letter.size().y * 0.5,
-                    ),
+                widgets::paint_label(
+                    &falling_painter,
+                    mark_rect.center().x - letter.size().x * 0.5,
+                    mark_rect.center().y,
                     letter,
-                    Color32::PLACEHOLDER,
                 );
             }
-            if !compact {
-                let words_right = chip_rect.right() - 28.0;
-                let clip = Rect::from_min_max(
-                    Pos2::new(text_x, chip_rect.top()),
-                    Pos2::new(words_right, card_rect.bottom()),
+            if let Some(name) = name_galley {
+                falling_painter.galley_with_override_text_color(
+                    widgets::label_body_top(&name, text_x + name_swing, axis + name_drop),
+                    name,
+                    name_color,
                 );
-                let text_painter = painter.with_clip_rect(clip.intersect(ui.clip_rect()));
-                if let Some(galley) = name_galley.as_ref() {
-                    text_painter.galley_with_override_text_color(
-                        widgets::midline_centered_top(galley, text_x + name_swing, chip_rect.center().y + name_drop),
-                        galley.clone(),
-                        name_color,
-                    );
-                }
-                let tail_label = model_chip_tail_label(picker_open, effort_text, hide_text);
-                let tail_galley = if tail_label.is_empty() {
-                    None
-                } else if picker_open {
-                    hide_galley.as_ref()
-                } else {
-                    effort_galley.as_ref()
-                };
-                if let Some(galley) = tail_galley {
-                    text_painter.galley_with_override_text_color(
-                        widgets::midline_centered_top(galley, tail_x, chip_rect.center().y),
-                        galley.clone(),
+                if let Some(tail) = tail_galley {
+                    painter.galley_with_override_text_color(
+                        widgets::label_body_top(&tail, tail_x, axis),
+                        tail,
                         tail_color,
                     );
                 }
@@ -8689,10 +8762,7 @@ impl App {
                     &ctx,
                     &painter,
                     "up",
-                    Rect::from_center_size(
-                        Pos2::new(chip_rect.right() - 16.0, chip_rect.center().y),
-                        Vec2::splat(14.0),
-                    ),
+                    Rect::from_center_size(Pos2::new(chip_rect.right() - INSET, axis), Vec2::splat(ICON)),
                     chevron_color,
                     motion::model_chip_chevron(chip_open),
                 );
@@ -8758,6 +8828,7 @@ impl App {
                             palette,
                             &mut self.icons,
                             model_picker::Menu {
+                                language,
                                 models: &models,
                                 favorites,
                                 recent,
@@ -9673,9 +9744,7 @@ fn relative_when(age: f64, language: Language) -> std::borrow::Cow<'static, str>
 }
 
 pub(super) fn ellipsize_font(ctx: &Context, text: &str, font: FontId, width: f32) -> String {
-    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, Color32::BLACK);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(0.0));
-    let galley = ctx.fonts_mut(|fonts| fonts.layout_job(job));
+    let galley = widgets::truncated_line(ctx, text, font, Color32::BLACK, width);
     if !galley.elided {
         return text.to_owned();
     }
@@ -9686,12 +9755,134 @@ pub(super) fn ellipsize_font(ctx: &Context, text: &str, font: FontId, width: f32
         .collect()
 }
 
-/// The byte offset of character `index`, clamped to the end of the string.
-fn char_offset(text: &str, index: usize) -> Option<usize> {
-    text.char_indices()
-        .map(|(byte, _)| byte)
-        .chain(std::iter::once(text.len()))
-        .nth(index)
+pub(super) enum Insertion {
+    Selection,
+    All,
+    Append,
+}
+
+pub(super) fn editor_insert(ctx: &Context, id: Id, buffer: &mut String, text: &str, where_: Insertion) {
+    use egui::TextBuffer;
+    use egui::text::{CCursor, CCursorRange};
+
+    let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+    let point = editor_undo_point(&state, buffer);
+    state.with_undoer(|undo| undo.add_undo(&point));
+    let mut cursor = match where_ {
+        Insertion::Selection => buffer.delete_selected(&point.0),
+        Insertion::Append => CCursor::new(buffer.chars().count()),
+        Insertion::All => {
+            buffer.clear();
+            CCursor::new(0)
+        }
+    };
+    buffer.insert_text_at(&mut cursor, text, usize::MAX);
+    state.cursor.set_char_range(Some(CCursorRange::one(cursor)));
+    state.store(ctx, id);
+    ctx.memory_mut(|memory| memory.request_focus(id));
+}
+
+pub(super) fn editor_selection<'a>(ctx: &Context, id: Id, text: &'a str) -> Option<&'a str> {
+    let state = egui::text_edit::TextEditState::load(ctx, id)?;
+    let range = state.cursor.char_range().filter(|r| !r.is_empty())?;
+    Some(range.slice_str(text))
+}
+
+pub(super) fn editor_menu(
+    ctx: &Context,
+    anchor: Pos2,
+    language: Language,
+    id: Id,
+    text: &str,
+    address: bool,
+) -> ContextMenu {
+    use super::context_menu::EditAction as Edit;
+    let selected = editor_selection(ctx, id, text).is_some();
+    let (undo, redo) = editor_history(ctx, id, text);
+    let mut menu = if selected {
+        ContextMenu::selection(language, anchor)
+    } else {
+        ContextMenu::new(anchor)
+    };
+    let entries = [
+        (
+            Edit::Undo,
+            t(language, "Undo", "撤销"),
+            Some("undo"),
+            "Ctrl+Z",
+            undo,
+            ContextAction::ComposerUndo,
+        ),
+        (
+            Edit::Redo,
+            t(language, "Redo", "重做"),
+            Some("redo"),
+            "Ctrl+Y",
+            redo,
+            ContextAction::ComposerRedo,
+        ),
+        (
+            Edit::Cut,
+            t(language, "Cut", "剪切"),
+            Some("cut"),
+            "Ctrl+X",
+            selected,
+            ContextAction::ComposerCut,
+        ),
+        (
+            Edit::Copy,
+            t(language, "Copy", "复制"),
+            Some("copy"),
+            "Ctrl+C",
+            selected,
+            ContextAction::ComposerCopy,
+        ),
+        (
+            Edit::Paste,
+            t(language, "Paste", "粘贴"),
+            Some("paste"),
+            "Ctrl+V",
+            true,
+            ContextAction::ComposerPaste,
+        ),
+        (
+            Edit::SelectAll,
+            t(language, "Select all", "全选"),
+            None,
+            "Ctrl+A",
+            !text.is_empty(),
+            ContextAction::ComposerSelectAll,
+        ),
+    ];
+    for (action, label, icon, shortcut, enabled, composer) in entries {
+        if matches!(action, Edit::Cut | Edit::SelectAll) {
+            menu.separator();
+        }
+        let shortcut = Some(shortcut.to_owned());
+        if enabled {
+            menu.item(
+                label,
+                icon,
+                shortcut,
+                if address {
+                    ContextAction::Address(id, action)
+                } else {
+                    composer
+                },
+            );
+        } else {
+            menu.disabled(label, icon, shortcut);
+        }
+        if action == Edit::Paste && address {
+            menu.item(
+                t(language, "Paste and go", "粘贴并转到"),
+                None,
+                None,
+                ContextAction::Address(id, Edit::PasteGo),
+            );
+        }
+    }
+    menu
 }
 
 /// The undo point egui's own undoer is fed for `text`: the selection and the text.
@@ -9709,36 +9900,26 @@ fn editor_history(ctx: &Context, id: Id, text: &str) -> (bool, bool) {
         return (false, false);
     };
     let point = editor_undo_point(&state, text);
-    let undoer = state.undoer();
-    (undoer.has_undo(&point), undoer.has_redo(&point))
+    state.with_undoer(|undoer| (undoer.has_undo(&point), undoer.has_redo(&point)))
 }
 
 /// Take one step through the text edit's own history — the same one Ctrl+Z and Ctrl+Y take — and
 /// answer whether the text changed.
-fn editor_history_step(ctx: &Context, id: Id, text: &mut String, redo: bool) -> bool {
+pub(super) fn editor_history_step(ctx: &Context, id: Id, text: &mut String, redo: bool) -> bool {
     let Some(mut state) = egui::text_edit::TextEditState::load(ctx, id) else {
         return false;
     };
     let point = editor_undo_point(&state, text);
-    let mut undoer = state.undoer();
-    let next = if redo { undoer.redo(&point) } else { undoer.undo(&point) }.cloned();
+    let next = state.with_undoer(|undoer| if redo { undoer.redo(&point) } else { undoer.undo(&point) }.cloned());
     let Some((range, restored)) = next else {
         return false;
     };
     *text = restored;
     state.cursor.set_char_range(Some(range));
-    state.set_undoer(undoer);
     state.store(ctx, id);
     true
 }
 
-/// The tail label: the reasoning effort while closed, `Hide` while the picker is open. The name
-/// and mark may fall, but this label never leaves its slot.
-fn model_chip_tail_label<'a>(picker_open: bool, effort: Option<&'a str>, hide: &'a str) -> &'a str {
-    if picker_open { hide } else { effort.unwrap_or("") }
-}
-
-/// A text/icon highlight for hover and press, replacing the old rounded hover plate.
 fn model_chip_color(base: Color32, accent: Color32, emphasis: f32) -> Color32 {
     base.lerp_to_gamma(accent, emphasis.clamp(0.0, 1.0))
 }
@@ -9785,21 +9966,19 @@ fn service_mark(service_id: &str) -> Option<&'static str> {
     })
 }
 
-fn effort_label(effort: &str, offered: &[String]) -> String {
-    if effort == "none" {
-        "Off".into()
-    } else if effort == "high" && offered.len() == 2 && offered.first().is_some_and(|effort| effort == "none") {
-        "On".into()
-    } else if effort == "persistent" {
-        "\u{221e}".into()
-    } else if effort == "xhigh" {
-        "Xhigh".into()
-    } else {
-        let mut chars = effort.chars();
-        match chars.next() {
-            Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-            None => String::new(),
-        }
+fn effort_label<'a>(effort: &'a str, offered: &[String]) -> &'a str {
+    match effort {
+        "none" => "Off",
+        "high" if matches!(offered, [off, on] if off == "none" && on == "high") => "On",
+        barehand_core::models::EFFORT_PERSISTENT => "∞",
+        "minimal" => "Minimal",
+        "low" => "Low",
+        "medium" => "Medium",
+        "high" => "High",
+        "xhigh" => "Xhigh",
+        "max" => "Max",
+        "ultra" => "Ultra",
+        custom => custom,
     }
 }
 
@@ -10798,17 +10977,20 @@ fn copy_session_files(from: &Path, to: &Path) -> barehand_core::Result<()> {
     Ok(())
 }
 
-fn turn_done_text(language: Language, title: &str, outcome: &TurnOutcome) -> String {
-    let label = match outcome.status {
-        TurnStatus::Replied => t(language, " is done", "已完成"),
-        TurnStatus::Error => t(language, " failed", "失败"),
-        TurnStatus::Interrupted => t(language, " was stopped", "已停止"),
-        TurnStatus::ContextFull => t(language, " ran out of context", "上下文已满"),
-        TurnStatus::Refused => t(language, " was refused", "已被拒绝"),
+fn turn_notification(language: Language, title: &str, outcome: &TurnOutcome) -> (String, Option<ToastMark>) {
+    let (label, mark) = match outcome.status {
+        TurnStatus::Replied => (t(language, " is done", "已完成"), Some(ToastMark::Success)),
+        TurnStatus::Error => (t(language, " failed", "失败"), Some(ToastMark::Failure)),
+        TurnStatus::Interrupted => (t(language, " was stopped", "已停止"), None),
+        TurnStatus::ContextFull => (
+            t(language, " ran out of context", "上下文已满"),
+            Some(ToastMark::Failure),
+        ),
+        TurnStatus::Refused => (t(language, " was refused", "已被拒绝"), Some(ToastMark::Failure)),
     };
     let mut text = format!("“{title}”{label}");
     if outcome.status == TurnStatus::Replied {
-        return text;
+        return (text, mark);
     }
     let mut chars = crate::compact_chars(&outcome.summary);
     if let Some(first) = chars.next() {
@@ -10819,7 +11001,7 @@ fn turn_done_text(language: Language, title: &str, outcome: &TurnOutcome) -> Str
             text.push('…');
         }
     }
-    text
+    (text, mark)
 }
 
 #[cfg(test)]

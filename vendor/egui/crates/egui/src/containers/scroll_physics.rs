@@ -47,7 +47,7 @@ const TRACKPAD_MAX_STRETCH: f32 = (1.0 / 3.0) * RUBBER_BAND_AMPLITUDE;
 
 /// Time constant of the critically damped spring that pulls the content back to the edge,
 /// in seconds. It settles in roughly five time constants.
-const RUBBER_BAND_TIME: f32 = 0.1;
+const RUBBER_BAND_TIME: f32 = 0.080;
 
 /// The valid range of scroll offsets along one axis.
 ///
@@ -168,7 +168,10 @@ impl AxisPhysics {
                 // drag: a spring carrying outward speed from a hard flick must never fly out past
                 // the ceiling, and on return must stop at `edge` (handled above) rather than
                 // crossing into the content with coasting velocity.
-                let max_stretch = self.viewport_extent * TRACKPAD_MAX_STRETCH;
+                // A touch drag may legitimately stretch farther than a pad.
+                // Never snap it down to the pad ceiling on the first return frame.
+                let max_stretch =
+                    (self.viewport_extent * TRACKPAD_MAX_STRETCH).max(overscroll.abs());
                 let clamped = new_overscroll.clamp(-max_stretch, max_stretch);
                 *offset = edge + clamped;
                 *vel = if clamped == new_overscroll { new_vel } else { 0.0 };
@@ -496,6 +499,18 @@ mod tests {
     }
 
     #[test]
+    fn a_deep_touch_pull_returns_without_snapping_to_the_trackpad_limit() {
+        let p = physics(true);
+        let mut x = p.drag(0.0, -p.viewport_extent * 3.0);
+        let mut v = 0.0;
+        let before = x;
+        assert!(p.step(&mut x, &mut v, 1.0 / 120.0, false));
+        assert!(before < x && x < before * 0.98);
+        settle(&p, &mut x, &mut v);
+        assert_eq!((x, v), (0.0, 0.0));
+    }
+
+    #[test]
     fn step_springs_back_without_overshoot() {
         let p = physics(true);
         let (mut offset, mut vel) = (-50.0, 0.0);
@@ -705,7 +720,12 @@ mod tests {
         let p = AxisPhysics { bounds: Rangef::new(0.0, end), ..physics(true) };
         // The next step still has a tiny positive displacement in spring space, but
         // adding the large document offset rounds it away while velocity is nonzero.
-        let (mut offset, mut vel) = (end + 1.0, -69.0);
+        // Choose v0 from x(t) = (1 + (v0 + w)t) exp(-wt), not a particular
+        // tuning of the spring. The residual must be positive but sub-ULP.
+        let mut offset = end + 1.0;
+        let mut vel = 1.0 - DT.recip() - RUBBER_BAND_TIME.recip();
+        let (residual, _) = critically_damped_spring_step(1.0, vel, DT, RUBBER_BAND_TIME);
+        assert!(residual > 0.0 && end + residual == end);
         for _ in 0..2 {
             assert!(!p.step(&mut offset, &mut vel, DT, false));
             assert_eq!((offset, vel), (end, 0.0));

@@ -878,10 +878,10 @@ pub struct KineticScrollStyle {
 impl Default for KineticScrollStyle {
     fn default() -> Self {
         Self {
-            // WinUI 3 ScrollView's default inertia decay: 0.95 per second, i.e. 5 % retained.
-            // v(t) = v0 * 0.05^t has a time constant of 1 / ln(20) ≈ 0.3338 s.
-            decay_time: 1.0 / 20.0_f32.ln(),
-            stop_distance: 0.5,
+            // 90% of the throw in ~550 ms. Preserve direct manipulation, but let a
+            // reading gesture settle promptly instead of creeping for another second.
+            decay_time: 0.240,
+            stop_distance: 0.75,
             rubber_band: true,
         }
     }

@@ -3,6 +3,70 @@
 use super::*;
 use crate::gui::background::Worker;
 
+/// The outer turn boundary owns provisional attachments and the trim receipt.
+/// Return only after the receipt has entered the same FIFO as the turn events.
+fn guarded_turn(
+    files: &barehand_core::session::SessionFiles,
+    requests: &barehand_agent::TrimRequests,
+    mut media: send_media::PendingMedia,
+    mut send: impl FnMut(AgentEvent),
+    run: impl FnOnce(&mut dyn FnMut(AgentEvent)) -> TurnOutcome,
+) -> TurnOutcome {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run(&mut |event| {
+            if matches!(event, AgentEvent::InputAccepted) {
+                media.commit();
+            }
+            send(event);
+        })
+    }))
+    .unwrap_or_else(|_| {
+        // A successful save may already reference the attachments.
+        media.commit();
+        let summary = "The turn failed unexpectedly (panic).".to_owned();
+        persist_unexpected_failure(files, &summary);
+        TurnOutcome {
+            status: TurnStatus::Error,
+            summary,
+            final_text: String::new(),
+            model_calls: 0,
+        }
+    });
+    drop(media);
+    if let Some(event) = requests.close_unserved() {
+        send(event);
+    }
+    outcome
+}
+
+enum TitleInput {
+    First(PathBuf),
+    Latest(String),
+}
+
+impl TitleInput {
+    fn generate(self, request: &mut CompletionRequest, cancel: &CancelToken) -> Option<String> {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let text = match self {
+            Self::First(path) => titles::request_text(&path)?,
+            Self::Latest(text) => text,
+        };
+        request.items = vec![
+            transcript::system_message(titles::PROMPT),
+            transcript::user_message(&text, &[]),
+        ];
+        let mut sink = IgnoreStreamText;
+        let completion = complete(&WinHttpTransport::default(), request, cancel, &mut sink).ok()?;
+        if completion.finish != FinishReason::Stop || !completion.tool_calls.is_empty() {
+            return None;
+        }
+        let title = titles::clean(&completion.text);
+        (!title.is_empty()).then_some(title)
+    }
+}
+
 impl App {
     /// Continue the failed request against its saved transcript. No user input, media
     /// preparation, history truncation or composer swap belongs to a retry.
@@ -154,54 +218,44 @@ impl App {
         let post_turn_hook = (!self.cfg.hooks.post_turn.is_empty()).then(|| Arc::clone(&hook_runner));
         let model_updates = Arc::new(Mutex::new(None::<ModelUpdate>));
         turn.model_updates = Some(Arc::clone(&model_updates));
+        let trim_requests = barehand_agent::TrimRequests::default();
+        turn.trim_requests = Some(trim_requests.clone());
 
-        let cancel = CancelToken::new();
-        let worker_cancel = cancel.clone();
-        let (steer_tx, steer_rx) = mpsc::channel::<SteerMessage>();
+        let queue = Arc::new(SteerQueue::default());
+        let steer = Arc::downgrade(&queue);
+        let cancel = queue.cancellation().clone();
         let tx = self.worker_tx.clone();
         let session_id = meta.id.clone();
-        let mut media = prepared.take_media();
+        let media = prepared.take_media();
+        let turn_requests = trim_requests.clone();
         let spawn = thread::Builder::new().name("barehand-turn".into()).spawn(move || {
             let event_session: Arc<str> = Arc::from(session_id.as_str());
-            let mut emit = |event: AgentEvent| {
-                if matches!(event, AgentEvent::InputAccepted) {
-                    media.commit();
-                }
-                let _ = tx.send(WorkerMessage::Event {
-                    session_id: Arc::clone(&event_session),
-                    event,
-                });
-            };
             let started = Instant::now();
-            // An unexpected panic must not leave the conversation working forever: the failure is
-            // reported like any other and recorded, so a reload shows the turn as failed.
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                // A missing project may be a disconnected drive. Only recreate folders
-                // which belong to this session in Barehand's managed workspace.
-                if !published && let Err(summary) = send_media::working_folder(&turn.cwd, managed) {
-                    return TurnOutcome {
-                        status: TurnStatus::Error,
-                        summary,
-                        final_text: String::new(),
-                        model_calls: 0,
-                    };
-                }
-                prepare_context(&mut turn);
-                run_turn_with_steer(turn, start, &worker_cancel, &steer_rx, &mut emit)
-            }))
-            .unwrap_or_else(|_| {
-                // There is no safe rollback point if unwinding interrupted a successful save.
-                media.commit();
-                let summary = "The turn failed unexpectedly (panic).".to_owned();
-                persist_unexpected_failure(&files, &summary);
-                TurnOutcome {
-                    status: TurnStatus::Error,
-                    summary,
-                    final_text: String::new(),
-                    model_calls: 0,
-                }
-            });
-            drop(media);
+            let outcome = guarded_turn(
+                &files,
+                &turn_requests,
+                media,
+                |event| {
+                    let _ = tx.send(WorkerMessage::Event {
+                        session_id: Arc::clone(&event_session),
+                        event,
+                    });
+                },
+                |emit| {
+                    // A missing project may be a disconnected drive. Only recreate folders
+                    // which belong to this session in Barehand's managed workspace.
+                    if !published && let Err(summary) = send_media::working_folder(&turn.cwd, managed) {
+                        return TurnOutcome {
+                            status: TurnStatus::Error,
+                            summary,
+                            final_text: String::new(),
+                            model_calls: 0,
+                        };
+                    }
+                    prepare_context(&mut turn);
+                    run_turn_with_steer(turn, start, &queue, emit)
+                },
+            );
             if let Some(runner) = post_turn_hook {
                 let status = outcome.status.as_str();
                 let elapsed = started.elapsed().as_secs_f64();
@@ -223,8 +277,9 @@ impl App {
             meta.id.clone(),
             WorkerHandle {
                 cancel,
-                steer: steer_tx,
+                steer,
                 model_updates,
+                trim_requests,
                 unconfirmed: None,
             },
         );
@@ -249,12 +304,23 @@ impl App {
         preparing
     }
 
+    fn model_for_send(&mut self) -> Option<ModelChoice> {
+        let Some(choice) = self.current_model() else {
+            if let Some(reference) = self.unavailable_model() {
+                self.notice_unavailable_model(&reference, false);
+            } else {
+                self.notice_l(
+                    "Connect a model to send this. Your message stays here until you do.",
+                    "请先连接模型再发送；在此之前消息会保留在这里。",
+                );
+            }
+            return None;
+        };
+        Some(choice)
+    }
+
     pub(super) fn send_current(&mut self, ctx: &Context) {
         if self.draft_in_flight() {
-            return;
-        }
-        if self.rewinding.is_some() {
-            self.notice_l("Wait for the rewind to finish.", "请等待对话回退完成。");
             return;
         }
         if let Some(reason) = self.attachment_block() {
@@ -266,8 +332,11 @@ impl App {
             }
             return;
         }
-        if self.view_session.as_deref().is_some_and(|id| self.transfer_reads(id)) {
-            self.notice_l("Wait for the current copy to finish.", "请等待当前复制操作完成。");
+        if self.history_mutating() || self.view_session.as_deref().is_some_and(|id| self.transfer_reads(id)) {
+            self.notice_l(
+                "Wait for the current file operation to finish.",
+                "请等待当前文件操作完成。",
+            );
             return;
         }
         let mut typed = self.composer.trim().to_owned();
@@ -324,17 +393,7 @@ impl App {
             self.wait_current(ctx, &id, typed);
             return;
         }
-        let Some(choice) = self.current_model() else {
-            if let Some(reference) = self.unavailable_model() {
-                self.notice_unavailable_model(&reference, false);
-            } else {
-                self.notice_l(
-                    "Connect a model to send this. Your message stays here until you do.",
-                    "请先连接模型再发送；在此之前消息会保留在这里。",
-                );
-            }
-            return;
-        };
+        let Some(choice) = self.model_for_send() else { return };
         if let Err(message) = self.validate_turnable(&choice) {
             self.notice(&message);
             return;
@@ -363,7 +422,7 @@ impl App {
                 &typed
             };
             meta.title = title_from_message(title_source);
-            meta.title_auto = true;
+            meta.title_source = TitleSource::Fallback;
             meta
         } else if let Some(meta) = self.current_meta() {
             meta.clone()
@@ -402,7 +461,7 @@ impl App {
     // the activity timestamp, which is already persisted at the end of the turn.
     fn save_dispatch_target(&mut self, meta: &SessionMeta) -> bool {
         if !self.sessions.iter().any(|current| same_target(current, meta))
-            && let Err(error) = self.store.save_meta(meta)
+            && let Err(error) = self.store.update_meta(&meta.id, |saved| saved.select_target(meta))
         {
             self.notice_with("The conversation could not be saved", "无法保存对话", error);
             return false;
@@ -567,17 +626,18 @@ impl App {
             audio: std::mem::take(&mut prepared.audio),
             files,
         };
-        let sent = self
+        let Some(queue) = self
             .workers
             .get(&send.session_id)
-            .is_some_and(|worker| worker.steer.send(message).is_ok());
-        if !sent {
+            .and_then(|worker| worker.steer.upgrade())
+        else {
             self.notice_l(
                 "That conversation is no longer working. The message is still queued.",
                 "该对话已不再运行，消息仍在队列中。",
             );
             return;
-        }
+        };
+        queue.push(message);
         prepared.commit();
         existing.mode = outbox::WaitingMode::Steer;
         ctx.request_repaint();
@@ -750,10 +810,12 @@ impl App {
                 }
             }
         }
-        self.remember_sent(send.typed);
         if let Some(worker) = self.workers.get_mut(&send.meta.id) {
-            worker.unconfirmed = Some(Submitted::Draft(original));
+            let typed = (self.cfg.auto_titles == AutoTitles::PerMessage && original.text.trim() != send.typed)
+                .then(|| titles::excerpt(&send.typed).into());
+            worker.unconfirmed = Some(Submitted::Draft(original, typed));
         }
+        self.remember_sent(send.typed);
         if publish {
             self.index_session(send.meta);
         }
@@ -829,17 +891,7 @@ impl App {
             };
             typed = message;
         }
-        let Some(choice) = self.current_model() else {
-            if let Some(reference) = self.unavailable_model() {
-                self.notice_unavailable_model(&reference, false);
-            } else {
-                self.notice_l(
-                    "Connect a model to send this. Your message stays here until you do.",
-                    "请先连接模型再发送；在此之前消息会保留在这里。",
-                );
-            }
-            return;
-        };
+        let Some(choice) = self.model_for_send() else { return };
         let worker_id = self.next_side_worker;
         self.next_side_worker = worker_id.wrapping_add(1).max(1);
         let cancel = match self.spawn_side_worker(&choice, &key, worker_id, typed) {
@@ -1302,7 +1354,7 @@ impl App {
             // was not injected. Leave media in its stored form for the shutdown snapshot.
             if let Some(unconfirmed) = self.workers.remove(&session_id).and_then(|worker| worker.unconfirmed) {
                 match unconfirmed {
-                    Submitted::Draft(draft) => self.restore_submitted_draft(&session_id, draft),
+                    Submitted::Draft(draft, _) => self.restore_submitted_draft(&session_id, draft),
                     Submitted::Queued(message) => {
                         self.waiting.entry(session_id.clone()).or_default().insert(0, message)
                     }
@@ -1323,9 +1375,7 @@ impl App {
         if current {
             self.mention.invalidate_files();
             self.workbench.refresh_files();
-            self.workbench.refresh_changes();
             self.workbench.refresh_git();
-            self.workbench.refresh_context();
             self.acknowledge_optimistic_final();
         }
         let final_text = (current && outcome.status == TurnStatus::Replied && !outcome.final_text.trim().is_empty())
@@ -1357,7 +1407,7 @@ impl App {
             // Local preflight failed before the user message entered either history. Recover
             // the actual composer contents (including unexpanded slash commands and media).
             match input {
-                Submitted::Draft(original) => {
+                Submitted::Draft(original, _) => {
                     self.restore_submitted_draft(&session_id, original);
                     if current
                         && let Some(index) = self
@@ -1398,11 +1448,7 @@ impl App {
         // still belong to the last user message.
         if let Some(meta) = self.sessions.iter_mut().find(|session| session.id == session_id) {
             meta.touch(now_unix());
-            self.profile_writes
-                .derived
-                .entry(session_id.clone())
-                .or_default()
-                .updated = Some(meta.updated);
+            self.profile_writes.edits.entry(session_id.clone()).or_default().updated = Some(meta.updated);
             self.invalidate_session_queries();
         }
         if current {
@@ -1435,8 +1481,11 @@ impl App {
             }
             self.finish_anchor = finish_anchor;
         }
-        if outcome.status == TurnStatus::Replied {
-            self.maybe_request_title(&session_id);
+        if outcome.status == TurnStatus::Replied
+            && self.cfg.auto_titles == AutoTitles::FirstMessage
+            && !self.title_attempted.contains(&session_id)
+        {
+            self.request_title(&session_id, None);
         }
         // A queued follow-up is not a finished conversation: keep the busy indicator and wait
         // for the last turn in the chain before drawing attention to it.
@@ -1459,12 +1508,8 @@ impl App {
                         || t(self.cfg.language, "a conversation", "一段对话"),
                         |meta| meta.title.as_str(),
                     );
-                    self.notify_open(
-                        turn_done_text(self.cfg.language, title, &outcome),
-                        5.0,
-                        Some("check"),
-                        &session_id,
-                    );
+                    let (text, mark) = turn_notification(self.cfg.language, title, &outcome);
+                    self.notify_open(text, 5.0, mark, &session_id);
                 }
             }
             if away && self.cfg.notifications.taskbar_flash {
@@ -1475,14 +1520,33 @@ impl App {
 
     /// Name a new conversation once after its first successful reply. Manual renames and
     /// branched copies are never overwritten.
-    fn maybe_request_title(&mut self, session_id: &str) {
-        if !self.cfg.auto_titles || self.title_attempted.contains(session_id) {
+    pub(super) fn cancel_title(&mut self, id: &str) {
+        if let Some(cancel) = self.title_workers.remove(id) {
+            cancel.cancel();
+        }
+    }
+
+    pub(super) fn cancel_titles(&mut self) {
+        for (_, cancel) in self.title_workers.drain() {
+            cancel.cancel();
+        }
+    }
+
+    pub(super) fn title_for_input(&mut self, id: &str, text: &str) {
+        if self.cfg.auto_titles == AutoTitles::PerMessage {
+            self.cancel_title(id);
+            self.request_title(id, Some(text));
+        }
+    }
+
+    fn request_title(&mut self, id: &str, input: Option<&str>) {
+        if self.closing {
             return;
         }
-        let Some(meta) = self.sessions.iter().find(|session| session.id == session_id) else {
+        let Some(meta) = self.sessions.iter().find(|s| s.id == id) else {
             return;
         };
-        if !meta.title_auto {
+        if !titles::eligible(meta.title_source, self.cfg.auto_titles) {
             return;
         }
         let Some(target) = auto_title_target(&self.connections, &self.cfg) else {
@@ -1491,55 +1555,66 @@ impl App {
         let Some(connection) = self.connections.get(target.connection_index) else {
             return;
         };
-        let mut request = auxiliary_request(connection, &target.model, target.effort.as_deref(), Vec::new());
-        let Ok(files) = self.store.files(session_id) else {
-            return;
+        let source = if let Some(text) = input {
+            let Some(prompt) = titles::latest(&meta.title, text) else {
+                return;
+            };
+            TitleInput::Latest(prompt)
+        } else {
+            let Ok(files) = self.store.files(id) else { return };
+            TitleInput::First(files.journal())
         };
-        self.title_attempted.insert(session_id.to_owned());
-        let thread_session = session_id.to_owned();
+        let mut request = auxiliary_request(connection, &target.model, target.effort.as_deref(), Vec::new());
         let expected_title = meta.title.clone();
+        let session_id = id.to_owned();
         let tx = self.worker_tx.clone();
-        let _ = thread::Builder::new().name("barehand-title".into()).spawn(move || {
-            let Some(text) = titles::request_text(&files.journal()) else {
-                return;
-            };
-            request.items = vec![
-                transcript::system_message(titles::PROMPT),
-                transcript::user_message(&text, &[]),
-            ];
-            let cancel = CancelToken::with_timeout(Duration::from_secs(15));
-            let mut sink = IgnoreStreamText;
-            let Ok(completion) = complete(&WinHttpTransport::default(), &request, &cancel, &mut sink) else {
-                return;
-            };
-            if completion.finish != FinishReason::Stop || !completion.tool_calls.is_empty() {
-                return;
-            }
-            let title = titles::clean(&completion.text);
-            if title.is_empty() {
-                return;
-            }
+        let cancel = CancelToken::with_timeout(Duration::from_secs(15));
+        let receipt = cancel.clone();
+        let worker = thread::Builder::new().name("barehand-title".into()).spawn(move || {
+            let title = source.generate(&mut request, &receipt);
             let _ = tx.send(WorkerMessage::TitleDone {
-                session_id: thread_session,
+                session_id,
                 expected_title,
+                cancel: receipt,
                 title,
             });
         });
+        if worker.is_ok() {
+            if input.is_none() {
+                self.title_attempted.insert(id.to_owned());
+            }
+            self.title_workers.insert(id.to_owned(), cancel);
+        }
     }
 
-    /// Apply a generated title only if the conversation still carries its derived, unnamed title.
-    pub(super) fn apply_auto_title(&mut self, session_id: &str, expected_title: &str, title: String) {
-        if !self.cfg.auto_titles {
+    pub(super) fn finish_title(&mut self, id: &str, expected: String, cancel: &CancelToken, title: Option<String>) {
+        if !self
+            .title_workers
+            .get(id)
+            .is_some_and(|active| active.same_operation(cancel))
+        {
             return;
         }
+        self.title_workers.remove(id);
+        if !cancel.is_cancelled()
+            && let Some(title) = title
+        {
+            self.apply_auto_title(id, expected, title);
+        }
+    }
+
+    pub(super) fn apply_auto_title(&mut self, session_id: &str, expected: String, title: String) {
         let Some(meta) = self.sessions.iter_mut().find(|session| session.id == session_id) else {
             return;
         };
-        if !titles::apply(meta, expected_title, &title) {
+        if !titles::eligible(meta.title_source, self.cfg.auto_titles) || !titles::apply(meta, &expected, &title) {
             return;
         }
-        self.profile_writes.derived.entry(meta.id.clone()).or_default().title =
-            Some((expected_title.to_owned(), title));
+        self.profile_writes
+            .edits
+            .entry(meta.id.clone())
+            .or_default()
+            .generated(expected, title);
         self.sidebar_rows.update_one(meta);
         self.invalidate_session_queries();
     }
@@ -1636,5 +1711,62 @@ impl App {
                 false
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn worker_unwind_receipts_precede_completion_and_seal_the_turn() {
+        use barehand_core::session::{JournalEvent, SessionFiles, read_journal};
+        let root = crate::test_support::temp_dir("worker-unwind");
+        let files = SessionFiles::new(&root);
+        let requests = barehand_agent::TrimRequests::default();
+        assert!(requests.request());
+        let (tx, rx) = mpsc::sync_channel(3);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let outcome = guarded_turn(
+                    &files,
+                    &requests,
+                    Default::default(),
+                    |event| {
+                        tx.send(WorkerMessage::Event {
+                            session_id: "test".into(),
+                            event,
+                        })
+                        .unwrap();
+                    },
+                    |emit| {
+                        emit(AgentEvent::InputAccepted);
+                        panic!("test panic after input acceptance")
+                    },
+                );
+                tx.send(WorkerMessage::Done {
+                    session_id: "test".into(),
+                    outcome,
+                })
+                .unwrap();
+            });
+        });
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WorkerMessage::Event {
+                event: AgentEvent::InputAccepted,
+                ..
+            })
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WorkerMessage::Event {
+                event: AgentEvent::ContextTrimmed(Err(_)),
+                ..
+            })
+        ));
+        assert!(matches!(rx.try_recv(), Ok(WorkerMessage::Done{outcome,..}) if outcome.status == TurnStatus::Error));
+        assert!(requests.close_unserved().is_none() && !requests.request());
+        assert!(matches!(read_journal(&files).as_slice(), [JournalEvent::TurnEnd{status,..}] if status == "error"));
+        let _ = std::fs::remove_dir_all(root);
     }
 }

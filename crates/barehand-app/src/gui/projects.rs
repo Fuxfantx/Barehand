@@ -1,7 +1,7 @@
 //! Probe project folders off the UI thread. An explicit choice may still be
 //! added to the sidebar after navigation, but must not replace a newer view.
 
-use super::{App, Context, Language, Path, PathBuf, Project};
+use super::{App, Context, Language, Path, PathBuf, Project, ToastMark};
 use crate::gui::background::Worker;
 use crate::gui::search::contains_lower;
 use crate::ui_state::UiState;
@@ -216,7 +216,7 @@ impl App {
                 "Project ready. Start a new conversation there; the original conversation history is preserved.",
                 "项目已就绪。在那里新建对话即可；原对话历史会保留。",
                 5.0,
-                Some("check"),
+                Some(ToastMark::Success),
             );
         } else {
             self.notify(
@@ -225,7 +225,7 @@ impl App {
                     Language::English => format!("{name} added to the sidebar"),
                 },
                 4.0,
-                Some("check"),
+                Some(ToastMark::Success),
             );
         }
     }

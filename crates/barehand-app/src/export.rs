@@ -1539,6 +1539,7 @@ mod tests {
                 ts: 3.0,
             },
             JournalEvent::ToolResult {
+                sleep_end: None,
                 id: "call_1".into(),
                 tool: "shell".into(),
                 exit_code: Some(0),
@@ -1849,6 +1850,7 @@ mod tests {
                 output_tokens: None,
             },
             JournalEvent::ToolResult {
+                sleep_end: None,
                 id: "1".into(),
                 tool: "shell".into(),
                 exit_code: Some(0),
@@ -1959,6 +1961,7 @@ mod tests {
                 ts: 1.0,
             },
             JournalEvent::ToolResult {
+                sleep_end: None,
                 id: "c1".into(),
                 tool: "shell".into(),
                 exit_code: Some(0),
@@ -2112,6 +2115,7 @@ mod tests {
                 ts: 13.0,
             },
             JournalEvent::ToolResult {
+                sleep_end: None,
                 id: "c1".into(),
                 tool: "shell".into(),
                 exit_code: Some(0),
@@ -2176,6 +2180,7 @@ mod tests {
                 ts: 11.0,
             },
             JournalEvent::ToolResult {
+                sleep_end: None,
                 id: "c1".into(),
                 tool: "shell".into(),
                 exit_code: None,
@@ -2225,6 +2230,7 @@ mod tests {
                 ts: 3.0,
             },
             JournalEvent::ToolResult {
+                sleep_end: None,
                 id: "c1".into(),
                 tool: "shell".into(),
                 exit_code: Some(0),

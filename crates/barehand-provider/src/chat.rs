@@ -134,7 +134,7 @@ impl ChatState {
         if data.is_empty() {
             return Ok(());
         }
-        let value = crate::event_json(crate::ApiStyle::Chat, event, data)?;
+        let value = crate::event_json(crate::ApiStyle::Chat, event.event.as_deref(), data)?;
         self.absorb(&value, sink)
     }
 
@@ -275,6 +275,7 @@ impl ChatState {
             .as_deref()
             .unwrap_or(if self.got_done { "stop" } else { "" });
         let finish = match reason {
+            reason if crate::context_exhausted(reason) => FinishReason::ContextFull,
             "tool_calls" | "function_call" => FinishReason::ToolCalls,
             "length" | "max_tokens" => FinishReason::Length,
             "content_filter" => FinishReason::ContentFilter,
@@ -294,6 +295,7 @@ impl ChatState {
             }
         };
         Ok(Completion {
+            replay: Vec::new(),
             text: self.text,
             reasoning: self.reasoning,
             reasoning_summary: String::new(),

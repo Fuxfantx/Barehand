@@ -29,6 +29,12 @@ pub struct UvRect {
 
     /// Bottom right corner (exclusive).
     pub max: [u16; 2],
+
+    /// First and exclusive last rows of substantial ink, in bitmap pixels. For
+    /// optical alignment only: the full antialiasing fringe is always painted.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub ink_rows: [u16; 2],
+
 }
 
 impl UvRect {
@@ -410,16 +416,19 @@ impl GlyphAtlas {
             atlas.ensure_color();
         }
         let (glyph_pos, image) = atlas.allocate((width, height));
+        let mut ink_rows = [height as u16, 0];
         for y in 0..height {
             for x in 0..width {
-                image.set(
-                    glyph_pos.0 + x,
-                    glyph_pos.1 + y,
-                    transfer.to_atlas_color(bitmap.image[(x, y)]),
-                );
+                let pixel = transfer.to_atlas_color(bitmap.image[(x, y)]);
+                if pixel.a() >= 96 {
+                    ink_rows[0] = ink_rows[0].min(y as u16);
+                    ink_rows[1] = y as u16 + 1;
+                }
+                image.set(glyph_pos.0 + x, glyph_pos.1 + y, pixel);
             }
         }
         Some(UvRect {
+            ink_rows,
             offset: bitmap.offset_px / pixels_per_point,
             size: vec2(width as f32, height as f32) / pixels_per_point,
             min: [glyph_pos.0 as u16, glyph_pos.1 as u16],

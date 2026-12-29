@@ -26,12 +26,16 @@ pub enum ProviderErrorKind {
     PayloadTooLarge,
     /// The safety system refused the turn.
     Refusal,
+    /// The server rejected a continuation before inference. An identical retry cannot work.
+    DeadlineExceeded,
     /// A malformed request (wrong field, unsupported parameter, ...).
     InvalidRequest,
     /// No such endpoint or model.
     NotFound,
     /// A 2xx body that could not be understood.
     MalformedResponse,
+    /// The connection broke after the response started, independent of request layout.
+    Disconnected,
     /// The stream ended before its provider-specific completion marker.
     Truncated,
     /// A feature this build does not implement.
@@ -82,7 +86,9 @@ impl ProviderError {
 
     /// Attach a server hint.
     pub fn with_retry_after(mut self, retry_after: Option<Duration>) -> Self {
-        self.retry_after = retry_after;
+        if self.retryable {
+            self.retry_after = self.retry_after.or(retry_after);
+        }
         self
     }
 
@@ -194,7 +200,6 @@ const TERMINAL_ERROR_CODES: &[&str] = &[
     "subscription_sharing_invalid_user",
     "chatpass_v2_scope_not_authorized",
     "chatpass_v2_invalid_authorization_context",
-    "insufficient_quota",
     "quota_exceeded",
     "usage_limit_reached",
     "billing_hard_limit_reached",
@@ -206,85 +211,102 @@ const TERMINAL_ERROR_CODES: &[&str] = &[
     "model_not_found",
     "content_policy_violation",
     "invalid_prompt",
-    // A persistent-mode turn hit its reasoning deadline. Retrying the identical request would
-    // only hit the same deadline again, so the turn ends and the caller reports it.
     "reasoning_deadline_exceeded",
 ];
+
+fn no_credit(code: &str) -> bool {
+    ["insufficient_quota", "credit_balance_exhausted"]
+        .iter()
+        .any(|quota| code.trim().eq_ignore_ascii_case(quota))
+}
 
 fn is_terminal_code(code: &str) -> bool {
     let code = code.trim().to_ascii_lowercase();
     TERMINAL_ERROR_CODES.contains(&code.as_str())
 }
 
-/// Classify a non-2xx HTTP response.
-pub(crate) fn from_http_status(status: u16, retry_after: Option<Duration>, body: &[u8]) -> ProviderError {
-    let (code, message) = extract_error(body);
-    let combined = format!("{code} {message}").to_ascii_lowercase();
-    let terminal = is_terminal_code(&code);
-    if (300..400).contains(&status) {
-        return ProviderError {
-            kind: ProviderErrorKind::InvalidRequest,
-            message: REDIRECT_ERROR.to_owned(),
-            status: Some(status),
-            retryable: false,
-            connection_failure: false,
-            retry_after,
-        };
-    }
-    let kind = if status == 401 || status == 403 {
-        ProviderErrorKind::Auth
-    } else if status == 429 {
-        ProviderErrorKind::RateLimit
-    } else if status == 529 {
-        ProviderErrorKind::Overloaded
-    } else if status == 404 {
-        ProviderErrorKind::NotFound
-    } else if status >= 500 {
-        ProviderErrorKind::Server
-    } else if let Some(kind) = request_size_error(&combined, status == 413) {
-        kind
-    } else if refusal_text(&combined) {
-        ProviderErrorKind::Refusal
-    } else if status == 400 || status == 422 {
-        ProviderErrorKind::InvalidRequest
-    } else if status == 408 {
-        ProviderErrorKind::Server
-    } else {
-        ProviderErrorKind::InvalidRequest
-    };
-    let mut detail = if message.trim().is_empty() {
-        format!("the provider returned HTTP {status}")
-    } else {
-        message
-    };
+fn error_detail(code: &str, message: String, quota: bool, fallback: impl FnOnce() -> String) -> String {
+    let mut detail = if message.trim().is_empty() { fallback() } else { message };
     if !code.trim().is_empty() && !detail.to_ascii_lowercase().contains(&code.to_ascii_lowercase()) {
         detail = format!("{code}: {detail}");
     }
-    ProviderError {
-        kind,
-        message: sanitize(&detail, 2000),
-        status: Some(status),
-        retryable: !terminal
-            && (is_retryable_status(status)
-                || matches!(kind, ProviderErrorKind::Overloaded | ProviderErrorKind::Server)),
-        connection_failure: false,
-        retry_after,
+    if quota {
+        detail.insert_str(0, "The account has no credit or quota left: ");
     }
+    sanitize(&detail, 2000)
 }
 
 /// The message for an API response that is a redirect instead of the final endpoint.
 pub(crate) const REDIRECT_ERROR: &str = "The API returned a redirect. Configure the final API address instead.";
 
-/// Classify an error object delivered inside an otherwise successful SSE stream.
+pub(crate) fn from_http_status(status: u16, retry_after: Option<Duration>, body: &[u8]) -> ProviderError {
+    classify_error(Some(status), retry_after, extract_error(body), false, None)
+}
+
 pub(crate) fn from_stream_error(
     style: ApiStyle,
     event_name: Option<&str>,
     payload: &serde_json::Value,
 ) -> ProviderError {
-    let (code, message) = error_fields_from_value(payload);
+    let data = payload
+        .get("response")
+        .filter(|r| r["error"].is_object() || r["error"].is_string())
+        .unwrap_or(payload);
+    let status = [payload, data, &data["error"]].into_iter().find_map(|v| {
+        ["status", "status_code"].into_iter().find_map(|key| {
+            let value = &v[key];
+            let n = value.as_u64().or_else(|| value.as_str()?.parse().ok())?;
+            (300..600).contains(&n).then_some(n as u16)
+        })
+    });
+    let retry = [payload, data, &data["error"]].into_iter().find_map(|item| {
+        let (_, value) = item["headers"]
+            .as_object()?
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("retry-after"))?;
+        if let Some(seconds) = value.as_u64() {
+            return Some(Duration::from_secs(seconds));
+        }
+        parse_retry_after(value.as_str()?, now_secs())
+    });
+    classify_error(
+        status,
+        retry,
+        error_fields_from_value(data),
+        style == ApiStyle::Responses,
+        event_name,
+    )
+}
+
+fn classify_error(
+    status: Option<u16>,
+    retry_after: Option<Duration>,
+    (code, message): (String, String),
+    responses: bool,
+    event_name: Option<&str>,
+) -> ProviderError {
     let combined = format!("{code} {message}").to_ascii_lowercase();
-    let terminal = is_terminal_code(&code);
-    let kind = if combined.contains("overloaded") {
+    let quota = status == Some(402) || no_credit(&code);
+    let redirect = matches!(status, Some(300..400));
+    let kind = if code.eq_ignore_ascii_case("reasoning_deadline_exceeded")
+        && (status == Some(400) || (responses && status.is_none()))
+    {
+        ProviderErrorKind::DeadlineExceeded
+    } else if redirect {
+        ProviderErrorKind::InvalidRequest
+    } else if quota {
+        ProviderErrorKind::RateLimit
+    } else if matches!(status, Some(401 | 403)) {
+        ProviderErrorKind::Auth
+    } else if let Some(kind) = request_size_error(&combined, status == Some(413)) {
+        kind
+    } else if status == Some(429) {
+        ProviderErrorKind::RateLimit
+    } else if status == Some(529) {
+        ProviderErrorKind::Overloaded
+    } else if status == Some(404) {
+        ProviderErrorKind::NotFound
+    } else if combined.contains("overloaded") {
         ProviderErrorKind::Overloaded
     } else if combined.contains("rate_limit")
         || combined.contains("rate limit")
@@ -297,13 +319,11 @@ pub(crate) fn from_stream_error(
         || combined.contains("permission")
     {
         ProviderErrorKind::Auth
-    } else if let Some(kind) = request_size_error(&combined, false) {
-        kind
     } else if refusal_text(&combined) || combined.contains("content_policy") {
         ProviderErrorKind::Refusal
     } else if combined.contains("not_found") || combined.contains("not found") {
         ProviderErrorKind::NotFound
-    } else if (style == ApiStyle::Responses && ProviderError::layout_rejection(&combined))
+    } else if (responses && ProviderError::layout_rejection(&combined))
         || combined.contains("invalid_parameter")
         || combined.contains("invalid_request")
         || combined.contains("invalid request")
@@ -311,33 +331,37 @@ pub(crate) fn from_stream_error(
         || combined.contains("invalid_prompt")
         || combined.contains("invalid_api_key")
         || image_input_error(&combined)
+        || status.is_some_and(|s| s < 500 && !is_retryable_status(s))
     {
         ProviderErrorKind::InvalidRequest
     } else {
         ProviderErrorKind::Server
     };
-    let mut text = if message.trim().is_empty() {
-        format!(
+    let retryable = !quota
+        && !is_terminal_code(&code)
+        && matches!(
+            kind,
+            ProviderErrorKind::RateLimit | ProviderErrorKind::Overloaded | ProviderErrorKind::Server
+        )
+        && status.is_none_or(is_retryable_status);
+    let fallback = || match status {
+        Some(s) => format!("the provider returned HTTP {s}"),
+        None => format!(
             "the provider reported an error during the stream{}",
             event_name.map(|n| format!(" ({n})")).unwrap_or_default()
-        )
-    } else {
-        message
+        ),
     };
-    if !code.trim().is_empty() && !text.to_ascii_lowercase().contains(&code.to_ascii_lowercase()) {
-        text = format!("{code}: {text}");
-    }
     ProviderError {
         kind,
-        message: sanitize(&text, 2000),
-        status: None,
-        retryable: !terminal
-            && matches!(
-                kind,
-                ProviderErrorKind::RateLimit | ProviderErrorKind::Overloaded | ProviderErrorKind::Server
-            ),
+        message: if redirect {
+            REDIRECT_ERROR.to_owned()
+        } else {
+            error_detail(&code, message, quota, fallback)
+        },
+        status,
+        retryable,
         connection_failure: false,
-        retry_after: None,
+        retry_after: retry_after.filter(|_| retryable),
     }
 }
 
@@ -418,55 +442,30 @@ fn extract_error(body: &[u8]) -> (String, String) {
 }
 
 fn error_fields_from_value(value: &serde_json::Value) -> (String, String) {
-    let mut code = String::new();
-    let mut message = String::new();
-    if let Some(object) = value.as_object() {
-        if let Some(inner) = object.get("error") {
-            match inner {
-                serde_json::Value::String(text) => message = text.clone(),
-                serde_json::Value::Object(map) => {
-                    for key in ["code", "type"] {
-                        if code.is_empty()
-                            && let Some(text) = map.get(key).and_then(serde_json::Value::as_str)
-                        {
-                            code = text.to_owned();
-                        }
-                    }
-                    for key in ["message", "detail", "error_description"] {
-                        if let Some(text) = map.get(key).and_then(serde_json::Value::as_str) {
-                            message = text.to_owned();
-                            break;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        if message.is_empty() {
-            for key in ["message", "detail", "error_description"] {
-                if let Some(text) = object.get(key).and_then(serde_json::Value::as_str) {
-                    message = text.to_owned();
-                    break;
-                }
-            }
-        }
-        if code.is_empty() {
-            for key in ["code", "type"] {
-                if let Some(text) = object.get(key).and_then(serde_json::Value::as_str) {
-                    code = text.to_owned();
-                    break;
-                }
-            }
-        }
-    }
-    let param = value.pointer("/error/param").or_else(|| value.get("param"));
+    let inner = &value["error"];
+    let field = |keys: &[&str]| {
+        [inner, value].into_iter().find_map(|obj| {
+            keys.iter()
+                .find_map(|key| obj[*key].as_str().filter(|text| !text.trim().is_empty()))
+        })
+    };
+    // `type: error` is the envelope, not a provider error code.
+    let code = field(&["code"])
+        .or_else(|| field(&["type"]).filter(|t| !matches!(*t, "error" | "response.failed")))
+        .unwrap_or_default();
+    let mut message = inner
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| field(&["message", "detail", "error_description"]))
+        .unwrap_or_default()
+        .to_owned();
     if code == "missing_required_parameter"
-        && param.and_then(|v| v.as_str()) == Some("instructions")
+        && field(&["param"]) == Some("instructions")
         && !message.to_ascii_lowercase().contains("instructions")
     {
         message = format!("Missing required parameter: instructions. {message}");
     }
-    (sanitize(&code, 200), sanitize(&message, 2000))
+    (sanitize(code, 200), sanitize(&message, 2000))
 }
 
 /// Remove control characters and collapse whitespace so a provider cannot inject terminal escapes
@@ -546,7 +545,6 @@ mod tests {
             (HttpErrorKind::Connect, ProviderErrorKind::Transport, true, true),
             (HttpErrorKind::Network, ProviderErrorKind::Transport, true, true),
             (HttpErrorKind::Timeout, ProviderErrorKind::Transport, true, false),
-            (HttpErrorKind::Network, ProviderErrorKind::Transport, true, true),
             (HttpErrorKind::Tls, ProviderErrorKind::Transport, false, false),
             (HttpErrorKind::Protocol, ProviderErrorKind::Transport, false, false),
             (HttpErrorKind::Cancelled, ProviderErrorKind::Cancelled, false, false),
@@ -562,6 +560,20 @@ mod tests {
         assert_eq!(partial.kind, ProviderErrorKind::Truncated);
         assert!(!partial.retryable);
         assert!(!partial.connection_failure);
+    }
+
+    #[test]
+    fn stream_envelopes_do_not_leak_into_the_error_message() {
+        let e = from_stream_error(
+            ApiStyle::Responses,
+            None,
+            &serde_json::json!({
+                "type":"response.failed", "response":{"status":"failed", "headers":{"Retry-After":3},
+                    "error":{"message":"Busy", "status_code":"503"}}
+            }),
+        );
+        assert_eq!(e.to_string(), "HTTP 503: Busy");
+        assert_eq!(e.retry_after, Some(Duration::from_secs(3)));
     }
 
     #[test]
@@ -687,6 +699,19 @@ mod tests {
         let e = from_stream_error(ApiStyle::Responses, Some("error"), &value);
         assert_eq!(e.kind, ProviderErrorKind::InvalidRequest);
         assert!(!e.is_retryable());
+    }
+
+    #[test]
+    fn depleted_credit_is_terminal_even_with_retry_advice() {
+        let value = serde_json::json!({"error":{"type":"insufficient_quota","code":"credit_balance_exhausted","message":"No credits remaining."}});
+        for error in [
+            from_stream_error(ApiStyle::Responses, Some("error"), &value),
+            from_http_status(429, Some(Duration::from_secs(1)), value.to_string().as_bytes()),
+            from_http_status(402, None, b"Payment required"),
+        ] {
+            assert!(!error.retryable);
+            assert!(error.message.contains("no credit or quota left"));
+        }
     }
 
     #[test]

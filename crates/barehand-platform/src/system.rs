@@ -1,6 +1,6 @@
 //! The few Windows preference queries the host needs before its first frame.
 
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use windows::Win32::Foundation::{FILETIME, RPC_E_CHANGED_MODE, SYSTEMTIME};
 use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
@@ -10,7 +10,7 @@ use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::UI::Shell::{SHOpenFolderAndSelectItems, SHParseDisplayName, UrlCreateFromPathW};
 use windows::Win32::UI::WindowsAndMessaging::{
     MB_ICONASTERISK, SPI_GETCLIENTAREAANIMATION, SPI_GETWHEELSCROLLLINES, SW_SHOWNORMAL,
@@ -213,17 +213,10 @@ pub fn open_url(url: &str) -> Result<(), String> {
         return Err("Only HTTP and HTTPS addresses can be opened in the browser.".to_owned());
     }
     let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
-    // SAFETY: `wide` is a live NUL-terminated UTF-16 address; the operation name is a static
-    // string. ShellExecuteW returns a value above 32 on success, per its documented contract.
-    let result = unsafe { ShellExecuteW(None, w!("open"), PCWSTR(wide.as_ptr()), None, None, SW_SHOWNORMAL) };
-    if result.0 as isize > 32 {
-        Ok(())
-    } else {
-        Err("Windows could not open the browser.".to_owned())
-    }
+    launch(w!("open"), &wide, None, None).map_err(|error| format!("Windows could not open the browser: {error}"))
 }
 
-fn is_web_address(url: &str) -> bool {
+pub fn is_web_address(url: &str) -> bool {
     if url.chars().any(char::is_control) {
         return false;
     }
@@ -231,6 +224,32 @@ fn is_web_address(url: &str) -> bool {
         url.get(..scheme.len()).is_some_and(|p| p.eq_ignore_ascii_case(scheme))
             && url[scheme.len()..].chars().next().is_some_and(|c| c != '/')
     })
+}
+
+/// Decode a user-selected WebView file URI without treating fragments as path
+/// characters or applying percent decoding twice. No filesystem access here.
+pub fn file_path(uri: &str) -> Result<std::path::PathBuf, String> {
+    use windows::core::{HSTRING, PWSTR};
+    let uri = uri.split(['#', '?']).next().unwrap_or("");
+    if !uri.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")) || uri.contains('\0') || uri.contains("%00") {
+        return Err("Not a file URL.".into());
+    }
+    let mut path = vec![0u16; uri.len().min(32767) + 1];
+    let mut len = path.len() as u32;
+    unsafe {
+        windows::Win32::UI::Shell::PathCreateFromUrlW(&HSTRING::from(uri), PWSTR(path.as_mut_ptr()), &mut len, 0)
+    }
+    .map_err(|e| e.to_string())?;
+    let path = path
+        .get(..len as usize)
+        .filter(|s| !s.is_empty() && !s.contains(&0))
+        .ok_or("Invalid file path.")?;
+    let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(path));
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Err("A local file URL must be absolute.".into())
+    }
 }
 
 /// `UrlCreateFromPathW` is the Windows answer for a local-file URL. The old helper reimplemented
@@ -271,7 +290,7 @@ pub fn path_url(path: &Path) -> Result<String, String> {
     }
 }
 
-/// Quote one path argument for `ShellExecuteW`'s single command-line string, following
+/// Quote one path argument for `ShellExecuteExW`'s single command-line string, following
 /// `CommandLineToArgvW` rules where a backslash before the closing quote must be doubled.
 fn quote_parameter(path: &Path) -> Result<Vec<u16>, String> {
     let mut params: Vec<u16> = Vec::with_capacity(path.as_os_str().len() + 3);
@@ -305,28 +324,37 @@ fn program_directory(path: &Path) -> Option<&Path> {
 /// never a command line (not even for executables with spaces in their names).
 pub fn open_path(path: &Path) -> Result<(), String> {
     let path = std::path::absolute(path).map_err(|error| error.to_string())?;
-    let wide = shell_path(&path)?;
-    let directory = program_directory(&path).map(shell_path).transpose()?;
+    shell_execute(&path, PCWSTR::null(), program_directory(&path))
+}
+
+/// Never invoke the default file handler if a directory link changes after validation.
+pub fn open_folder(path: &Path) -> Result<(), String> {
+    shell_execute(path, w!("explore"), None)
+}
+
+fn shell_execute(path: &Path, verb: PCWSTR, directory: Option<&Path>) -> Result<(), String> {
+    let wide = shell_path(path)?;
+    let directory = directory.map(shell_path).transpose()?;
+    launch(verb, &wide, None, directory.as_deref())
+}
+
+/// A short-lived worker has no message loop to complete an asynchronous Shell handoff.
+/// Wait for dispatch (not process exit) and report errors in-app, never in an unowned dialog.
+fn launch(verb: PCWSTR, file: &[u16], parameters: Option<&[u16]>, directory: Option<&[u16]>) -> Result<(), String> {
     let _apartment = shell_apartment()?;
-    // SAFETY: both UTF-16 buffers remain live and NUL-terminated for the entire call.
-    let result = unsafe {
-        ShellExecuteW(
-            None,
-            None,
-            PCWSTR(wide.as_ptr()),
-            None,
-            directory.as_ref().map_or(PCWSTR::null(), |dir| PCWSTR(dir.as_ptr())),
-            SW_SHOWNORMAL,
-        )
+    let ptr = |s: &[u16]| PCWSTR(s.as_ptr());
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: verb,
+        lpFile: ptr(file),
+        lpParameters: parameters.map_or(PCWSTR::null(), ptr),
+        lpDirectory: directory.map_or(PCWSTR::null(), ptr),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
     };
-    if result.0 as isize > 32 {
-        Ok(())
-    } else {
-        Err(format!(
-            "Windows could not open this path (Shell error {}).",
-            result.0 as isize
-        ))
-    }
+    // SAFETY: the verb is null or static. All arguments are live NUL-terminated UTF-16 buffers.
+    unsafe { ShellExecuteExW(&mut info) }.map_err(|error| error.to_string())
 }
 
 /// Reveal a file or folder in Explorer and select it. `SHParseDisplayName` +
@@ -347,7 +375,7 @@ pub fn reveal_path(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Start the configured editor with a path, using ShellExecuteW rather than a `cmd /C start`
+/// Start the configured editor with a path, using ShellExecuteExW rather than a `cmd /C start`
 /// child. The path is quoted because ShellExecute's parameter string is a single command line.
 pub fn open_with(program: &str, path: &Path) -> Result<(), String> {
     if program.is_empty() || program.contains('\0') {
@@ -355,22 +383,8 @@ pub fn open_with(program: &str, path: &Path) -> Result<(), String> {
     }
     let program_wide: Vec<u16> = program.encode_utf16().chain(std::iter::once(0)).collect();
     let params = quote_parameter(path)?;
-    // SAFETY: both wide buffers are live and NUL-terminated; the operation name is static.
-    let result = unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            PCWSTR(program_wide.as_ptr()),
-            PCWSTR(params.as_ptr()),
-            None,
-            SW_SHOWNORMAL,
-        )
-    };
-    if result.0 as isize > 32 {
-        Ok(())
-    } else {
-        Err("Windows could not start the editor.".to_owned())
-    }
+    launch(w!("open"), &program_wide, Some(&params), None)
+        .map_err(|error| format!("Windows could not start the editor: {error}"))
 }
 
 /// `count` cryptographically random bytes as lowercase hex.
@@ -433,6 +447,59 @@ pub fn free_space(path: &Path) -> Option<u64> {
         GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut available), None, None).ok()?;
     }
     Some(available)
+}
+
+/// Visit the directory once after arming, then only on changes. Re-arm *before* visiting:
+/// writes racing the callback must signal the next pass, including atomic replacements.
+pub fn watch_directory(path: &Path, cancel: &barehand_core::CancelToken, mut visit: impl FnMut() -> bool) {
+    use std::time::Duration;
+    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::Storage::FileSystem::{
+        FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+        FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
+    };
+    use windows::Win32::System::Threading::WaitForSingleObject;
+
+    struct Notification(HANDLE);
+    impl Drop for Notification {
+        fn drop(&mut self) {
+            // SAFETY: the successful FindFirst call transferred this handle to us.
+            unsafe {
+                let _ = FindCloseChangeNotification(self.0);
+            }
+        }
+    }
+
+    let path = wide_path(path).ok();
+    let filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE;
+    while !cancel.is_cancelled() {
+        let watch = path.as_ref().and_then(|path| {
+            // SAFETY: path stays NUL-terminated and live for the synchronous call.
+            unsafe { FindFirstChangeNotificationW(PCWSTR(path.as_ptr()), false, filter) }
+                .ok()
+                .map(Notification)
+        });
+        if !visit() {
+            return;
+        }
+        let Some(watch) = watch else {
+            // A new session's directory may not exist yet. Retry without waking the UI.
+            cancel.wait_timeout(Duration::from_secs(1));
+            continue;
+        };
+        while !cancel.is_cancelled() {
+            // SAFETY: only this thread owns the notification. Timeouts check cancellation only.
+            match unsafe { WaitForSingleObject(watch.0, 500) } {
+                WAIT_TIMEOUT => continue,
+                WAIT_OBJECT_0 if unsafe { FindNextChangeNotification(watch.0) }.is_ok() => {
+                    if !visit() {
+                        return;
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
 }
 
 #[cfg(test)]

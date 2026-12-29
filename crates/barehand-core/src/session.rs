@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::error::{Error, Result};
 use crate::models::ApiStyle;
-use crate::paths::{Paths, PendingReplace, atomic_write, is_safe_component, read_utf8_no_bom};
+use crate::paths::{Paths, PendingReplace, atomic_write, entries, is_safe_component, read_utf8_no_bom, rename_dir};
 use crate::time::{now_rfc3339, now_unix};
 use crate::transcript;
 
@@ -46,6 +46,27 @@ impl SessionConnection {
     }
 }
 
+/// Missing or ambiguous legacy titles are treated as manual, never overwritten.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TitleSource {
+    #[default]
+    Manual,
+    Fallback,
+    Generated,
+}
+
+impl<'de> Deserialize<'de> for TitleSource {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        Ok(match Value::deserialize(deserializer)? {
+            Value::Bool(true) => Self::Fallback,
+            Value::String(s) if s == "fallback" => Self::Fallback,
+            Value::String(s) if s == "generated" => Self::Generated,
+            _ => Self::Manual,
+        })
+    }
+}
+
 /// Metadata saved beside a transcript.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -54,9 +75,8 @@ pub struct SessionMeta {
     pub id: String,
     /// Human title.
     pub title: String,
-    /// True while the title is only the first-message fallback and may still be replaced by an
-    /// automatically generated name. A manual rename clears it.
-    pub title_auto: bool,
+    #[serde(alias = "title_auto")]
+    pub title_source: TitleSource,
     /// Working directory for the shell tool.
     pub cwd: String,
     /// Optional project label.
@@ -94,7 +114,7 @@ impl Default for SessionMeta {
         Self {
             id: String::new(),
             title: "New conversation".into(),
-            title_auto: false,
+            title_source: TitleSource::Manual,
             cwd: String::new(),
             project: None,
             created: now_rfc3339(),
@@ -115,6 +135,44 @@ impl SessionMeta {
     /// Legacy conversations use their saved activity until the next user message.
     pub fn asked_at(&self) -> f64 {
         self.asked.unwrap_or(self.updated)
+    }
+
+    /// Set only the model selection. Caller metadata may predate a rename, project
+    /// detach, pin or another turn; those columns are owned by different edits.
+    pub fn select_target(&mut self, source: &Self) -> bool {
+        if self.provider == source.provider
+            && self.model == source.model
+            && self.effort == source.effort
+            && self.connection == source.connection
+        {
+            return false;
+        }
+        self.provider.clone_from(&source.provider);
+        self.model.clone_from(&source.model);
+        self.effort.clone_from(&source.effort);
+        self.connection.clone_from(&source.connection);
+        true
+    }
+
+    /// Changing the level alone must leave a concurrently captured connection intact.
+    pub fn set_effort(&mut self, effort: &Option<String>) -> bool {
+        if self.effort == *effort {
+            return false;
+        }
+        self.effort.clone_from(effort);
+        true
+    }
+
+    pub fn rename(&mut self, title: &str, now: f64) -> bool {
+        if self.title_source == TitleSource::Manual && self.title == title {
+            return false;
+        }
+        title.clone_into(&mut self.title);
+        self.title_source = TitleSource::Manual;
+        if self.updated < now {
+            self.touch(now);
+        }
+        true
     }
 
     /// Preserve the legacy fallback before recording non-message activity.
@@ -139,6 +197,15 @@ impl SessionMeta {
             model: self.model.clone()?,
         })
     }
+}
+
+/// Why the clock wait ended, independent of the model-facing result text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SleepEnd {
+    Elapsed,
+    NewInput,
+    Cancelled,
 }
 
 /// One journal line. Unknown event kinds from future versions are skipped when reading.
@@ -227,6 +294,8 @@ pub enum JournalEvent {
         killed: bool,
         /// Wall-clock duration.
         duration_s: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sleep_end: Option<SleepEnd>,
         /// Number of characters produced.
         chars: usize,
         /// Output file relative to the session folder, when saved.
@@ -368,6 +437,11 @@ impl SessionFiles {
         self.state().join("meta.json")
     }
 
+    /// Last API-accepted transcript. Unlike the live transcript this is never edited in place.
+    pub fn accepted_transcript(&self) -> PathBuf {
+        self.state().join("transcript.accepted.json")
+    }
+
     /// `.state/transcript.last_good.json`.
     pub fn last_good_transcript(&self) -> PathBuf {
         self.state().join("transcript.last_good.json")
@@ -421,16 +495,29 @@ impl SessionStore {
     /// publish while the temp file is being flushed; in that case retry the edit,
     /// not the obsolete snapshot. The callback must tolerate being run again.
     pub fn update_meta(&self, id: &str, edit: impl Fn(&mut SessionMeta) -> bool) -> Result<bool> {
+        self.apply_edit(id, edit).map(|(_, changed)| changed)
+    }
+
+    /// Return the resulting row even when the requested state was already on disk.
+    pub fn edit_meta(&self, id: &str, edit: impl Fn(&mut SessionMeta) -> bool) -> Result<SessionMeta> {
+        self.apply_edit(id, edit).map(|(meta, _)| meta)
+    }
+
+    fn apply_edit(&self, id: &str, edit: impl Fn(&mut SessionMeta) -> bool) -> Result<(SessionMeta, bool)> {
         let files = self.files(id)?;
         let path = files.meta();
         for _ in 0..8 {
             let revision = *metadata_revision(id);
             let mut meta = load_meta(&files.dir)?;
-            if !edit(&mut meta) {
-                return Ok(false);
-            }
+            let changed = edit(&mut meta);
             if meta.id != id {
                 return Err(Error::invalid("Cannot change a conversation id."));
+            }
+            if !changed {
+                if *metadata_revision(id) != revision {
+                    continue;
+                }
+                return Ok((meta, false));
             }
             let write = stage_meta(&path, &meta)?;
             let mut current = metadata_revision(id);
@@ -439,7 +526,7 @@ impl SessionStore {
             }
             write.commit().map_err(|e| Error::io(&path, e))?;
             *current = current.wrapping_add(1);
-            return Ok(true);
+            return Ok((meta, true));
         }
         Err(Error::invalid(
             "The conversation changed repeatedly while saving. Please retry.",
@@ -447,46 +534,62 @@ impl SessionStore {
     }
 
     /// List every session that has a readable `session.json`, newest first.
-    pub fn list(&self) -> Vec<SessionMeta> {
+    pub fn list(&self) -> Result<Vec<SessionMeta>> {
         self.list_inner(None)
     }
 
     /// List readable metadata, stopping between entries when the caller is cancelled.
-    pub fn list_cancellable(&self, cancel: &crate::CancelToken) -> Vec<SessionMeta> {
+    pub fn list_cancellable(&self, cancel: &crate::CancelToken) -> Result<Vec<SessionMeta>> {
         self.list_inner(Some(cancel))
     }
 
-    fn list_inner(&self, cancel: Option<&crate::CancelToken>) -> Vec<SessionMeta> {
+    fn list_inner(&self, cancel: Option<&crate::CancelToken>) -> Result<Vec<SessionMeta>> {
         let mut metas = Vec::new();
-        self.visit_metadata(cancel, |meta| metas.push(meta));
+        self.visit_metadata(cancel, |meta| metas.push(meta))?;
         metas.sort_unstable_by(SessionMeta::list_order);
-        metas
+        Ok(metas)
     }
 
     /// Stream readable sessions in filesystem order without materializing or
     /// sorting the entire index. Cancellation is checked between entries.
-    pub fn visit_metadata(&self, cancel: Option<&crate::CancelToken>, mut visit: impl FnMut(SessionMeta)) {
+    pub fn visit_metadata(&self, cancel: Option<&crate::CancelToken>, visit: impl FnMut(SessionMeta)) -> Result<()> {
+        Self::visit_folder(self.paths.sessions_dir(), cancel, visit)
+    }
+
+    pub fn visit_trash(&self, cancel: &crate::CancelToken, visit: impl FnMut(SessionMeta)) -> Result<()> {
+        Self::visit_folder(self.paths.trash_dir(), Some(cancel), visit)
+    }
+
+    fn visit_folder(
+        root: PathBuf,
+        cancel: Option<&crate::CancelToken>,
+        mut visit: impl FnMut(SessionMeta),
+    ) -> Result<()> {
         if cancel.is_some_and(crate::CancelToken::is_cancelled) {
-            return;
+            return Ok(());
         }
-        let Ok(entries) = std::fs::read_dir(self.paths.sessions_dir()) else {
-            return;
-        };
-        for entry in entries.flatten() {
+        for entry in entries(&root).map_err(|e| Error::io(&root, e))? {
             if cancel.is_some_and(crate::CancelToken::is_cancelled) {
                 break;
             }
+            let entry = entry.map_err(|e| Error::io(&root, e))?;
             let file_name = entry.file_name();
             let Some(id) = file_name.to_str() else {
                 continue;
             };
-            if !is_safe_component(id) || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            if !is_safe_component(id) || !entry.file_type().map_err(|e| Error::io(entry.path(), e))?.is_dir() {
                 continue;
             }
-            if let Ok(meta) = read_metadata(&entry.path(), id) {
-                visit(meta);
+            match read_metadata(&entry.path(), id) {
+                Ok(meta) => visit(meta),
+                Err(Error::Io { path, source }) if source.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(Error::io(path, source));
+                }
+                // A concurrent move or one malformed record must not hide the other sessions.
+                Err(_) => {}
             }
         }
+        Ok(())
     }
 
     /// Create an empty interactive session in `cwd`.
@@ -554,7 +657,7 @@ impl SessionStore {
     /// Move a session to the recoverable trash.
     pub fn trash(&self, id: &str) -> Result<()> {
         let from = self.paths.session_dir(id)?;
-        let trash = self.paths.root().join("trash");
+        let trash = self.paths.trash_dir();
         std::fs::create_dir_all(&trash).map_err(|e| Error::io(&trash, e))?;
         let to = trash.join(id);
         // In particular a repeated Delete must not erase the only remaining
@@ -562,27 +665,22 @@ impl SessionStore {
         if to.try_exists().map_err(|e| Error::io(&to, e))? {
             return Err(Error::invalid("A conversation with this id is already in the trash."));
         }
-        std::fs::rename(&from, &to).map_err(|e| Error::io(&from, e))
+        rename_dir(&from, &to)
     }
 
-    /// Move a session out of the trash.
-    pub fn restore(&self, id: &str) -> Result<()> {
-        let from = self.paths.root().join("trash").join(id);
+    /// Restore an indexable conversation. Validate before the move so an unreadable entry
+    /// remains available for recovery or permanent deletion rather than disappearing.
+    pub fn restore(&self, id: &str) -> Result<SessionMeta> {
         let to = self.paths.session_dir(id)?;
-        std::fs::rename(&from, &to).map_err(|e| Error::io(&from, e))
-    }
-
-    /// List ids in the trash.
-    pub fn trashed(&self) -> Vec<String> {
-        std::fs::read_dir(self.paths.root().join("trash"))
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .filter_map(|e| e.file_name().to_str().map(str::to_owned))
-                    .filter(|id| is_safe_component(id))
-                    .collect()
-            })
-            .unwrap_or_default()
+        let from = self.paths.trash_dir().join(id);
+        let meta = read_metadata(&from, id)?;
+        if to.try_exists().map_err(|e| Error::io(&to, e))? {
+            return Err(Error::invalid("A conversation with this id already exists."));
+        }
+        let sessions = self.paths.sessions_dir();
+        std::fs::create_dir_all(&sessions).map_err(|e| Error::io(&sessions, e))?;
+        rename_dir(&from, &to)?;
+        Ok(meta)
     }
 
     /// A unique, filesystem-safe session id. Time plus pid plus nanoseconds is enough to make
@@ -617,7 +715,8 @@ fn init_interactive(files: &SessionFiles) -> Result<()> {
 impl StagedSession {
     fn reserve(paths: &Paths, id: &str) -> Result<Self> {
         let destination = paths.session_dir(id)?;
-        paths.ensure()?;
+        let parent = destination.parent().expect("session has a parent");
+        std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
         for _ in 0..16 {
             let dir = crate::paths::temp_sibling(&destination).with_extension("pending");
             match std::fs::create_dir(&dir) {
@@ -641,7 +740,7 @@ impl StagedSession {
 
     /// Publish by a single atomic rename of the pending folder to its session directory.
     pub fn publish(mut self) -> Result<()> {
-        std::fs::rename(&self.files.dir, &self.destination).map_err(|e| Error::io(&self.destination, e))?;
+        rename_dir(&self.files.dir, &self.destination)?;
         self.published = true;
         Ok(())
     }
@@ -993,7 +1092,7 @@ pub fn recover_run_state(files: &SessionFiles) -> RecoveredRunState {
     }
 
     let mut recovered = RecoveredRunState::default();
-    if let Ok(file) = std::fs::File::open(files.journal()) {
+    if let Ok(file) = crate::paths::open_reader(&files.journal()) {
         let _ = crate::journal::scan(&file, &mut Vec::new(), |record: MeterRecord| {
             match record.kind {
                 Kind::Step => {
@@ -1045,74 +1144,15 @@ fn output_model_call(name: &str) -> Option<u32> {
     call.parse().ok()
 }
 
-/// Keep a recoverable copy of the current transcript in `.state/`.
-pub fn checkpoint_transcript(files: &SessionFiles) -> Result<()> {
-    // Hard-linking what is already on disk needs no read of the transcript at all. Only when
-    // linking is unavailable fall back to copying the current bytes.
-    if checkpoint_saved_transcript(files) {
-        return Ok(());
-    }
-    let from = files.transcript();
-    let bytes = std::fs::read(&from).map_err(|e| Error::io(&from, e))?;
+/// Use only the immutable accepted copy as a link source. On volumes without hard
+/// links, publish the same bytes rather than re-reading the editable transcript.
+pub fn checkpoint_accepted(files: &SessionFiles, bytes: &[u8]) -> Result<()> {
     let to = files.last_good_transcript();
-    atomic_write(&to, &bytes).map_err(|e| Error::io(&to, e))
-}
-
-/// Keep the exact bytes just saved, without rereading the transcript (which an external editor
-/// may already have changed). Atomic replacement leaves the previous checkpoint intact on error.
-pub fn checkpoint_transcript_bytes(files: &SessionFiles, bytes: &[u8]) -> Result<()> {
-    let to = files.last_good_transcript();
-    // The caller has just written exactly these bytes to the transcript. That is the check made
-    // here, by reading the file back; a caller that already knows its bytes are on disk can use
-    // `checkpoint_saved_transcript` and skip even this read.
-    let from = files.transcript();
-    if std::fs::read(&from).is_ok_and(|saved| saved == bytes) && checkpoint_saved_transcript(files) {
-        return Ok(());
+    match PendingReplace::link(&to, &files.accepted_transcript()) {
+        Ok(link) => link.commit(),
+        Err(_) => atomic_write(&to, bytes),
     }
-    atomic_write(&to, bytes).map_err(|e| Error::io(&to, e))
-}
-
-/// Keep the transcript exactly as it stands on disk as the restore checkpoint, for a caller that has
-/// just written it itself. Returns true when the checkpoint is in place.
-///
-/// The checkpoint becomes a hard link to the transcript: two directory operations and no copy, which
-/// is what made every save of a long conversation rewrite the whole transcript twice.
-///
-/// A link shares the bytes with the transcript file *as it is now*. A later write that opens the file
-/// in place (`Set-Content`, `>>`, some editors) reaches the checkpoint through it; a write that replaces
-/// the file (the agent's and the GUI's `atomic_write`) does not. Files a person edits by hand with either
-/// tool are files this harness is documented to handle by checking what a save actually put on disk.
-/// The link is staged under a temporary name and renamed over the old checkpoint, so a failed
-/// link never removes the previous restore point and readers never see a gap with no link.
-pub fn checkpoint_saved_transcript(files: &SessionFiles) -> bool {
-    checkpoint_from(files, &files.transcript())
-}
-
-/// Link an already durable baseline, independently of edits to the working transcript.
-pub fn checkpoint_from(files: &SessionFiles, from: &Path) -> bool {
-    let to = files.last_good_transcript();
-    let temp = crate::paths::temp_sibling(&to);
-    if let Err(error) = std::fs::hard_link(from, &temp)
-        && (error.kind() != std::io::ErrorKind::NotFound
-            || std::fs::create_dir_all(files.state()).is_err()
-            || std::fs::hard_link(from, &temp).is_err())
-    {
-        return false;
-    }
-    if std::fs::rename(&temp, &to).is_err() {
-        let _ = std::fs::remove_file(&temp);
-        return false;
-    }
-    true
-}
-
-/// Grouping helper for the sidebar: project cwd -> sessions.
-pub fn group_by_cwd(metas: &[SessionMeta]) -> BTreeMap<String, Vec<&SessionMeta>> {
-    let mut grouped: BTreeMap<String, Vec<&SessionMeta>> = BTreeMap::new();
-    for meta in metas {
-        grouped.entry(meta.cwd.clone()).or_default().push(meta);
-    }
-    grouped
+    .map_err(|e| Error::io(&to, e))
 }
 
 #[cfg(test)]
@@ -1180,7 +1220,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let saved = b"{\"items\":[]}\n";
         std::fs::write(files.transcript(), b"malformed edit in progress").unwrap();
-        checkpoint_transcript_bytes(&files, saved).unwrap();
+        checkpoint_accepted(&files, saved).unwrap();
         assert_eq!(std::fs::read(files.last_good_transcript()).unwrap(), saved);
         assert_eq!(
             std::fs::read(files.transcript()).unwrap(),
@@ -1189,19 +1229,15 @@ mod tests {
         // A failed replacement must leave neither half a checkpoint nor an abandoned temp file.
         std::fs::remove_file(files.last_good_transcript()).unwrap();
         std::fs::create_dir(files.last_good_transcript()).unwrap();
-        assert!(checkpoint_transcript_bytes(&files, b"new").is_err());
+        assert!(checkpoint_accepted(&files, b"new").is_err());
         assert_eq!(std::fs::read_dir(files.state()).unwrap().count(), 1);
         std::fs::remove_dir_all(files.last_good_transcript()).unwrap();
-        // The bytes just written become the checkpoint, linked rather than copied.
-        std::fs::write(files.transcript(), b"{\"items\":[]}\n").unwrap();
-        assert!(checkpoint_saved_transcript(&files));
-        assert_eq!(
-            std::fs::read(files.last_good_transcript()).unwrap(),
-            std::fs::read(files.transcript()).unwrap()
-        );
-        // A writer that replaces the transcript (the agent's own atomic write) leaves the checkpoint
-        // exactly as it was.
-        atomic_write(&files.transcript(), b"replaced later").unwrap();
+        let accepted = files.accepted_transcript();
+        let bytes = b"{\"items\":[]}\n";
+        atomic_write(&accepted, bytes).unwrap();
+        checkpoint_accepted(&files, bytes).unwrap();
+        std::fs::write(files.transcript(), b"edited in place").unwrap();
+        atomic_write(&accepted, b"replaced later").unwrap();
         assert_eq!(
             std::fs::read(files.last_good_transcript()).unwrap(),
             b"{\"items\":[]}\n"
@@ -1258,19 +1294,23 @@ mod tests {
         std::fs::create_dir_all(&old).unwrap();
         std::fs::write(old.join("session.json"), br#"{"id":"old","title":"Old"}"#).unwrap();
         let loaded = load_meta(&old).unwrap();
-        assert!(!loaded.title_auto);
+        assert_eq!(loaded.title_source, TitleSource::Manual);
+        for (flag, source) in [(true, TitleSource::Fallback), (false, TitleSource::Manual)] {
+            let legacy: SessionMeta = serde_json::from_value(serde_json::json!({"title_auto":flag})).unwrap();
+            assert_eq!(legacy.title_source, source);
+        }
 
         let new = root.join("new");
         std::fs::create_dir_all(&new).unwrap();
         let mut meta = SessionMeta {
             id: "new".into(),
             title: "Derived".into(),
-            title_auto: true,
+            title_source: TitleSource::Fallback,
             ..SessionMeta::default()
         };
         save_meta(&new, &meta).unwrap();
         meta = load_meta(&new).unwrap();
-        assert!(meta.title_auto);
+        assert_eq!(meta.title_source, TitleSource::Fallback);
         assert_eq!(meta.title, "Derived");
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1302,13 +1342,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let store = SessionStore::new(Paths::rooted(&root));
         let meta = store.create(r"C:\work").unwrap();
-        let listed = store.list();
+        let listed = store.list().unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, meta.id);
         let cancel = crate::CancelToken::new();
-        assert_eq!(store.list_cancellable(&cancel), listed);
+        assert_eq!(store.list_cancellable(&cancel).unwrap(), listed);
         cancel.cancel();
-        assert!(store.list_cancellable(&cancel).is_empty());
+        assert!(store.list_cancellable(&cancel).unwrap().is_empty());
         let files = store.files(&meta.id).unwrap();
         append_journal(
             &files,
@@ -1332,8 +1372,8 @@ mod tests {
         let events = read_journal(&files);
         assert_eq!(events.len(), 2);
         store.trash(&meta.id).unwrap();
-        assert!(store.list().is_empty());
-        assert_eq!(store.trashed().len(), 1);
+        assert!(store.list().unwrap().is_empty());
+        assert_eq!(std::fs::read_dir(store.paths().trash_dir()).unwrap().count(), 1);
         assert!(store.trash(&meta.id).is_err());
         store.restore(&meta.id).unwrap();
         assert_eq!(read_journal(&files), events);
@@ -1352,12 +1392,12 @@ mod tests {
         assert_eq!(store.load(&first.id).unwrap().id, first.id);
         let failed = store.create_with("work", |pending, _| {
             std::fs::write(pending.transcript(), b"partial").unwrap();
-            assert_eq!(store.list().len(), 1);
+            assert_eq!(store.list().unwrap().len(), 1);
             Err(Error::invalid("copy failed"))
         });
         assert!(failed.is_err());
-        assert_eq!(store.list().len(), 1);
-        assert!(store.trashed().is_empty());
+        assert_eq!(store.list().unwrap().len(), 1);
+        assert!(entries(&store.paths().trash_dir()).unwrap().next().is_none());
         assert_eq!(std::fs::read_dir(store.paths.sessions_dir()).unwrap().count(), 1);
 
         let interactive_failed = store.stage_interactive(&store.new_interactive_meta("work"), |pending| {
@@ -1366,7 +1406,7 @@ mod tests {
             Err(Error::invalid("send failed before publish"))
         });
         assert!(interactive_failed.is_err());
-        assert_eq!(store.list().len(), 1);
+        assert_eq!(store.list().unwrap().len(), 1);
         assert_eq!(std::fs::read_dir(store.paths.sessions_dir()).unwrap().count(), 1);
 
         let mut gui_meta = store.new_interactive_meta("work");
@@ -1387,14 +1427,14 @@ mod tests {
         let published = store.files(&gui_meta.id).unwrap();
         assert_eq!(load_image(&published, "0001.png").unwrap(), b"kept");
         assert_eq!(store.load(&gui_meta.id).unwrap().title, "With media");
-        assert_eq!(store.list().len(), 2);
+        assert_eq!(store.list().unwrap().len(), 2);
         assert_eq!(std::fs::read_dir(store.paths.sessions_dir()).unwrap().count(), 2);
 
         // A drop without publish removes only its own pending folder; an existing target is never replaced.
         let duplicate = store.stage_interactive(&gui_meta, |_| Ok(()));
         assert!(duplicate.is_ok());
         assert!(duplicate.unwrap().publish().is_err());
-        assert_eq!(store.list().len(), 2);
+        assert_eq!(store.list().unwrap().len(), 2);
         let unstaged = store
             .stage_interactive(&store.new_interactive_meta("work"), |_| Ok(()))
             .unwrap();
@@ -1491,6 +1531,32 @@ mod tests {
     }
 
     #[test]
+    fn model_changes_never_revive_an_old_title_project_or_archive_flag() {
+        let root = temp_root("model-fields");
+        let store = SessionStore::new(Paths::rooted(&root));
+        let mut view = store.create("work").unwrap();
+        let id = view.id.clone();
+        view.model = Some("chosen".into());
+        view.effort = Some("high".into());
+        store
+            .update_meta(&id, |meta| {
+                meta.archived = true;
+                meta.project = Some("different".into());
+                meta.rename("manual", 12.0)
+            })
+            .unwrap();
+        let committed = store.edit_meta(&id, |meta| meta.select_target(&view)).unwrap();
+        assert!(committed.archived && committed.title_source == TitleSource::Manual);
+        assert_eq!(committed.title, "manual");
+        assert_eq!(committed.project.as_deref(), Some("different"));
+        assert_eq!(committed.model, view.model);
+        assert_eq!(committed.effort, view.effort);
+        assert_eq!(store.load(&id).unwrap(), committed);
+        assert!(!store.update_meta(&id, |meta| meta.select_target(&view)).unwrap());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn a_field_edit_retries_after_a_concurrent_title_write_without_losing_the_title() {
         let root = temp_root("metadata-retry");
         let store = SessionStore::new(Paths::rooted(&root));
@@ -1534,6 +1600,78 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_catalogue_is_empty_but_an_inaccessible_one_is_an_error() {
+        let root = temp_root("catalogue");
+        let store = SessionStore::new(Paths::rooted(&root));
+        assert!(store.list().unwrap().is_empty());
+        std::fs::create_dir_all(&root).unwrap();
+        let parent = store.paths().sessions_dir();
+        std::fs::write(&parent, "blocked").unwrap();
+        assert!(matches!(store.list(), Err(Error::Io {path, ..}) if path == parent));
+        std::fs::remove_file(&parent).unwrap();
+        std::fs::write(root.join("logs"), "unrelated").unwrap();
+        let meta = store.create("C:/work").unwrap();
+        assert_eq!(store.list().unwrap(), [meta]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn short_lived_readers_do_not_break_saves_trash_or_restore() {
+        use std::os::windows::fs::OpenOptionsExt;
+        fn release_soon(reader: std::fs::File) -> std::thread::JoinHandle<()> {
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                drop(reader);
+            })
+        }
+        let root = temp_root("busy-session");
+        let store = SessionStore::new(Paths::rooted(&root));
+        let id = store.create("C:/work").unwrap().id;
+        let files = store.files(&id).unwrap();
+        let path = files.transcript();
+        atomic_write(&path, b"initial").unwrap();
+        let reader = release_soon(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&path)
+                .unwrap(),
+        );
+        atomic_write(&path, b"complete").unwrap();
+        reader.join().unwrap();
+        let reader = release_soon(std::fs::File::open(&path).unwrap());
+        store.trash(&id).unwrap();
+        reader.join().unwrap();
+        let reader = release_soon(std::fs::File::open(root.join("trash").join(&id).join("session.json")).unwrap());
+        assert_eq!(store.restore(&id).unwrap().id, id);
+        reader.join().unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"complete");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restore_keeps_unreadable_or_conflicting_entries_in_trash() {
+        let root = temp_root("restore-checked");
+        let store = SessionStore::new(Paths::rooted(&root));
+        let id = store.create("work").unwrap().id;
+        store.trash(&id).unwrap();
+        let original = store.paths().sessions_dir().join(&id);
+        let entry = root.join("trash").join(&id).join("session.json");
+        std::fs::create_dir(&original).unwrap();
+        assert!(store.restore(&id).is_err());
+        std::fs::remove_dir(&original).unwrap();
+        let bytes = std::fs::read(&entry).unwrap();
+        std::fs::write(&entry, b"{").unwrap();
+        assert!(store.restore(&id).is_err());
+        assert!(!original.exists() && entry.exists());
+        std::fs::write(&entry, bytes).unwrap();
+        std::fs::remove_dir(store.paths().sessions_dir()).unwrap();
+        assert_eq!(store.restore(&id).unwrap().id, id);
+        assert_eq!(store.load(&id).unwrap().id, id);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn late_metadata_saves_cannot_resurrect_a_trashed_session() {
         let root = temp_root("save-meta-no-resurrect");
         let store = SessionStore::new(Paths::rooted(&root));
@@ -1544,8 +1682,8 @@ mod tests {
         assert!(store_image(&files, b"late", "png").is_err());
         assert!(store_audio(&files, b"late", "wav").is_err());
         assert!(!store.paths().sessions_dir().join(&meta.id).exists());
-        assert!(store.list().is_empty());
-        assert_eq!(store.trashed(), vec![meta.id.clone()]);
+        assert!(store.list().unwrap().is_empty());
+        assert!(store.paths().trash_dir().join(&meta.id).is_dir());
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1565,20 +1703,24 @@ mod tests {
     }
 
     #[test]
-    fn failed_checkpoint_link_keeps_previous_restore_point_and_no_temp_files() {
-        let root = temp_root("checkpoint-link-fail");
-        let files = SessionFiles::new(&root);
-        std::fs::create_dir_all(files.state()).unwrap();
-        std::fs::write(files.transcript(), b"first good").unwrap();
-        checkpoint_transcript(&files).unwrap();
-        assert_eq!(std::fs::read(files.last_good_transcript()).unwrap(), b"first good");
+    fn a_locked_checkpoint_keeps_the_previous_backup_and_discards_the_temporary_link() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = temp_root("locked-checkpoint");
 
-        // Remove the source so hard-linking must fail; the old link stays in place.
-        std::fs::remove_file(files.transcript()).unwrap();
-        assert!(!checkpoint_saved_transcript(&files));
-        assert_eq!(std::fs::read(files.last_good_transcript()).unwrap(), b"first good");
-        assert_eq!(std::fs::read_dir(files.state()).unwrap().count(), 1);
-        std::fs::remove_dir_all(&root).unwrap();
+        let files = SessionFiles::new(&root);
+        let backup = files.last_good_transcript();
+        atomic_write(&backup, b"first good").unwrap();
+        atomic_write(&files.accepted_transcript(), b"second").unwrap();
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&backup)
+            .unwrap();
+        assert!(checkpoint_accepted(&files, b"second").is_err());
+        assert_eq!(std::fs::read(backup).unwrap(), b"first good");
+        assert_eq!(std::fs::read_dir(files.state()).unwrap().count(), 2);
+        drop(reader);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

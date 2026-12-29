@@ -8,10 +8,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::mpsc::TryRecvError;
 
+use crate::gui::app::ToastMark;
 use crate::gui::background::Worker;
 use std::time::{Duration, Instant};
 
-use barehand_core::config::{Density, FontChoice, Language, LeaveMode, McpServerConfig, ThemeMode};
+use barehand_core::config::{
+    AutoTitles, Density, FontChoice, Language, LeaveMode, McpServerConfig, ProgressUpdates, ThemeMode,
+};
 use barehand_core::models::{
     ApiStyle, ConnectionConfig, InputType, ModelEntry, SERVICES, ServiceAuth, ServiceDef, format_context_window,
 };
@@ -20,6 +23,9 @@ use barehand_ui::fonts;
 use barehand_ui::motion;
 use barehand_ui::theme::Palette;
 use barehand_ui::widgets::{self, ButtonKind, layout_text, seg_width};
+use barehand_ui::widgets::{
+    BUTTON_ICON, BUTTON_ICON_GAP, button_at, button_at_enabled, button_font, button_response, button_width,
+};
 use egui::{
     Align, Color32, Context, CornerRadius, CursorIcon, FontId, Id, Layout, Order, Pos2, Rect, ScrollArea, Sense,
     Stroke, StrokeKind, Ui, UiBuilder, Vec2,
@@ -53,14 +59,14 @@ pub(super) const COMPACT_ROW_INSET: f32 = 13.0;
 const TAB_FONT: f32 = 14.0;
 const ROW_PAD_X: f32 = 20.0;
 const ROW_PAD_Y: f32 = 14.0;
+const ROW_TEXT_GAP: f32 = 3.0;
 const ROW_GAP: f32 = 20.0;
 pub(super) const ROW_MIN: f32 = 64.0;
 const CARD_RADIUS: f32 = 16.0;
 const CONTROL_HEIGHT: f32 = barehand_ui::theme::CONTROL_HEIGHT;
 /// Space between settings categories, measured from the previous block to the title row.
-const SECTION_GAP: f32 = 32.0;
-/// The gap a section heading owns below itself, shared with the page head so the page title, the
-/// first heading and the first block of content keep one vertical rhythm.
+const SECTION_GAP: f32 = 28.0;
+/// Space from a category title to its own content.
 pub(super) const SECTION_HEAD_GAP: f32 = 14.0;
 
 /// A nested `Ui` can start mid-page. The heading owns its margin, not the enclosing scope.
@@ -344,6 +350,7 @@ pub(super) struct SettingsState {
     provider_id_touched: bool,
     model_draft: String,
     style_draft: ApiStyle,
+    websockets_draft: bool,
     cache_keepalive_s_draft: String,
     cache_keepalive_max_draft: String,
     effort_draft: String,
@@ -390,9 +397,9 @@ pub(super) struct SettingsState {
     /// Why the last Copilot sign-in failed, shown beside the button instead of a fading toast.
     copilot_error: Option<String>,
     /// A ChatGPT sign-in waiting for the browser callback or its result.
-    chatgpt: Option<ChatGptFlow>,
+    chatgpt: Option<SignIn>,
     /// A Google Cloud credential check waiting for its result.
-    vertex: Option<VertexFlow>,
+    vertex: Option<SignIn>,
     /// Per-conversation token totals kept between frames while their metadata is unchanged.
     usage_reads: pages::UsageReads,
     /// The Side Chat default prompt's edit overlay, when it is open. It draws over the sheet like
@@ -904,21 +911,18 @@ fn parse_extra_request(text: &str) -> Result<BTreeMap<String, serde_json::Value>
 enum CopilotMessage {
     /// The device code the person must type.
     Code(copilot::DeviceCode),
-    /// The finished sign-in, with the GitHub token saved under `connection`.
-    Done(Result<copilot::CopilotSession, String>),
+    Done(Result<String, String>),
 }
 
 /// One running GitHub Copilot sign-in.
 struct CopilotFlow {
     worker: Worker<CopilotMessage>,
-    code: Option<copilot::DeviceCode>,
-    done: Option<Result<copilot::CopilotSession, String>>,
-    announced: bool,
+    connection: String,
 }
 
 impl CopilotFlow {
     fn start(ctx: &Context, connection: String) -> Option<Self> {
-        let worker = Worker::spawn(ctx, "barehand-copilot-sign-in", move |worker_cancel, sender| {
+        let worker = Worker::spawn(ctx, "barehand-copilot-sign-in", |worker_cancel, sender| {
             let transport = barehand_http::WinHttpTransport::default();
             let result = copilot::request_device_code(&transport, worker_cancel).and_then(|code| {
                 let _ = sender.send(CopilotMessage::Code(code.clone()));
@@ -944,10 +948,8 @@ impl CopilotFlow {
                             if worker_cancel.is_cancelled() {
                                 return Err("the sign-in was cancelled".to_owned());
                             }
-                            if let Err(error) = save_api_key(&connection, &token) {
-                                return Err(format!("the token could not be saved: {error}"));
-                            }
-                            return copilot::exchange(&transport, worker_cancel, &token);
+                            copilot::exchange(&transport, worker_cancel, &token)?;
+                            return Ok(token);
                         }
                         Err(error) => return Err(error),
                     }
@@ -961,121 +963,73 @@ impl CopilotFlow {
             let _ = sender.send(CopilotMessage::Done(result));
         })
         .ok()?;
-        Some(Self {
-            worker,
-            code: None,
-            done: None,
-            announced: false,
-        })
+        Some(Self { worker, connection })
     }
 
-    /// Read what the worker sent, returning true when the flow is finished.
-    fn poll(&mut self) -> bool {
+    fn poll(
+        &self,
+        device: &mut Option<copilot::DeviceCode>,
+        mut open: impl FnMut(String),
+    ) -> Option<Result<String, String>> {
         loop {
             match self.worker.try_recv() {
-                Ok(CopilotMessage::Code(code)) => self.code = Some(code),
-                Ok(CopilotMessage::Done(result)) => {
-                    self.done = Some(result);
-                    return true;
+                Ok(CopilotMessage::Code(code)) => {
+                    open(code.verification_uri.clone());
+                    *device = Some(code);
                 }
-                Err(TryRecvError::Empty) => {
-                    return false;
-                }
-                Err(TryRecvError::Disconnected) => {
-                    self.done = Some(Err("the sign-in stopped unexpectedly.".to_owned()));
-                    return true;
-                }
+                Ok(CopilotMessage::Done(result)) => return Some(result),
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => return Some(Err(SIGN_IN_STOPPED.into())),
             }
         }
     }
 }
 
-/// Messages a ChatGPT sign-in worker sends back.
-enum ChatGptMessage {
-    /// The finished sign-in, with tokens saved under `connection`.
-    Done(Result<(), String>),
+const SIGN_IN_STOPPED: &str = "The sign-in stopped unexpectedly.";
+
+/// Workers never write credentials. Dropping a form invalidates even a result already queued.
+struct SignIn {
+    connection: String,
+    worker: Worker<Result<String, String>>,
 }
 
-/// One running ChatGPT sign-in; the worker owns the loopback callback.
-struct ChatGptFlow {
-    worker: Worker<ChatGptMessage>,
-    done: Option<Result<(), String>>,
-}
-
-impl ChatGptFlow {
-    fn start(ctx: &Context, connection: String) -> Option<Self> {
-        let worker = Worker::spawn(ctx, "barehand-chatgpt-sign-in", move |worker_cancel, sender| {
-            let result = (|| -> Result<(), String> {
-                let listener = chatgpt::bind_callback(1455)?;
-                let pkce = chatgpt::Pkce::new();
-                let state = chatgpt::state();
-                barehand_platform::system::open_url(&chatgpt::authorization_url(&pkce, &state))?;
-                let code = chatgpt::callback_code(&listener, worker_cancel, &state)?;
-                let transport = barehand_http::WinHttpTransport::default();
-                let tokens = chatgpt::exchange_code(&transport, worker_cancel, &code, &pkce.verifier)?;
-                if worker_cancel.is_cancelled() {
-                    return Err("the sign-in was cancelled".to_owned());
-                }
-                save_api_key(&connection, &tokens.to_json())
-            })();
-            let _ = sender.send(ChatGptMessage::Done(result));
+impl SignIn {
+    fn chatgpt(ctx: &Context, connection: String) -> Option<Self> {
+        let worker = Worker::read(ctx, "barehand-chatgpt-sign-in", |cancel| {
+            let listener = chatgpt::bind_callback(chatgpt::CALLBACK_PORT)?;
+            let pkce = chatgpt::Pkce::new();
+            let state = chatgpt::state();
+            barehand_platform::system::open_url(&chatgpt::authorization_url(&pkce, &state))?;
+            let code = chatgpt::callback_code(&listener, cancel, &state)?;
+            let transport = barehand_http::WinHttpTransport::default();
+            chatgpt::exchange_code(&transport, cancel, &code, &pkce.verifier).map(|tokens| tokens.to_json())
         })
         .ok()?;
-        Some(Self { worker, done: None })
+        Some(Self { connection, worker })
     }
 
-    /// Read the worker's result, returning true when it finished.
-    fn poll(&mut self) -> bool {
-        match self.worker.try_recv() {
-            Ok(ChatGptMessage::Done(result)) => {
-                self.done = Some(result);
-                true
-            }
-            Err(TryRecvError::Empty) => false,
-            Err(TryRecvError::Disconnected) => {
-                self.done = Some(Err("the sign-in stopped unexpectedly.".to_owned()));
-                true
-            }
-        }
-    }
-}
-
-/// One running Google Cloud credential check.
-struct VertexFlow {
-    worker: Worker<Result<(), String>>,
-    accept: Option<Result<(), String>>,
-}
-
-impl VertexFlow {
-    fn start(ctx: &Context, connection: String) -> Option<Self> {
-        let worker = Worker::spawn(ctx, "barehand-vertex-sign-in", move |cancel, sender| {
-            let result = (|| -> Result<(), String> {
-                let transport = barehand_http::WinHttpTransport::default();
-                let token = vertex::acquire(&transport, cancel)?;
-                if cancel.is_cancelled() {
-                    return Err("the check was cancelled".to_owned());
-                }
-                save_api_key(&connection, &token.to_json())
-            })();
-            let _ = sender.send(result);
+    fn vertex(ctx: &Context, connection: String) -> Option<Self> {
+        let worker = Worker::read(ctx, "barehand-vertex-sign-in", |cancel| {
+            vertex::acquire(&barehand_http::WinHttpTransport::default(), cancel).map(|token| token.to_json())
         })
         .ok()?;
-        Some(Self { worker, accept: None })
+        Some(Self { connection, worker })
     }
 
-    fn poll(&mut self) -> bool {
+    fn poll(&self) -> Option<Result<String, String>> {
         match self.worker.try_recv() {
-            Ok(result) => {
-                self.accept = Some(result);
-                true
-            }
-            Err(TryRecvError::Empty) => false,
-            Err(TryRecvError::Disconnected) => {
-                self.accept = Some(Err("the Google Cloud check stopped unexpectedly.".to_owned()));
-                true
-            }
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err(SIGN_IN_STOPPED.into())),
         }
     }
+}
+
+fn accept_sign_in(started: &str, active: &str, result: Result<String, String>) -> Result<(), String> {
+    if started != active {
+        return Err("The active connection changed during sign-in.".into());
+    }
+    save_api_key(active, &result?)
 }
 
 impl SettingsState {
@@ -1096,6 +1050,7 @@ impl SettingsState {
             provider_id_touched: false,
             model_draft: String::new(),
             style_draft: ApiStyle::Chat,
+            websockets_draft: false,
             cache_keepalive_s_draft: String::new(),
             cache_keepalive_max_draft: String::new(),
             effort_draft: String::new(),
@@ -1407,6 +1362,7 @@ fn start_form(app: &mut App, state: &mut SettingsState, connection_id: &str, ser
         .and_then(|config| config.api_style)
         .or_else(|| service.map(|service| service.api_style))
         .unwrap_or(ApiStyle::Chat);
+    state.websockets_draft = saved.is_some_and(|c| c.supports_websockets);
     state.cache_keepalive_s_draft = saved
         .and_then(|config| config.cache_keepalive_s)
         .map(|seconds| seconds.to_string())
@@ -2058,7 +2014,7 @@ fn page_head(ui: &mut Ui, tab: SettingsTab, width: f32, language: Language, pale
         let (rect, _) = ui.allocate_exact_size(Vec2::new(width, lede_h), Sense::hover());
         ui.painter().galley(rect.min, lede, Color32::PLACEHOLDER);
     }
-    ui.add_space(SECTION_HEAD_GAP);
+    ui.add_space(SECTION_GAP);
 }
 
 fn draw_tab(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width: f32, palette: Palette) {
@@ -2127,7 +2083,11 @@ fn measure_row(ui: &Ui, width: f32, spec: &RowSpec, palette: Palette) -> RowLayo
             Some(19.5),
         )
     });
-    let text_height = title.size().y + desc.as_ref().map_or(0.0, |desc| 3.0 + desc.size().y);
+    row_layout(width, spec, title, desc)
+}
+
+fn row_layout(width: f32, spec: &RowSpec, title: Arc<egui::Galley>, desc: Option<Arc<egui::Galley>>) -> RowLayout {
+    let text_height = title.size().y + desc.as_ref().map_or(0.0, |desc| ROW_TEXT_GAP + desc.size().y);
     let height = if row_stacked(width, spec.control_width) {
         (text_height + 10.0 + CONTROL_HEIGHT + ROW_PAD_Y * 2.0 + spec.extra_height).max(ROW_MIN)
     } else {
@@ -2145,7 +2105,17 @@ fn measure_row(ui: &Ui, width: f32, spec: &RowSpec, palette: Palette) -> RowLayo
 
 /// Paint one card and its labels. Return the control slots in the same order as the specs.
 fn draw_rows(ui: &mut Ui, width: f32, specs: &[RowSpec], palette: Palette) -> Vec<Rect> {
-    let layouts: Vec<_> = specs.iter().map(|spec| measure_row(ui, width, spec, palette)).collect();
+    draw_measured_rows(ui, width, specs, palette, measure_row)
+}
+
+fn draw_measured_rows(
+    ui: &mut Ui,
+    width: f32,
+    specs: &[RowSpec],
+    palette: Palette,
+    measure: impl Fn(&Ui, f32, &RowSpec, Palette) -> RowLayout,
+) -> Vec<Rect> {
+    let layouts: Vec<_> = specs.iter().map(|spec| measure(ui, width, spec, palette)).collect();
     let mut slots = allocate_run(ui, width, layouts.iter().map(|layout| layout.height), palette);
     for ((slot, spec), layout) in slots.iter_mut().zip(specs).zip(layouts) {
         draw_row_text(ui, *slot, spec, layout);
@@ -2203,8 +2173,7 @@ fn form_scroll(ui: &Ui, max_height: f32) -> ScrollArea {
 /// fit them together instead of letting the destructive target overlap the primary one.
 fn footer_actions(row: Rect, left: f32, right: f32) -> [Rect; 2] {
     if left + right + 8.0 > row.width() && left > 0.0 {
-        let slots = widgets::fitted_columns(row, &[left, right], 8.0);
-        return [slots[0], slots[1]];
+        return widgets::fitted_columns(row, &[left, right], 8.0);
     }
     [
         Rect::from_min_size(row.min, Vec2::new(left, row.height())),
@@ -2214,22 +2183,22 @@ fn footer_actions(row: Rect, left: f32, right: f32) -> [Rect; 2] {
 
 fn prompt_actions(row: Rect) -> [Rect; 3] {
     let [reset, pair] = footer_actions(row, 112.0, 82.0 * 2.0 + 8.0);
-    let slots = widgets::filled_columns(pair, 8.0, 2);
-    [reset, slots[0], slots[1]]
+    let [cancel, accept] = widgets::fitted_columns(pair, &[1.0; 2], 8.0);
+    [reset, cancel, accept]
 }
 
 fn draw_row_text(ui: &Ui, row: Rect, spec: &RowSpec, layout: RowLayout) {
-    let top = if row_stacked(row.width(), spec.control_width) {
-        row.top() + ROW_PAD_Y
+    let axis = if row_stacked(row.width(), spec.control_width) {
+        row.top() + ROW_PAD_Y + layout.text_height * 0.5
     } else {
-        row_axis_y(row, spec.extra_height) - layout.text_height * 0.5
+        row_axis_y(row, spec.extra_height)
     };
-    let painter = ui.painter();
     let x = row.left() + ROW_PAD_X;
-    let desc_top = top + layout.title.size().y + 3.0;
-    painter.galley(Pos2::new(x, top), layout.title, Color32::PLACEHOLDER);
-    if let Some(desc) = layout.desc {
-        painter.galley(Pos2::new(x, desc_top), desc, Color32::PLACEHOLDER);
+    let mut top = axis - layout.text_height * 0.5;
+    for galley in std::iter::once(layout.title).chain(layout.desc) {
+        let height = galley.size().y;
+        widgets::paint_galley_text_band_centered(ui.painter(), x, top + height * 0.5, galley);
+        top += height + ROW_TEXT_GAP;
     }
 }
 
@@ -2293,11 +2262,7 @@ fn section_head_actions(
         Some(23.25),
     );
     // Keep the same title axis when actions wrap below a category instead of beside it.
-    let title_h = if lead == SectionLead::ColumnTop && (actions.is_empty() || stacked) {
-        heading.size().y.max(23.25)
-    } else {
-        heading.size().y.max(CONTROL_HEIGHT)
-    };
+    let title_h = heading.size().y.max(CONTROL_HEIGHT);
     let row_height = title_h + if stacked { 12.0 + CONTROL_HEIGHT } else { 0.0 };
     let (row, _) = ui.allocate_exact_size(Vec2::new(width, row_height), Sense::hover());
     let heading_rect = Rect::from_min_size(row.min, Vec2::new(title_w, title_h));
@@ -2332,69 +2297,12 @@ fn section_action_rects(row: Rect, widths: &[f32], stacked: bool) -> Vec<Rect> {
     } else {
         row.center().y - CONTROL_HEIGHT * 0.5
     };
-    widgets::fitted_columns(
+    widgets::column_rects(
         Rect::from_min_size(Pos2::new(row.right() - width, top), Vec2::new(width, CONTROL_HEIGHT)),
         widths,
         8.0,
     )
-}
-
-/// Text buttons: 10 px padding on each side, an 18 px glyph and an 8 px glyph-to-label gap. The
-/// width a button reserves and the geometry it paints with come from these one values, so a
-/// button's icon matches the icon buttons beside it and its label never clips.
-const BUTTON_PAD_X: f32 = 10.0;
-const BUTTON_ICON: f32 = 18.0;
-const BUTTON_ICON_GAP: f32 = 8.0;
-
-fn button_width(ui: &Ui, label: &str, icon: Option<&str>) -> f32 {
-    let text = layout_text(
-        ui.ctx(),
-        label,
-        FontId::new(barehand_ui::theme::CONTROL_FONT, fonts::named(fonts::SEMIBOLD)),
-        Color32::WHITE,
-        f32::INFINITY,
-        None,
-    );
-    let content = text.size().x
-        + if icon.is_some() {
-            BUTTON_ICON + BUTTON_ICON_GAP
-        } else {
-            0.0
-        };
-    2.0 * BUTTON_PAD_X + content
-}
-
-fn button_at(ui: &Ui, rect: Rect, label: &str, kind: ButtonKind, id: Id, palette: Palette) -> bool {
-    button_at_enabled(ui, rect, label, kind, id, palette, true)
-}
-
-/// [`button_at`] for a control that is temporarily not available: the same paint and label
-/// geometry, but no click or hover cursor while `enabled` is false.
-fn button_at_enabled(
-    ui: &Ui,
-    rect: Rect,
-    label: &str,
-    kind: ButtonKind,
-    id: Id,
-    palette: Palette,
-    enabled: bool,
-) -> bool {
-    let response = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
-    let response = if enabled {
-        response.on_hover_cursor(CursorIcon::PointingHand)
-    } else {
-        response
-    };
-    widgets::paint_button_label(
-        ui,
-        rect,
-        &response,
-        label,
-        FontId::new(barehand_ui::theme::CONTROL_FONT, fonts::named(fonts::SEMIBOLD)),
-        kind,
-        palette,
-    );
-    enabled && response.clicked()
+    .collect()
 }
 
 /// Section actions may include a glyph. Plain labels use the shared text-button renderer.
@@ -2413,28 +2321,24 @@ fn action_button_at(
         .interact(rect, id, Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
     let fg = widgets::paint_button(ui, rect, &response, kind, palette);
-    let text = widgets::truncated_line(
-        ui.ctx(),
+    widgets::paint_action_content(
+        ui,
+        rect,
         label,
-        FontId::new(barehand_ui::theme::CONTROL_FONT, fonts::named(fonts::SEMIBOLD)),
-        Color32::WHITE,
-        (rect.width() - 2.0 * BUTTON_PAD_X - BUTTON_ICON - BUTTON_ICON_GAP).max(0.0),
-    );
-    let x = rect.center().x - (BUTTON_ICON + BUTTON_ICON_GAP + text.size().x) * 0.5;
-    app.icons.paint(
-        ui.ctx(),
-        ui.painter(),
-        icon,
-        Rect::from_center_size(
-            Pos2::new(x + BUTTON_ICON * 0.5, rect.center().y),
-            Vec2::splat(BUTTON_ICON),
-        ),
+        button_font(),
         fg,
+        BUTTON_ICON + BUTTON_ICON_GAP,
+        |painter, left| {
+            let center = left + Vec2::new(BUTTON_ICON * 0.5, 0.0);
+            app.icons.paint(
+                ui.ctx(),
+                painter,
+                icon,
+                Rect::from_center_size(center, Vec2::splat(BUTTON_ICON)),
+                fg,
+            );
+        },
     );
-    let x = x + BUTTON_ICON + BUTTON_ICON_GAP;
-    ui.painter()
-        .with_clip_rect(rect.intersect(ui.clip_rect()))
-        .galley_with_override_text_color(widgets::text_band_centered_top(&text, x, rect.center().y), text, fg);
     response.clicked()
 }
 
@@ -2590,6 +2494,28 @@ fn text_area_at(ui: &mut Ui, rect: Rect, id: Id, value: &mut String, hint: &str,
 
 // ---- General ----------------------------------------------------------------------------------
 
+fn progress_options(language: Language) -> [SegOption<'static>; 3] {
+    [
+        text_segment(t(language, "Off", "关闭")),
+        text_segment(t(language, "Inject only", "仅注入")),
+        text_segment(t(language, "On", "开启")),
+    ]
+}
+
+fn title_options(language: Language) -> [SegOption<'static>; 3] {
+    [
+        text_segment(t(language, "Off", "关闭")),
+        SegOption {
+            label: t(language, "First user message only", "仅首条用户消息"),
+            glyph: Some("message-first"),
+        },
+        SegOption {
+            label: t(language, "Every user message", "每条用户消息"),
+            glyph: Some("message-each"),
+        },
+    ]
+}
+
 fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, width: f32, palette: Palette) {
     let language = app.cfg.language;
     let _ = section_head(
@@ -2601,15 +2527,18 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
         SectionLead::ColumnTop,
         palette,
     );
+    let updates = progress_options(language);
+    let titles = title_options(language);
+    let metrics = SegMetrics::settings();
     let specs = [
         RowSpec {
             title: t(language, "Progress updates", "进度提示"),
             desc: Some(t(
                 language,
-                "Brief updates before tools, at key findings and when work goes quiet. On by default.",
-                "在调用工具前、有关键发现时以及长时间无输出时给出简短提示。默认开启。",
+                "Remind the model to share progress when it goes quiet. On removes each reminder after use. Inject only keeps it in the conversation.",
+                "长时间没有回复时，提醒模型汇报进度。开启后，用完即移除提醒；仅注入则将提醒保留在对话中。",
             )),
-            control_width: 40.0,
+            control_width: widgets::seg_width(ui, &updates, metrics),
             extra_height: 0.0,
         },
         RowSpec {
@@ -2626,23 +2555,31 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
             title: t(language, "Name conversations automatically", "自动命名对话"),
             desc: Some(t(
                 language,
-                "Use one small request after a new conversation's first reply to give it a short name. Manual renames are kept. On by default.",
-                "新对话首次回复后，用一个很小的请求生成简短名称。手动改名会保留。默认开启。",
+                "Use a small request to name the conversation after the first reply or after each message you send. Manual names are kept.",
+                "在首次回复后或每次发送消息后，用一次小请求为对话命名。手动命名后不再更改。",
             )),
-            control_width: 40.0,
+            control_width: widgets::seg_width(ui, &titles, metrics),
             extra_height: 0.0,
         },
     ];
     let controls = draw_rows(ui, width, &specs, palette);
-    if toggle_at(
+    if let Some(index) = seg_at(
+        app,
         ui,
         controls[0],
-        app.cfg.progress_updates,
-        Id::unique("settings-progress-updates"),
+        SegControl {
+            options: &updates,
+            selected: app.cfg.progress_updates as usize,
+            metrics,
+            id: "settings-progress-updates",
+        },
         palette,
     ) {
-        app.cfg.progress_updates = !app.cfg.progress_updates;
-        app.save_config();
+        let mode = [ProgressUpdates::Off, ProgressUpdates::InjectOnly, ProgressUpdates::On][index];
+        if mode != app.cfg.progress_updates {
+            app.cfg.progress_updates = mode;
+            app.save_config();
+        }
     }
     // Keep an editor from a hand-written config selectable without allocating two lists.
     let editors = ["code", "cursor", "windsurf", "zed"];
@@ -2665,15 +2602,24 @@ fn draw_general_page(app: &mut App, ui: &mut Ui, state: &mut SettingsState, widt
         app.cfg.editor = (*editor).to_owned();
         app.save_config();
     }
-    if toggle_at(
+    if let Some(index) = seg_at(
+        app,
         ui,
         controls[2],
-        app.cfg.auto_titles,
-        Id::unique("settings-auto-titles"),
+        SegControl {
+            options: &titles,
+            selected: app.cfg.auto_titles as usize,
+            metrics,
+            id: "settings-auto-titles",
+        },
         palette,
     ) {
-        app.cfg.auto_titles = !app.cfg.auto_titles;
-        app.save_config();
+        let mode = [AutoTitles::Off, AutoTitles::FirstMessage, AutoTitles::PerMessage][index];
+        if mode != app.cfg.auto_titles {
+            app.cancel_titles();
+            app.cfg.auto_titles = mode;
+            app.save_config();
+        }
     }
     draw_side_chat_prompt(app, ui, state, width, palette);
 
@@ -3249,7 +3195,7 @@ fn draw_appearance_page(app: &mut App, ui: &mut Ui, width: f32, palette: Palette
             app.notify(
                 i18n::t(picked, "Language: English", "语言：简体中文"),
                 3.0,
-                Some("check"),
+                Some(ToastMark::Success),
             );
         }
     }
@@ -4038,11 +3984,12 @@ fn draw_service_grid(app: &mut App, ui: &mut Ui, width: f32, palette: Palette) -
             // subtitles share a baseline even when one service needs fewer lines.
             let top = tile.center().y - max_content * 0.5;
             let text_x = tile.left() + 14.0 + 28.0 + 12.0;
-            painter.galley(Pos2::new(text_x, top), title.clone(), Color32::PLACEHOLDER);
-            painter.galley(
-                Pos2::new(text_x, top + title.size().y + 2.0),
+            widgets::paint_galley_text_band_centered(painter, text_x, top + title.size().y * 0.5, title.clone());
+            widgets::paint_galley_text_band_centered(
+                painter,
+                text_x,
+                top + title.size().y + 2.0 + subtitle.size().y * 0.5,
                 subtitle.clone(),
-                Color32::PLACEHOLDER,
             );
             if response.clicked() {
                 clicked = Some(service.id.to_owned());
@@ -4211,21 +4158,17 @@ fn draw_connection_rows(
         });
         let content_h = title.size().y + 2.0 + subtitle_h;
         let top = rect.center().y - content_h * 0.5;
-        painter.galley(Pos2::new(text_x, top), title.clone(), Color32::PLACEHOLDER);
-        let sub_y = top + title.size().y + 2.0;
+        widgets::paint_galley_text_band_centered(&painter, text_x, top + title.size().y * 0.5, title.clone());
+        let sub_axis = top + title.size().y + 2.0 + subtitle_h * 0.5;
         let mut x = text_x;
         if let Some(model_galley) = model_galley {
             let w = model_galley.size().x;
-            painter.galley(Pos2::new(x, sub_y), model_galley.clone(), Color32::PLACEHOLDER);
+            widgets::paint_galley_text_band_centered(&painter, x, sub_axis, model_galley.clone());
             x += w + 8.0;
-            painter.galley(Pos2::new(x, sub_y), dot_galley.clone(), Color32::PLACEHOLDER);
+            widgets::paint_galley_text_band_centered(&painter, x, sub_axis, dot_galley.clone());
             x += dot_w + 8.0;
         }
-        painter.galley(
-            Pos2::new(x, sub_y + (19.5 - 18.0) * 0.5),
-            status_galley.clone(),
-            Color32::PLACEHOLDER,
-        );
+        widgets::paint_galley_text_band_centered(&painter, x, sub_axis, status_galley.clone());
         if let Some(badge) = badge_rect {
             painter.rect_filled(badge, 13.0, palette.fill);
             app.icons.paint(
@@ -4564,6 +4507,19 @@ fn draw_connection_form(
         });
         specs.len() - 1
     });
+    let effort_row = (!minimal).then(|| {
+        specs.push(RowSpec {
+            title: t(language, "Default effort", "默认推理档位"),
+            desc: Some(t(
+                language,
+                "New conversations on this connection start here; optional.",
+                "此连接上的新对话默认使用该档位；可选。",
+            )),
+            control_width: 280.0,
+            extra_height: 0.0,
+        });
+        specs.len() - 1
+    });
     let mut style_row = None;
     if !minimal && service.id == "custom" {
         style_row = Some(specs.len());
@@ -4578,30 +4534,17 @@ fn draw_connection_form(
             extra_height: 0.0,
         });
     }
-    if !minimal {
+    let websocket_row = (!minimal && state.style_draft == ApiStyle::Responses).then(|| {
         specs.push(RowSpec {
-            title: t(language, "Default effort", "默认推理档位"),
-            desc: Some(t(
-                language,
-                "New conversations on this connection start here; optional.",
-                "此连接上的新对话默认使用该档位；可选。",
-            )),
-            control_width: 280.0,
+            title: "WebSockets",
+            desc: Some(t(language,
+                "Reuse a connection across tool calls. Turn on only for endpoints that support Responses over WebSockets.",
+                "在多次工具调用间复用连接。仅在端点支持 Responses WebSockets 时开启。")),
+            control_width: 40.0,
             extra_height: 0.0,
         });
-        specs.push(RowSpec {
-            title: t(language, "Extra request fields", "额外请求字段"),
-            desc: Some(t(
-                language,
-                "One JSON object merged into every request; optional.",
-                "一个 JSON 对象，会合并进每个请求；可选。",
-            )),
-            control_width: 280.0,
-            extra_height: 0.0,
-        });
-    }
-    let effort_row = (!minimal).then(|| specs.len().saturating_sub(2));
-    let extra_row = (!minimal).then(|| specs.len().saturating_sub(1));
+        specs.len() - 1
+    });
     let anthropic = !minimal && shows_cache_keepalive(state.style_draft);
     let cache_interval_row = anthropic.then(|| {
         specs.push(RowSpec {
@@ -4625,6 +4568,19 @@ fn draw_connection_form(
                 "单条命令最多刷新次数；留空时使用默认上限。",
             )),
             control_width: 128.0,
+            extra_height: 0.0,
+        });
+        specs.len() - 1
+    });
+    let extra_row = (!minimal).then(|| {
+        specs.push(RowSpec {
+            title: t(language, "Extra request fields", "额外请求字段"),
+            desc: Some(t(
+                language,
+                "One JSON object merged into every request; optional.",
+                "一个 JSON 对象，会合并进每个请求；可选。",
+            )),
+            control_width: 280.0,
             extra_height: 0.0,
         });
         specs.len() - 1
@@ -4755,6 +4711,17 @@ fn draw_connection_form(
             palette,
         );
     }
+    if let Some(effort_row) = effort_row {
+        text_input_at(
+            ui,
+            controls[effort_row],
+            Id::unique("settings-connection-effort"),
+            &mut state.effort_draft,
+            "none, minimal, low, medium, high, xhigh, max, ultra or persistent",
+            false,
+            palette,
+        );
+    }
     if service.id == "custom"
         && let Some(row) = style_row
     {
@@ -4778,25 +4745,16 @@ fn draw_connection_form(
             state.style_draft = [ApiStyle::Chat, ApiStyle::Responses, ApiStyle::Anthropic][index];
         }
     }
-    if let (Some(effort_row), Some(extra_row)) = (effort_row, extra_row) {
-        text_input_at(
+    if let Some(row) = websocket_row
+        && toggle_at(
             ui,
-            controls[effort_row],
-            Id::unique("settings-connection-effort"),
-            &mut state.effort_draft,
-            "none, minimal, low, medium, high, xhigh, max, ultra or persistent",
-            false,
+            controls[row],
+            state.websockets_draft,
+            Id::unique("settings-websockets"),
             palette,
-        );
-        text_input_at(
-            ui,
-            controls[extra_row],
-            Id::unique("settings-connection-extra"),
-            &mut state.extra_draft,
-            "e.g. {\"temperature\": 0.3}",
-            false,
-            palette,
-        );
+        )
+    {
+        state.websockets_draft = !state.websockets_draft;
     }
     if let Some(row) = cache_interval_row {
         text_input_at(
@@ -4816,6 +4774,17 @@ fn draw_connection_form(
             Id::unique("settings-cache-keepalive-max"),
             &mut state.cache_keepalive_max_draft,
             "Auto",
+            false,
+            palette,
+        );
+    }
+    if let Some(extra_row) = extra_row {
+        text_input_at(
+            ui,
+            controls[extra_row],
+            Id::unique("settings-connection-extra"),
+            &mut state.extra_draft,
+            "e.g. {\"temperature\": 0.3}",
             false,
             palette,
         );
@@ -5013,20 +4982,8 @@ fn draw_copilot_sign_in(
         .is_some()
         || state.signed_in_unsaved.as_deref() == Some(connection_id);
     let control = rect;
-    if let Some(mut flow) = state.copilot.take() {
-        let finished = flow.poll();
-        if let Some(code) = &flow.code {
-            if !flow.announced {
-                // The code arrived; open the verification page once, then keep the code in the
-                // card. The confirmation is transient; the code itself stays until dismissed.
-                let _ = barehand_platform::system::open_url(&code.verification_uri);
-                flow.announced = true;
-            }
-            if state.copilot_code.is_none() {
-                state.copilot_code = Some(code.clone());
-            }
-        }
-        if !finished {
+    if let Some(flow) = state.copilot.take() {
+        let Some(result) = flow.poll(&mut state.copilot_code, |url| app.open_browser(ui.ctx(), url)) else {
             if button_at(
                 ui,
                 control,
@@ -5035,17 +4992,16 @@ fn draw_copilot_sign_in(
                 Id::unique("settings-copilot-cancel"),
                 palette,
             ) {
-                flow.worker.cancel();
                 state.copilot_code = None;
             } else {
                 state.copilot = Some(flow);
             }
             draw_copilot_device_code(app, ui, state, control, language, palette);
             return;
-        }
+        };
         ui.ctx().request_repaint();
-        match flow.done.take() {
-            Some(Ok(_session)) => {
+        match accept_sign_in(&flow.connection, connection_id, result) {
+            Ok(()) => {
                 signed_in_models(app, ui.ctx(), state, connection_id);
                 state.copilot_code = None;
                 state.copilot_error = None;
@@ -5054,16 +5010,15 @@ fn draw_copilot_sign_in(
                 app.notify(
                     t(language, "GitHub Copilot signed in", "GitHub Copilot 已登录"),
                     4.0,
-                    Some("check"),
+                    Some(ToastMark::Success),
                 );
             }
-            Some(Err(error)) => {
+            Err(error) => {
                 state.copilot_error = Some(format!(
                     "{} {error}",
                     t(language, "Copilot sign-in failed:", "Copilot 登录失败："),
                 ));
             }
-            None => {}
         }
         draw_copilot_device_code(app, ui, state, control, language, palette);
         return;
@@ -5154,7 +5109,7 @@ fn draw_copilot_device_code(
         ui.multiply_opacity(appear);
         let x = rect.left();
         let mut y = rect.bottom() + COPILOT_PANEL_GAP;
-        if let Some(code) = state.copilot_code.clone() {
+        if let Some(code) = &state.copilot_code {
             let code_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(COPILOT_CODE_WIDTH, COPILOT_CODE_HEIGHT));
             let painter = ui.painter().clone();
             painter.rect_filled(code_rect, 9.0, palette.fill);
@@ -5195,7 +5150,7 @@ fn draw_copilot_device_code(
                 ButtonKind::Secondary,
                 palette,
             ) {
-                let _ = barehand_platform::system::open_url(&code.verification_uri);
+                app.open_browser(ui.ctx(), code.verification_uri.clone());
             }
             y += CONTROL_HEIGHT + COPILOT_ERROR_GAP;
         }
@@ -5230,10 +5185,9 @@ fn draw_chatgpt_sign_in(
         .and_then(|connection| connection.api_key.as_ref())
         .is_some()
         || state.signed_in_unsaved.as_deref() == Some(connection_id);
-    if let Some(mut flow) = state.chatgpt.take() {
-        let finished = flow.poll();
-        if !finished {
-            if button_at(
+    if let Some(flow) = state.chatgpt.take() {
+        let Some(result) = flow.poll() else {
+            if !button_at(
                 ui,
                 rect,
                 t(language, "Cancel sign-in", "取消登录"),
@@ -5241,26 +5195,27 @@ fn draw_chatgpt_sign_in(
                 Id::unique("settings-chatgpt-cancel"),
                 palette,
             ) {
-                flow.worker.cancel();
-            } else {
                 state.chatgpt = Some(flow);
             }
             return;
-        }
+        };
         ui.ctx().request_repaint();
-        match flow.done.take() {
-            Some(Ok(())) => {
+        match accept_sign_in(&flow.connection, connection_id, result) {
+            Ok(()) => {
                 signed_in_models(app, ui.ctx(), state, connection_id);
                 state.status = Some(t(language, "Signed in with ChatGPT.", "已登录 ChatGPT。").to_owned());
-                app.notify(t(language, "ChatGPT signed in", "ChatGPT 已登录"), 4.0, Some("check"));
+                app.notify(
+                    t(language, "ChatGPT signed in", "ChatGPT 已登录"),
+                    4.0,
+                    Some(ToastMark::Success),
+                );
             }
-            Some(Err(error)) => {
+            Err(error) => {
                 state.status = Some(format!(
                     "{} {error}",
                     t(language, "ChatGPT sign-in failed:", "ChatGPT 登录失败："),
                 ));
             }
-            None => {}
         }
         return;
     }
@@ -5293,7 +5248,7 @@ fn draw_chatgpt_sign_in(
         Id::unique("settings-chatgpt-sign-in"),
         palette,
     ) {
-        match ChatGptFlow::start(ui.ctx(), connection_id.to_owned()) {
+        match SignIn::chatgpt(ui.ctx(), connection_id.to_owned()) {
             Some(flow) => {
                 state.chatgpt = Some(flow);
                 state.status = Some(
@@ -5329,9 +5284,8 @@ fn draw_vertex_sign_in(
         .and_then(|connection| connection.api_key.as_ref())
         .is_some()
         || state.signed_in_unsaved.as_deref() == Some(connection_id);
-    if let Some(mut flow) = state.vertex.take() {
-        let finished = flow.poll();
-        if !finished {
+    if let Some(flow) = state.vertex.take() {
+        let Some(result) = flow.poll() else {
             let _ = button_at(
                 ui,
                 rect,
@@ -5342,10 +5296,10 @@ fn draw_vertex_sign_in(
             );
             state.vertex = Some(flow);
             return;
-        }
+        };
         ui.ctx().request_repaint();
-        match flow.accept.take() {
-            Some(Ok(())) => {
+        match accept_sign_in(&flow.connection, connection_id, result) {
+            Ok(()) => {
                 app.refresh_runtime();
                 state.remember_unsaved_sign_in(app, connection_id);
                 state.status = Some(
@@ -5359,16 +5313,15 @@ fn draw_vertex_sign_in(
                 app.notify(
                     t(language, "Google Cloud sign-in found", "已找到 Google Cloud 登录"),
                     4.0,
-                    Some("check"),
+                    Some(ToastMark::Success),
                 );
             }
-            Some(Err(error)) => {
+            Err(error) => {
                 state.status = Some(format!(
                     "{} {error}",
                     t(language, "Google Cloud check failed:", "Google Cloud 检查失败："),
                 ));
             }
-            None => {}
         }
         return;
     }
@@ -5401,7 +5354,7 @@ fn draw_vertex_sign_in(
         Id::unique("settings-vertex-sign-in"),
         palette,
     ) {
-        match VertexFlow::start(ui.ctx(), connection_id.to_owned()) {
+        match SignIn::vertex(ui.ctx(), connection_id.to_owned()) {
             Some(flow) => {
                 state.vertex = Some(flow);
                 state.status = Some(
@@ -5659,11 +5612,12 @@ fn draw_saved_models_section(
         let title_height = title.size().y;
         let content_h = title_height + 2.0 + subtitle.size().y;
         let top = row.center().y - content_h * 0.5;
-        painter.galley(Pos2::new(text_x, top), title.clone(), Color32::PLACEHOLDER);
-        painter.galley(
-            Pos2::new(text_x, top + title_height + 2.0),
+        widgets::paint_galley_text_band_centered(&painter, text_x, top + title_height * 0.5, title.clone());
+        widgets::paint_galley_text_band_centered(
+            &painter,
+            text_x,
+            top + title_height + 2.0 + subtitle.size().y * 0.5,
             subtitle.clone(),
-            Color32::PLACEHOLDER,
         );
         let edit_rect = Rect::from_min_size(
             Pos2::new(row.right() - 44.0, row.center().y - 15.0),
@@ -6109,6 +6063,7 @@ fn save_connection(app: &mut App, state: &mut SettingsState, connection_id: &str
         config.api_style = Some(state.style_draft);
     }
     config.default_effort = default_effort;
+    config.supports_websockets = state.style_draft == ApiStyle::Responses && state.websockets_draft;
     config.extra_request = extra_request;
     if shows_cache_keepalive(state.style_draft) {
         config.cache_keepalive_s = cache_keepalive_s;
@@ -6135,7 +6090,7 @@ fn save_connection(app: &mut App, state: &mut SettingsState, connection_id: &str
     app.notify(
         t(app.cfg.language, "Connection saved", "连接已保存"),
         3.0,
-        Some("check"),
+        Some(ToastMark::Success),
     );
 }
 
@@ -6313,7 +6268,7 @@ fn make_default(
             Language::English => format!("New conversations use {label}"),
         },
         3.0,
-        Some("check"),
+        Some(ToastMark::Success),
     );
 }
 
@@ -7114,52 +7069,274 @@ fn empty_card(ui: &mut Ui, width: f32, palette: Palette, text: &str) -> Rect {
 mod tests {
     use super::*;
 
+    struct Sheet {
+        ctx: Context,
+        screen: Rect,
+    }
+
+    impl Sheet {
+        fn new(app: &mut App, tab: SettingsTab) -> Self {
+            let ctx = Context::default();
+            fonts::install(&ctx);
+            motion::set_enabled(&ctx, false);
+            app.settings = Some(SettingsState::new(app, tab));
+            Self {
+                ctx,
+                screen: Rect::from_min_size(Pos2::ZERO, Vec2::new(440.0, 580.0)),
+            }
+        }
+
+        fn frame(&self, app: &mut App, events: Vec<egui::Event>) {
+            self.ctx
+                .run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(self.screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |_| draw(app, &self.ctx, self.screen),
+                )
+                .drop_without_applying_deltas();
+        }
+
+        fn click(&self, app: &mut App, id: Id) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                self.frame(app, vec![]);
+                if self.ctx.read_response(id).is_some() {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "missing control {id:?}");
+                std::thread::yield_now();
+            }
+            self.frame(app, vec![]);
+            let rect = self.ctx.read_response(id).unwrap().rect;
+            assert!(self.screen.contains_rect(rect));
+            self.frame(app, crate::gui::app::tests::click_at(rect.center()));
+        }
+
+        fn finish_operation(&self, app: &mut App) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while app.storage.busy() {
+                app.poll_storage(&self.ctx);
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+        }
+    }
+
     #[test]
-    fn workspace_trim_requires_an_explicit_second_click_even_with_no_managed_folders() {
-        use crate::gui::app::tests::{click_at, test_app};
-        let (mut app, root) = test_app("trim-modal");
+    fn conversation_pills_select_each_mode() {
+        for (language, width) in [(Language::English, 780.0), (Language::Chinese, 980.0)] {
+            let (mut app, root) = crate::gui::app::tests::test_app("conversation-pills");
+            app.cfg.language = language;
+            let mut sheet = Sheet::new(&mut app, SettingsTab::General);
+            sheet.screen.max = egui::pos2(width, 900.0);
+            sheet.frame(&mut app, Vec::new());
+            sheet.frame(&mut app, Vec::new());
+            for (index, mode) in [ProgressUpdates::Off, ProgressUpdates::InjectOnly, ProgressUpdates::On]
+                .into_iter()
+                .enumerate()
+            {
+                let id = Id::unique("settings-progress-updates").with(("seg", index));
+                sheet.click(&mut app, id);
+                assert_eq!(app.cfg.progress_updates, mode);
+            }
+            for (index, mode) in [AutoTitles::Off, AutoTitles::FirstMessage, AutoTitles::PerMessage]
+                .into_iter()
+                .enumerate()
+            {
+                let id = Id::unique("settings-auto-titles").with(("seg", index));
+                sheet.click(&mut app, id);
+                assert_eq!(app.cfg.auto_titles, mode);
+            }
+            app.shutdown();
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn wrapped_settings_text_stays_inside_the_padded_row_with_one_gap() {
         let ctx = Context::default();
         fonts::install(&ctx);
-        motion::set_enabled(&ctx, false);
-        app.settings = Some(SettingsState::new(&app, SettingsTab::Workspaces));
+        for (title, desc) in [
+            ("Session 标题\n第二行\nThird line", "Yesterday 昨天"),
+            ("Settings", "First line\n第二行\nThird line"),
+        ] {
+            for width in [290.0, 640.0] {
+                let spec = RowSpec {
+                    title,
+                    desc: Some(desc),
+                    control_width: 220.0,
+                    extra_height: 0.0,
+                };
+                let mut height = 0.0;
+                let mut output = ctx.run_ui(Default::default(), |ui| {
+                    let layout = measure_row(ui, width, &spec, Palette::light());
+                    height = layout.height;
+                    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height));
+                    draw_row_text(ui, rect, &spec, layout);
+                });
+                output.textures_delta.clear();
+                let bounds: Vec<_> = output
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| {
+                        let egui::Shape::Text(text) = &shape.shape else {
+                            return None;
+                        };
+                        Some(text.galley.mesh_bounds.translate(text.pos.to_vec2()))
+                    })
+                    .collect();
+                let [title, desc] = &bounds[..] else {
+                    panic!("expected title and description")
+                };
+                assert!(title.top() >= ROW_PAD_Y - 1.0, "{bounds:?}");
+                assert!(desc.top() - title.bottom() >= ROW_TEXT_GAP - 1.0, "{bounds:?}");
+                assert!(desc.bottom() <= height - ROW_PAD_Y + 1.0, "{bounds:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn trash_and_confirmation_actions_share_a_physical_baseline() {
+        for dpi in [1.0, 1.25, 1.5, 2.0] {
+            let ctx = Context::default();
+            fonts::install(&ctx);
+            ctx.set_pixels_per_point(dpi);
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                for (index, label) in [
+                    "Restore",
+                    "Delete for good",
+                    "Open",
+                    "Move",
+                    "Cancel",
+                    "恢复",
+                    "永久删除",
+                    "Open 文件夹",
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let rect = Rect::from_center_size(Pos2::new(110.0, 34.0), Vec2::new(210.0, CONTROL_HEIGHT));
+                    button_at(
+                        ui,
+                        rect.translate(Vec2::new(0.0, index as f32 * 40.0)),
+                        label,
+                        ButtonKind::Secondary,
+                        Id::unique(("action", index)),
+                        Palette::light(),
+                    );
+                }
+            });
+            let mut count = 0;
+            let mut baseline = None;
+            for shape in &output.shapes {
+                let egui::Shape::Text(text) = &shape.shape else {
+                    continue;
+                };
+                let axis = ((34.0 + count as f32 * 40.0) * dpi).round();
+                let top = (text.pos.y * dpi).round() - axis;
+                if text.galley.text().is_ascii() {
+                    let y = top + widgets::galley_baseline(&text.galley) * dpi;
+                    assert_eq!(*baseline.get_or_insert(y), y, "{} at {dpi}", text.galley.text());
+                } else {
+                    assert!((top + widgets::label_body_center(&text.galley) * dpi).abs() <= 0.51);
+                }
+                count += 1;
+            }
+            output.textures_delta.clear();
+            assert_eq!(count, 8);
+        }
+    }
+
+    #[test]
+    fn trash_sheet_restores_an_openable_conversation() {
+        let (mut app, root) = crate::gui::app::tests::test_app("trash-restore");
+        let meta = app.store.create("C:/work").unwrap();
+        app.index_session(meta.clone());
+        app.open_session(&meta.id);
+        assert!(app.delete_session(&Context::default(), &meta.id));
+        crate::gui::app::tests::finish_transfer(&mut app);
+        let sheet = Sheet::new(&mut app, SettingsTab::Trash);
+        sheet.click(&mut app, Id::unique(("settings-trash-restore", meta.id.as_str())));
+        sheet.finish_operation(&mut app);
+        assert!(
+            barehand_core::paths::entries(&app.paths.trash_dir())
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        assert!(app.storage.trash.value.is_none(), "do not leave retired IDs clickable");
+        assert!(app.sessions.iter().any(|s| s.id == meta.id));
+        app.open_session(&meta.id);
+        assert_eq!(app.view_session.as_ref(), Some(&meta.id));
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn trash_sheet_typed_id_submits_by_enter_or_click() {
+        for enter in [true, false] {
+            let (mut app, root) = crate::gui::app::tests::test_app("trash-confirm");
+            let id = app.store.create("C:/work").unwrap().id;
+            app.store.trash(&id).unwrap();
+            let sheet = Sheet::new(&mut app, SettingsTab::Trash);
+            sheet.click(&mut app, Id::unique(("settings-trash-delete", id.as_str())));
+            let dialog = Id::unique(("settings-trash-confirm", id.as_str()));
+            sheet.frame(&mut app, vec![]);
+            assert!(sheet.ctx.memory(|m| m.has_focus(dialog.with("input"))));
+            let press = || {
+                [true, false]
+                    .map(|pressed| egui::Event::Key {
+                        key: egui::Key::Enter,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    })
+                    .to_vec()
+            };
+            sheet.frame(&mut app, press());
+            assert!(!app.storage.busy());
+            assert!(sheet.ctx.memory(|m| m.has_focus(dialog.with("input"))));
+            sheet.frame(&mut app, vec![egui::Event::Paste(id.clone())]);
+            assert!(!app.storage.busy());
+            if enter {
+                sheet.frame(&mut app, press());
+            } else {
+                sheet.click(&mut app, dialog.with("confirm"));
+            }
+            assert!(app.storage.busy() && app.settings.as_ref().unwrap().trash_confirm.is_none());
+            sheet.finish_operation(&mut app);
+            assert!(
+                barehand_core::paths::entries(&app.paths.trash_dir())
+                    .unwrap()
+                    .next()
+                    .is_none()
+            );
+            drop(app);
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn workspace_trim_requires_an_explicit_second_click_even_with_no_managed_folders() {
+        let (mut app, root) = crate::gui::app::tests::test_app("trim-modal");
+        let sheet = Sheet::new(&mut app, SettingsTab::Workspaces);
         let listing = crate::gui::storage::collect_workspaces(&app.store, &barehand_core::CancelToken::new()).unwrap();
         app.storage.workspaces.value = Some(listing.into());
-        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(440.0, 580.0));
-        let frame = |app: &mut App, events| {
-            ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(screen),
-                    events,
-                    ..Default::default()
-                },
-                |_| draw(app, &ctx, screen),
-            )
-            .drop_without_applying_deltas();
-        };
-        let click = |app: &mut App, id| {
-            for _ in 0..3 {
-                frame(app, vec![]);
-            }
-            let rect = ctx.read_response(id).unwrap().rect;
-            assert!(screen.contains_rect(rect));
-            frame(app, click_at(rect.center()));
-        };
         let open = Id::unique("settings-trim");
         let dialog = Id::unique("settings-trim-dialog");
-        click(&mut app, open);
+        sheet.click(&mut app, open);
         assert!(app.settings.as_ref().unwrap().workspace_trim && !app.storage.busy());
-        click(&mut app, dialog.with("cancel"));
+        sheet.click(&mut app, dialog.with("cancel"));
         assert!(!app.settings.as_ref().unwrap().workspace_trim && !app.storage.busy());
-        click(&mut app, open);
-        click(&mut app, dialog.with("confirm"));
+        sheet.click(&mut app, open);
+        sheet.click(&mut app, dialog.with("confirm"));
         assert!(app.storage.busy() && !app.settings.as_ref().unwrap().workspace_trim);
         app.settings = None;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while app.storage.busy() {
-            app.poll_storage(&ctx);
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        sheet.finish_operation(&mut app);
         assert!(app.storage.workspaces.value.is_none());
         drop(app);
         let _ = std::fs::remove_dir_all(root);
@@ -7516,12 +7693,13 @@ mod tests {
     fn dropping_auth_flow_cancels_without_waiting_on_the_window_thread() {
         use std::sync::mpsc;
         let (cancelled, seen) = mpsc::channel();
-        let flow = ChatGptFlow {
+        assert!(accept_sign_in("old", "new", Ok("unused".into())).is_err());
+        let flow = SignIn {
             worker: Worker::spawn(&Context::default(), "test-auth-lifetime", move |cancel, _| {
                 cancelled.send(cancel.wait_timeout(Duration::from_secs(5))).unwrap();
             })
             .unwrap(),
-            done: None,
+            connection: "old".into(),
         };
         drop(flow);
         assert!(seen.recv_timeout(Duration::from_secs(5)).unwrap());

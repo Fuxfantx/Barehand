@@ -4,6 +4,12 @@ use barehand_ui::theme::ROW_RADIUS;
 
 use super::*;
 
+const NAV_ICON_X: f32 = 18.0;
+const LIST_INSET: f32 = 4.0;
+const LIST_LABEL_X: f32 = 28.0;
+const ROW_LABEL_X: f32 = LIST_LABEL_X - LIST_INSET;
+const ROW_MARK_X: f32 = ROW_LABEL_X * 0.5;
+
 fn sidebar_search(
     ui: &mut Ui,
     icons: &mut IconCache,
@@ -290,7 +296,8 @@ impl App {
         let hide = ui.interact(hide_rect, Id::unique("sidebar-hide"), Sense::click());
         let toggle_color = widgets::paint_button(ui, hide_rect, &hide, widgets::ButtonKind::Quiet, palette);
         let clicked = hide.clicked();
-        hide.on_hover_cursor(CursorIcon::PointingHand);
+        hide.on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(t(self.cfg.language, "Collapse menu", "收起菜单"));
         self.icons
             .paint_optical(&ctx, &painter, "side", centered_square(hide_rect, 20.0), toggle_color);
         if clicked {
@@ -301,34 +308,26 @@ impl App {
             self.nav_open = false;
         }
 
-        // Main navigation.
-        let nav_x = SIDEBAR_PAD;
-        let nav_width = sidebar_width - SIDEBAR_PAD * 2.0;
-        let row_height = 13.0 * BODY_LINE + 18.0;
-        let gap = 3.0;
-        // #side's 8px flex gap between the brand row and the primary navigation.
-        let mut top = HEADER_HEIGHT + 8.0;
-        if self.nav_row(
-            ui,
-            Rect::from_min_size(Pos2::new(nav_x, top), Vec2::new(nav_width, row_height)),
-            Navigation::New,
-        ) {
-            self.new_conversation_like_current();
+        let scale = ctx.pixels_per_point();
+        let snap = |points: f32| (points * scale).round() / scale;
+        let nav_width = snap(sidebar_width - SIDEBAR_PAD) - snap(SIDEBAR_PAD);
+        let row_height = snap(13.0 * BODY_LINE + 18.0);
+        let gap = snap(3.0);
+        let mut nav = Rect::from_min_size(
+            Pos2::new(snap(SIDEBAR_PAD), snap(HEADER_HEIGHT + 8.0)),
+            Vec2::new(nav_width, row_height),
+        );
+        for item in [Navigation::New, Navigation::Search, Navigation::Activity] {
+            if self.nav_row(ui, nav, &item) {
+                match item {
+                    Navigation::New => self.new_conversation_like_current(),
+                    Navigation::Search => self.open_command_palette(),
+                    Navigation::Activity => self.open_activity(),
+                }
+            }
+            nav = nav.translate(Vec2::new(0.0, row_height + gap));
         }
-        top += row_height + gap;
-        if self.nav_row(
-            ui,
-            Rect::from_min_size(Pos2::new(nav_x, top), Vec2::new(nav_width, row_height)),
-            Navigation::Search,
-        ) {
-            self.open_command_palette();
-        }
-        top += row_height + gap;
-        let activity_rect = Rect::from_min_size(Pos2::new(nav_x, top), Vec2::new(nav_width, row_height));
-        if self.nav_row(ui, activity_rect, Navigation::Activity) {
-            self.open_activity();
-        }
-        let nav_bottom = top + row_height;
+        let nav_bottom = nav.top() - gap;
         let filter_id = Id::unique("sidebar-session-filter");
         let mut filter_visible = self.sidebar_filter_open && !self.any_modal();
         // Read Enter and Escape before TextEdit can surrender focus or consume them.
@@ -373,23 +372,6 @@ impl App {
         let content_w = sidebar_width - 2.0 * (SIDEBAR_PAD - 4.0);
         let list_rect = Rect::from_min_max(Pos2::new(0.0, sessions_top), Pos2::new(sidebar_width, sessions_bottom));
         let pointer_over_list = ui.rect_contains_pointer(list_rect);
-        let wheel = if pointer_over_list {
-            ctx.input(|input| input.smooth_scroll_delta.y)
-        } else {
-            0.0
-        };
-        // A kinetic tail is not a new wheel gesture and must not keep the thumb awake.
-        let raw_wheel_here = pointer_over_list
-            && ctx.input(|input| {
-                input.events.iter().any(|event| match event {
-                    egui::Event::MouseWheel { phase, source, .. } => {
-                        *source != egui::MouseWheelSource::Momentum
-                            && !matches!(phase, egui::TouchPhase::End | egui::TouchPhase::Cancel)
-                            && input.zoom_delta() == 1.0
-                    }
-                    _ => false,
-                })
-            });
         if filter_visible {
             self.draw_sidebar_filter(ui, &ctx, &painter, content_x, nav_bottom + 6.0, content_w);
             filter_visible = self.sidebar_filter_open && !self.any_modal();
@@ -398,20 +380,22 @@ impl App {
             }
         }
         let filter_rows_shown = filter_visible && !self.sidebar_filter.trim().is_empty();
-        let mut scroll_activity = raw_wheel_here;
-        if wheel.abs() > 0.0 {
-            if filter_rows_shown {
-                self.sidebar_filter_scroll =
-                    (self.sidebar_filter_scroll - wheel).clamp(0.0, self.sidebar_filter_scroll_max);
-            } else if history_visible {
-                if let Some(page) = self.sidebar_history.current_mut() {
-                    page.scroll = (page.scroll - wheel).clamp(0.0, page.scroll_max);
-                }
-            } else if !filter_visible {
-                self.sidebar_scroll = (self.sidebar_scroll - wheel).clamp(0.0, self.sidebar_scroll_max);
-            }
-            ctx.request_repaint();
-        }
+        let mut scroll_activity = pointer_over_list
+            && ctx.input_mut(|input| {
+                let direct = input.scroll_source() != Some(egui::MouseWheelSource::Momentum);
+                let consumed = if filter_rows_shown {
+                    input.scroll_vertical(&mut self.sidebar_filter_scroll, self.sidebar_filter_scroll_max)
+                } else if history_visible {
+                    self.sidebar_history
+                        .current_mut()
+                        .is_some_and(|page| input.scroll_vertical(&mut page.scroll, page.scroll_max))
+                } else if !filter_visible {
+                    input.scroll_vertical(&mut self.sidebar_scroll, self.sidebar_scroll_max)
+                } else {
+                    false
+                };
+                direct && consumed
+            });
         let scroll = self.sidebar_scroll.min(self.sidebar_scroll_max);
         let filter_scroll = self.sidebar_filter_scroll.min(self.sidebar_filter_scroll_max);
         let mut y = if filter_rows_shown {
@@ -562,6 +546,17 @@ impl App {
         let pointer_on_this_layer = pointer
             .and_then(|position| ctx.layer_id_at(position))
             .is_none_or(|layer| layer == ui.layer_id());
+        let list = Rect::from_min_max(
+            Pos2::new(0.0, scrollbar_top),
+            Pos2::new(sidebar_width - 1.0, sessions_bottom),
+        );
+        widgets::paint_edge_fades(
+            &painter,
+            list,
+            palette.side,
+            active_scroll,
+            active_scroll_max - active_scroll,
+        );
         let thumb_hover = active_scroll_max > 0.0
             && scrollbar_top < sessions_bottom
             && pointer.is_some_and(|position| {
@@ -726,7 +721,7 @@ impl App {
         }
     }
 
-    fn nav_row(&mut self, ui: &mut Ui, rect: Rect, navigation: Navigation) -> bool {
+    fn nav_row(&mut self, ui: &mut Ui, rect: Rect, navigation: &Navigation) -> bool {
         let language = self.cfg.language;
         let keys = self.navigation_keys.get_or_insert_with(|| {
             let bindings = shortcuts::KeyBindings::from_config(&self.cfg.shortcuts);
@@ -751,48 +746,46 @@ impl App {
         let emphasised = matches!(navigation, Navigation::New);
         let active = self.activity_open && matches!(navigation, Navigation::Activity);
         let palette = self.palette;
-        let ctx = ui.ctx().clone();
-        let painter = ui.painter().clone();
+        let ctx = ui.ctx();
+        let painter = ui.painter();
         let response = ui.interact(rect, Id::unique(id), Sense::click());
         let color = widgets::paint_row(ui, rect, &response, active || emphasised, palette);
         let center_y = rect.center().y;
-        self.icons.paint_optical(
-            &ctx,
-            &painter,
+        let icon_right = self.icons.paint_leading(
+            painter,
             icon,
-            Rect::from_min_size(Pos2::new(rect.left() + 10.0, center_y - 8.0), Vec2::new(16.0, 16.0)),
+            Rect::from_center_size(Pos2::new(rect.left() + NAV_ICON_X, center_y), Vec2::splat(16.0)),
             palette.muted,
         );
+        let label_x = icon_right + 12.0;
         let family = if emphasised {
             fonts::named(fonts::SEMIBOLD)
         } else {
             fonts::regular()
         };
         let shortcut_galley = shortcut
-            .map(|key| line(&ctx, key, FontId::new(11.0, fonts::named(fonts::MONO)), palette.faint))
+            .map(|key| line(ctx, key, FontId::new(11.0, fonts::named(fonts::MONO)), palette.faint))
             .filter(|key| rect.width() >= key.size().x + 110.0);
         let right = rect.right() - 10.0;
         let trailing = if let Some(galley) = shortcut_galley {
             let width = galley.size().x;
-            widgets::paint_galley_ink_centered(&painter, right - width, center_y, galley);
+            widgets::paint_galley_ink_centered(painter, right - width, center_y, galley);
             width
         } else if matches!(navigation, Navigation::Activity) {
-            paint_activity_counts(&painter, rect, right, palette, overlays::activity_counts(self))
+            paint_activity_counts(painter, rect, right, palette, overlays::activity_counts(self))
         } else {
             0.0
         };
         let reserved = if trailing > 0.0 { trailing + 8.0 } else { 0.0 };
         let label_galley = widgets::truncated_line(
-            &ctx,
+            ctx,
             label,
             FontId::new(13.0, family),
             Color32::WHITE,
-            (right - rect.left() - 36.0 - reserved).max(0.0),
+            (right - label_x - reserved).max(0.0),
         );
-        // The fixed navigation labels and monospaced shortcuts have different ascents and
-        // leading. Align their visible edges around the icon axis, not their line boxes.
         painter.galley_with_override_text_color(
-            widgets::ink_centered_top(&label_galley, rect.left() + 36.0, center_y),
+            widgets::label_body_top(&label_galley, label_x, center_y),
             label_galley,
             color,
         );
@@ -1192,7 +1185,7 @@ impl App {
                 );
                 paint_galley(
                     &list_painter,
-                    Pos2::new(content_x + 24.0, (list_top - scroll) + 8.0),
+                    Pos2::new(content_x + LIST_LABEL_X, (list_top - scroll) + 8.0),
                     empty,
                 );
             }
@@ -1330,8 +1323,10 @@ impl App {
                         paint_history_period(canvas, y, sidebar_history_period_label(language, period), palette);
                         *last_period = Some(period);
                     }
-                    let row_rect =
-                        Rect::from_min_size(Pos2::new(x + 4.0, *y), Vec2::new((width - 8.0).max(20.0), row_height));
+                    let row_rect = Rect::from_min_size(
+                        Pos2::new(x + LIST_INSET, *y),
+                        Vec2::new((width - 2.0 * LIST_INSET).max(20.0), row_height),
+                    );
                     if let Some(order) = navigation {
                         order.push((sidebar_session_row_id(&row.id), row_rect));
                     }
@@ -1503,7 +1498,7 @@ impl App {
                 ctx,
                 painter,
                 "folder",
-                Rect::from_center_size(Pos2::new(row.left() + 14.0, row.center().y), Vec2::splat(15.0)),
+                Rect::from_center_size(Pos2::new(row.left() + ROW_MARK_X, row.center().y), Vec2::splat(15.0)),
                 palette.muted,
             );
             let name = widgets::truncated_line(
@@ -1514,7 +1509,7 @@ impl App {
                 (width - 34.0).max(20.0),
             );
             painter.galley_with_override_text_color(
-                widgets::text_band_centered_top(&name, row.left() + 27.0, row.center().y),
+                widgets::text_band_centered_top(&name, row.left() + ROW_LABEL_X, row.center().y),
                 name,
                 row_color,
             );
@@ -1544,9 +1539,7 @@ impl App {
             let RowStatus {
                 busy, unread, draft, ..
             } = self.row_status(&session.id);
-            // The status mark cross-fades between working, unread and draft like a session row's
-            // strip, instead of swapping colour (or shape) in one frame.
-            let mark = Pos2::new(row.left() + 12.5, row.top() + 16.0);
+            let mark = Pos2::new(row.left() + ROW_MARK_X, row.top() + 16.0);
             let mark_id = Id::unique(("sidebar-filter-status", session.id.as_str()));
             let busy_t = motion::toggle(ctx, mark_id.with("busy"), busy);
             let unread_t = motion::toggle(ctx, mark_id.with("unread"), !busy && unread);
@@ -1579,7 +1572,7 @@ impl App {
                 (width - 34.0).max(20.0),
             );
             painter.galley_with_override_text_color(
-                widgets::text_band_centered_top(&title, row.left() + 24.0, mark.y),
+                widgets::text_band_centered_top(&title, row.left() + ROW_LABEL_X, mark.y),
                 title,
                 row_color,
             );
@@ -1590,7 +1583,7 @@ impl App {
                 palette.muted,
                 (width - 32.0).max(20.0),
             );
-            widgets::paint_galley_text_band_centered(painter, row.left() + 24.0, row.top() + 33.0, detail);
+            widgets::paint_galley_text_band_centered(painter, row.left() + ROW_LABEL_X, row.top() + 33.0, detail);
             if response.clicked() {
                 opened = Some((session.id.clone(), session.archived));
             }
@@ -1616,10 +1609,9 @@ impl App {
             *y += 28.0;
         }
 
-        if let Some((id, archived)) = opened {
-            if archived {
-                self.unarchive_session(&id);
-            }
+        if let Some((id, archived)) = opened
+            && (!archived || self.unarchive_session(&id))
+        {
             self.open_session(&id);
         }
         if let Some(path) = new_in_project {
@@ -1800,7 +1792,7 @@ impl App {
             if loose.is_empty() {
                 paint_galley(
                     &body_painter,
-                    Pos2::new(content_x + 24.0, conversations_start + 3.0),
+                    Pos2::new(content_x + LIST_LABEL_X, conversations_start + 3.0),
                     layout_text(
                         ctx,
                         t(language, "No conversations yet", "还没有对话"),
@@ -1864,7 +1856,7 @@ impl App {
             let line_h = 12.0 * BODY_LINE;
             paint_galley(
                 painter,
-                Pos2::new(content_x + 24.0, *y + 3.0),
+                Pos2::new(content_x + LIST_LABEL_X, *y + 3.0),
                 layout_text(
                     ctx,
                     t(language, "No projects yet", "还没有项目"),
@@ -1950,7 +1942,7 @@ impl App {
                 if group.is_empty() {
                     paint_galley(
                         &body_painter,
-                        Pos2::new(content_x + 24.0, content_start + 3.0),
+                        Pos2::new(content_x + LIST_LABEL_X, content_start + 3.0),
                         layout_text(
                             ctx,
                             t(language, "No sessions yet", "还没有对话"),
@@ -2119,13 +2111,13 @@ impl App {
     ) -> Option<NavSource> {
         let ctx = ui.ctx();
         let palette = self.palette;
-        let row = area.shrink2(Vec2::new(4.0, 0.0));
+        let row = area.shrink2(Vec2::new(LIST_INSET, 0.0));
         if !ui.is_rect_visible(row) {
             return None;
         }
         let response = ui.interact(row, sidebar_view_all_id(kind, project), Sense::click());
         let color = widgets::paint_row(ui, row, &response, false, palette);
-        let indent = if kind == PageKind::Projects { 2.0 } else { 24.0 };
+        let indent = if kind == PageKind::Projects { 2.0 } else { ROW_LABEL_X };
         let label = widgets::truncated_line(
             ctx,
             sidebar_view_all_label(self.cfg.language, kind),
@@ -2133,20 +2125,11 @@ impl App {
             color,
             (row.width() - indent - 20.0).max(0.0),
         );
-        let label_width = label.size().x;
-        let label_x = row.left() + indent;
-        widgets::paint_galley_midline_centered(painter, label_x, row.center().y, label);
         let nudge = motion::hover(ctx, response.id.with("chevron"), response.hovered());
-        self.icons.paint(
-            ctx,
-            painter,
-            "chev",
-            Rect::from_center_size(
-                Pos2::new(label_x + label_width + 4.0 + 6.5 + 2.0 * nudge, row.center().y),
-                Vec2::splat(13.0),
-            ),
-            color,
-        );
+        let mut slot = row;
+        slot.min.x += indent;
+        slot.max.x = slot.min.x + label.size().x + 4.0 + 2.0 * nudge + 13.0;
+        widgets::label_with_icon(painter, &mut self.icons, slot, label, "chev", 13.0, color);
         let clicked = NavSource::clicked(&response);
         response.on_hover_cursor(CursorIcon::PointingHand);
         clicked
@@ -2178,7 +2161,10 @@ impl App {
             let row = &group[indices[slot]];
             let y = top + h * slot as f32 + dy;
             if lifted {
-                let rect = Rect::from_min_size(Pos2::new(canvas.x + 4.0, y), Vec2::new(canvas.width - 8.0, h));
+                let rect = Rect::from_min_size(
+                    Pos2::new(canvas.x + LIST_INSET, y),
+                    Vec2::new(canvas.width - 2.0 * LIST_INSET, h),
+                );
                 card(
                     canvas.painter,
                     session_surface(rect),
@@ -2216,8 +2202,11 @@ impl App {
         let (x, width) = (canvas.x, canvas.width);
         let palette = self.palette;
         let row = Rect::from_min_size(
-            Pos2::new(x + 4.0, top),
-            Vec2::new((width - 8.0).max(20.0), sidebar_session_height(self.cfg.density)),
+            Pos2::new(x + LIST_INSET, top),
+            Vec2::new(
+                (width - 2.0 * LIST_INSET).max(20.0),
+                sidebar_session_height(self.cfg.density),
+            ),
         );
         if !ui.is_rect_visible(row) {
             return SessionRowAction::None;
@@ -2246,7 +2235,7 @@ impl App {
         let failed = session.failed && !busy;
         let unread = session.unread && !busy && !session.failed;
         let draft = session.draft && !busy && !session.failed && !session.unread;
-        let strip_rect = Rect::from_center_size(Pos2::new(row.left() + 12.0, axis), Vec2::new(3.0, 16.0));
+        let strip_rect = Rect::from_center_size(Pos2::new(row.left() + ROW_MARK_X, axis), Vec2::new(3.0, 16.0));
         for (channel, color, on) in [
             ("busy", palette.violet, busy),
             ("failed", palette.red, failed),
@@ -2263,7 +2252,7 @@ impl App {
         let meta_w = meta_galley.size().x;
         // One trailing slot: hovering changes its contents, never the title's truncation.
         let meta_x = row.right() - 8.0 - meta_w;
-        let name_x = row.left() + 24.0;
+        let name_x = row.left() + ROW_LABEL_X;
         let name_w = (meta_x.min(more_rect.left()) - 10.0 - name_x).max(0.0);
         let family = if current || session.unread {
             fonts::named(fonts::SEMIBOLD)
@@ -2415,9 +2404,9 @@ impl App {
             self.ui_state.project_label(project),
             FontId::new(13.0, fonts::named(fonts::SEMIBOLD)),
             color,
-            (width - 34.0 - reserved).max(0.0),
+            (width - LIST_LABEL_X - 9.0 - reserved).max(0.0),
         );
-        barehand_ui::widgets::paint_galley_midline_centered(painter, row.left() + 25.0, row.center().y, name);
+        barehand_ui::widgets::paint_galley_midline_centered(painter, row.left() + LIST_LABEL_X, row.center().y, name);
         // The count gives way to the tools on the same clock the tools arrive on.
         if tools_t < 0.99
             && let Some(galley) = count_galley

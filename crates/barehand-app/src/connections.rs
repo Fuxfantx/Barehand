@@ -58,6 +58,15 @@ pub struct ResolvedConnection {
 }
 
 impl ResolvedConnection {
+    /// Like credentials and timeouts, transport policy is live, not saved in the transcript.
+    /// An old session pinned to another URL must not inherit a new endpoint's capability.
+    pub(crate) fn websockets(&self, style: ApiStyle, base_url: &str) -> bool {
+        style == ApiStyle::Responses
+            && self.style == style
+            && self.base_url == base_url
+            && self.config.as_ref().is_some_and(|c| c.supports_websockets)
+    }
+
     /// Bind only the profile ID and static service, not the entire catalogue
     /// or another copy of the key. The turn already owns its credential hint.
     pub(crate) fn setup(&self) -> Option<ConnectionSetup> {

@@ -254,29 +254,79 @@ impl SelectionState {
         if elapsed >= motion.selection_seconds {
             return None;
         }
-        Some((motion.ease)(elapsed / motion.selection_seconds.max(f32::EPSILON)))
+        Some((motion.ease)(
+            elapsed / motion.selection_seconds.max(f32::EPSILON),
+        ))
+    }
+}
+
+/// Shared clock for caret travel and the single-line window following it.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Travel<T> {
+    from: T,
+    pub(crate) to: T,
+    started: f64,
+}
+
+impl<T: Copy + PartialEq> Travel<T> {
+    pub(crate) fn settled(value: T) -> Self {
+        Self {
+            from: value,
+            to: value,
+            started: 0.0,
+        }
+    }
+
+    fn advance(
+        &mut self,
+        target: T,
+        now: f64,
+        motion: TextMotion,
+        lerp: impl FnOnce(T, T, f32) -> T,
+    ) -> (T, bool) {
+        let elapsed = (now - self.started).max(0.0) as f32;
+        let current = if self.from != self.to && elapsed < motion.caret_seconds {
+            lerp(
+                self.from,
+                self.to,
+                (motion.ease)(elapsed / motion.caret_seconds),
+            )
+        } else {
+            self.from = self.to;
+            self.to
+        };
+        if self.to != target {
+            self.from = current;
+            self.to = target;
+            self.started = now;
+        }
+        (current, self.from != self.to)
+    }
+}
+
+impl Travel<f32> {
+    pub(crate) fn scroll(&mut self, ctx: &Context, target: f32) -> f32 {
+        if self.from == target && self.to == target {
+            return target;
+        }
+        let Some(motion) = text_motion(ctx).filter(|m| m.caret_seconds > 0.0) else {
+            *self = Self::settled(target);
+            return target;
+        };
+        let (position, moving) = self.advance(target, ctx.input(|i| i.time), motion, |a, b, t| {
+            a + (b - a) * t
+        });
+        if moving {
+            ctx.request_repaint();
+        }
+        position
     }
 }
 
 #[derive(Clone, Copy)]
 struct CaretState {
-    from: Rect,
-    to: Rect,
-    started: f64,
+    travel: Travel<Rect>,
     last_frame: u64,
-}
-
-impl CaretState {
-    fn progress(&self, now: f64, motion: TextMotion) -> Option<f32> {
-        if self.from == self.to {
-            return None;
-        }
-        let elapsed = (now - self.started).max(0.0) as f32;
-        if elapsed >= motion.caret_seconds {
-            return None;
-        }
-        Some((motion.ease)(elapsed / motion.caret_seconds.max(f32::EPSILON)))
-    }
 }
 
 #[derive(Clone, Default)]
@@ -286,9 +336,31 @@ struct MotionCache {
 }
 
 impl MotionCache {
+    fn key() -> crate::util::id_type_map::RawKey {
+        crate::util::id_type_map::RawKey::new::<Self>(cache_id())
+    }
+
+    fn remove(ctx: &Context, remove: impl FnOnce(&mut Self)) {
+        ctx.data_mut(|data| {
+            let Some(cache) = data
+                .get_temp_raw_mut(Self::key())
+                .and_then(|v| v.downcast_mut::<Self>())
+            else {
+                return;
+            };
+            remove(cache);
+            if cache.selections.is_empty() && cache.carets.is_empty() {
+                data.remove::<Self>(cache_id());
+            }
+        });
+    }
+
     fn trim_selections(map: &mut HashMap<Id, SelectionState>) {
         if map.len() >= MAX_ENTRIES_PER_KIND
-            && let Some(oldest) = map.iter().min_by_key(|(_, state)| state.last_frame).map(|(id, _)| *id)
+            && let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, state)| state.last_frame)
+                .map(|(id, _)| *id)
         {
             map.remove(&oldest);
         }
@@ -574,15 +646,8 @@ fn lerp_rect(from: Rect, to: Rect, t: f32) -> Rect {
 /// Drop a widget's selection motion state and let a fresh appearance animate from its anchor.
 pub(crate) fn clear_selection(ctx: &Context, id: Id) {
     let id = id.with(ctx.viewport_id());
-    if ctx.data(|data| data.get_temp::<MotionCache>(cache_id()).is_none()) {
-        return;
-    }
-    ctx.data_mut(|data| {
-        let cache = data.get_temp_mut_or_default::<MotionCache>(cache_id());
+    MotionCache::remove(ctx, |cache| {
         cache.selections.remove(&id);
-        if cache.selections.is_empty() && cache.carets.is_empty() {
-            data.remove::<MotionCache>(cache_id());
-        }
     });
 }
 
@@ -590,15 +655,8 @@ pub(crate) fn clear_selection(ctx: &Context, id: Id) {
 /// taking over, or the widget leaving the viewport), not while typing or composing.
 pub(crate) fn clear_caret(ctx: &Context, id: Id) {
     let id = id.with(ctx.viewport_id());
-    if ctx.data(|data| data.get_temp::<MotionCache>(cache_id()).is_none()) {
-        return;
-    }
-    ctx.data_mut(|data| {
-        let cache = data.get_temp_mut_or_default::<MotionCache>(cache_id());
+    MotionCache::remove(ctx, |cache| {
         cache.carets.remove(&id);
-        if cache.selections.is_empty() && cache.carets.is_empty() {
-            data.remove::<MotionCache>(cache_id());
-        }
     });
 }
 
@@ -622,7 +680,7 @@ pub(crate) fn animate_selection<'a>(
         clear_selection(ctx, raw_id);
         return Cow::Borrowed(target);
     };
-    if target.is_empty() && ctx.data(|data| data.get_temp::<MotionCache>(cache_id()).is_none()) {
+    if target.is_empty() && ctx.data(|data| data.get_temp_raw(MotionCache::key()).is_none()) {
         return Cow::Borrowed(target);
     }
     let now = ctx.input(|input| input.time);
@@ -647,9 +705,9 @@ pub(crate) fn animate_selection<'a>(
                 exiting: false,
                 collapse_to: None,
             };
-            let result = state
-                .progress(now, motion)
-                .map(|t| interpolate_bands_stepped(galley, &state.from, &state.to, t, state.collapse_to));
+            let result = state.progress(now, motion).map(|t| {
+                interpolate_bands_stepped(galley, &state.from, &state.to, t, state.collapse_to)
+            });
             MotionCache::trim_selections(&mut cache.selections);
             cache.selections.insert(id, state);
             return result;
@@ -757,32 +815,14 @@ pub(crate) fn animate_caret(ctx: &Context, id: Id, target: Rect) -> (Rect, bool)
             cache.carets.insert(
                 id,
                 CaretState {
-                    from: target,
-                    to: target,
-                    started: now,
+                    travel: Travel::settled(target),
                     last_frame: frame,
                 },
             );
             return (target, false);
         };
-        if state.to != target {
-            let current = match state.progress(now, motion) {
-                Some(t) => lerp_rect(state.from, state.to, t),
-                None => state.to,
-            };
-            state.from = current;
-            state.to = target;
-            state.started = now;
-        }
         state.last_frame = frame;
-        match state.progress(now, motion) {
-            Some(t) => (lerp_rect(state.from, state.to, t), true),
-            None => {
-                state.from = target;
-                state.to = target;
-                (target, false)
-            }
-        }
+        state.travel.advance(target, now, motion, lerp_rect)
     });
     if moving {
         ctx.request_repaint();

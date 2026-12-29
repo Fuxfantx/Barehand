@@ -270,6 +270,9 @@ pub struct ConnectionConfig {
     pub api_base: Option<String>,
     /// Override the wire API.
     pub api_style: Option<ApiStyle>,
+    /// Opt-in transport for Responses. Never a JSON parameter on the model request.
+    #[serde(default, alias = "support_websocket", skip_serializing_if = "std::ops::Not::not")]
+    pub supports_websockets: bool,
     /// Override the environment variable name.
     pub api_key_env: Option<String>,
     /// Models the user added or fetched.
@@ -299,6 +302,7 @@ impl Default for ConnectionConfig {
             service: None,
             api_base: None,
             api_style: None,
+            supports_websockets: false,
             api_key_env: None,
             models: Vec::new(),
             default_model: None,
